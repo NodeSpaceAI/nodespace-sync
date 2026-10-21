@@ -911,10 +911,9 @@ async fn run(
         }
         None
     };
-    // Effective tenant: a persisted node binding wins;
-    // else the seed we just applied; else local-only. When the CLI tenant is taken by
-    // another database, or a fresh seed could not establish a collection, stay
-    // local-only rather than double-bind or push into an empty/legacy collection.
+    // Effective tenant: a persisted node binding wins; else the seed we just applied;
+    // else local-only. When the CLI tenant is taken by another database, or nothing was
+    // seeded, stay local-only rather than double-bind.
     //
     // The headless seed-once / bound-tenant-wins invariant here is exercised by
     // `scripts/tenant-binding-check.sh` (boots this daemon twice, no live Supabase).

@@ -50,7 +50,7 @@ pub enum Probe {
 #[derive(Debug, Default)]
 struct Inner {
     level: AtomicI64,
-    absent_logged: AtomicBool,
+    notice_given: AtomicBool,
 }
 
 /// The capability of the workspace this session is connected to, shared by every
@@ -103,12 +103,12 @@ impl TypedWire {
     }
 
     /// True the first time it is asked on this handle, false after.
-    fn first_notice(&self) -> bool {
-        !self.0.absent_logged.swap(true, Ordering::SeqCst)
+    fn claim_notice(&self) -> bool {
+        !self.0.notice_given.swap(true, Ordering::SeqCst)
     }
 
     fn log_below_required(&self, schema: &str, level: Option<i64>) {
-        if self.first_notice() {
+        if self.claim_notice() {
             info!(
                 schema,
                 level = ?level,
@@ -126,6 +126,24 @@ impl TypedWire {
             SYNC_COLLECTION if !self.is_typed() => COLLECTION,
             other => other,
         }
+    }
+
+    /// A PATCH body for an existing cloud row. Like [`Self::conform_row`], except that a
+    /// `sync-collection` is never renamed down: while the workspace is not known to
+    /// accept the type family the `node_type` is left out, so a content edit cannot
+    /// downgrade a row the cloud already holds under the subtype name (it may be a
+    /// private collection, or another device may have typed it).
+    pub fn conform_patch<'a>(&self, patch: &'a Value) -> Cow<'a, Value> {
+        if patch.get("node_type").and_then(Value::as_str) == Some(SYNC_COLLECTION)
+            && !self.is_typed()
+        {
+            let mut owned = patch.clone();
+            if let Some(map) = owned.as_object_mut() {
+                map.remove("node_type");
+            }
+            return Cow::Owned(owned);
+        }
+        self.conform_row(patch)
     }
 
     /// `row` with its `node_type` set to the wire name; borrowed when it already is.
@@ -245,6 +263,23 @@ mod tests {
         );
     }
 
+    /// A content patch of a `sync-collection` never carries a downgraded name: below
+    /// level one the `node_type` is left out, so the cloud row keeps its type.
+    #[test]
+    fn a_patch_of_a_sync_collection_never_downgrades_the_cloud_row() {
+        let patch = json!({ "node_type": "sync-collection", "content": "T2" });
+        let closed = TypedWire::default().conform_patch(&patch).into_owned();
+        assert!(closed.get("node_type").is_none(), "{closed}");
+        assert_eq!(closed["content"], "T2");
+        let open = TypedWire::with_level(1).conform_patch(&patch);
+        assert_eq!(open["node_type"], "sync-collection");
+        let plain = json!({ "node_type": "collection", "content": "P" });
+        assert_eq!(
+            TypedWire::default().conform_patch(&plain)["node_type"],
+            "collection"
+        );
+    }
+
     #[test]
     fn the_probe_answer_is_read_from_the_http_reply() {
         assert_eq!(classify(200, "1"), Probe::Level(1));
@@ -270,14 +305,14 @@ mod tests {
     #[test]
     fn the_notice_that_the_workspace_is_not_ready_is_given_once() {
         let wire = TypedWire::default();
-        assert!(wire.first_notice());
-        assert!(!wire.first_notice());
+        assert!(wire.claim_notice());
+        assert!(!wire.claim_notice());
         // The clones the writers hold share it.
-        assert!(!wire.clone().first_notice());
+        assert!(!wire.clone().claim_notice());
         // Recording answers does not bring it back.
         wire.record(&Probe::Absent, "t");
         wire.record(&Probe::Level(0), "t");
-        assert!(!wire.first_notice());
+        assert!(!wire.claim_notice());
     }
 
     #[tokio::test]

@@ -105,7 +105,7 @@ pub struct PostgrestConfig {
     pub anon_key: String,
     /// Tenant schema, e.g. `tenant_demo`.
     pub schema: String,
-    /// What the workspace accepts on the wire Shared by every writer of
+    /// What the workspace accepts on the wire. Shared by every writer of
     /// a session; closed (the pre-subtype names only) until a probe opens it.
     pub typed_wire: crate::typed_wire::TypedWire,
 }
@@ -768,7 +768,7 @@ impl PostgrestWriter {
         expected_version: i64,
         new_version: i64,
     ) -> Result<WriteOutcome> {
-        let patch = &*self.config.typed_wire.conform_row(patch);
+        let patch = &*self.config.typed_wire.conform_patch(patch);
         self.permit(
             Subject::Node {
                 id,
@@ -2958,20 +2958,31 @@ mod tests {
 
             let seen = requests.lock().unwrap();
             assert_eq!(seen.len(), 4, "{seen:?}");
-            let types: Vec<String> = seen
+            let types: Vec<Option<String>> = seen
                 .iter()
                 .map(|r| {
                     let b: Value = serde_json::from_str(&r.body).unwrap();
                     b.pointer("/p_node/node_type")
                         .or_else(|| b.get("node_type"))
                         .and_then(Value::as_str)
-                        .unwrap()
-                        .to_string()
+                        .map(str::to_string)
                 })
                 .collect();
+            // The PATCH (third request) leaves the type out below level one: a content
+            // edit must not rename a row the cloud holds as a `sync-collection`.
+            let patch_type = if level == 0 {
+                None
+            } else {
+                Some(expect.to_string())
+            };
             assert_eq!(
                 types,
-                vec![expect, expect, expect, "collection"],
+                vec![
+                    Some(expect.to_string()),
+                    Some(expect.to_string()),
+                    patch_type,
+                    Some("collection".to_string())
+                ],
                 "level {level}"
             );
         }

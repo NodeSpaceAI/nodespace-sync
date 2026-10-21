@@ -1625,16 +1625,10 @@ enum ReconcileOutcome {
     Failed,
 }
 
-/// A push that fails with a class-23 CHECK-constraint violation (e.g. 23514
-/// "only the creator may grant admin on open collection") will fail identically
-/// on every retry — the daemon can never satisfy it. Distinguish it from a
-/// transient error (network / 5xx) and from a recoverable FK-missing (23503,
-/// which lands once the parent is pushed) so only the genuinely permanent case
-/// is poisoned. 23505 (duplicate) never reaches here — it's `AlreadyPresent`.
 /// Does the probed cloud row hold exactly the content `node` would write: text,
 /// properties (as pushed, without the machine-bound ones), type and lifecycle? A type
-/// and its Sync subtype are the same type here: the name alone is never a reason to write. `false`
-/// when the probe carried no content columns.
+/// and its Sync subtype are the same type here: the name alone is never a reason to
+/// write. `false` when the probe carried no content columns.
 fn cloud_row_matches(
     cloud: &nodespace_sync::push::postgrest::CloudNodeProbe,
     node: &nodespace_core::Node,
@@ -1650,6 +1644,12 @@ fn cloud_row_matches(
         && node.lifecycle_status == body.lifecycle_status
 }
 
+/// A push that fails with a class-23 CHECK-constraint violation (e.g. 23514
+/// "only the creator may grant admin on open collection") will fail identically
+/// on every retry — the daemon can never satisfy it. Distinguish it from a
+/// transient error (network / 5xx) and from a recoverable FK-missing (23503,
+/// which lands once the parent is pushed) so only the genuinely permanent case
+/// is poisoned. 23505 (duplicate) never reaches here — it's `AlreadyPresent`.
 fn is_permanent_push_rejection(err: &anyhow::Error) -> bool {
     err.to_string().contains("23514")
 }

@@ -757,7 +757,7 @@ mod tests {
             hub: ChatPolicyHub::default(),
             sweep_kick,
             cancel: CancellationToken::new(),
-            typed_wire: Default::default(),
+            typed_wire: nodespace_sync::typed_wire::TypedWire::with_level(1),
         };
         // Keep the token sender alive for the test by leaking nothing: the receiver
         // holds the last value after the sender drops.
@@ -888,8 +888,8 @@ mod tests {
     /// workspace, never becomes the owner. The row is typed for what the workspace
     /// accepts.
     #[tokio::test]
-    async fn owner_person_id_is_always_the_bound_person() {
-        for (level, expect_type) in [(0, "collection"), (1, "sync-collection")] {
+    async fn the_private_collection_is_owned_by_the_bound_person_and_waits_for_a_typed_workspace() {
+        for level in [0, 1] {
             let f = fixture(cloud_with_pref("[]")).await;
             f.task.typed_wire.set_level(level);
             // Another person in the same database, created after the bind.
@@ -902,6 +902,14 @@ mod tests {
                 ))
                 .await
                 .unwrap();
+            if level == 0 {
+                // Fail closed: nothing is sent until the workspace reports the type
+                // family, and the collection is not recorded as ready.
+                assert!(f.task.ensure_collection().await.is_err());
+                assert!(f.seen.lock().unwrap().is_empty());
+                assert!(f.task.gate.private_collection().is_none());
+                continue;
+            }
             f.task.ensure_collection().await.unwrap();
 
             let inserts: Vec<_> = requests_to(&f.seen, "/rest/v1/nodes")
@@ -914,7 +922,7 @@ mod tests {
                 body["properties"]["sync-collection"]["owner_person_id"],
                 PERSON
             );
-            assert_eq!(body["node_type"], expect_type, "level {level}");
+            assert_eq!(body["node_type"], "sync-collection");
         }
     }
 

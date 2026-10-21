@@ -2905,18 +2905,72 @@ async fn apply_node_upsert_inner(
         existing_node.as_ref().map(|n| n.node_type.as_str()),
     )
     .await?;
-    let update = |existing_props: Option<&serde_json::Value>| NodeUpdate {
+    // Under the base type the subtype's own bucket is not a declared field, so it is left
+    // out: the row is held as a plain collection or person.
+    let props_for = |ty: &str, existing_props: Option<&serde_json::Value>| {
+        let mut p = reconciled_props(existing_props);
+        if base_type_of(&core.node_type) == Some(ty) {
+            if let Some(map) = p.as_object_mut() {
+                map.remove(core.node_type.as_str());
+            }
+        }
+        p
+    };
+    let update = |ty: &str, existing_props: Option<&serde_json::Value>| NodeUpdate {
         content: Some(core.content.clone()),
-        properties: Some(reconciled_props(existing_props)),
-        node_type: Some(local_type.clone()),
+        properties: Some(props_for(ty, existing_props)),
+        node_type: Some(ty.to_string()),
         lifecycle_status: Some(core.lifecycle_status.clone()),
         ..Default::default()
     };
-    let reconciled_node = |existing_props: Option<&serde_json::Value>| {
+    let reconciled_node = |ty: &str, existing_props: Option<&serde_json::Value>| {
         let mut n = core.clone();
-        n.node_type = local_type.clone();
-        n.properties = reconciled_props(existing_props);
+        n.node_type = ty.to_string();
+        n.properties = props_for(ty, existing_props);
         n
+    };
+    // One cloud row that fails its subtype's validation (a hand-written or foreign
+    // `sync-collection` with a bad owner, say) must not halt the pull for everyone:
+    // it is applied under the base type instead, and logged.
+    let write_update = |ver: i64, existing_props: Option<serde_json::Value>| {
+        let local_type = local_type.clone();
+        let update = &update;
+        async move {
+            match ns
+                .update_node(id, ver, update(&local_type, existing_props.as_ref()))
+                .await
+            {
+                Err(NodeServiceError::ValidationFailed(why))
+                    if base_type_of(&local_type).is_some() =>
+                {
+                    let base_ty = base_type_of(&local_type).unwrap_or_default();
+                    warn!(node_id = %id, local_type = %local_type, error = %why, "apply: the cloud row fails its subtype's validation — applying it under {base_ty}");
+                    ns.update_node(id, ver, update(base_ty, existing_props.as_ref()))
+                        .await
+                }
+                other => other,
+            }
+        }
+    };
+    let write_create = |existing_props: Option<serde_json::Value>| {
+        let local_type = local_type.clone();
+        let reconciled_node = &reconciled_node;
+        async move {
+            match ns
+                .create_node(reconciled_node(&local_type, existing_props.as_ref()))
+                .await
+            {
+                Err(NodeServiceError::ValidationFailed(why))
+                    if base_type_of(&local_type).is_some() =>
+                {
+                    let base_ty = base_type_of(&local_type).unwrap_or_default();
+                    warn!(node_id = %id, local_type = %local_type, error = %why, "apply: the cloud row fails its subtype's validation — applying it under {base_ty}");
+                    ns.create_node(reconciled_node(base_ty, existing_props.as_ref()))
+                        .await
+                }
+                other => other,
+            }
+        }
     };
     match existing_node {
         Some(existing) => {
@@ -3015,14 +3069,10 @@ async fn apply_node_upsert_inner(
             // The store bumps the row to `existing.version + 1` — NOT to
             // `cloud_version`, which can be several ahead when one cloud write
             // coalesced several edits. Report what the row actually holds.
-            match ns
-                .update_node(id, existing.version, update(Some(&existing.properties)))
-                .await
-            {
+            match write_update(existing.version, Some(existing.properties.clone())).await {
                 Ok(updated) => landed = updated.version,
                 Err(e) if is_node_not_found_error(&e) => {
-                    ns.create_node(reconciled_node(Some(&existing.properties)))
-                        .await?;
+                    write_create(Some(existing.properties.clone())).await?;
                     landed = core.version;
                 }
                 Err(e) => return Err(e),
@@ -3030,15 +3080,14 @@ async fn apply_node_upsert_inner(
         }
         // A create persists the node's own `version`, so the local row lands
         // exactly on the cloud version here.
-        None => match ns.create_node(reconciled_node(None)).await {
+        None => match write_create(None).await {
             Ok(_) => landed = core.version,
             Err(e) if is_already_exists_error(&e) => {
                 let Some(existing) = ns.get_node(id).await.ok().flatten() else {
                     return Err(e);
                 };
-                let updated = ns
-                    .update_node(id, existing.version, update(Some(&existing.properties)))
-                    .await?;
+                let updated =
+                    write_update(existing.version, Some(existing.properties.clone())).await?;
                 landed = updated.version;
             }
             Err(e) => return Err(e),
@@ -3185,6 +3234,15 @@ async fn set_possible_duplicate_marker(ns: &Arc<NodeService>, id: &str, node_typ
         Err(e) => {
             debug!(node_id = %id, error = %e, "possible-duplicate: marker write failed (sync unaffected)")
         }
+    }
+}
+
+/// The base type a Sync subtype extends, when `ty` is one.
+fn base_type_of(ty: &str) -> Option<&'static str> {
+    match ty {
+        crate::sync_types::SYNC_COLLECTION_TYPE => Some(nodespace_sync::node_kinds::COLLECTION),
+        crate::sync_types::SYNC_PERSON_TYPE => Some(nodespace_sync::node_kinds::PERSON),
+        _ => None,
     }
 }
 
@@ -11803,5 +11861,58 @@ mod tests {
                 "Existing, renamed"
             );
         }
+    }
+
+    /// One cloud row that fails its subtype's validation does not halt the pull: it is
+    /// applied under the base type, for a new row and for an existing one, and a valid
+    /// sibling row is applied as before.
+    #[tokio::test]
+    async fn an_invalid_sync_collection_row_is_applied_under_the_base_type() {
+        let (ns, _dir) = typed_ns().await;
+        crate::sync_types::ensure_schemas(&ns).await.unwrap();
+        // An owner that is not a name, and a bucket field the subtype does not have.
+        let bad_owner = serde_json::json!({ "sync-collection": { "owner_person_id": "  " } });
+        let bad_field = serde_json::json!({ "sync-collection": { "restrictedToMembers": true } });
+
+        let core = cloud_row(TYPED_COLL, "sync-collection", 1, "Bad", bad_owner);
+        let applied = apply_node_upsert(&ns, TYPED_COLL, &core, 1, None)
+            .await
+            .unwrap();
+        assert!(matches!(applied, UpsertApplied::Written(_)), "{applied:?}");
+        let n = ns.get_node(TYPED_COLL).await.unwrap().unwrap();
+        assert_eq!(n.node_type, "collection");
+        assert_eq!(n.content, "Bad");
+
+        let existing = ns
+            .create_node(Node::new(
+                "sync-collection".into(),
+                "Old".into(),
+                serde_json::json!({}),
+            ))
+            .await
+            .unwrap();
+        let core = cloud_row(&existing, "sync-collection", 5, "Worse", bad_field);
+        let applied = apply_node_upsert(&ns, &existing, &core, 5, None)
+            .await
+            .unwrap();
+        assert!(matches!(applied, UpsertApplied::Written(_)), "{applied:?}");
+        let n = ns.get_node(&existing).await.unwrap().unwrap();
+        assert_eq!(n.node_type, "collection");
+        assert_eq!(n.content, "Worse");
+
+        let ok = cloud_row(
+            NEW_COLL,
+            "sync-collection",
+            1,
+            "Fine",
+            serde_json::json!({ "sync-collection": { "owner_person_id": "p-1" } }),
+        );
+        apply_node_upsert(&ns, NEW_COLL, &ok, 1, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            ns.get_node(NEW_COLL).await.unwrap().unwrap().node_type,
+            "sync-collection"
+        );
     }
 }

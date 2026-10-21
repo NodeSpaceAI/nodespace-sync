@@ -199,6 +199,17 @@ fn collection_schema_params() -> Value {
     })
 }
 
+/// The node type core gives a schema node.
+const SCHEMA_NODE_TYPE: &str = "schema";
+
+/// Does the database hold the schema named `name`: a node of that id that is a schema?
+async fn has_schema(ns: &Arc<NodeService>, name: &str) -> Result<bool, NodeServiceError> {
+    Ok(ns
+        .get_node(name)
+        .await?
+        .is_some_and(|n| n.node_type == SCHEMA_NODE_TYPE))
+}
+
 /// Create the two schemas in this database where they are not there yet. A
 /// behaviour alone does not make a type known: until its schema exists, a node
 /// cannot be given the type. Idempotent, and tolerant of a concurrent creator.
@@ -207,13 +218,22 @@ pub async fn ensure_schemas(ns: &Arc<NodeService>) -> Result<(), NodeServiceErro
         (SYNC_PERSON_TYPE, person_schema_params()),
         (SYNC_COLLECTION_TYPE, collection_schema_params()),
     ] {
-        if ns.get_node(name).await?.is_some() {
-            continue;
+        match ns.get_node(name).await? {
+            Some(existing) if existing.node_type == SCHEMA_NODE_TYPE => continue,
+            // A node of another type under the subtype's name is not its schema:
+            // never adopted, and the schema cannot be created over it.
+            Some(existing) => {
+                return Err(NodeServiceError::InitializationError(format!(
+                    "a {} node is named {name}, so the {name} schema cannot be created",
+                    existing.node_type
+                )))
+            }
+            None => {}
         }
         match nodespace_core::schema::handle_create_schema(ns, params).await {
             Ok(_) => {}
             // A concurrent writer created it between the check and the create.
-            Err(_) if ns.get_node(name).await?.is_some() => {}
+            Err(_) if has_schema(ns, name).await? => {}
             Err(e) => {
                 return Err(NodeServiceError::InitializationError(format!(
                     "create the {name} schema: {e}"
@@ -241,8 +261,8 @@ pub struct Normalized {
     pub failed: usize,
 }
 
-/// May a collection be retyped: a workspace collection, not the retired default
-/// collection, the settings node, a built-in item or the member's seeded person.
+/// May a collection be retyped: a workspace collection, that is not the retired default
+/// collection, the settings node or a built-in item.
 fn is_workspace_node(node: &Node) -> bool {
     nodespace_sync::migration::push::is_migratable_id(&node.id)
         && node.id != nodespace_sync::push::LEGACY_DEFAULT_COLLECTION_ID
@@ -297,10 +317,26 @@ async fn retype_node(
         {
             Ok(updated) => {
                 if settled {
-                    sync_state
-                        .lock()
-                        .await
-                        .mark_converged(id, updated.version.max(0) as u64);
+                    let mut st = sync_state.lock().await;
+                    st.mark_converged(id, updated.version.max(0) as u64);
+                    // A node synced before this device kept the content it last synced
+                    // has no base, and the retype's version bump would then read as a
+                    // local edit against a peer's next change. It is unedited (it is
+                    // settled), and the digest ignores the retype, so the digest of the
+                    // row as it was is its base.
+                    if st
+                        .get_node_state(id)
+                        .is_some_and(|n| n.synced_content.is_none())
+                    {
+                        let cloud_version = st
+                            .get_node_state(id)
+                            .map_or(0, |n| n.last_synced_cloud_version);
+                        st.record_synced_content(
+                            id,
+                            nodespace_sync::merge::fingerprint_of_node(&node),
+                            cloud_version,
+                        );
+                    }
                 }
                 return Ok(Some(updated));
             }
@@ -451,7 +487,7 @@ pub async fn local_type_for_cloud(
         }
         COLLECTION => {
             if existing_type == Some(SYNC_COLLECTION_TYPE)
-                || ns.get_node(SYNC_COLLECTION_TYPE).await?.is_some()
+                || has_schema(ns, SYNC_COLLECTION_TYPE).await?
             {
                 Ok(SYNC_COLLECTION_TYPE.to_string())
             } else {
@@ -1221,17 +1257,75 @@ mod tests {
         let note_after = ns.get_node(&note.id).await.unwrap().unwrap();
         assert_eq!(note_after.version, note_before.version);
         assert_eq!(note_after.modified_at, note_before.modified_at);
-        // The collection lists its members, the note and the person.
-        let members = ns
+        // The note's membership record is still there.
+        let membership = ns
             .store()
             .get_relationship_record(&note.id, &team.id, "member_of")
             .await
             .unwrap();
-        assert!(members.is_some());
+        assert!(membership.is_some());
         // The retype is its own inverse.
         retype_node(&ns, &state, &team.id, SYNC_COLLECTION_TYPE, COLLECTION)
             .await
             .unwrap();
         assert_eq!(type_of(&ns, &team.id).await, "collection");
+    }
+    /// A node synced by a build that kept no synced content has no base; its retype
+    /// records the digest of the row as it was, so the version bump the retype makes is
+    /// not read as an edit against a peer's next change.
+    #[tokio::test]
+    async fn a_retype_of_a_settled_node_records_the_content_it_last_synced() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = bound_service(dir.path()).await;
+        let state = state_in(dir.path());
+        ensure_schemas(&ns).await.unwrap();
+        let team = create(&ns, "collection", "Team", json!({})).await;
+        let edited = create(&ns, "collection", "Edited", json!({})).await;
+        {
+            let mut st = state.lock().await;
+            st.mark_synced(&team.id, team.version as u64);
+            st.mark_synced(&edited.id, edited.version as u64);
+        }
+        ns.update_node(
+            &edited.id,
+            edited.version,
+            NodeUpdate::new().with_content("Edited again".into()),
+        )
+        .await
+        .unwrap();
+
+        normalize(&ns, &state).await.unwrap();
+
+        let st = state.lock().await;
+        assert_eq!(
+            st.get_node_state(&team.id)
+                .and_then(|n| n.synced_content.clone()),
+            Some(nodespace_sync::merge::fingerprint_of_node(&team))
+        );
+        // A node with an edit still to push has no content in common to record.
+        assert!(st
+            .get_node_state(&edited.id)
+            .is_some_and(|n| n.synced_content.is_none()));
+    }
+
+    /// A node that merely carries a subtype's name is not its schema: it is neither
+    /// adopted nor written over.
+    #[tokio::test]
+    async fn a_node_named_like_a_subtype_is_not_adopted_as_its_schema() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = node_service(dir.path()).await;
+        // The service refuses such an id, so the node is written through the store.
+        let squatter = Node {
+            id: SYNC_COLLECTION_TYPE.to_string(),
+            ..Node::new("text".into(), "squatter".into(), json!({}))
+        };
+        ns.store().create_node(squatter, None, None).await.unwrap();
+        assert!(ensure_schemas(&ns).await.is_err());
+        assert!(!has_schema(&ns, SYNC_COLLECTION_TYPE).await.unwrap());
+        assert_eq!(
+            local_type_for_cloud(&ns, "collection", None).await.unwrap(),
+            "collection",
+            "no schema, so a plain collection is not applied up"
+        );
     }
 }
