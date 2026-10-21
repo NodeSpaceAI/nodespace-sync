@@ -26,6 +26,135 @@ use tracing::{debug, error, warn};
 /// dropped with a warning rather than growing without limit.
 const MAX_PENDING_EDGES: usize = 50_000;
 
+/// Safety cap on the unresolved-mention buffer (see [`PendingMentions`]), for the
+/// same reason as [`MAX_PENDING_EDGES`]: a link to a note that never arrives (outside
+/// this user's access, deleted) must not be remembered without limit. A link dropped
+/// at the cap is still created by the next reconnect replay's mentions sweep or the
+/// next content sync of its source.
+const MAX_PENDING_MENTIONS: usize = 50_000;
+
+/// Links from a note to a note that had not landed yet, keyed by the missing target.
+///
+/// Mentions are re-derived from a note's content as it lands, and `create_mention`
+/// needs both ends. A document whose link points at a later one (an import's documents
+/// reach a device in the order the cloud stored them) therefore finds no target. The
+/// link is remembered here and made when the target lands, so a device that follows
+/// the live stream ends with the same links as the one that made them. In memory only:
+/// after a restart the reconnect replay's mentions sweep covers the notes it replays.
+#[derive(Default)]
+struct PendingMentions {
+    by_target: HashMap<String, HashSet<String>>,
+    /// The same links keyed by source, so a source that no longer wants a link, or is
+    /// gone, is forgotten without scanning every target.
+    by_source: HashMap<String, HashSet<String>>,
+    len: usize,
+    /// Set while the buffer sits at its cap, so the warning is logged once per fill.
+    warned_full: bool,
+}
+
+impl PendingMentions {
+    fn remove_link(&mut self, target: &str, source: &str) {
+        if let Some(sources) = self.by_target.get_mut(target) {
+            if sources.remove(source) {
+                self.len -= 1;
+            }
+            if sources.is_empty() {
+                self.by_target.remove(target);
+            }
+        }
+        if let Some(targets) = self.by_source.get_mut(source) {
+            targets.remove(target);
+            if targets.is_empty() {
+                self.by_source.remove(source);
+            }
+        }
+        if self.len < MAX_PENDING_MENTIONS {
+            self.warned_full = false;
+        }
+    }
+
+    fn add(&mut self, target: &str, source: &str) {
+        if self
+            .by_target
+            .get(target)
+            .is_some_and(|sources| sources.contains(source))
+        {
+            return;
+        }
+        if self.len >= MAX_PENDING_MENTIONS {
+            // Make room by dropping an arbitrary other link: the newest event is the
+            // likeliest to still matter, and a dropped link is still made by the next
+            // replay sweep or content sync of its source.
+            if let Some((t, s)) = self
+                .by_target
+                .iter()
+                .next()
+                .and_then(|(t, ss)| ss.iter().next().map(|s| (t.clone(), s.clone())))
+            {
+                self.remove_link(&t, &s);
+            }
+            if !self.warned_full {
+                self.warned_full = true;
+                warn!(
+                    cap = MAX_PENDING_MENTIONS,
+                    "unresolved mention buffer full - older links to notes that have not landed are dropped"
+                );
+            }
+        }
+        self.by_target
+            .entry(target.to_string())
+            .or_default()
+            .insert(source.to_string());
+        self.by_source
+            .entry(source.to_string())
+            .or_default()
+            .insert(target.to_string());
+        self.len += 1;
+    }
+
+    /// Everything waiting for these targets, each source once; the links leave the buffer.
+    fn take_all<'a>(&mut self, targets: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+        let mut out: HashSet<String> = HashSet::new();
+        for target in targets {
+            let Some(sources) = self.by_target.get(target).cloned() else {
+                continue;
+            };
+            for source in sources {
+                self.remove_link(target, &source);
+                out.insert(source);
+            }
+        }
+        out.into_iter().collect()
+    }
+
+    #[cfg(test)]
+    fn take(&mut self, target: &str) -> Vec<String> {
+        self.take_all([target])
+    }
+
+    /// The source waits for exactly `targets` from now on: any other link it had is
+    /// forgotten.
+    fn set_for_source(&mut self, source: &str, targets: &[String]) {
+        let current: Vec<String> = self
+            .by_source
+            .get(source)
+            .map(|t| t.iter().cloned().collect())
+            .unwrap_or_default();
+        for t in current {
+            if !targets.contains(&t) {
+                self.remove_link(&t, source);
+            }
+        }
+        for t in targets {
+            self.add(t, source);
+        }
+    }
+
+    fn forget_source(&mut self, source: &str) {
+        self.set_for_source(source, &[]);
+    }
+}
+
 /// Most cloud sibling orders one generation of [`OrderMap`] holds. The map keeps at
 /// most two generations, so at most twice this many entries (about 150 B each, so
 /// roughly 15 MB) for the whole session, however many edges catch-up sweeps see.
@@ -104,6 +233,8 @@ pub struct EdgeCache {
     /// effect. Carried here because every apply path already receives this cache.
     /// A default cache judges by node type only and blocks chats.
     chat_gate: ChatGate,
+    /// Mention links waiting for their target to land (see [`PendingMentions`]).
+    pending_mentions: PendingMentions,
 }
 
 impl EdgeCache {
@@ -131,6 +262,7 @@ impl EdgeCache {
             endpoints,
             durable: Some(sync_state.clone()),
             chat_gate: ChatGate::by_type_only(),
+            pending_mentions: PendingMentions::default(),
         }
     }
 
@@ -1715,6 +1847,7 @@ pub async fn apply_change(
                 return Ok(Applied::no_node(true));
             }
             let core = node.to_core_node();
+            let mut local_retained = false;
             let base = synced_bases_of(order_cache, std::slice::from_ref(&core.id))
                 .await
                 .remove(&core.id);
@@ -1729,7 +1862,7 @@ pub async fn apply_change(
                 Ok(UpsertApplied::AlreadyConverged) => converged = true,
                 // Nothing written and the local row kept its own content: recording
                 // a sync mark here would claim a descent this device never had.
-                Ok(UpsertApplied::LocalRetained) => {}
+                Ok(UpsertApplied::LocalRetained) => local_retained = true,
                 Err(e) => {
                     error!(node_id = %core.id, error = %e, "apply: node upsert failed");
                     return Err(());
@@ -1739,7 +1872,22 @@ pub async fn apply_change(
             // Mentions are a pure function of content (`nodespace://<id>`) and
             // are never replicated as edges — the receiver reproduces them locally,
             // the same derivation the editor does, so backlinks stay consistent.
-            reconcile_mentions(ns, &core.id, &core.content).await;
+            // When the local row kept its own text, its links derive from that text, not
+            // from the older cloud text that was not written.
+            let mention_content = if local_retained {
+                ns.get_node(&core.id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|n| n.content)
+            } else {
+                Some(core.content.clone())
+            };
+            if let Some(mention_content) = mention_content {
+                reconcile_mentions_remembering(ns, order_cache, &core.id, &mention_content).await;
+            }
+            // Links from notes that arrived ahead of this one, waiting for it.
+            resolve_pending_mentions(ns, order_cache, [&core.id]).await;
             // The node just landed — retry any has_child edges that arrived ahead
             // of it (referencing it as child OR parent) and were buffered, so an
             // orphaned child finally attaches under its parent in this window.
@@ -2267,25 +2415,86 @@ pub async fn apply_cold_rel_sweep_batched(
 /// so a mention to a not-yet-synced target is skipped and reconciled on `src`'s
 /// next content sync. Mentions are never pushed (pushable_edge_row skips them) and
 /// the pull applies via a sync-tagged NodeService, so this creates no echo.
-pub(super) async fn reconcile_mentions(ns: &Arc<NodeService>, src: &str, content: &str) {
+pub(super) async fn reconcile_mentions(
+    ns: &Arc<NodeService>,
+    src: &str,
+    content: &str,
+) -> Vec<String> {
     let desired: std::collections::HashSet<String> =
         extract_mentions(content).into_iter().collect();
     let existing: std::collections::HashSet<String> = match ns.get_mentions(src).await {
         Ok(m) => m.into_iter().collect(),
-        Err(_) => return,
+        Err(_) => return Vec::new(),
     };
     if desired == existing {
-        return; // fast path — the overwhelmingly common no-change case
+        return Vec::new(); // fast path - the overwhelmingly common no-change case
     }
+    let mut unresolved = Vec::new();
     for target in desired.difference(&existing) {
         if target == src {
             continue; // create_mention rejects self-references
         }
-        // Err = target absent (FK) or a self/root guard — best-effort skip.
-        let _ = ns.create_mention(src, target).await;
+        // Err = target absent (FK) or a self/root guard - best-effort skip. An absent
+        // target is reported so the link is made when it lands.
+        if ns.create_mention(src, target).await.is_err()
+            && matches!(ns.get_node(target).await, Ok(None))
+        {
+            unresolved.push(target.clone());
+        }
     }
     for target in existing.difference(&desired) {
         let _ = ns.delete_mention(src, target).await;
+    }
+    unresolved
+}
+
+/// [`reconcile_mentions`] that remembers the links whose target has not landed, so
+/// [`resolve_pending_mentions`] can make them when it does.
+async fn reconcile_mentions_remembering(
+    ns: &Arc<NodeService>,
+    order_cache: &OrderCache,
+    src: &str,
+    content: &str,
+) {
+    let mut unresolved = reconcile_mentions(ns, src, content).await;
+    let mut cache = order_cache.lock().await;
+    // A target the AI-chat policy keeps out of the pull never lands: waiting for it
+    // would hold the link for the life of the process.
+    let gate = cache.chat_gate.clone();
+    let own_private = gate.own_private_collection_id();
+    unresolved.retain(|t| !gate.knows_chat(t) && own_private.as_deref() != Some(t.as_str()));
+    cache.pending_mentions.set_for_source(src, &unresolved);
+}
+
+/// Make the links that were waiting for these notes now that they have landed.
+///
+/// Each waiting source is re-derived from its ACTUAL LOCAL content (as
+/// [`reconcile_mentions_sweep`] does), so a source that changed or went away since is
+/// handled by what it holds now, not by what it held when the link was remembered.
+async fn resolve_pending_mentions(
+    ns: &Arc<NodeService>,
+    order_cache: &OrderCache,
+    landed: impl IntoIterator<Item = impl AsRef<str>>,
+) {
+    let landed: Vec<_> = landed.into_iter().collect();
+    let sources = order_cache
+        .lock()
+        .await
+        .pending_mentions
+        .take_all(landed.iter().map(|t| t.as_ref()));
+    for src in sources {
+        match ns.get_node(&src).await {
+            Ok(Some(local)) => {
+                reconcile_mentions_remembering(ns, order_cache, &src, &local.content).await;
+            }
+            // Gone from this device: nothing is left to link.
+            Ok(None) => order_cache
+                .lock()
+                .await
+                .pending_mentions
+                .forget_source(&src),
+            Err(_) => {}
+        }
     }
 }
 
@@ -3836,8 +4045,9 @@ pub async fn apply_node_upserts_batched(
         record_superseded_edit(edit);
     }
     for (id, content) in &mention_targets {
-        reconcile_mentions(ns, id, content).await;
+        reconcile_mentions_remembering(ns, order_cache, id, content).await;
     }
+    resolve_pending_mentions(ns, order_cache, &landed).await;
     // An edge that reached this device ahead of one of these nodes (the live stream
     // delivers edges while the nodes come by the catch-up) waits in the buffer; the
     // per-row path attaches it when the node lands, so the batched path must too.
@@ -8194,6 +8404,329 @@ mod tests {
             ns.get_mentioned_by(TGT_ID).await.unwrap().is_empty(),
             "the target's backlink is cleared too"
         );
+    }
+
+    /// The live path: a note and the note it links to arrive as two separate
+    /// changes, the source first (an import's documents reach a device in the order
+    /// the cloud stored them, so a link into a later document finds no target when
+    /// its source lands). The link must appear once the target lands, without the
+    /// source being edited again or a reconnect replay.
+    #[tokio::test]
+    async fn a_mention_into_a_note_that_lands_later_appears_on_the_live_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = sync_ns(dir.path()).await;
+        let pe = Arc::new(Mutex::new(Vec::new()));
+        let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
+        let content = format!("See [Target](nodespace://{TGT_ID}) for details");
+
+        apply_change(&ns, &pe, &oc, node_upsert_with_content(SRC_ID, &content))
+            .await
+            .unwrap();
+        assert!(ns.get_mentions(SRC_ID).await.unwrap().is_empty());
+        apply_change(
+            &ns,
+            &pe,
+            &oc,
+            node_upsert_with_content(TGT_ID, "Target doc"),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            ns.get_mentions(SRC_ID).await.unwrap(),
+            vec![TGT_ID.to_string()],
+            "the link is created when its target lands"
+        );
+        assert_eq!(
+            ns.get_mentioned_by(TGT_ID).await.unwrap(),
+            vec![SRC_ID.to_string()]
+        );
+    }
+
+    /// The same ordering through the batched apply a catch-up page takes: the source's
+    /// page commits first, the target's page after.
+    #[tokio::test]
+    async fn a_mention_into_a_note_on_a_later_page_appears_on_the_batched_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = sync_ns(dir.path()).await;
+        let pe = Arc::new(Mutex::new(Vec::new()));
+        let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
+        let content = format!("See [Target](nodespace://{TGT_ID}) for details");
+
+        apply_node_upserts_batched(&ns, &pe, &oc, &[node_upsert_with_content(SRC_ID, &content)])
+            .await;
+        assert!(ns.get_mentions(SRC_ID).await.unwrap().is_empty());
+        apply_node_upserts_batched(&ns, &pe, &oc, &[node_upsert_with_content(TGT_ID, "Target")])
+            .await;
+
+        assert_eq!(
+            ns.get_mentions(SRC_ID).await.unwrap(),
+            vec![TGT_ID.to_string()]
+        );
+    }
+
+    const TGT2_ID: &str = "33333333-3333-4333-8333-333333333333";
+    const SRC2_ID: &str = "44444444-4444-4444-8444-444444444444";
+
+    fn fresh_cache() -> OrderCache {
+        Arc::new(Mutex::new(EdgeCache::default()))
+    }
+
+    async fn waiting(oc: &OrderCache) -> usize {
+        oc.lock().await.pending_mentions.len
+    }
+
+    /// A waiting link follows what the source holds when the target lands: the source
+    /// is edited here to drop the link after it started waiting, so the target landing
+    /// must not bring the link back.
+    #[tokio::test]
+    async fn a_waiting_mention_is_not_made_after_its_source_dropped_the_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = sync_ns(dir.path()).await;
+        let pe = Arc::new(Mutex::new(Vec::new()));
+        let oc = fresh_cache();
+        let content = format!("See [Target](nodespace://{TGT_ID}) for details");
+
+        apply_change(&ns, &pe, &oc, node_upsert_with_content(SRC_ID, &content))
+            .await
+            .unwrap();
+        assert_eq!(waiting(&oc).await, 1, "the link waits for its target");
+        let v = ns.get_node(SRC_ID).await.unwrap().unwrap().version;
+        ns.update_node(
+            SRC_ID,
+            v,
+            nodespace_core::NodeUpdate::new().with_content("no link any more".to_string()),
+        )
+        .await
+        .unwrap();
+        apply_change(&ns, &pe, &oc, node_upsert_with_content(TGT_ID, "Target"))
+            .await
+            .unwrap();
+
+        assert!(ns.get_mentions(SRC_ID).await.unwrap().is_empty());
+        assert!(ns.get_mentioned_by(TGT_ID).await.unwrap().is_empty());
+        assert_eq!(waiting(&oc).await, 0);
+    }
+
+    /// A source deleted here while its link waited is forgotten, not kept for good.
+    #[tokio::test]
+    async fn a_waiting_mention_of_a_deleted_source_is_forgotten() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = sync_ns(dir.path()).await;
+        let pe = Arc::new(Mutex::new(Vec::new()));
+        let oc = fresh_cache();
+        let two = format!("[a](nodespace://{TGT_ID}) [b](nodespace://{TGT2_ID})");
+
+        apply_change(&ns, &pe, &oc, node_upsert_with_content(SRC_ID, &two))
+            .await
+            .unwrap();
+        assert_eq!(waiting(&oc).await, 2);
+        let v = ns.get_node(SRC_ID).await.unwrap().unwrap().version;
+        ns.delete_node(SRC_ID, v).await.unwrap();
+        apply_change(&ns, &pe, &oc, node_upsert_with_content(TGT_ID, "Target"))
+            .await
+            .unwrap();
+
+        assert!(ns.get_node(SRC_ID).await.unwrap().is_none());
+        assert_eq!(
+            waiting(&oc).await,
+            0,
+            "the link to the other, still missing target is dropped with the source"
+        );
+    }
+
+    #[tokio::test]
+    async fn several_sources_waiting_on_one_target_are_all_linked() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = sync_ns(dir.path()).await;
+        let pe = Arc::new(Mutex::new(Vec::new()));
+        let oc = fresh_cache();
+        let content = format!("See [Target](nodespace://{TGT_ID})");
+
+        for src in [SRC_ID, SRC2_ID] {
+            apply_change(&ns, &pe, &oc, node_upsert_with_content(src, &content))
+                .await
+                .unwrap();
+        }
+        apply_change(&ns, &pe, &oc, node_upsert_with_content(TGT_ID, "Target"))
+            .await
+            .unwrap();
+
+        let mut by = ns.get_mentioned_by(TGT_ID).await.unwrap();
+        by.sort();
+        assert_eq!(by, vec![SRC_ID.to_string(), SRC2_ID.to_string()]);
+        assert_eq!(waiting(&oc).await, 0);
+    }
+
+    #[tokio::test]
+    async fn one_source_with_several_missing_targets_gets_each_link_as_it_lands() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = sync_ns(dir.path()).await;
+        let pe = Arc::new(Mutex::new(Vec::new()));
+        let oc = fresh_cache();
+        let two = format!("[a](nodespace://{TGT_ID}) [b](nodespace://{TGT2_ID})");
+
+        apply_change(&ns, &pe, &oc, node_upsert_with_content(SRC_ID, &two))
+            .await
+            .unwrap();
+        assert_eq!(waiting(&oc).await, 2);
+        apply_change(&ns, &pe, &oc, node_upsert_with_content(TGT_ID, "A"))
+            .await
+            .unwrap();
+        assert_eq!(
+            ns.get_mentions(SRC_ID).await.unwrap(),
+            vec![TGT_ID.to_string()]
+        );
+        assert_eq!(waiting(&oc).await, 1, "the other link still waits");
+        apply_change(&ns, &pe, &oc, node_upsert_with_content(TGT2_ID, "B"))
+            .await
+            .unwrap();
+        let mut got = ns.get_mentions(SRC_ID).await.unwrap();
+        got.sort();
+        assert_eq!(got, vec![TGT_ID.to_string(), TGT2_ID.to_string()]);
+        assert_eq!(waiting(&oc).await, 0);
+    }
+
+    /// A link to an AI chat the pull keeps out can never be made, so it is not kept.
+    #[tokio::test]
+    async fn a_link_to_a_withheld_chat_is_not_registered() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = sync_ns(dir.path()).await;
+        let pe = Arc::new(Mutex::new(Vec::new()));
+        let gate = ChatGate::by_type_only();
+        gate.note_chat(TGT_ID);
+        let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default().with_chat_gate(gate)));
+        let content = format!("See [Chat](nodespace://{TGT_ID}) and [b](nodespace://{TGT2_ID})");
+
+        apply_change(&ns, &pe, &oc, node_upsert_with_content(SRC_ID, &content))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            waiting(&oc).await,
+            1,
+            "only the link to the ordinary missing note waits"
+        );
+        assert!(oc
+            .lock()
+            .await
+            .pending_mentions
+            .by_target
+            .contains_key(TGT2_ID));
+    }
+
+    /// The local row kept its own newer text (the cloud version is older): its links
+    /// derive from that text. The older cloud text has no link and must not delete it.
+    #[tokio::test]
+    async fn a_retained_local_row_keeps_its_mention_when_the_older_cloud_text_has_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = sync_ns(dir.path()).await;
+        let pe = Arc::new(Mutex::new(Vec::new()));
+        let oc = fresh_cache();
+        ns.create_node(Node::new_with_id(
+            TGT_ID.into(),
+            "text".into(),
+            "Target".into(),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+        ns.create_node(Node::new_with_id(
+            SRC_ID.into(),
+            "text".into(),
+            "plain".into(),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+        ns.update_node(
+            SRC_ID,
+            1,
+            nodespace_core::NodeUpdate::new()
+                .with_content(format!("now links [T](nodespace://{TGT_ID})")),
+        )
+        .await
+        .unwrap();
+        ns.create_mention(SRC_ID, TGT_ID).await.unwrap();
+
+        // The cloud's version 1 is older than the local version 2.
+        apply_change(&ns, &pe, &oc, node_upsert_with_content(SRC_ID, "plain"))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            ns.get_node(SRC_ID).await.unwrap().unwrap().content,
+            format!("now links [T](nodespace://{TGT_ID})")
+        );
+        assert_eq!(
+            ns.get_mentions(SRC_ID).await.unwrap(),
+            vec![TGT_ID.to_string()]
+        );
+    }
+
+    /// A re-derive that shows the source no longer wants a link ends that wait.
+    #[tokio::test]
+    async fn a_rederive_that_drops_a_link_ends_its_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = sync_ns(dir.path()).await;
+        let oc = fresh_cache();
+        ns.create_node(Node::new_with_id(
+            SRC_ID.into(),
+            "text".into(),
+            "x".into(),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+        let two = format!("[a](nodespace://{TGT_ID}) [b](nodespace://{TGT2_ID})");
+        reconcile_mentions_remembering(&ns, &oc, SRC_ID, &two).await;
+        assert_eq!(waiting(&oc).await, 2);
+
+        let one = format!("[b](nodespace://{TGT2_ID})");
+        reconcile_mentions_remembering(&ns, &oc, SRC_ID, &one).await;
+
+        assert_eq!(waiting(&oc).await, 1);
+        assert!(!oc
+            .lock()
+            .await
+            .pending_mentions
+            .by_target
+            .contains_key(TGT_ID));
+    }
+
+    #[test]
+    fn the_unresolved_mention_buffer_is_bounded_evicts_and_warns_once() {
+        let mut p = PendingMentions::default();
+        p.add("t", "a");
+        p.add("t", "a");
+        p.add("t", "b");
+        assert_eq!(p.len, 2);
+        let mut taken = p.take("t");
+        taken.sort();
+        assert_eq!(taken, vec!["a".to_string(), "b".to_string()]);
+        assert!(p.take("t").is_empty());
+        assert_eq!(p.len, 0);
+        for i in 0..MAX_PENDING_MENTIONS {
+            p.add(&format!("t{i}"), "s");
+        }
+        assert_eq!(p.len, MAX_PENDING_MENTIONS);
+        assert!(!p.warned_full);
+        p.add("newest", "s");
+        assert!(p.warned_full, "the first overflow warns");
+        for i in 0..100 {
+            p.add(&format!("n{i}"), "s");
+        }
+        assert_eq!(p.len, MAX_PENDING_MENTIONS, "still capped, not blocked");
+        assert!(
+            p.by_target.contains_key("n99"),
+            "the newest link is kept; an old one made room"
+        );
+        // Both indexes agree.
+        let by_source: usize = p.by_source.values().map(|t| t.len()).sum();
+        assert_eq!(by_source, p.len);
+        // Draining below the cap re-arms the warning.
+        let _ = p.take("newest");
+        assert!(!p.warned_full);
     }
 
     // ---- possible-duplicate convergence indicator (ADR-065) ----
