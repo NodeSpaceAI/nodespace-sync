@@ -75,9 +75,8 @@
  *   `bun run canary --hash <core-path> [--core-ref ...] [--lines a-b]`. A missing core
  *   file, or a workaround location that no longer exists here, is also a failure.
  *   Registered today: the app's copy of core's window-capability test
- *   (app/src/window_capability_tests.rs), the app build script's sidecar staging loop
- *   (app/build.rs), and the two launcher checks the app's plain sidecar copies rely on
- *   (app/src/daemon_copies.rs). If one bites twice, that is the signal for core to add a
+ *   (app/src/window_capability_tests.rs) and the app build script's sidecar staging loop
+ *   (app/build.rs). If one bites twice, that is the signal for core to add a
  *   generic hook.
  *
  * Everything below the `main` guard is pure or dependency-injected so

@@ -264,9 +264,9 @@ if [[ "${DAEMON_OURS}" == 1 ]]; then
             remove_file "${plist}" "${plist}"
         fi
         remove_file "${home}/.nodespace/bin/nodespaced" "${home}/.nodespace/bin/nodespaced"
-        # The app also put a plain copy of its bundled CLI there at launch. It goes only when it
-        # is byte-for-byte the bundled one (proof this app made it); a CLI copy of any other
-        # version, or one core's own app put there, stays.
+        # Earlier versions of the app put a plain copy of their bundled CLI there at launch. It goes
+        # only when it is byte-for-byte the bundled one (proof this app made it); a CLI copy of any
+        # other version, or one core's own app put there, stays.
         bundled_cli="${APP}/Contents/MacOS/nodespace"
         if [[ -f "${bundled_cli}" ]] && exists "${home}/.nodespace/bin/nodespace" \
             && cmp -s "${bundled_cli}" "${home}/.nodespace/bin/nodespace"; then
