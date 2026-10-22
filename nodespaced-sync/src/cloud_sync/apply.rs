@@ -3255,10 +3255,16 @@ async fn apply_node_upsert_inner(
             // cloud edit land at the same version, the old `>=` gate skipped forever
             // and B stayed stranded on its losing content. A locally-NEWER edit on a
             // tie is still skipped here so the push-side LWW can defend/rebase it.
-            if force
-                && !(is_virtual_date && at_version == Some(0))
-                && at_version.is_some_and(|at| existing.version > at)
-            {
+            // Snapshot 0 means "absent". A date id without a row reads back as a
+            // synthesised placeholder, which is no row then; a date row the person wrote
+            // since (even one still holding the bare date as content) is, and moves the
+            // node past the snapshot. Core says which it is. A failed check propagates:
+            // nothing is written.
+            let virtual_at_zero = force
+                && at_version == Some(0)
+                && existing.node_type == "date"
+                && !ns.is_persisted(id).await?;
+            if force && !virtual_at_zero && at_version.is_some_and(|at| existing.version > at) {
                 debug!(node_id = %id, local = existing.version, snapshot = ?at_version, "forced apply: the local row moved past the journaled snapshot — leaving it");
                 return Ok(UpsertApplied::LocalRetained);
             }
@@ -12113,6 +12119,49 @@ mod tests {
             .unwrap();
         assert!(matches!(r, UpsertApplied::LocalRetained), "{r:?}");
         assert_eq!(ns.get_node(id).await.unwrap().unwrap().content, id);
+    }
+
+    /// The forced write's snapshot-0 guard: a date row that is stored has moved past
+    /// "absent" even when its content is still the bare date, and is left alone; one
+    /// that is not stored is written.
+    #[tokio::test]
+    async fn the_forced_write_at_snapshot_zero_tells_a_stored_date_row_from_a_virtual_one() {
+        let (ns, _dir) = test_ns().await;
+        let id = "2026-10-08";
+        let cloud = Node::new_with_id(
+            id.into(),
+            "date".into(),
+            id.into(),
+            serde_json::json!({"custom:note": "cloud"}),
+        );
+        // Not stored: written.
+        let r = apply_node_upsert_forced(&ns, id, &cloud, 5, Some(0))
+            .await
+            .unwrap();
+        assert!(matches!(r, UpsertApplied::Written(_)), "{r:?}");
+
+        let (ns, _dir) = test_ns().await;
+        ns.create_node(Node::new_with_id(
+            id.into(),
+            "date".into(),
+            id.into(),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+        // Stored, content untouched: retained.
+        let r = apply_node_upsert_forced(&ns, id, &cloud, 5, Some(0))
+            .await
+            .unwrap();
+        assert!(matches!(r, UpsertApplied::LocalRetained), "{r:?}");
+        assert!(ns
+            .get_node(id)
+            .await
+            .unwrap()
+            .unwrap()
+            .properties
+            .get("custom:note")
+            .is_none());
     }
 
     /// The seeder's provenance flag is not something a person typed.
