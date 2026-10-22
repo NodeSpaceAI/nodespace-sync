@@ -71,6 +71,15 @@ jobs:
           # below uses the same git config key.
           persist-credentials: false
 
+      - name: Free disk space
+        # The hosted Linux disk is small and the canary builds the workspace, a core checkout
+        # and the Tauri libraries on top of the restored target cache. Remove toolchains this
+        # job never uses and print the numbers so a later "no space left" shows where it went.
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
       - name: Install system libraries
         run: |
           sudo apt-get update -qq
