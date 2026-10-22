@@ -408,7 +408,11 @@ impl ConflictHandling {
         if action == LocalAction::DropLocal {
             // A root that is already gone (an earlier drop finished) has nothing to
             // delete, so nothing is pinned: a protection taken now would never be
-            // released. The edit is still journaled unless the journal already holds
+            // released. An earlier, unfinished attempt's pin under `drop:{node_id}` is
+            // deliberately NOT released here either: that attempt may have deleted
+            // descendants whose journal records are now the only copy, and a gone root
+            // does not say they are safe to rotate out. Those pins stay bounded: the
+            // protected-id cap in the journal evicts the oldest group (#831). The edit is still journaled unless the journal already holds
             // this very text for this node, because when a person deleted the node the
             // record is the only copy. Nothing is dropped from here, so a node created
             // again after this check is never touched.
@@ -625,6 +629,8 @@ pub(crate) mod test_support {
         pub replace_errors: AtomicBool,
         /// Make `root_exists` answer `false` (the node to drop is already gone).
         pub root_gone: AtomicBool,
+        /// Make `root_exists` and `root_created_at` fail (the root cannot be read).
+        pub root_read_fails: AtomicBool,
     }
 
     impl FakeLocal {
@@ -644,6 +650,7 @@ pub(crate) mod test_support {
                 dropped_created: Mutex::new(Vec::new()),
                 replace_errors: AtomicBool::new(false),
                 root_gone: AtomicBool::new(false),
+                root_read_fails: AtomicBool::new(false),
             })
         }
         pub fn calls(&self) -> Vec<(String, LocalAction)> {
@@ -673,7 +680,24 @@ pub(crate) mod test_support {
             })
         }
         fn root_exists<'a>(&'a self, _node_id: &'a str) -> BoxFut<'a, Result<bool>> {
-            Box::pin(async move { Ok(!self.root_gone.load(Ordering::SeqCst)) })
+            Box::pin(async move {
+                if self.root_read_fails.load(Ordering::SeqCst) {
+                    anyhow::bail!("cannot read the root");
+                }
+                Ok(!self.root_gone.load(Ordering::SeqCst))
+            })
+        }
+        fn root_created_at<'a>(
+            &'a self,
+            _node_id: &'a str,
+            _at_version: Option<i64>,
+        ) -> BoxFut<'a, Result<Option<DateTime<Utc>>>> {
+            Box::pin(async move {
+                if self.root_read_fails.load(Ordering::SeqCst) {
+                    anyhow::bail!("cannot read the root");
+                }
+                Ok(None)
+            })
         }
         fn drop_preview<'a>(&'a self, _node_id: &'a str) -> BoxFut<'a, Result<Vec<LostNode>>> {
             Box::pin(async move {
@@ -1244,21 +1268,25 @@ mod tests {
     }
 
     /// A drop of a node that is already gone, with text the journal already holds,
-    /// journals nothing more and pins nothing (a pin would never be released).
+    /// journals nothing more and pins nothing new. An earlier attempt that did not
+    /// finish keeps its pin: it may have deleted descendants whose records are the
+    /// only copy, so the gone-root path must not release it.
     #[tokio::test]
-    async fn a_second_drop_of_a_gone_node_neither_journals_again_nor_pins() {
+    async fn a_second_drop_of_a_gone_node_neither_journals_again_nor_unpins() {
+        use std::sync::atomic::Ordering;
         let (h, local, _dir) = handling(true);
         let edit = || {
             SupersededEdit::new("n1", ConflictCause::Rls).losing(Some("text".into()), None, None)
         };
+        // The first attempt is held (the cascade did not finish): its pin stays.
+        local.drop_completes.store(false, Ordering::SeqCst);
         assert_eq!(
             h.resolve(edit(), LocalAction::DropLocal).await,
             Resolution::Resolved
         );
-        assert!(h.journal().protected_in("drop:n1").is_empty());
-        local
-            .root_gone
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let pinned = h.journal().protected_in("drop:n1");
+        assert_eq!(pinned, std::collections::HashSet::from(["n1".to_string()]));
+        local.root_gone.store(true, Ordering::SeqCst);
         assert_eq!(
             h.resolve(edit(), LocalAction::DropLocal).await,
             Resolution::Resolved
@@ -1268,9 +1296,10 @@ mod tests {
             1,
             "same text is not recorded twice"
         );
-        assert!(
-            h.journal().protected_in("drop:n1").is_empty(),
-            "nothing exists to protect"
+        assert_eq!(
+            h.journal().protected_in("drop:n1"),
+            pinned,
+            "the earlier attempt's pin is neither released nor extended"
         );
         assert_eq!(
             local.calls().len(),
@@ -1303,5 +1332,63 @@ mod tests {
         assert_eq!(all[0].losing_content.as_deref(), Some("only copy"));
         assert!(h.journal().protected_in("drop:n1").is_empty());
         assert!(local.calls().is_empty());
+    }
+    /// Same text but different properties is not the same content: a gone node whose
+    /// journaled copy has other properties is journaled again.
+    #[tokio::test]
+    async fn a_gone_node_with_the_same_text_but_other_properties_is_journaled_again() {
+        let (h, local, _dir) = handling(true);
+        local
+            .root_gone
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let edit = |props: serde_json::Value| {
+            SupersededEdit::new("n1", ConflictCause::Rls).losing(
+                Some("same text".into()),
+                Some(props),
+                None,
+            )
+        };
+        assert_eq!(
+            h.resolve(edit(serde_json::json!({"a": 1})), LocalAction::DropLocal)
+                .await,
+            Resolution::Resolved
+        );
+        assert_eq!(
+            h.resolve(edit(serde_json::json!({"a": 2})), LocalAction::DropLocal)
+                .await,
+            Resolution::Resolved
+        );
+        assert_eq!(
+            h.journal().read_all().len(),
+            2,
+            "other properties are another copy, not a repeat"
+        );
+        assert!(local.calls().is_empty());
+        assert!(h.journal().protected_in("drop:n1").is_empty());
+    }
+
+    /// A root that cannot be read is not taken for a gone one: nothing is deleted or
+    /// pinned, the drop is reported as failed (the caller retries), and once the read
+    /// works again the retry completes.
+    #[tokio::test]
+    async fn an_unreadable_root_is_neither_dropped_nor_taken_for_gone() {
+        use std::sync::atomic::Ordering;
+        let (h, local, _dir) = handling(true);
+        let edit = || {
+            SupersededEdit::new("n1", ConflictCause::Rls).losing(Some("text".into()), None, None)
+        };
+        local.root_read_fails.store(true, Ordering::SeqCst);
+        assert_eq!(
+            h.resolve(edit(), LocalAction::DropLocal).await,
+            Resolution::JournalFailed
+        );
+        assert!(local.calls().is_empty(), "nothing is deleted");
+        assert!(h.journal().protected_in("drop:n1").is_empty());
+        local.root_read_fails.store(false, Ordering::SeqCst);
+        assert_eq!(
+            h.resolve(edit(), LocalAction::DropLocal).await,
+            Resolution::Resolved
+        );
+        assert_eq!(local.calls(), vec![("n1".into(), LocalAction::DropLocal)]);
     }
 }
