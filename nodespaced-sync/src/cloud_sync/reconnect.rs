@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{bail, Result};
+use nodespace_core::db::LeafDeleteOutcome;
 use nodespace_core::NodeService;
 use nodespace_sync::chat_policy::ChatGate;
 use nodespace_sync::pull::membership::{
@@ -1500,6 +1501,19 @@ tokio::task_local! {
     >;
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    /// Test seam: runs for each node after every check of [`drop_journaled_subtree`] has
+    /// passed and immediately before the node's delete, i.e. the last instant in which
+    /// a write can land that those checks did not see. The argument is the node about to
+    /// be deleted.
+    pub(super) static BEFORE_LEAF_DELETE: std::sync::Arc<
+        dyn Fn(String) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+            + Send
+            + Sync,
+    >;
+}
+
 /// Is `id` still under `root_id`? Walks the parent chain, at most `limit` steps (a
 /// subtree is never deeper than its node count, so a longer walk is a cycle and counts as
 /// outside).
@@ -1722,22 +1736,6 @@ async fn drop_journaled_subtree_inner(
             warn!(node_id = %id, "conflict drop: a node changed after it was journaled — keeping it and the rest of the subtree");
             return JournaledDrop::Held;
         }
-        // BLOCKED ON CORE (#596, after core v0.3.9): a child created between this check
-        // and the delete below still ends up an orphan, because `delete_node` cascades
-        // over the children it finds itself. Core's `delete_leaf_node` (returning
-        // `LeafDeleteOutcome`) refuses atomically; use it here once sync pins core
-        // v0.3.9 or later.
-        match ns.get_children(id).await {
-            Ok(children) if children.is_empty() => {}
-            Ok(_) => {
-                warn!(node_id = %id, "conflict drop: a child appeared under a node being dropped — keeping it and the rest of the subtree");
-                return JournaledDrop::Held;
-            }
-            Err(e) => {
-                warn!(node_id = %id, error = %e, "conflict drop: cannot list a node's children before deleting it — keeping the rest");
-                return JournaledDrop::Failed;
-            }
-        }
         // The root is checked before the first delete, but a person can keep typing in it
         // (or delete it and write it again) while the cascade runs: each node's gate
         // check is a tenant round trip. Look once more right before this delete, so a
@@ -1752,15 +1750,35 @@ async fn drop_journaled_subtree_inner(
             }
             RootState::Unreadable => return JournaledDrop::Failed,
         }
+        // Delete this one node only, never its children. The order is leaf first, but a
+        // child can be created under `id` after the gather and the checks above, and
+        // `delete_node` would cascade over it and leave it unrecorded. `delete_leaf_node`
+        // looks for children inside its write transaction and refuses (nothing deleted),
+        // so the window is closed: the node and the rest are kept and the caller's next
+        // pass journals the new child.
+        #[cfg(test)]
+        if let Ok(hook) = BEFORE_LEAF_DELETE.try_with(Arc::clone) {
+            hook(id.clone()).await;
+        }
         let version = existing.version;
         let deleted = if bypass_gate {
-            SyncSubtreeAccessGate::bypass_for_reconcile_wipe(|| ns.delete_node(id, version)).await
+            SyncSubtreeAccessGate::bypass_for_reconcile_wipe(|| ns.delete_leaf_node(id, version))
+                .await
         } else {
-            ns.delete_node(id, version).await
+            ns.delete_leaf_node(id, version).await
         };
-        if let Err(e) = deleted {
-            warn!(node_id = %id, error = %e, "conflict drop: delete failed — keeping the rest");
-            return JournaledDrop::Failed;
+        match deleted {
+            Ok(LeafDeleteOutcome::Deleted) => {}
+            // Gone since it was read: someone else's delete, nothing of ours to record.
+            Ok(LeafDeleteOutcome::NotFound) => continue,
+            Ok(LeafDeleteOutcome::HasChildren { child_count }) => {
+                warn!(node_id = %id, child_count, "conflict drop: a child appeared under a node being dropped — keeping it and the rest of the subtree");
+                return JournaledDrop::Held;
+            }
+            Err(e) => {
+                warn!(node_id = %id, error = %e, "conflict drop: delete failed — keeping the rest");
+                return JournaledDrop::Failed;
+            }
         }
         dropped += 1;
         deleted_ids.push(id.clone());

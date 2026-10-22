@@ -55,14 +55,23 @@ impl DaemonLocalResolver {
             return false;
         };
         match self.ns.get_node(node_id).await {
-            // BLOCKED ON CORE (#596, after core v0.3.9): `NodeService::is_persisted`
-            // says whether a date node is stored; the `content == id` test below is a
-            // heuristic that a persisted date row with untouched content also passes.
-            // Snapshot 0 means "absent": a virtual date row (content == id, never
-            // persisted) is no row then. Any other snapshot compares versions.
-            Ok(Some(n))
-                if n.version > at && !(at == 0 && n.node_type == "date" && n.content == n.id) =>
-            {
+            Ok(Some(n)) if n.version > at => {
+                // Snapshot 0 means "absent". `get_node` answers a date id that has no row
+                // with a synthesised placeholder (version 1), which is no row then; core
+                // says directly whether the date node is stored, so a persisted date row
+                // (one the person wrote since) is told from it even when its content is
+                // still the bare date.
+                if at == 0 && n.node_type == "date" {
+                    match self.ns.is_persisted(node_id).await {
+                        Ok(false) => return false,
+                        Ok(true) => {}
+                        // Cannot tell: fail closed and leave the node alone.
+                        Err(e) => {
+                            debug!(node_id, error = %e, "conflict resolve: cannot tell whether the date node is stored — leaving it");
+                            return true;
+                        }
+                    }
+                }
                 debug!(node_id, local = n.version, snapshot = at, "conflict resolve: the local node moved past the journaled snapshot — leaving it");
                 true
             }
@@ -1138,8 +1147,7 @@ mod tests {
     }
 
     /// A persisted date page is a cascade root like any other: its journaled child is
-    /// recorded, then the child and the page go. (Telling a persisted date page from a
-    /// virtual one at snapshot 0 stays blocked on core's `is_persisted`.)
+    /// recorded, then the child and the page go.
     #[tokio::test]
     async fn a_persisted_date_node_cascades_with_its_children() {
         const DATE: &str = "2026-10-08";
@@ -1183,6 +1191,89 @@ mod tests {
                 .is_none_or(|n| n.content == n.id && n.version <= 1),
             "the date page itself was dropped"
         );
+    }
+
+    /// A child created under a node after every check has passed, in the instant before
+    /// that node's delete, is not orphaned: the delete itself refuses over a child (core
+    /// looks inside its write transaction), so the node, the child and the rest are
+    /// kept, and the child is still attached to the node it was created under.
+    #[tokio::test]
+    async fn a_child_created_after_the_last_check_is_not_orphaned() {
+        let (r, ns, _dir) = resolver("http://127.0.0.1:1".into(), true).await;
+        local(&ns, ID, "parent").await;
+        child_of(&ns, CHILD, ID, "journaled child").await;
+        let journaled = journaled_now(&ns, &[CHILD]).await;
+        let (ns2, fired) = (
+            ns.clone(),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
+        let fired2 = fired.clone();
+
+        let (dropped, deleted) = super::super::reconnect::BEFORE_LEAF_DELETE
+            .scope(
+                Arc::new(move |id: String| {
+                    let (ns, fired) = (ns2.clone(), fired2.clone());
+                    Box::pin(async move {
+                        // Only under the first leaf: CHILD is deleted first (leaves first).
+                        if id == CHILD && !fired.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                            child_of(&ns, LATE, CHILD, "typed under the leaf").await;
+                        }
+                    })
+                }),
+                async {
+                    r.drop_local_reporting(ID, None, &journaled, &Default::default())
+                        .await
+                        .unwrap()
+                },
+            )
+            .await;
+
+        assert!(fired.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!dropped, "the drop is held, not completed");
+        assert_eq!(deleted, Some(Vec::new()), "nothing was deleted");
+        for id in [ID, CHILD, LATE] {
+            assert!(ns.get_node(id).await.unwrap().is_some(), "{id} kept");
+        }
+        assert_eq!(
+            ns.get_parent(LATE).await.unwrap().map(|p| p.id),
+            Some(CHILD.to_string()),
+            "the late child is still attached to its parent"
+        );
+    }
+
+    /// A node deleted by someone else after the drop read it is gone, not deleted by
+    /// the drop: it is not reported among the nodes this drop deleted (a report would
+    /// lift the protection of a record that is not the only copy of anything).
+    #[tokio::test]
+    async fn a_node_gone_before_its_delete_is_not_reported_as_deleted() {
+        let (r, ns, _dir) = resolver("http://127.0.0.1:1".into(), true).await;
+        local(&ns, ID, "parent").await;
+        child_of(&ns, CHILD, ID, "journaled child").await;
+        let journaled = journaled_now(&ns, &[CHILD]).await;
+        let ns2 = ns.clone();
+
+        let (dropped, deleted) = super::super::reconnect::BEFORE_LEAF_DELETE
+            .scope(
+                Arc::new(move |id: String| {
+                    let ns = ns2.clone();
+                    Box::pin(async move {
+                        if id == CHILD {
+                            let v = ns.get_node(CHILD).await.unwrap().unwrap().version;
+                            ns.delete_node(CHILD, v).await.unwrap();
+                        }
+                    })
+                }),
+                async {
+                    r.drop_local_reporting(ID, None, &journaled, &Default::default())
+                        .await
+                        .unwrap()
+                },
+            )
+            .await;
+
+        assert!(dropped, "the rest of the subtree still goes");
+        assert_eq!(deleted, Some(vec![ID.to_string()]));
+        assert!(ns.get_node(ID).await.unwrap().is_none());
     }
 
     /// `Some(0)` means "the node was absent when the delete was pushed": a node that
@@ -1893,6 +1984,52 @@ mod tests {
         let nodes = r.drop_preview(ID).await.unwrap();
         assert_eq!(nodes.len(), 1);
         assert_eq!(nodes[0].created_at, Some(real));
+    }
+
+    /// Snapshot 0 means "absent". A date row the person has written since is a stored
+    /// row even when its content is still the bare date (what a heuristic on the content
+    /// takes for a virtual row), so it has moved past the snapshot: a replace and a drop
+    /// leave it alone. A date row that is not stored is absent and may be restored.
+    #[tokio::test]
+    async fn a_persisted_date_row_with_untouched_content_is_past_snapshot_zero() {
+        const DATE: &str = "2026-10-08";
+        let body = r#"[{"id":"2026-10-08","node_type":"date","content":"2026-10-08","properties":{"custom:note":"cloud"},"version":3,"modified_at":"2099-01-01T00:00:00Z","sync_seq":9,"is_deleted":false}]"#;
+        let (r, ns, _dir) = resolver(serve_always(200, body).await, true).await;
+        // Not stored: the synthesised row is no row.
+        assert!(ns.get_node(DATE).await.unwrap().is_some());
+        assert!(!r.moved_past(DATE, Some(0)).await);
+
+        ns.create_node(Node::new_with_id(
+            DATE.into(),
+            "date".into(),
+            DATE.into(),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(ns.get_node(DATE).await.unwrap().unwrap().content, DATE);
+
+        assert!(
+            r.moved_past(DATE, Some(0)).await,
+            "a stored row is not absent"
+        );
+        assert!(!r.replace_with_cloud(DATE, Some(0)).await.unwrap());
+        assert!(!r
+            .drop_local(DATE, Some(0), &Journaled::new(), &Default::default())
+            .await
+            .unwrap());
+        assert!(
+            ns.is_persisted(DATE).await.unwrap(),
+            "neither the replace nor the drop touched the stored date row"
+        );
+        assert!(ns
+            .get_node(DATE)
+            .await
+            .unwrap()
+            .unwrap()
+            .properties
+            .get("custom:note")
+            .is_none());
     }
 
     /// The virtual-date exemption applies to snapshot 0 only: with any other
