@@ -1137,6 +1137,54 @@ mod tests {
         assert!(ns.get_node(ID).await.unwrap().is_none());
     }
 
+    /// A persisted date page is a cascade root like any other: its journaled child is
+    /// recorded, then the child and the page go. (Telling a persisted date page from a
+    /// virtual one at snapshot 0 stays blocked on core's `is_persisted`.)
+    #[tokio::test]
+    async fn a_persisted_date_node_cascades_with_its_children() {
+        const DATE: &str = "2026-10-08";
+        let (r, ns, dir) = resolver("http://127.0.0.1:1".into(), true).await;
+        ns.create_node(Node::new_with_id(
+            DATE.into(),
+            "date".into(),
+            DATE.into(),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+        child_of(&ns, CHILD, DATE, "typed under the date").await;
+        let journal = Arc::new(ConflictJournal::at(
+            dir.path().join("j.jsonl"),
+            ConflictJournal::DEFAULT_MAX_BYTES,
+            notice_channel(),
+        ));
+        let h = real_handling(r, journal.clone());
+
+        let res = h
+            .resolve(
+                SupersededEdit::new(DATE, ConflictCause::Rls),
+                LocalAction::DropLocal,
+            )
+            .await;
+
+        assert_eq!(res, Resolution::Resolved);
+        let rec = journal
+            .read_all()
+            .into_iter()
+            .find(|e| e.node_id == CHILD)
+            .expect("the child of the date page is journaled");
+        assert_eq!(rec.losing_content.as_deref(), Some("typed under the date"));
+        assert!(ns.get_node(CHILD).await.unwrap().is_none());
+        // A deleted date page reads back as the synthesised virtual row, or not at all.
+        assert!(
+            ns.get_node(DATE)
+                .await
+                .unwrap()
+                .is_none_or(|n| n.content == n.id && n.version <= 1),
+            "the date page itself was dropped"
+        );
+    }
+
     /// `Some(0)` means "the node was absent when the delete was pushed": a node that
     /// exists now (re-created or restored since) is left alone, and an absent one is
     /// restored from the cloud.
