@@ -59,7 +59,7 @@ function setup(o: Opts = {}) {
   if (appKind !== 'none') {
     writeInfoPlist(app, { product: appKind });
     plainFile(join(app, 'Contents/Resources/uninstall-sync.sh'), '#!/bin/bash\n', 0o755);
-    fakeMachO(join(app, 'Contents/MacOS/nodespace')); // the bundled CLI the app copies into ~/.nodespace/bin
+    fakeMachO(join(app, 'Contents/MacOS/nodespace')); // the bundled CLI that earlier app versions copied into ~/.nodespace/bin
   }
   if (!o.noSystemDaemon) fakeMachO(join(root, 'usr/local/bin/nodespaced'));
   fakeMachO(join(root, 'usr/local/bin/nodespace'));
@@ -75,7 +75,7 @@ function setup(o: Opts = {}) {
     if (!o.noUserPieces) plainFile(join(h, 'Library/LaunchAgents/app.nodespace.daemon.plist'),
       '<?xml version="1.0"?><plist version="1.0"><dict><key>ProgramArguments</key><array><string>/usr/local/bin/nodespaced</string></array></dict></plist>');
     if (!o.noUserPieces) fakeMachO(join(h, '.nodespace/bin/nodespaced'));
-    fakeMachO(join(h, '.nodespace/bin/nodespace'));
+    fakeMachO(join(h, '.nodespace/bin/nodespace')); // a copy an earlier app version made (current versions no longer do)
     plainFile(join(h, '.nodespace/daemon.sock'), '');
     plainFile(join(h, '.nodespace/daemon.lock'), '');
     plainFile(join(h, '.nodespace/database/nodespace.db'), 'precious');
@@ -175,9 +175,9 @@ describe.skipIf(!onMac)('uninstall-sync.sh', () => {
     expect(read(join(t.me, '.nodespace/models/m.gguf'))).toBe('model');
   });
 
-  test('removes the CLI copy the app made (identical to the bundled one) and keeps any other CLI in ~/.nodespace/bin', () => {
+  test('removes the CLI copy an earlier app version made (identical to the bundled one) and keeps any other CLI in ~/.nodespace/bin', () => {
     const t = setup({ root: true, otherUser: true });
-    writeFileSync(join(t.other, '.nodespace/bin/nodespace'), 'a different CLI version, not this app\'s copy');
+    writeFileSync(join(t.other, '.nodespace/bin/nodespace'), 'a different CLI version, not a copy this app made');
     t.run();
     expect(existsSync(join(t.me, '.nodespace/bin/nodespace'))).toBe(false);
     expect(existsSync(join(t.other, '.nodespace/bin/nodespace'))).toBe(true);

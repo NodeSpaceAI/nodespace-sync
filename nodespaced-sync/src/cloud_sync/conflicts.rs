@@ -1199,7 +1199,7 @@ mod tests {
     /// kept, and the child is still attached to the node it was created under.
     #[tokio::test]
     async fn a_child_created_after_the_last_check_is_not_orphaned() {
-        let (r, ns, _dir) = resolver("http://127.0.0.1:1".into(), true).await;
+        let (_r, ns, _dir) = resolver("http://127.0.0.1:1".into(), true).await;
         local(&ns, ID, "parent").await;
         child_of(&ns, CHILD, ID, "journaled child").await;
         let journaled = journaled_now(&ns, &[CHILD]).await;
@@ -1209,7 +1209,8 @@ mod tests {
         );
         let fired2 = fired.clone();
 
-        let (dropped, deleted) = super::super::reconnect::BEFORE_LEAF_DELETE
+        let mut deleted = Vec::new();
+        let outcome = super::super::reconnect::BEFORE_LEAF_DELETE
             .scope(
                 Arc::new(move |id: String| {
                     let (ns, fired) = (ns2.clone(), fired2.clone());
@@ -1220,17 +1221,24 @@ mod tests {
                         }
                     })
                 }),
-                async {
-                    r.drop_local_reporting(ID, None, &journaled, &Default::default())
-                        .await
-                        .unwrap()
-                },
+                // The drop itself, so the outcome is the variant and not just a
+                // pair of values a failed drop would also leave behind.
+                drop_journaled_subtree_reporting(
+                    &ns,
+                    ID,
+                    &journaled,
+                    Some(&Default::default()),
+                    None,
+                    None,
+                    true,
+                    &mut deleted,
+                ),
             )
             .await;
 
         assert!(fired.load(std::sync::atomic::Ordering::SeqCst));
-        assert!(!dropped, "the drop is held, not completed");
-        assert_eq!(deleted, Some(Vec::new()), "nothing was deleted");
+        assert_eq!(outcome, JournaledDrop::Held, "the drop is held, not failed");
+        assert!(deleted.is_empty(), "nothing was deleted");
         for id in [ID, CHILD, LATE] {
             assert!(ns.get_node(id).await.unwrap().is_some(), "{id} kept");
         }

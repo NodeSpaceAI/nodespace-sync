@@ -3243,10 +3243,13 @@ async fn apply_node_upsert_inner(
     match existing_node {
         Some(existing) => {
             // NodeService synthesises a *virtual* date node for YYYY-MM-DD ids
-            // not yet persisted (content == id, version 1). Treat that as "row
-            // absent" for the stale-echo gate or the date page would never get
-            // written and any has_child onto it would fail.
-            let is_virtual_date = existing.node_type == "date" && existing.content == existing.id;
+            // not yet persisted. Treat that as "row absent" for the stale-echo gate
+            // or the date page would never get written and any has_child onto it
+            // would fail. Core says whether the row is stored: a stored date row
+            // (even one still holding the bare date as content) is gated like any
+            // node, so a cloud upsert cannot overwrite its local property edits. A
+            // failed check propagates: nothing is written.
+            let is_virtual_date = existing.node_type == "date" && !ns.is_persisted(id).await?;
 
             // Stale / echo / LWW gate: skip a re-delivery (local strictly
             // ahead) or our own echo (version tie + same `modified_at`). On a
@@ -3260,18 +3263,22 @@ async fn apply_node_upsert_inner(
             // since (even one still holding the bare date as content) is, and moves the
             // node past the snapshot. Core says which it is. A failed check propagates:
             // nothing is written.
-            let virtual_at_zero = force
-                && at_version == Some(0)
-                && existing.node_type == "date"
-                && !ns.is_persisted(id).await?;
+            let virtual_at_zero = force && at_version == Some(0) && is_virtual_date;
             if force && !virtual_at_zero && at_version.is_some_and(|at| existing.version > at) {
                 debug!(node_id = %id, local = existing.version, snapshot = ?at_version, "forced apply: the local row moved past the journaled snapshot — leaving it");
                 return Ok(UpsertApplied::LocalRetained);
             }
             let gate = if force || is_virtual_date {
-                // A virtual date row (content == id) is "row absent" for the gate,
+                // A virtual (not stored) date row is "row absent" for the gate,
                 // or the date page would never be written and any has_child onto it
                 // would fail. A forced write skips the gate by definition.
+                //
+                // Known narrow race: a person can create the date row between the
+                // `is_persisted` check above and the write below (their write does not
+                // take the sync lock), and the write then overwrites it. The window is
+                // a few microseconds around one local read and one write, the same
+                // class as the content heuristic this replaced; closing it would need
+                // a conditional create in core, so it is accepted.
                 UpsertGate::Apply
             } else {
                 classify_cloud_upsert(
@@ -3931,9 +3938,21 @@ pub async fn apply_node_upserts_batched(
         }
         match existing.get(&id) {
             Some(ex) => {
-                // A virtual date row (content == id) is "row absent" for the gate, so
-                // the date page and any has_child onto it actually get written.
-                let is_virtual_date = ex.node_type == "date" && ex.content == ex.id;
+                // A virtual (not stored) date row is "row absent" for the gate, so
+                // the date page and any has_child onto it actually get written. A
+                // stored date row is gated like any node. If core cannot say, fall
+                // back to the per-row path, which fails closed.
+                let is_virtual_date = if ex.node_type == "date" {
+                    match ns.is_persisted(&id).await {
+                        Ok(persisted) => !persisted,
+                        Err(e) => {
+                            warn!(node_id = %id, error = %e, "batched apply: could not tell a stored date row from a virtual one — falling back to per-row");
+                            return apply_page_per_row(ns, pending_edges, order_cache, page).await;
+                        }
+                    }
+                } else {
+                    false
+                };
                 let gate = if is_virtual_date {
                     UpsertGate::Apply
                 } else {
@@ -12162,6 +12181,107 @@ mod tests {
             .properties
             .get("custom:note")
             .is_none());
+    }
+
+    /// A stored date row whose content is still the bare date, carrying a property
+    /// the person set locally (version 2).
+    async fn stored_date_with_local_note(ns: &Arc<NodeService>, id: &str) {
+        ns.create_node(Node::new_with_id(
+            id.into(),
+            "date".into(),
+            id.into(),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+        let v = ns.get_node(id).await.unwrap().unwrap().version;
+        ns.update_node(
+            id,
+            v,
+            nodespace_core::NodeUpdate::new()
+                .with_properties(serde_json::json!({"date": {"custom:note": "local"}})),
+        )
+        .await
+        .unwrap();
+    }
+
+    fn cloud_date(id: &str, version: i64) -> Node {
+        let mut n = Node::new_with_id(
+            id.into(),
+            "date".into(),
+            id.into(),
+            serde_json::json!({"date": {"custom:note": "cloud"}}),
+        );
+        n.version = version;
+        n.modified_at = "2020-01-01T00:00:00Z".parse().unwrap();
+        n
+    }
+
+    async fn note_of(ns: &Arc<NodeService>, id: &str) -> Option<serde_json::Value> {
+        ns.get_node(id)
+            .await
+            .unwrap()
+            .unwrap()
+            .properties
+            .get("date")
+            .and_then(|p| p.get("custom:note"))
+            .cloned()
+    }
+
+    /// The non-forced gate treats a date row as absent only when it is not stored: a
+    /// stored one whose content is still the bare date is gated like any node, so an
+    /// older cloud copy cannot overwrite the person's property edit.
+    #[tokio::test]
+    async fn a_stored_date_row_with_bare_content_is_gated_by_the_non_forced_apply() {
+        let (ns, _dir) = test_ns().await;
+        let id = "2026-10-09";
+        stored_date_with_local_note(&ns, id).await;
+        let r = apply_node_upsert(&ns, id, &cloud_date(id, 1), 1, None)
+            .await
+            .unwrap();
+        assert!(matches!(r, UpsertApplied::LocalRetained), "{r:?}");
+        assert_eq!(note_of(&ns, id).await, Some(serde_json::json!("local")));
+    }
+
+    /// The same for the batched page path.
+    #[tokio::test]
+    async fn a_stored_date_row_with_bare_content_is_gated_by_the_batched_apply() {
+        let (ns, _dir) = test_ns().await;
+        let id = "2026-10-10";
+        stored_date_with_local_note(&ns, id).await;
+        let pe = Arc::new(Mutex::new(Vec::new()));
+        let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
+        let page = vec![RemoteApply::NodeUpsert {
+            node: Box::new(
+                serde_json::from_value(serde_json::json!({
+                    "id": id,
+                    "node_type": "date",
+                    "properties": {"date": {"custom:note": "cloud"}},
+                    "content": id,
+                    "version": 1,
+                    "modified_at": "2020-01-01T00:00:00+00:00",
+                    "sync_seq": 5,
+                }))
+                .unwrap(),
+            ),
+        }];
+        let out = apply_node_upserts_batched(&ns, &pe, &oc, &page).await;
+        assert!(!out.halted);
+        assert!(out.gate_declined.contains(id), "the gate declined the row");
+        assert_eq!(note_of(&ns, id).await, Some(serde_json::json!("local")));
+    }
+
+    /// A date id with no stored row is still "absent": the cloud copy is written
+    /// (both paths), so the date page and any child under it can be created.
+    #[tokio::test]
+    async fn a_virtual_date_row_is_still_written_by_the_non_forced_apply() {
+        let (ns, _dir) = test_ns().await;
+        let id = "2026-10-11";
+        let r = apply_node_upsert(&ns, id, &cloud_date(id, 1), 1, None)
+            .await
+            .unwrap();
+        assert!(matches!(r, UpsertApplied::Written(_)), "{r:?}");
+        assert_eq!(note_of(&ns, id).await, Some(serde_json::json!("cloud")));
     }
 
     /// The seeder's provenance flag is not something a person typed.
