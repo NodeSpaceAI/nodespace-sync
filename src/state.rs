@@ -137,16 +137,6 @@ pub struct SyncStateData {
     #[serde(default)]
     pub pending_deletes: Vec<String>,
 
-    /// Nodes that became nested (were roots, filed in a collection) whose cloud
-    /// `member_of` edge could not be dropped, kept until the drop lands.
-    ///
-    /// The parent edge settles the place, after which every probe short-circuits and
-    /// nobody asks the cloud about the stale membership again; a nested node has no
-    /// local membership, so no membership sweep re-sends anything for it either.
-    /// Durable, so the retry survives a restart.
-    #[serde(default)]
-    pub pending_unfiles: Vec<String>,
-
     /// Collection memberships taken away on this device and not yet deleted in the cloud,
     /// as `(collection, member)`, kept until the cloud delete lands (or is refused).
     ///
@@ -1024,7 +1014,6 @@ impl SyncStateManager {
             || !membership.is_empty()
             || !self.state.pending_member_removals.is_empty()
             || !self.state.held_hard_deletes.is_empty()
-            || !self.state.pending_unfiles.is_empty()
             || !self.state.pending_deletes.is_empty();
         self.state.last_sync_cursor = None;
         self.state.last_rel_cursor = None;
@@ -1035,7 +1024,6 @@ impl SyncStateManager {
         // A delete queued for the old database would tombstone, for everyone, a note the
         // restored database holds again.
         self.state.pending_deletes.clear();
-        self.state.pending_unfiles.clear();
         for id in membership {
             self.edge_endpoints.remove(&id);
             self.edges_dirty.remove(&id);
@@ -1245,7 +1233,6 @@ impl SyncStateManager {
         self.state.last_full_sync = None;
         self.state.known_collections.clear();
         self.state.pending_deletes.clear();
-        self.state.pending_unfiles.clear();
         self.state.pending_member_removals.clear();
         self.state.held_hard_deletes.clear();
         self.pull_gap_open = false;
@@ -1327,24 +1314,6 @@ impl SyncStateManager {
     /// Node ids still owed a cloud delete, oldest first.
     pub fn pending_deletes(&self) -> &[String] {
         &self.state.pending_deletes
-    }
-
-    /// Park the drop of a now-nested node's cloud `member_of` edge for a retry.
-    /// Idempotent. Caller persists via `save`.
-    pub fn mark_pending_unfile(&mut self, node_id: &str) {
-        if !self.state.pending_unfiles.iter().any(|id| id == node_id) {
-            self.state.pending_unfiles.push(node_id.to_owned());
-        }
-    }
-
-    /// The owed drop landed, or no longer applies (the node is a root again, gone, or a person).
-    pub fn clear_pending_unfile(&mut self, node_id: &str) {
-        self.state.pending_unfiles.retain(|id| id != node_id);
-    }
-
-    /// Node ids whose cloud membership drop is still owed, oldest first.
-    pub fn pending_unfiles(&self) -> &[String] {
-        &self.state.pending_unfiles
     }
 
     /// Park a cloud hard delete of `node_id` whose local removal was held back, for a
@@ -2858,7 +2827,6 @@ mod tests {
         mgr.record_edge_endpoints("parent-edge", "parent-1", "child-1");
         mgr.mark_pending_member_removal("coll-b", "note-2");
         mgr.mark_pending_delete("note-3");
-        mgr.mark_pending_unfile("note-4");
         mgr.set_sync_cursor(42);
         mgr.save().unwrap();
 
@@ -2878,10 +2846,6 @@ mod tests {
         );
         assert!(mgr.pending_member_removals().is_empty());
         assert!(mgr.pending_deletes().is_empty());
-        assert!(
-            mgr.pending_unfiles().is_empty(),
-            "a drop owed to the old database is dropped with it"
-        );
         assert_eq!(mgr.last_sync_cursor(), None);
         mgr.save().unwrap();
         let reloaded = SyncStateManager::load(path).unwrap();
@@ -3928,58 +3892,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn pending_unfiles_are_deduped_cleared_and_persisted() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("state.json");
-        let mut mgr = SyncStateManager::load(path.clone()).unwrap();
-        assert!(mgr.pending_unfiles().is_empty());
-        mgr.mark_pending_unfile("a");
-        mgr.mark_pending_unfile("b");
-        mgr.mark_pending_unfile("a");
-        assert_eq!(mgr.pending_unfiles(), ["a", "b"]);
-        mgr.clear_pending_unfile("a");
-        mgr.clear_pending_unfile("zzz");
-        assert_eq!(mgr.pending_unfiles(), ["b"]);
-        mgr.save().unwrap();
-        let reloaded = SyncStateManager::load(path).unwrap();
-        assert_eq!(
-            reloaded.pending_unfiles(),
-            ["b"],
-            "a membership drop owed at shutdown is still owed on the next start"
-        );
-    }
-
-    /// A state file written before `pending_unfiles` existed (0.1.5) loads with an empty
-    /// list rather than failing.
-    #[test]
-    fn a_state_file_without_pending_unfiles_loads_with_an_empty_list() {
-        fn strip(v: &mut serde_json::Value) {
-            match v {
-                serde_json::Value::Object(m) => {
-                    m.remove("pending_unfiles");
-                    m.values_mut().for_each(strip);
-                }
-                serde_json::Value::Array(a) => a.iter_mut().for_each(strip),
-                _ => {}
-            }
-        }
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("state.json");
-        let mut mgr = SyncStateManager::load(path.clone()).unwrap();
-        mgr.mark_pending_delete("keep");
-        mgr.mark_pending_unfile("x");
-        mgr.save().unwrap();
-        let mut json: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        strip(&mut json);
-        assert!(!json.to_string().contains("pending_unfiles"));
-        std::fs::write(&path, json.to_string()).unwrap();
-        let loaded = SyncStateManager::load(path).unwrap();
-        assert!(loaded.pending_unfiles().is_empty());
-        assert_eq!(loaded.pending_deletes(), ["keep"]);
-    }
-
     /// A parent-edge change owed to the cloud flags only a note the cloud holds, and the
     /// flag survives a restart (a note that was never sent goes whole with its parent).
     #[test]
@@ -4399,7 +4311,6 @@ mod tests {
         mgr.set_rel_cursor(7);
         mgr.set_known_collections(vec!["c1".into()]);
         mgr.mark_pending_delete("gone");
-        mgr.mark_pending_unfile("nested");
         mgr.set_bound_person_id("p", "u");
         mgr.set_workspace_terminal(WorkspaceTerminal::RemovedPendingWipe);
         mgr.save().unwrap();
@@ -4415,7 +4326,6 @@ mod tests {
         assert_eq!(back.last_rel_cursor(), None);
         assert!(back.known_collections().is_empty());
         assert!(back.pending_deletes().is_empty());
-        assert!(back.pending_unfiles().is_empty());
         assert_eq!(back.bound_person_id(), Some("p"));
         assert_eq!(
             back.workspace_terminal(),
