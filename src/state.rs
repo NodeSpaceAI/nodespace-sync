@@ -2858,6 +2858,7 @@ mod tests {
         mgr.record_edge_endpoints("parent-edge", "parent-1", "child-1");
         mgr.mark_pending_member_removal("coll-b", "note-2");
         mgr.mark_pending_delete("note-3");
+        mgr.mark_pending_unfile("note-4");
         mgr.set_sync_cursor(42);
         mgr.save().unwrap();
 
@@ -2877,6 +2878,10 @@ mod tests {
         );
         assert!(mgr.pending_member_removals().is_empty());
         assert!(mgr.pending_deletes().is_empty());
+        assert!(
+            mgr.pending_unfiles().is_empty(),
+            "a drop owed to the old database is dropped with it"
+        );
         assert_eq!(mgr.last_sync_cursor(), None);
         mgr.save().unwrap();
         let reloaded = SyncStateManager::load(path).unwrap();
@@ -3945,6 +3950,36 @@ mod tests {
         );
     }
 
+    /// A state file written before `pending_unfiles` existed (0.1.5) loads with an empty
+    /// list rather than failing.
+    #[test]
+    fn a_state_file_without_pending_unfiles_loads_with_an_empty_list() {
+        fn strip(v: &mut serde_json::Value) {
+            match v {
+                serde_json::Value::Object(m) => {
+                    m.remove("pending_unfiles");
+                    m.values_mut().for_each(strip);
+                }
+                serde_json::Value::Array(a) => a.iter_mut().for_each(strip),
+                _ => {}
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let mut mgr = SyncStateManager::load(path.clone()).unwrap();
+        mgr.mark_pending_delete("keep");
+        mgr.mark_pending_unfile("x");
+        mgr.save().unwrap();
+        let mut json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        strip(&mut json);
+        assert!(!json.to_string().contains("pending_unfiles"));
+        std::fs::write(&path, json.to_string()).unwrap();
+        let loaded = SyncStateManager::load(path).unwrap();
+        assert!(loaded.pending_unfiles().is_empty());
+        assert_eq!(loaded.pending_deletes(), ["keep"]);
+    }
+
     /// A parent-edge change owed to the cloud flags only a note the cloud holds, and the
     /// flag survives a restart (a note that was never sent goes whole with its parent).
     #[test]
@@ -4364,6 +4399,7 @@ mod tests {
         mgr.set_rel_cursor(7);
         mgr.set_known_collections(vec!["c1".into()]);
         mgr.mark_pending_delete("gone");
+        mgr.mark_pending_unfile("nested");
         mgr.set_bound_person_id("p", "u");
         mgr.set_workspace_terminal(WorkspaceTerminal::RemovedPendingWipe);
         mgr.save().unwrap();
@@ -4379,6 +4415,7 @@ mod tests {
         assert_eq!(back.last_rel_cursor(), None);
         assert!(back.known_collections().is_empty());
         assert!(back.pending_deletes().is_empty());
+        assert!(back.pending_unfiles().is_empty());
         assert_eq!(back.bound_person_id(), Some("p"));
         assert_eq!(
             back.workspace_terminal(),

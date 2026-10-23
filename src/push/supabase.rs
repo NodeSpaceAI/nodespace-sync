@@ -4533,6 +4533,64 @@ mod tests {
         }
     }
 
+    /// The live push's own settle step must record the debt: a root becomes nested, the
+    /// parent edge lands, the membership drop fails -> the note is owed an unfile in the
+    /// durable state (and the push is not settled).
+    #[tokio::test]
+    async fn the_live_push_owes_the_unfile_when_the_membership_drop_fails() {
+        use crate::push::test_server;
+
+        let script: Arc<test_server::Script> = Arc::new(|_, path: &str| {
+            if path == "/rest/v1/relationships" {
+                (201, String::new())
+            } else {
+                (500, "boom".to_string())
+            }
+        });
+        let (base, _seen) = test_server::spawn(script).await;
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(Mutex::new(
+            SyncStateManager::load(dir.path().join("s.json")).unwrap(),
+        ));
+        let consumer = test_consumer_full(
+            &base,
+            fetch_new_node as fn(String) -> GateFut,
+            Some(state.clone()),
+            None,
+        );
+        let push = PushNode {
+            row: json!({ "id": "n-1", "node_type": "text", "content": "x", "version": 1 }),
+            expected_cloud_version: Some(1),
+            collection_id: None,
+            version: 1,
+            local_modified_at: Utc::now(),
+            local_parent_id: LocalParent::Under("p-1".into()),
+            local_parent_edge_modified_at: Some(Utc::now()),
+        };
+        let cloud = CloudNodeProbe {
+            body: None,
+            version: 1,
+            modified_at: Utc::now() - chrono::Duration::hours(1),
+            is_deleted: false,
+            parent_id: None,
+            // Artificial: a probe never shows an edge time without a parent. It makes the
+            // local move win so the root-to-nested repair (and its unfile) runs.
+            parent_edge_created_at: Some(Utc::now() - chrono::Duration::hours(2)),
+            parent_edge_moved_at: None,
+            parent_edge_sync_seq: None,
+        };
+
+        let settled = consumer.settle_structure("n-1", &push, &cloud).await;
+
+        assert!(!settled, "a failed membership drop is not a settled push");
+        let st = state.lock().await;
+        assert_eq!(st.pending_unfiles(), ["n-1"]);
+        drop(st);
+        // The debt is on disk, not only in memory.
+        let reloaded = SyncStateManager::load(dir.path().join("s.json")).unwrap();
+        assert_eq!(reloaded.pending_unfiles(), ["n-1"]);
+    }
+
     /// Making a nested node a root needs no filing: an unfiled root is the normal state, so
     /// once the old parent edge is gone nothing is posted (no member_of edge, no seed).
     #[tokio::test]

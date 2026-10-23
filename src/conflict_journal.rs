@@ -1770,6 +1770,40 @@ mod tests {
         assert_eq!(notes[0].content, "only copy");
     }
 
+    /// A rotation whose rename failed after the carry write leaves the carried note in
+    /// the current file already; the next rotation must not write it a second time.
+    #[test]
+    fn a_carried_note_already_in_the_current_file_is_not_written_twice() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let j = journal(&dir, 1);
+        j.record_unsynced_note(&unsynced("keep", "only copy"))
+            .unwrap();
+        j.record(&edit("a", ConflictCause::Occ)).unwrap(); // "keep" now sits in `.1`
+        let carried = std::fs::read_to_string(j.rotated_path())
+            .unwrap()
+            .lines()
+            .find(|l| l.contains("only copy"))
+            .unwrap()
+            .to_string();
+        // The state a failed rename leaves: the carried line is in the current file too.
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(dir.path().join("j.jsonl"))
+            .unwrap();
+        writeln!(f, "{carried}").unwrap();
+        drop(f);
+
+        j.record(&edit("b", ConflictCause::Occ)).unwrap(); // rotates again
+
+        let held = std::fs::read_to_string(j.rotated_path()).unwrap();
+        assert_eq!(
+            held.lines().filter(|l| l.contains("only copy")).count(),
+            1,
+            "the note is carried once: {held}"
+        );
+    }
+
     #[test]
     fn a_failed_write_is_an_error_and_announces_nothing() {
         let dir = tempfile::tempdir().unwrap();
