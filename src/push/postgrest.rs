@@ -468,6 +468,16 @@ pub fn classify_mutation(status: u16, body: &str, written_version: i64) -> Resul
         if is_rls_rejection(status, body) {
             return Ok(WriteOutcome::NotApplied);
         }
+        // A CHECK refusal is typed (as on the insert path) so the sweep can tell a
+        // permanent refusal from a transient fault by the parsed SQLSTATE; the text
+        // is the plain mutation failure.
+        if is_check_violation(status, body) {
+            return Err(anyhow::Error::new(CheckViolation {
+                status,
+                body: body.to_string(),
+            })
+            .context(format!("PostgREST mutation failed: HTTP {status}: {body}")));
+        }
         bail!("PostgREST mutation failed: HTTP {status}: {body}");
     }
     let rows: Vec<Value> = serde_json::from_str(body).unwrap_or_default();

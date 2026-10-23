@@ -63,7 +63,6 @@ pub struct Pkce {
     pub timeout: Duration,
 }
 
-#[derive(Debug)]
 pub struct PkceOutcome {
     pub jwt: String,
     /// Refresh token from the Worker `/token` response (the Supabase session's).
@@ -75,6 +74,21 @@ pub struct PkceOutcome {
     /// The workspace (tenant schema) the single-use code was bound to in the
     /// browser. The daemon binds exactly this workspace.
     pub workspace: String,
+}
+
+/// Tokens never reach a log through `{:?}`: only whether they are present.
+impl std::fmt::Debug for PkceOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PkceOutcome")
+            .field("jwt", &"<redacted>")
+            .field(
+                "refresh_token",
+                &self.refresh_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field("expires_in", &self.expires_in)
+            .field("workspace", &self.workspace)
+            .finish()
+    }
 }
 
 /// Why the Worker refused a sign-in in the browser after the person signed in with the
@@ -1147,5 +1161,22 @@ mod tests {
         });
         assert_eq!(accept_callback(&listener, "S").await.unwrap(), "real");
         client.await.unwrap();
+    }
+
+    #[test]
+    fn debug_output_never_carries_the_tokens() {
+        let shown = format!(
+            "{:?}",
+            PkceOutcome {
+                jwt: "secret-jwt".into(),
+                refresh_token: Some("secret-refresh".into()),
+                expires_in: Some(3600),
+                workspace: "ws".into(),
+            }
+        );
+        assert!(
+            !shown.contains("secret-jwt") && !shown.contains("secret-refresh"),
+            "{shown}"
+        );
     }
 }

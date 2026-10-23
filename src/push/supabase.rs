@@ -927,6 +927,35 @@ pub async fn settle_structure(
     input: &StructureInput<'_>,
     cloud: &CloudNodeProbe,
 ) -> bool {
+    settle_structure_outcome(writer, token, conflicts, input, cloud).await
+        == StructureOutcome::Settled
+}
+
+/// What [`settle_structure_outcome`] left behind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+pub enum StructureOutcome {
+    /// Nothing is left half done.
+    Settled,
+    /// The move did not finish (a fault, or a stale parent edge may remain): the note
+    /// stays eligible for the sweep.
+    Pending,
+    /// The new parent edge landed and the place is settled, but the cloud `member_of`
+    /// edge of the note (it was a root, filed in a collection) could not be dropped.
+    /// A later probe sees the settled place and never asks again, so the caller must
+    /// record the owed unfile durably (`SyncStateManager::mark_pending_unfile`) and
+    /// retry [`unfile_nested_node`] until it lands.
+    UnfileOwed,
+}
+
+/// [`settle_structure`] with the reason a move is not settled.
+pub async fn settle_structure_outcome(
+    writer: &PostgrestWriter,
+    token: impl Fn() -> String,
+    conflicts: Option<&ConflictHandling>,
+    input: &StructureInput<'_>,
+    cloud: &CloudNodeProbe,
+) -> StructureOutcome {
     let verdict = crate::merge::structural_verdict(
         input.local_parent,
         cloud.parent_id.as_deref(),
@@ -936,13 +965,13 @@ pub async fn settle_structure(
         input.local_edge_local_only,
     );
     match (verdict, input.local_parent) {
-        (StructuralVerdict::Nothing, _) => true,
+        (StructuralVerdict::Nothing, _) => StructureOutcome::Settled,
         (StructuralVerdict::LocalWins, local_parent) => {
             let new_parent = match local_parent {
                 LocalParent::Under(parent) => Some(parent.as_str()),
                 LocalParent::Root | LocalParent::Unknown => None,
             };
-            repush_parent_move(
+            match repush_parent_move(
                 writer,
                 token,
                 input.id,
@@ -953,11 +982,17 @@ pub async fn settle_structure(
                 input.local_edge_modified_at,
             )
             .await
-                == ParentMoveOutcome::Converged
+            {
+                ParentMoveOutcome::Converged => StructureOutcome::Settled,
+                ParentMoveOutcome::StaleMembershipMayRemain => StructureOutcome::UnfileOwed,
+                ParentMoveOutcome::StaleEdgeMayRemain | ParentMoveOutcome::Failed => {
+                    StructureOutcome::Pending
+                }
+            }
         }
         (StructuralVerdict::CloudWins, _) => {
             journal_lost_move(conflicts, input, cloud);
-            true
+            StructureOutcome::Settled
         }
     }
 }
@@ -1168,13 +1203,25 @@ pub async fn repush_parent_move(
         }
     }
     // Membership follows the move (ADR-059 section 2): only a root is filed into a
-    // collection. Best effort: the parent edge has settled the place, and a failure here
-    // is logged, not retried here (the next probe already sees the settled place). A node
-    // that becomes a root needs nothing: an unfiled root is the normal state.
-    if old.is_none() && new.is_some() && new_edge_landed {
-        let _ = unfile_nested_node(writer, &token(), id, node_type).await;
+    // collection. The parent edge has settled the place and the next probe will see it,
+    // so a failure here is never asked about again by a probe: it is reported
+    // (`StaleMembershipMayRemain`) so the caller can owe the unfile durably. A node that
+    // becomes a root needs nothing: an unfiled root is the normal state.
+    if old.is_none()
+        && new.is_some()
+        && new_edge_landed
+        && unfile_applies(node_type)
+        && !unfile_nested_node(writer, &token(), id, node_type).await
+    {
+        return ParentMoveOutcome::StaleMembershipMayRemain;
     }
     ParentMoveOutcome::Converged
+}
+
+/// Does a nested node of this type have a cloud `member_of` edge to drop? A person's
+/// edges are roster grants, and a node with no type is not asked about.
+pub fn unfile_applies(node_type: &str) -> bool {
+    !(node_type.is_empty() || crate::node_kinds::is_person(node_type))
 }
 
 /// A root became nested: its `member_of` edge in the cloud goes (the cloud refuses a
@@ -1187,7 +1234,7 @@ pub async fn unfile_nested_node(
     id: &str,
     node_type: &str,
 ) -> bool {
-    if node_type.is_empty() || crate::node_kinds::is_person(node_type) {
+    if !unfile_applies(node_type) {
         return false;
     }
     match writer.delete_member_of_edges_of(token, id).await {
@@ -1254,6 +1301,11 @@ pub enum ParentMoveOutcome {
     /// top level). Nothing is duplicated, but the move is still owed: the caller must
     /// not treat the note as settled, and has to be offered it again.
     Failed,
+    /// The new-parent edge landed and the place is settled, but the best-effort drop of
+    /// the note's cloud `member_of` edge failed. Unlike the stale-edge case, nothing
+    /// later retires it (a probe sees the settled place and short-circuits), so the
+    /// caller must owe the unfile durably and retry it.
+    StaleMembershipMayRemain,
 }
 
 /// LWW on the structural axis: given a local `has_child` edge's own
@@ -2616,7 +2668,7 @@ where
             ),
             _ => false,
         };
-        let converged = settle_structure(
+        let outcome = settle_structure_outcome(
             &self.writer,
             || self.token(),
             self.conflicts.as_ref(),
@@ -2637,6 +2689,16 @@ where
             cloud,
         )
         .await;
+        if outcome == StructureOutcome::UnfileOwed {
+            if let Some(state) = &self.sync_state {
+                let mut st = state.lock().await;
+                st.mark_pending_unfile(id);
+                if let Err(e) = st.save() {
+                    warn!(error = %e, node_id = id, "supabase push: could not persist the owed membership drop");
+                }
+            }
+        }
+        let converged = outcome == StructureOutcome::Settled;
         if !converged {
             // A stale parent edge may remain; the edge sweep retires it and needs a pass to do so.
             self.note_push_failed();
@@ -4433,6 +4495,100 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The drop of the cloud membership is the last step of a root becoming nested, and a
+    /// later probe sees the settled place and never asks again: a failure is reported
+    /// (so the caller owes it durably) instead of being discarded as `Converged`.
+    #[tokio::test]
+    async fn nesting_a_root_reports_a_membership_drop_that_failed() {
+        use crate::push::test_server;
+
+        for (node_type, expected) in [
+            ("text", ParentMoveOutcome::StaleMembershipMayRemain),
+            // A person's edges are roster grants: nothing is asked, nothing is owed.
+            ("person", ParentMoveOutcome::Converged),
+        ] {
+            let script: Arc<test_server::Script> = Arc::new(|_, path: &str| {
+                if path == "/rest/v1/relationships" {
+                    (201, String::new())
+                } else {
+                    (500, "boom".to_string())
+                }
+            });
+            let (base, _seen) = test_server::spawn(script).await;
+            let writer = direct_writer(&base);
+            let outcome = repush_parent_move(
+                &writer,
+                || "jwt".to_string(),
+                "n-1",
+                node_type,
+                None,
+                None,
+                Some("p-1"),
+                None,
+            )
+            .await;
+            assert_eq!(outcome, expected, "{node_type}");
+        }
+    }
+
+    /// The live push's own settle step must record the debt: a root becomes nested, the
+    /// parent edge lands, the membership drop fails -> the note is owed an unfile in the
+    /// durable state (and the push is not settled).
+    #[tokio::test]
+    async fn the_live_push_owes_the_unfile_when_the_membership_drop_fails() {
+        use crate::push::test_server;
+
+        let script: Arc<test_server::Script> = Arc::new(|_, path: &str| {
+            if path == "/rest/v1/relationships" {
+                (201, String::new())
+            } else {
+                (500, "boom".to_string())
+            }
+        });
+        let (base, _seen) = test_server::spawn(script).await;
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(Mutex::new(
+            SyncStateManager::load(dir.path().join("s.json")).unwrap(),
+        ));
+        let consumer = test_consumer_full(
+            &base,
+            fetch_new_node as fn(String) -> GateFut,
+            Some(state.clone()),
+            None,
+        );
+        let push = PushNode {
+            row: json!({ "id": "n-1", "node_type": "text", "content": "x", "version": 1 }),
+            expected_cloud_version: Some(1),
+            collection_id: None,
+            version: 1,
+            local_modified_at: Utc::now(),
+            local_parent_id: LocalParent::Under("p-1".into()),
+            local_parent_edge_modified_at: Some(Utc::now()),
+        };
+        let cloud = CloudNodeProbe {
+            body: None,
+            version: 1,
+            modified_at: Utc::now() - chrono::Duration::hours(1),
+            is_deleted: false,
+            parent_id: None,
+            // Artificial: a probe never shows an edge time without a parent. It makes the
+            // local move win so the root-to-nested repair (and its unfile) runs.
+            parent_edge_created_at: Some(Utc::now() - chrono::Duration::hours(2)),
+            parent_edge_moved_at: None,
+            parent_edge_sync_seq: None,
+        };
+
+        let settled = consumer.settle_structure("n-1", &push, &cloud).await;
+
+        assert!(!settled, "a failed membership drop is not a settled push");
+        let st = state.lock().await;
+        assert_eq!(st.pending_unfiles(), ["n-1"]);
+        drop(st);
+        // The debt is on disk, not only in memory.
+        let reloaded = SyncStateManager::load(dir.path().join("s.json")).unwrap();
+        assert_eq!(reloaded.pending_unfiles(), ["n-1"]);
     }
 
     /// Making a nested node a root needs no filing: an unfiled root is the normal state, so

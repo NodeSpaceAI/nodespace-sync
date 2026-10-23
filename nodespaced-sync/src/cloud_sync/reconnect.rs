@@ -8,7 +8,6 @@
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
 
 use anyhow::{bail, Result};
 use nodespace_core::db::LeafDeleteOutcome;
@@ -271,10 +270,13 @@ pub async fn run_catch_up_cycle(
     // other tasks waiting on a completed cycle must not stall behind it): it is tried
     // again by the next cycle.
     if !sync_state.lock().await.held_hard_deletes().is_empty() {
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+        let http = match super::bounded_http_client() {
+            Ok(c) => c,
+            Err(e) => {
+                warn!(error = %e, "held hard deletes: no bounded HTTP client — retried next cycle");
+                return true;
+            }
+        };
         retry_held_hard_deletes(ns, sync_state, live, |ids| async move {
             let rows = replay_nodes_by_ids(
                 &http,
@@ -520,10 +522,13 @@ pub async fn run_reconnect_replay(
     // Bound the replay client with the same 30s timeout as the other startup-sweep
     // steps. Replay pages the full history and gates `sweep_done`, so an untimed
     // `.send().await` that stalled would leave the pill frozen on "Syncing…".
-    let http = reqwest::Client::builder()
-        .timeout(Duration::from_secs(30))
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
+    let http = match super::bounded_http_client() {
+        Ok(c) => c,
+        Err(e) => {
+            warn!(error = %e, "reconnect replay: no bounded HTTP client — continuing with live sync");
+            return None;
+        }
+    };
     match replay_nodes_since(
         &http,
         &config.base_url,
@@ -1091,10 +1096,13 @@ pub async fn reconcile_membership(
     cycle: CycleToken,
 ) -> ReconcileWitness {
     // Timeout-bounded so a hung RPC can't stall the reconnect indefinitely.
-    let http = reqwest::Client::builder()
-        .timeout(Duration::from_secs(30))
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
+    let http = match super::bounded_http_client() {
+        Ok(c) => c,
+        Err(e) => {
+            warn!(error = %e, "membership reconcile: no bounded HTTP client — keeping known set");
+            return ReconcileWitness { cycle };
+        }
+    };
     let current = match fetch_my_collections(
         &http,
         &config.base_url,
@@ -1793,6 +1801,7 @@ async fn drop_journaled_subtree_inner(
 mod tests {
     use super::*;
     use nodespace_core::{InsertPosition, Node, SqliteStore};
+    use std::time::Duration;
 
     /// The progress counter groups digits so a large catch-up count stays
     /// readable on the sync pill.

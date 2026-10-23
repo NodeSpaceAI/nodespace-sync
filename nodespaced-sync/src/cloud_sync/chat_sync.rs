@@ -34,7 +34,7 @@ use nodespace_sync::push::postgrest::{PostgrestConfig, PostgrestWriter};
 use nodespace_sync::state::SyncStateManager;
 use tokio::sync::{mpsc, oneshot, watch, Mutex};
 use tokio_util::sync::CancellationToken;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use super::apply::{apply_change, EdgeCache, OrderCache};
 use super::identity::jwt_subject;
@@ -524,6 +524,10 @@ impl ChatPolicyTask {
         let mut collection_verified = false;
         let mut next_verify: Option<tokio::time::Instant> = None;
         let mut last_verify_warn: Option<tokio::time::Instant> = None;
+        // Consecutive failed switch-on passes: the pause between them grows (as the
+        // type-family wait does) and the failure is reported rarely, not every pass.
+        let mut switch_on_failures: u32 = 0;
+        let mut last_switch_on_warn: Option<tokio::time::Instant> = None;
         loop {
             if self.cancel.is_cancelled() {
                 return;
@@ -532,6 +536,11 @@ impl ChatPolicyTask {
             let state = self.gate.setting().state();
             if state == SettingState::On && previous != SettingState::On {
                 switch_on_owed = true;
+            }
+            if state != SettingState::On || previous != SettingState::On {
+                // A toggle starts the switch-on backoff over.
+                switch_on_failures = 0;
+                last_switch_on_warn = None;
             }
             // An unreadable pass counts: chat changes from the cloud were dropped while the
             // setting could not be read, so coming back to on owes the fetch again.
@@ -593,11 +602,20 @@ impl ChatPolicyTask {
                     match self.on_switched_on().await {
                         Ok(()) => {
                             switch_on_owed = false;
+                            switch_on_failures = 0;
                             sweep_owed = true;
                         }
                         Err(e) => {
-                            warn!(error = %format!("{e:#}"), "chat policy: switching on is not complete; trying again");
-                            retry = true;
+                            switch_on_failures = switch_on_failures.saturating_add(1);
+                            let now = tokio::time::Instant::now();
+                            if last_switch_on_warn.is_none_or(|t| now >= t + VERIFY_WARN_EVERY) {
+                                last_switch_on_warn = Some(now);
+                                warn!(error = %format!("{e:#}"), "chat policy: switching on is not complete; trying again");
+                            } else {
+                                debug!(error = %format!("{e:#}"), "chat policy: switching on is not complete; trying again");
+                            }
+                            // `switch_on_owed` stays set: the grown pause below applies
+                            // to this failure only, not to other steps' retries.
                         }
                     }
                 }
@@ -628,11 +646,7 @@ impl ChatPolicyTask {
                 retry = true;
             }
 
-            let wait = if retry || switch_on_owed {
-                RETRY_INTERVAL
-            } else {
-                untyped_wait.unwrap_or(POLL_INTERVAL)
-            };
+            let wait = pass_wait(retry, switch_on_owed, switch_on_failures, untyped_wait);
             tokio::select! {
                 _ = self.cancel.cancelled() => return,
                 command = commands.recv() => match command {
@@ -652,6 +666,27 @@ impl ChatPolicyTask {
                 _ = tokio::time::sleep(wait) => {}
             }
         }
+    }
+}
+
+/// The pause before the next pass. Another step's failure (`retry`) keeps the fixed
+/// [`RETRY_INTERVAL`]; only a switch-on that keeps failing grows its own pause.
+fn pass_wait(
+    retry: bool,
+    switch_on_owed: bool,
+    switch_on_failures: u32,
+    untyped_wait: Option<Duration>,
+) -> Duration {
+    if retry {
+        RETRY_INTERVAL
+    } else if switch_on_owed {
+        if switch_on_failures == 0 {
+            RETRY_INTERVAL
+        } else {
+            untyped_recheck_interval(switch_on_failures)
+        }
+    } else {
+        untyped_wait.unwrap_or(POLL_INTERVAL)
     }
 }
 
@@ -726,6 +761,24 @@ pub(super) async fn apply_chat_rows(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_grown_pause_applies_to_switch_on_failures_only() {
+        // Another step failing keeps the fixed pause, whatever the switch-on did.
+        assert_eq!(pass_wait(true, true, 9, None), RETRY_INTERVAL);
+        assert_eq!(pass_wait(true, false, 0, None), RETRY_INTERVAL);
+        // A switch-on that keeps failing grows its own pause.
+        assert_eq!(pass_wait(false, true, 0, None), RETRY_INTERVAL);
+        assert_eq!(pass_wait(false, true, 1, None), RETRY_INTERVAL);
+        assert_eq!(pass_wait(false, true, 6, None), Duration::from_secs(60));
+        assert_eq!(pass_wait(false, true, 20, None), Duration::from_secs(300));
+        // Nothing owed: the poll interval (or the type-family wait).
+        assert_eq!(pass_wait(false, false, 0, None), POLL_INTERVAL);
+        assert_eq!(
+            pass_wait(false, false, 0, Some(Duration::from_secs(5))),
+            Duration::from_secs(5)
+        );
+    }
+
     use super::*;
     use nodespace_core::{CreateNodeParams, InsertPositionOwned, SqliteStore};
     use nodespace_sync::chat_sync::private_collection_id;

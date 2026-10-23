@@ -82,10 +82,13 @@ pub enum WorkspaceStatus {
 
 /// Read the person's own row for `config.schema` from `my_tenant_memberships()`.
 pub async fn check_workspace_status(config: &SyncConfig, jwt: &str) -> WorkspaceStatus {
-    let http = reqwest::Client::builder()
-        .timeout(Duration::from_secs(30))
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
+    let http = match super::bounded_http_client() {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::warn!(error = %e, "workspace status: no bounded HTTP client — status unverified");
+            return WorkspaceStatus::Unverified;
+        }
+    };
     match fetch_my_tenant_memberships(&http, &config.base_url, &config.anon_key, jwt).await {
         Ok(rows) => match status_for_tenant(&rows, &config.schema) {
             Some(MembershipStatus::Active) => WorkspaceStatus::Active,

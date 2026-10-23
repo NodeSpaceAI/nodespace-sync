@@ -734,8 +734,14 @@ impl ConflictJournal {
             // below then moves them into `.1` together with it. Only after that is
             // the old `.1` replaced, so a failed write here leaves it intact.
             if !carried.is_empty() {
+                // A record already in the current file (an earlier rotation carried it
+                // and its rename then failed) is not written a second time.
+                let present: std::collections::HashSet<String> =
+                    std::fs::read_to_string(&self.path)
+                        .map(|t| t.lines().map(str::to_owned).collect())
+                        .unwrap_or_default();
                 let mut f = self.open_for_append()?;
-                for l in &carried {
+                for l in carried.iter().filter(|l| !present.contains(l.as_str())) {
                     f.write_all(format!("{l}\n").as_bytes())?;
                 }
                 flush_to_disk(&f)?;
@@ -1762,6 +1768,40 @@ mod tests {
             "the only copy survived the rotation after a torn tail"
         );
         assert_eq!(notes[0].content, "only copy");
+    }
+
+    /// A rotation whose rename failed after the carry write leaves the carried note in
+    /// the current file already; the next rotation must not write it a second time.
+    #[test]
+    fn a_carried_note_already_in_the_current_file_is_not_written_twice() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let j = journal(&dir, 1);
+        j.record_unsynced_note(&unsynced("keep", "only copy"))
+            .unwrap();
+        j.record(&edit("a", ConflictCause::Occ)).unwrap(); // "keep" now sits in `.1`
+        let carried = std::fs::read_to_string(j.rotated_path())
+            .unwrap()
+            .lines()
+            .find(|l| l.contains("only copy"))
+            .unwrap()
+            .to_string();
+        // The state a failed rename leaves: the carried line is in the current file too.
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(dir.path().join("j.jsonl"))
+            .unwrap();
+        writeln!(f, "{carried}").unwrap();
+        drop(f);
+
+        j.record(&edit("b", ConflictCause::Occ)).unwrap(); // rotates again
+
+        let held = std::fs::read_to_string(j.rotated_path()).unwrap();
+        assert_eq!(
+            held.lines().filter(|l| l.contains("only copy")).count(),
+            1,
+            "the note is carried once: {held}"
+        );
     }
 
     #[test]

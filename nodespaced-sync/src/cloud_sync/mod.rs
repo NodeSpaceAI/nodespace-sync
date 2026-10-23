@@ -67,6 +67,14 @@ use crate::auth::{
 use crate::pb::sync_status_event::State as PbState;
 use crate::pb::SyncStatusEvent;
 
+/// The HTTP client every bounded cloud call uses: a 30 s timeout. A build failure is
+/// returned to the caller, never papered over with a client that has no timeout.
+pub(crate) fn bounded_http_client() -> reqwest::Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+}
+
 /// Tables both sync directions replicate.
 const SYNC_TABLES: &[&str] = &["nodes", "relationships"];
 

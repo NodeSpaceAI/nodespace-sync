@@ -15,9 +15,18 @@ use super::keychain::SecretStore;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct PersistedSession {
     pub refresh_token: String,
+}
+
+/// The refresh token never reaches a log through `{:?}`.
+impl std::fmt::Debug for PersistedSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PersistedSession")
+            .field("refresh_token", &"<redacted>")
+            .finish()
+    }
 }
 
 /// Persist the rotating refresh token to the keychain. The store is already scoped
@@ -110,5 +119,16 @@ mod tests {
             Some(_) => panic!("must not auto-resume a wiped session"),
             None => { /* falls through to the sign-in wait — no silent session */ }
         }
+    }
+
+    #[test]
+    fn debug_output_never_carries_the_refresh_token() {
+        let shown = format!(
+            "{:?}",
+            PersistedSession {
+                refresh_token: "secret-refresh-token".into()
+            }
+        );
+        assert!(!shown.contains("secret-refresh-token"), "{shown}");
     }
 }

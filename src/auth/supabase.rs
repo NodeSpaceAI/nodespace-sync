@@ -29,7 +29,7 @@ pub struct RefreshRejected {
 }
 
 /// A successful Supabase Auth token response (the fields the sync paths use).
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct SupabaseSession {
     /// The user JWT — carried in `phx_join` (pull) and `Authorization` (push).
     pub access_token: String,
@@ -40,6 +40,20 @@ pub struct SupabaseSession {
     /// Lifetime in seconds (typically 3600). Informational for the slice.
     #[serde(default)]
     pub expires_in: Option<i64>,
+}
+
+/// Tokens never reach a log through `{:?}`: only whether they are present.
+impl std::fmt::Debug for SupabaseSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SupabaseSession")
+            .field("access_token", &"<redacted>")
+            .field(
+                "refresh_token",
+                &self.refresh_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field("expires_in", &self.expires_in)
+            .finish()
+    }
 }
 
 /// Sign in with email + password via `POST /auth/v1/token?grant_type=password`.
@@ -148,5 +162,18 @@ mod tests {
         assert_eq!(s.access_token, "only");
         assert!(s.refresh_token.is_none());
         assert!(s.expires_in.is_none());
+    }
+
+    #[test]
+    fn debug_output_never_carries_the_tokens() {
+        let s: SupabaseSession = serde_json::from_str(
+            r#"{"access_token":"secret-access","refresh_token":"secret-refresh"}"#,
+        )
+        .unwrap();
+        let shown = format!("{s:?}");
+        assert!(
+            !shown.contains("secret-access") && !shown.contains("secret-refresh"),
+            "{shown}"
+        );
     }
 }
