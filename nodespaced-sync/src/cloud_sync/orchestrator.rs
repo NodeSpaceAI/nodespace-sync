@@ -30,8 +30,7 @@ use nodespace_sync::push::postgrest::{
     CheckViolation, FkViolation, PostgrestConfig, PostgrestWriter, WriteOutcome,
 };
 use nodespace_sync::push::supabase::{
-    settle_structure_outcome, unfile_applies, unfile_nested_node, LocalParent, PushNode,
-    StructureInput, StructureOutcome,
+    settle_structure_outcome, LocalParent, PushNode, StructureInput, StructureOutcome,
 };
 use nodespace_sync::push::PUSH_CONCURRENCY;
 use nodespace_sync::state::SyncStateManager;
@@ -1683,6 +1682,21 @@ impl PushSweepContext {
         reconcile_pending: &mut bool,
     ) -> bool {
         let mut retry = false;
+        // A removal the live push could not send (offline, a 5xx) is owed durably, and
+        // the connect heal is the only other place that sends it: on a session that
+        // stays connected this pass is what retries it. That is how a root that was
+        // taken out of its collection and nested loses its cloud `member_of` edge when
+        // the first delete failed.
+        if !*reconcile_pending
+            && !self
+                .sync_state
+                .lock()
+                .await
+                .pending_member_removals()
+                .is_empty()
+        {
+            *reconcile_pending = true;
+        }
         match self.push_unsynced_once(jwt, cancel).await {
             Ok(r) => retry |= r,
             Err(e) => {
@@ -1690,8 +1704,6 @@ impl PushSweepContext {
                 warn!(error = %e, "unsynced push sweep ({what}) errored — node/edge sync unaffected");
             }
         }
-        // Cloud memberships of notes that became nested, whose drop failed earlier.
-        retry |= self.retry_pending_unfiles(jwt, cancel).await;
         // Removals made while one side was offline, BEFORE the membership sweep below:
         // that sweep re-sends every local membership, so a membership another device
         // removed in the cloud would otherwise be put straight back. Owed from the
@@ -1700,7 +1712,12 @@ impl PushSweepContext {
         // timer runs the reconcile again instead of waiting for the next connect.
         if *reconcile_pending {
             match self.reconcile_member_of_removals(jwt, cancel).await {
-                Ok(_) => *reconcile_pending = false,
+                Ok(done) => {
+                    *reconcile_pending = false;
+                    // A removal that still could not be sent asks for another pass; the
+                    // next one finds it owed and reconciles again.
+                    retry |= done.still_owed > 0;
+                }
                 Err(e) => {
                     retry = true;
                     warn!(error = %e, "membership removal reconcile ({what}) errored — membership sweep skipped this pass");
@@ -3428,7 +3445,6 @@ impl PushSweepContext {
             self.conflicts.as_ref(),
             &StructureInput {
                 id: &node.id,
-                node_type: &node.node_type,
                 content: Some(node.content.as_str()),
                 local_parent,
                 local_edge_modified_at,
@@ -3440,15 +3456,6 @@ impl PushSweepContext {
         )
         .await;
         let converged = outcome == StructureOutcome::Settled;
-        if outcome == StructureOutcome::UnfileOwed {
-            // The place settled but the cloud still files the note: no probe will say
-            // so again, so the drop is owed durably and `retry_pending_unfiles` sends it.
-            let mut st = self.sync_state.lock().await;
-            st.mark_pending_unfile(&node.id);
-            if let Err(e) = st.save() {
-                warn!(node = %node.id, error = %e, "unsynced push sweep: could not persist the owed membership drop");
-            }
-        }
         if !converged {
             // The move did not finish (a fault, or a stale edge may remain). The caller
             // only learns "not done", so the note is owed: it stays in the sweep, and
@@ -3686,78 +3693,12 @@ struct MemberOfReconcile {
     removed_locally: usize,
     /// Memberships removed on this device that were taken out of the cloud.
     removed_in_cloud: usize,
+    /// Removals made here that the cloud could not be told about this time (a transport
+    /// fault or a 5xx): still owed.
+    still_owed: usize,
 }
 
 impl PushSweepContext {
-    /// Send the drops of cloud `member_of` edges owed for notes that became nested (see
-    /// `SyncStateManager::mark_pending_unfile`). An entry goes when the cloud answered,
-    /// or when it no longer applies: the note is gone, is a root again (its filing is
-    /// the membership sweep's), is a person, or is not synced (chat gate). `true` when
-    /// one could not be sent and the retry timer should run again.
-    async fn retry_pending_unfiles(&self, jwt: &str, cancel: &CancellationToken) -> bool {
-        let owed: Vec<String> = self.sync_state.lock().await.pending_unfiles().to_vec();
-        if owed.is_empty() {
-            return false;
-        }
-        let mut retry = false;
-        for id in owed {
-            if cancel.is_cancelled() {
-                return true;
-            }
-            let node = match self.node_service.get_node(&id).await {
-                Ok(n) => n,
-                Err(e) => {
-                    warn!(node = %id, error = %e, "owed membership drop: local read failed — retried next sweep");
-                    retry = true;
-                    continue;
-                }
-            };
-            let nested = match &node {
-                Some(n) if unfile_applies(&n.node_type) && self.chat_gate.permits_node(n).await => {
-                    match self.node_service.get_parent(&id).await {
-                        Ok(parent) => Some((parent.is_some(), n.node_type.clone())),
-                        Err(_) => {
-                            retry = true;
-                            continue;
-                        }
-                    }
-                }
-                _ => None,
-            };
-            if let Some((true, node_type)) = nested {
-                // The drop deletes every `member_of` edge of the note, so a late retry
-                // must not run over a newer valid filing: a peer may have moved the note
-                // back to a root and filed it while this device had not pulled yet. Ask
-                // the cloud first; the drop goes only while the cloud still shows the
-                // note nested.
-                match self.writer.probe_node(jwt, &id).await {
-                    Ok(Some(probe)) if !probe.is_deleted && probe.parent_id.is_some() => {
-                        if !unfile_nested_node(&self.writer, jwt, &id, &node_type).await {
-                            retry = true;
-                            continue;
-                        }
-                    }
-                    // A root again in the cloud, a tombstone, or not visible: its
-                    // filing (if any) is not stale, nothing is dropped.
-                    Ok(_) => {
-                        debug!(node = %id, "owed membership drop: the cloud no longer shows the note nested — nothing to drop");
-                    }
-                    Err(e) => {
-                        warn!(node = %id, error = %e, "owed membership drop: could not read the cloud row — retried next sweep");
-                        retry = true;
-                        continue;
-                    }
-                }
-            }
-            let mut st = self.sync_state.lock().await;
-            st.clear_pending_unfile(&id);
-            if let Err(e) = st.save() {
-                warn!(node = %id, error = %e, "owed membership drop: state save failed");
-            }
-        }
-        retry
-    }
-
     /// Converge the collection removals that happened while one side could not hear
     /// the other (the device was offline, or the live delete failed).
     ///
@@ -3863,6 +3804,7 @@ impl PushSweepContext {
             ));
             settled = true;
         }
+        done.still_owed = still_owed.len();
         // A state saved by an older version can hold memberships of the retired default
         // collection as synced. The cloud no longer has them, so a base entry would read as
         // "removed in the cloud" and the local edge would be deleted: drop them, touch
@@ -5135,9 +5077,6 @@ mod tests {
         assert!(scan.iter().any(|n| n.id == root));
     }
 
-    const NESTED_PROBE: &str = r#"[{"version":1,"modified_at":"2026-10-01T00:00:00Z","is_deleted":false,"relationships":[{"in_node":"p","created_at":"2026-10-01T00:00:00Z","sync_seq":1,"properties":{}}]}]"#;
-    const ROOT_PROBE: &str = r#"[{"version":1,"modified_at":"2026-10-01T00:00:00Z","is_deleted":false,"relationships":[]}]"#;
-
     fn create_params(
         parent: Option<String>,
         node_type: &str,
@@ -5152,200 +5091,6 @@ mod tests {
             properties: serde_json::json!({}),
             lifecycle_status: None,
         }
-    }
-
-    fn seen_deletes(seen: &Arc<std::sync::Mutex<Vec<SeenRequest>>>, id: &str) -> usize {
-        seen.lock()
-            .unwrap()
-            .iter()
-            .filter(|(m, p, _)| m == "DELETE" && p.contains(id))
-            .count()
-    }
-
-    /// A root that became nested whose cloud `member_of` drop failed stays owed (and
-    /// the retry timer is asked to run) until the cloud answers; then the debt goes.
-    #[tokio::test]
-    async fn an_owed_membership_drop_is_retried_until_the_cloud_answers() {
-        let dir = tempfile::tempdir().unwrap();
-        let (ns, _own) = local_node_with_edits(dir.path(), &[]).await;
-        let parent = ns
-            .create_node_with_parent(create_params(None, "text", "new parent"))
-            .await
-            .unwrap();
-        let child = ns
-            .create_node_with_parent(create_params(Some(parent), "text", "now nested"))
-            .await
-            .unwrap();
-        let root_again = ns
-            .create_node_with_parent(create_params(None, "text", "a root"))
-            .await
-            .unwrap();
-
-        let failing = Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let f = failing.clone();
-        let script: Arc<CloudScript> = Arc::new(move |method, _path| match method {
-            "GET" => (200, NESTED_PROBE.to_string()),
-            "DELETE" if f.load(std::sync::atomic::Ordering::SeqCst) => (500, "boom".into()),
-            _ => (200, r#"[{"id":"e1"}]"#.to_string()),
-        });
-        let (base, seen) = spawn_scripted_cloud(script).await;
-        let (ctx, state) = scripted_sweep_ctx(&base, ns, dir.path().join("state.json"));
-        {
-            let mut st = state.lock().await;
-            st.mark_pending_unfile(&child);
-            st.mark_pending_unfile(&root_again);
-        }
-        let cancel = CancellationToken::new();
-
-        assert!(
-            ctx.retry_pending_unfiles("jwt", &cancel).await,
-            "asks to run again"
-        );
-        assert_eq!(seen_deletes(&seen, &child), 1);
-        assert_eq!(
-            state.lock().await.pending_unfiles(),
-            std::slice::from_ref(&child),
-            "the failed drop stays owed; a note that is a root again owes nothing"
-        );
-        assert_eq!(seen_deletes(&seen, &root_again), 0);
-
-        failing.store(false, std::sync::atomic::Ordering::SeqCst);
-        assert!(!ctx.retry_pending_unfiles("jwt", &cancel).await);
-        assert_eq!(seen_deletes(&seen, &child), 2);
-        assert!(state.lock().await.pending_unfiles().is_empty());
-    }
-
-    /// A debt that no longer applies is cleared without a single delete: the note is
-    /// gone, is a person, or is a chat the gate keeps off the cloud.
-    #[tokio::test]
-    async fn an_owed_membership_drop_that_no_longer_applies_is_cleared_unsent() {
-        let dir = tempfile::tempdir().unwrap();
-        let (ns, _own) = local_node_with_edits(dir.path(), &[]).await;
-        let parent = ns
-            .create_node_with_parent(create_params(None, "text", "parent"))
-            .await
-            .unwrap();
-        let mut person_params = create_params(Some(parent.clone()), "person", "");
-        person_params.properties = serde_json::json!({"first_name": "Some", "last_name": "One"});
-        let person = ns.create_node_with_parent(person_params).await.unwrap();
-        let mut chat_params = create_params(Some(parent), "ai-chat-native", "a chat");
-        chat_params.properties = serde_json::json!({ "agent": "nodespace" });
-        let chat = ns.create_node_with_parent(chat_params).await.unwrap();
-        let script: Arc<CloudScript> = Arc::new(|method, _| match method {
-            "GET" => (200, NESTED_PROBE.to_string()),
-            _ => (200, r#"[{"id":"e1"}]"#.to_string()),
-        });
-        let (base, seen) = spawn_scripted_cloud(script).await;
-        let (ctx, state) = scripted_sweep_ctx(&base, ns, dir.path().join("state.json"));
-        let gone = "no-such-note".to_string();
-        {
-            let mut st = state.lock().await;
-            for id in [&gone, &person, &chat] {
-                st.mark_pending_unfile(id);
-            }
-        }
-
-        assert!(
-            !ctx.retry_pending_unfiles("jwt", &CancellationToken::new())
-                .await
-        );
-
-        assert!(state.lock().await.pending_unfiles().is_empty());
-        let sent = seen.lock().unwrap().clone();
-        assert!(
-            sent.iter().all(|(m, _, _)| m != "DELETE"),
-            "nothing is deleted for any of them: {sent:?}"
-        );
-    }
-
-    /// The drop deletes every member_of edge of the note, so it must not run over a
-    /// newer filing: when the cloud shows the note a root again (a peer moved it back
-    /// and filed it), nothing is deleted and the debt goes.
-    #[tokio::test]
-    async fn an_owed_membership_drop_is_skipped_when_the_cloud_shows_the_note_a_root() {
-        let dir = tempfile::tempdir().unwrap();
-        let (ns, _own) = local_node_with_edits(dir.path(), &[]).await;
-        let parent = ns
-            .create_node_with_parent(create_params(None, "text", "parent"))
-            .await
-            .unwrap();
-        let child = ns
-            .create_node_with_parent(create_params(Some(parent), "text", "nested here"))
-            .await
-            .unwrap();
-        let script: Arc<CloudScript> = Arc::new(|method, _| match method {
-            "GET" => (200, ROOT_PROBE.to_string()),
-            _ => (200, r#"[{"id":"e1"}]"#.to_string()),
-        });
-        let (base, seen) = spawn_scripted_cloud(script).await;
-        let (ctx, state) = scripted_sweep_ctx(&base, ns, dir.path().join("state.json"));
-        state.lock().await.mark_pending_unfile(&child);
-
-        assert!(
-            !ctx.retry_pending_unfiles("jwt", &CancellationToken::new())
-                .await
-        );
-
-        assert_eq!(
-            seen_deletes(&seen, &child),
-            0,
-            "the peer's filing is untouched"
-        );
-        assert!(state.lock().await.pending_unfiles().is_empty());
-    }
-
-    /// The sweep's own settle step records the debt: a root moved under a parent whose
-    /// cloud membership drop fails is owed an unfile, durably.
-    #[tokio::test]
-    async fn the_sweep_owes_the_unfile_when_the_membership_drop_fails() {
-        let dir = tempfile::tempdir().unwrap();
-        let (ns, _own) = local_node_with_edits(dir.path(), &[]).await;
-        let parent = ns
-            .create_node_with_parent(create_params(None, "text", "parent"))
-            .await
-            .unwrap();
-        let child = ns
-            .create_node_with_parent(create_params(Some(parent.clone()), "text", "nested"))
-            .await
-            .unwrap();
-        let node = ns.get_node(&child).await.unwrap().unwrap();
-        let script: Arc<CloudScript> = Arc::new(|method, path| match (method, path) {
-            ("POST", p) if p.starts_with("/rest/v1/relationships") => (201, String::new()),
-            ("DELETE", _) => (500, "boom".to_string()),
-            _ => (200, "[]".to_string()),
-        });
-        let (base, _seen) = spawn_scripted_cloud(script).await;
-        let (ctx, state) = scripted_sweep_ctx(&base, ns, dir.path().join("state.json"));
-        let cloud = nodespace_sync::push::postgrest::CloudNodeProbe {
-            body: None,
-            version: 1,
-            modified_at: Utc::now() - ChronoDuration::hours(1),
-            is_deleted: false,
-            parent_id: None,
-            // Artificial: a probe never shows an edge time without a parent. It makes the
-            // local move win so the root-to-nested repair (and its unfile) runs.
-            parent_edge_created_at: Some(Utc::now() - ChronoDuration::hours(2)),
-            parent_edge_moved_at: None,
-            parent_edge_sync_seq: None,
-        };
-
-        let converged = ctx
-            .settle_structure(
-                "jwt",
-                &node,
-                &cloud,
-                &LocalParent::Under(parent),
-                Some(Utc::now()),
-            )
-            .await;
-
-        assert!(!converged);
-        assert_eq!(
-            state.lock().await.pending_unfiles(),
-            std::slice::from_ref(&child)
-        );
-        let reloaded = SyncStateManager::load(dir.path().join("state.json")).unwrap();
-        assert_eq!(reloaded.pending_unfiles(), std::slice::from_ref(&child));
     }
 
     /// A note that was refused and is then pushed successfully (after an edit) leaves
@@ -10797,7 +10542,7 @@ mod tests {
             if method == "POST" {
                 posts.fetch_add(1, Ordering::SeqCst);
             }
-            if down.load(Ordering::SeqCst) {
+            if down.load(std::sync::atomic::Ordering::SeqCst) {
                 return (down_status, down_body.to_string());
             }
             match method {
@@ -10905,7 +10650,7 @@ mod tests {
             match method {
             "POST" if path.starts_with("/rest/v1/relationships") => (201, String::new()),
             "POST" => (409, DUPLICATE_PK.to_string()),
-            "GET" if down.load(Ordering::SeqCst) => (503, "{}".to_string()),
+            "GET" if down.load(std::sync::atomic::Ordering::SeqCst) => (503, "{}".to_string()),
             "GET" => (
                 200,
                 r#"[{"version":7,"modified_at":"2020-01-01T00:00:00Z","is_deleted":false,"relationships":[]}]"#.to_string(),
@@ -12413,6 +12158,82 @@ mod tests {
             .unwrap()
     }
 
+    /// A filed root is taken out of its collection and nested under another note, and the
+    /// live `member_of` delete could not be sent (it is owed in the sync state, as the
+    /// live push leaves it). The session stays connected, so no connect heal will run:
+    /// the retry passes the failed push arms must send the delete until the cloud answers,
+    /// or the cloud keeps filing a nested note.
+    #[tokio::test]
+    async fn a_nested_notes_owed_membership_removal_is_retried_while_connected() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, _own) = local_node_with_edits(dir.path(), &[]).await;
+        let failing = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let down = failing.clone();
+        let (base, seen) = spawn_scripted_cloud(Arc::new(move |method, path| {
+            match (method, path.split('?').next().unwrap_or("")) {
+                ("DELETE", _) if down.load(std::sync::atomic::Ordering::SeqCst) => {
+                    (503, "down".to_string())
+                }
+                ("DELETE", _) => (200, r#"[{"id":"e"}]"#.to_string()),
+                ("GET", "/rest/v1/relationships") => (
+                    200,
+                    format!(r#"[{{"in_node":"{COLL}","out_node":"{MEMBER}"}}]"#),
+                ),
+                ("GET", "/rest/v1/nodes") => (200, r#"[{"count":3}]"#.to_string()),
+                _ => (200, "[]".to_string()),
+            }
+        }))
+        .await;
+        let (ctx, st) = scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        // Filed, synced, then unfiled and nested in the store, the way core allows it.
+        filed_note(&ns, &st, true, false).await;
+        let parent = ns
+            .create_node_with_parent(create_params(None, "text", "new parent"))
+            .await
+            .unwrap();
+        let version = ns.get_node(MEMBER).await.unwrap().unwrap().version;
+        ns.move_node(
+            MEMBER,
+            version,
+            Some(&parent),
+            nodespace_core::services::InsertPosition::End,
+        )
+        .await
+        .unwrap();
+        // What the live push's failed delete leaves behind.
+        st.lock().await.mark_pending_member_removal(COLL, MEMBER);
+        let cancel = CancellationToken::new();
+        // The connect heal's reconcile has already run: nothing else asks again.
+        let mut reconcile_pending = false;
+
+        let again = ctx
+            .run_pass("jwt", &cancel, "timer", &mut reconcile_pending)
+            .await;
+
+        assert!(again, "an unsent removal asks for another pass");
+        assert_eq!(deletes(&seen.lock().unwrap()).len(), 1, "it was tried");
+        assert!(st.lock().await.has_pending_member_removal(COLL, MEMBER));
+
+        failing.store(false, std::sync::atomic::Ordering::SeqCst);
+        ctx.run_pass("jwt", &cancel, "timer", &mut reconcile_pending)
+            .await;
+
+        let d = deletes(&seen.lock().unwrap());
+        assert_eq!(d.len(), 2, "{d:?}");
+        assert!(
+            d[1].contains(&format!("in_node=eq.{COLL}"))
+                && d[1].contains(&format!("out_node=eq.{MEMBER}"))
+        );
+        assert!(!st.lock().await.has_pending_member_removal(COLL, MEMBER));
+        let edge = nodespace_sync::push::postgrest::member_of_edge_id(COLL, MEMBER);
+        assert!(st.lock().await.edge_endpoints(&edge).is_none());
+        let again = ctx
+            .run_pass("jwt", &cancel, "timer", &mut reconcile_pending)
+            .await;
+        assert!(!again, "nothing is owed any more");
+        assert_eq!(deletes(&seen.lock().unwrap()).len(), 2, "no further delete");
+    }
+
     /// Removed here while the cloud could not be told: the connect-time reconcile
     /// deletes the cloud edge and forgets the base.
     #[tokio::test]
@@ -13141,7 +12962,13 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(done, MemberOfReconcile::default());
+        assert_eq!(
+            done,
+            MemberOfReconcile {
+                still_owed: 1,
+                ..Default::default()
+            }
+        );
         assert!(st.lock().await.has_pending_member_removal(COLL, MEMBER));
     }
 }
