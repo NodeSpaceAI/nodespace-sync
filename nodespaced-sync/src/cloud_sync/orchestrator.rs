@@ -3744,11 +3744,17 @@ impl PushSweepContext {
             if cancel.is_cancelled() {
                 return Ok(done);
             }
-            let sendable = self
-                .node_service
-                .get_node(&member)
-                .await
-                .map_err(|e| anyhow!(e.to_string()))?
+            // A note that cannot be read keeps THIS removal owed; it must not fail the
+            // reconcile, which would hold back the other removals and the membership sweep.
+            let local = match self.node_service.get_node(&member).await {
+                Ok(n) => n,
+                Err(e) => {
+                    warn!(member = %member, collection = %collection, error = %e, "membership removal reconcile: owed removal's note unreadable — kept owed");
+                    still_owed.insert((collection, member));
+                    continue;
+                }
+            };
+            let sendable = local
                 .is_some_and(|n| !nodespace_sync::node_kinds::is_person(&n.node_type))
                 && self
                     .chat_gate
@@ -3760,16 +3766,25 @@ impl PushSweepContext {
             // Filed in the collection again since (while the live push was not running to
             // withdraw the debt): the removal no longer applies, and the cloud edge it
             // would delete is the membership the person put back.
-            if sendable
-                && nodespace_core::services::CollectionService::new(
+            let filed_again = if sendable {
+                match nodespace_core::services::CollectionService::new(
                     self.node_service.store(),
                     &self.node_service,
                 )
                 .get_node_collections(&member)
                 .await
-                .map_err(|e| anyhow!(e.to_string()))?
-                .contains(&collection)
-            {
+                {
+                    Ok(collections) => collections.contains(&collection),
+                    Err(e) => {
+                        warn!(member = %member, collection = %collection, error = %e, "membership removal reconcile: owed removal's collections unreadable — kept owed");
+                        still_owed.insert((collection, member));
+                        continue;
+                    }
+                }
+            } else {
+                false
+            };
+            if filed_again {
                 self.sync_state
                     .lock()
                     .await
@@ -12232,6 +12247,180 @@ mod tests {
             .await;
         assert!(!again, "nothing is owed any more");
         assert_eq!(deletes(&seen.lock().unwrap()).len(), 2, "no further delete");
+    }
+
+    /// One owed removal whose note cannot be read stays owed on its own: the reconcile
+    /// still sends the others and still answers, so the membership sweep is not held back.
+    #[tokio::test]
+    async fn an_unreadable_owed_note_does_not_block_the_other_removals() {
+        const BAD: &str = "00000000-0000-4000-8000-0000000000e1";
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, _own) = local_node_with_edits(dir.path(), &[]).await;
+        let (base, seen) = spawn_scripted_cloud(membership_cloud(true, 2, r#"[{"id":"e"}]"#)).await;
+        let (ctx, st) = scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        filed_note(&ns, &st, true, false).await;
+        ns.create_node(nodespace_core::Node::new_with_id(
+            BAD.into(),
+            "text".into(),
+            "unreadable".into(),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+        {
+            let conn = rusqlite::Connection::open(dir.path().join("db")).unwrap();
+            conn.execute(
+                "UPDATE node SET created_at = 'not a time' WHERE id = ?1",
+                [BAD],
+            )
+            .unwrap();
+        }
+        assert!(
+            ns.get_node(BAD).await.is_err(),
+            "the fixture note is unreadable"
+        );
+        {
+            let mut s = st.lock().await;
+            s.mark_pending_member_removal(COLL, BAD);
+            s.mark_pending_member_removal(COLL, MEMBER);
+        }
+
+        let done = ctx
+            .reconcile_member_of_removals("jwt", &CancellationToken::new())
+            .await
+            .expect("one unreadable note does not fail the reconcile");
+
+        assert_eq!(done.removed_in_cloud, 1);
+        assert_eq!(done.still_owed, 1);
+        assert_eq!(deletes(&seen.lock().unwrap()).len(), 1);
+        let s = st.lock().await;
+        assert!(!s.has_pending_member_removal(COLL, MEMBER));
+        assert!(s.has_pending_member_removal(COLL, BAD), "kept owed");
+    }
+
+    /// The database's final refusal (a 4xx other than 408/429) settles the debt: it is
+    /// cleared, the person is told, and no further pass is asked for.
+    #[tokio::test]
+    async fn a_permanently_refused_owed_removal_is_cleared_and_stops_the_retries() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, _own) = local_node_with_edits(dir.path(), &[]).await;
+        let (base, seen) = spawn_scripted_cloud(Arc::new(|method, path| {
+            match (method, path.split('?').next().unwrap_or("")) {
+                ("DELETE", _) => (403, r#"{"code":"42501","message":"denied"}"#.to_string()),
+                ("GET", "/rest/v1/relationships") => (
+                    200,
+                    format!(r#"[{{"in_node":"{COLL}","out_node":"{MEMBER}"}}]"#),
+                ),
+                ("GET", "/rest/v1/nodes") => (200, r#"[{"count":3}]"#.to_string()),
+                _ => (200, "[]".to_string()),
+            }
+        }))
+        .await;
+        let (ctx, st) = scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        filed_note(&ns, &st, true, false).await;
+        st.lock().await.mark_pending_member_removal(COLL, MEMBER);
+        let mut reconcile_pending = false;
+
+        let again = ctx
+            .run_pass(
+                "jwt",
+                &CancellationToken::new(),
+                "timer",
+                &mut reconcile_pending,
+            )
+            .await;
+
+        assert!(!again, "a refusal is final: no further pass");
+        assert!(!st.lock().await.has_pending_member_removal(COLL, MEMBER));
+        assert_eq!(deletes(&seen.lock().unwrap()).len(), 1);
+    }
+
+    /// The whole path: the real push consumer receives the `member_of` delete core raised
+    /// for a note taken out of its collection, the cloud is down, so the debt exists and
+    /// the failure signal fires; the retry pass of a connected session (no connect heal)
+    /// then clears it once the cloud is back.
+    #[tokio::test]
+    async fn a_failed_live_member_of_delete_is_owed_signalled_and_retried_by_the_sweep() {
+        use nodespace_sync::built_in_policy::BuiltInGate;
+        use nodespace_sync::push::supabase::{SupabasePushConsumer, SupabasePushConsumerParams};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, _own) = local_node_with_edits(dir.path(), &[]).await;
+        let failing = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let down = failing.clone();
+        let (base, seen) = spawn_scripted_cloud(Arc::new(move |method, path| {
+            match (method, path.split('?').next().unwrap_or("")) {
+                ("DELETE", _) if down.load(std::sync::atomic::Ordering::SeqCst) => {
+                    (503, "down".to_string())
+                }
+                ("DELETE", _) => (200, r#"[{"id":"e"}]"#.to_string()),
+                ("GET", "/rest/v1/relationships") => (
+                    200,
+                    format!(r#"[{{"in_node":"{COLL}","out_node":"{MEMBER}"}}]"#),
+                ),
+                ("GET", "/rest/v1/nodes") => (200, r#"[{"count":3}]"#.to_string()),
+                _ => (200, "[]".to_string()),
+            }
+        }))
+        .await;
+        let (ctx, st) = scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        filed_note(&ns, &st, true, false).await;
+
+        let (tx, rx) = broadcast::channel::<EventEnvelope>(8);
+        let (_token_tx, token_rx) = watch::channel("jwt".to_string());
+        let (_gate_tx, gate_rx) = watch::channel(true);
+        let push_failed = Arc::new(Notify::new());
+        let cancel = CancellationToken::new();
+        let consumer = SupabasePushConsumer::new(SupabasePushConsumerParams {
+            rx,
+            echo: ctx.echo.clone(),
+            cloud_time: ctx.cloud_time.clone(),
+            writer: ctx.writer.clone(),
+            token_rx,
+            sync_enabled_rx: gate_rx,
+            fetch: build_fetch(ns.clone(), String::new(), Some(st.clone()), None),
+            cancel: cancel.clone(),
+            sync_state: Some(st.clone()),
+            conflicts: None,
+            rls_rejection: None,
+            push_failed: Some(push_failed.clone()),
+            built_in_gate: BuiltInGate::new(ns.clone()),
+        });
+        let run = tokio::spawn(consumer.run());
+        tx.send(EventEnvelope {
+            event: DomainEvent::RelationshipDeleted {
+                id: format!("relationship:{MEMBER}:{COLL}"),
+                from_id: format!("node:{MEMBER}"),
+                to_id: format!("node:{COLL}"),
+                relationship_type: "member_of".to_string(),
+            },
+            metadata: nodespace_core::EventMetadata {
+                source_client_id: None,
+                playbook_context: None,
+            },
+        })
+        .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(10), push_failed.notified())
+            .await
+            .expect("the failed send raises the push-failed signal");
+        assert!(st.lock().await.has_pending_member_removal(COLL, MEMBER));
+        assert_eq!(deletes(&seen.lock().unwrap()).len(), 1);
+
+        failing.store(false, std::sync::atomic::Ordering::SeqCst);
+        let mut reconcile_pending = false;
+        ctx.run_pass(
+            "jwt",
+            &CancellationToken::new(),
+            "timer",
+            &mut reconcile_pending,
+        )
+        .await;
+
+        assert!(!st.lock().await.has_pending_member_removal(COLL, MEMBER));
+        assert_eq!(deletes(&seen.lock().unwrap()).len(), 2);
+        cancel.cancel();
+        let _ = run.await;
     }
 
     /// Removed here while the cloud could not be told: the connect-time reconcile

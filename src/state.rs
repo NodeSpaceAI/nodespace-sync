@@ -137,12 +137,6 @@ pub struct SyncStateData {
     #[serde(default)]
     pub pending_deletes: Vec<String>,
 
-    /// Read for compatibility only: 0.1.5 wrote it, nothing reads or writes it now. A
-    /// membership drop that fails is owed through `pending_member_removals`. Kept so a
-    /// state file that carries the key still loads; never written back.
-    #[serde(default, skip_serializing)]
-    pub pending_unfiles: Vec<String>,
-
     /// Collection memberships taken away on this device and not yet deleted in the cloud,
     /// as `(collection, member)`, kept until the cloud delete lands (or is refused).
     ///
@@ -3896,38 +3890,6 @@ mod tests {
             ["node-b"],
             "a delete owed at shutdown is still owed on the next start"
         );
-    }
-
-    /// A state file written by 0.1.5 carries `pending_unfiles`: it still loads (the list
-    /// is ignored and not written back), and the rest of the file is intact.
-    #[test]
-    fn a_state_file_with_pending_unfiles_still_loads_and_drops_the_key() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("state.json");
-        let mut mgr = SyncStateManager::load(path.clone()).unwrap();
-        mgr.mark_pending_delete("keep");
-        mgr.save().unwrap();
-        let mut json: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        fn put(v: &mut serde_json::Value) -> bool {
-            match v {
-                serde_json::Value::Object(m) if m.contains_key("pending_deletes") => {
-                    m.insert("pending_unfiles".into(), serde_json::json!(["old-note"]));
-                    true
-                }
-                serde_json::Value::Object(m) => m.values_mut().any(put),
-                _ => false,
-            }
-        }
-        assert!(put(&mut json), "the state file has a pending_deletes key");
-        std::fs::write(&path, json.to_string()).unwrap();
-
-        let mut loaded = SyncStateManager::load(path.clone()).unwrap();
-        assert_eq!(loaded.pending_deletes(), ["keep"]);
-        loaded.save().unwrap();
-        assert!(!std::fs::read_to_string(&path)
-            .unwrap()
-            .contains("pending_unfiles"));
     }
 
     /// A parent-edge change owed to the cloud flags only a note the cloud holds, and the
