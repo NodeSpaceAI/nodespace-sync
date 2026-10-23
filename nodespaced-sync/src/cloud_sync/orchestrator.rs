@@ -27,9 +27,12 @@ use nodespace_sync::migration::push::{
 use nodespace_sync::pull::membership::TerminalState;
 use nodespace_sync::pull::realtime::RealtimeConfig;
 use nodespace_sync::push::postgrest::{
-    FkViolation, PostgrestConfig, PostgrestWriter, WriteOutcome,
+    CheckViolation, FkViolation, PostgrestConfig, PostgrestWriter, WriteOutcome,
 };
-use nodespace_sync::push::supabase::{settle_structure, LocalParent, PushNode, StructureInput};
+use nodespace_sync::push::supabase::{
+    settle_structure_outcome, unfile_applies, unfile_nested_node, LocalParent, PushNode,
+    StructureInput, StructureOutcome,
+};
 use nodespace_sync::push::PUSH_CONCURRENCY;
 use nodespace_sync::state::SyncStateManager;
 use nodespace_sync::{SupabaseSyncConfig, SupabaseSyncService, SyncStatus};
@@ -283,7 +286,7 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
     // Permanently-rejected push ids, shared across every reconnect's sweep so a
     // node the cloud will always reject isn't re-pushed each iteration (see
     // PushSweepContext::poisoned). Created once for the whole session.
-    let poisoned_pushes: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
+    let poisoned_pushes: Arc<Mutex<HashMap<String, u64>>> = Arc::new(Mutex::new(HashMap::new()));
 
     // What the workspace accepts on the wire, shared by every writer of the session.
     // Closed until a probe says otherwise, and probed again on every connect.
@@ -1462,8 +1465,11 @@ struct PushSweepContext {
     /// DB connection) perpetually busy and starving foreground writes. Shared
     /// across every per-iteration `PushSweepContext` so it survives reconnects;
     /// resets on daemon restart, so a genuine later access-grant still gets one
-    /// retry.
-    poisoned: Arc<Mutex<HashSet<String>>>,
+    /// retry. Each id maps to the LOCAL version it held when it was refused: a new
+    /// local edit moves the version past it and the note is offered again (the
+    /// refusal can depend on state the edit fixes), exactly like
+    /// `settled_at_local_version`.
+    poisoned: Arc<Mutex<HashMap<String, u64>>>,
     /// Session-scoped set of `"{collection}:{member}"` keys already replicated by
     /// the membership sweep, so steady-state passes skip them instead of re-issuing
     /// an (idempotent but network-bound) `ensure_member_of` for every secondary
@@ -1650,8 +1656,12 @@ fn cloud_row_matches(
 /// transient error (network / 5xx) and from a recoverable FK-missing (23503,
 /// which lands once the parent is pushed) so only the genuinely permanent case
 /// is poisoned. 23505 (duplicate) never reaches here — it's `AlreadyPresent`.
+///
+/// The test is on the typed [`CheckViolation`] the writer builds from the parsed
+/// SQLSTATE `code` of the PostgREST body, never on the error text: a body can echo
+/// row content or ids, so digits in the text say nothing about the code.
 fn is_permanent_push_rejection(err: &anyhow::Error) -> bool {
-    err.to_string().contains("23514")
+    err.downcast_ref::<CheckViolation>().is_some()
 }
 
 impl PushSweepContext {
@@ -1680,6 +1690,8 @@ impl PushSweepContext {
                 warn!(error = %e, "unsynced push sweep ({what}) errored — node/edge sync unaffected");
             }
         }
+        // Cloud memberships of notes that became nested, whose drop failed earlier.
+        retry |= self.retry_pending_unfiles(jwt, cancel).await;
         // Removals made while one side was offline, BEFORE the membership sweep below:
         // that sweep re-sends every local membership, so a membership another device
         // removed in the cloud would otherwise be put straight back. Owed from the
@@ -2298,9 +2310,13 @@ impl PushSweepContext {
         // every reconnect (which starves foreground writes on the shared DB
         // connection). Filtering here (not inside the loop) makes the count below
         // reflect real work and turns a fully-poisoned set into an empty no-op.
-        let poisoned_snapshot: HashSet<String> = self.poisoned.lock().await.clone();
+        let poisoned_snapshot: HashMap<String, u64> = self.poisoned.lock().await.clone();
         let before = unsynced.len();
-        unsynced.retain(|id| !poisoned_snapshot.contains(id));
+        unsynced.retain(|id| {
+            poisoned_snapshot
+                .get(id)
+                .is_none_or(|refused_at| local_versions.get(id).is_some_and(|v| v > refused_at))
+        });
         let skipped_poisoned = before - unsynced.len();
         // Drop ids this connection already settled, but only while their local
         // version has not moved since. The reconcile records CLOUD versions (or, on
@@ -2369,7 +2385,7 @@ impl PushSweepContext {
         // Ids the cloud already held — reconciled against the live cloud row after
         // the insert pass (below) instead of being recorded as pushed.
         let mut to_reconcile: Vec<String> = Vec::new();
-        let mut newly_poisoned: Vec<String> = Vec::new();
+        let mut newly_poisoned: Vec<(String, u64)> = Vec::new();
         let mut converged = 0;
 
         // A node this device synced before and that reads ahead of its mark again (a
@@ -2550,7 +2566,8 @@ impl PushSweepContext {
                     }
                     Err(e) if is_permanent_push_rejection(&e) => {
                         warn!(node = %id, error = %e, "unsynced push sweep: permanent rejection — poisoned for this session");
-                        newly_poisoned.push(id.clone());
+                        newly_poisoned
+                            .push((id.clone(), local_versions.get(&id).copied().unwrap_or(0)));
                     }
                     Err(e) => {
                         retry = true;
@@ -2721,7 +2738,7 @@ impl PushSweepContext {
                 .filter(|p| {
                     landed_set.contains(p)
                         || (by_id.contains_key(p)
-                            && (!poisoned.contains(p)
+                            && (!poisoned.contains_key(p)
                                 || st
                                     .get_node_state(p)
                                     .is_some_and(|n| n.last_synced_cloud_version > 0)))
@@ -2864,13 +2881,13 @@ impl PushSweepContext {
     async fn record_synced(
         &self,
         synced: &mut Vec<(String, u64, u64, u64)>,
-        poisoned: &mut Vec<String>,
+        poisoned: &mut Vec<(String, u64)>,
         nodes: &HashMap<String, nodespace_core::Node>,
     ) {
         if !poisoned.is_empty() {
             let mut p = self.poisoned.lock().await;
-            for id in poisoned.drain(..) {
-                p.insert(id);
+            for (id, refused_at) in poisoned.drain(..) {
+                p.insert(id, refused_at);
             }
         }
         if synced.is_empty() {
@@ -3211,7 +3228,10 @@ impl PushSweepContext {
             // for the life of the connection.
             Err(e) if is_permanent_push_rejection(&e) => {
                 warn!(node = %id, error = %e, "unsynced push sweep: reconcile update permanently rejected — poisoned for this session");
-                self.poisoned.lock().await.insert(id.to_string());
+                self.poisoned
+                    .lock()
+                    .await
+                    .insert(id.to_string(), node.version.max(0) as u64);
                 ReconcileOutcome::Deferred
             }
             Err(e) => {
@@ -3395,7 +3415,7 @@ impl PushSweepContext {
             });
             (moved, known, local_only)
         };
-        let converged = settle_structure(
+        let outcome = settle_structure_outcome(
             &self.writer,
             || jwt.to_string(),
             self.conflicts.as_ref(),
@@ -3412,6 +3432,16 @@ impl PushSweepContext {
             cloud,
         )
         .await;
+        let converged = outcome == StructureOutcome::Settled;
+        if outcome == StructureOutcome::UnfileOwed {
+            // The place settled but the cloud still files the note: no probe will say
+            // so again, so the drop is owed durably and `retry_pending_unfiles` sends it.
+            let mut st = self.sync_state.lock().await;
+            st.mark_pending_unfile(&node.id);
+            if let Err(e) = st.save() {
+                warn!(node = %node.id, error = %e, "unsynced push sweep: could not persist the owed membership drop");
+            }
+        }
         if !converged {
             // The move did not finish (a fault, or a stale edge may remain). The caller
             // only learns "not done", so the note is owed: it stays in the sweep, and
@@ -3671,6 +3701,56 @@ impl PushSweepContext {
     /// A membership not in the base (added here and not yet pushed, or not yet
     /// pulled) is never touched. The default collection and a person's membership are
     /// never removed by a reconcile.
+    /// Send the drops of cloud `member_of` edges owed for notes that became nested (see
+    /// `SyncStateManager::mark_pending_unfile`). An entry goes when the cloud answered,
+    /// or when it no longer applies: the note is gone, is a root again (its filing is
+    /// the membership sweep's), is a person, or is not synced (chat gate). `true` when
+    /// one could not be sent and the retry timer should run again.
+    async fn retry_pending_unfiles(&self, jwt: &str, cancel: &CancellationToken) -> bool {
+        let owed: Vec<String> = self.sync_state.lock().await.pending_unfiles().to_vec();
+        if owed.is_empty() {
+            return false;
+        }
+        let mut retry = false;
+        for id in owed {
+            if cancel.is_cancelled() {
+                return true;
+            }
+            let node = match self.node_service.get_node(&id).await {
+                Ok(n) => n,
+                Err(e) => {
+                    warn!(node = %id, error = %e, "owed membership drop: local read failed — retried next sweep");
+                    retry = true;
+                    continue;
+                }
+            };
+            let nested = match &node {
+                Some(n) if unfile_applies(&n.node_type) && self.chat_gate.permits_node(n).await => {
+                    match self.node_service.get_parent(&id).await {
+                        Ok(parent) => Some((parent.is_some(), n.node_type.clone())),
+                        Err(_) => {
+                            retry = true;
+                            continue;
+                        }
+                    }
+                }
+                _ => None,
+            };
+            if let Some((true, node_type)) = nested {
+                if !unfile_nested_node(&self.writer, jwt, &id, &node_type).await {
+                    retry = true;
+                    continue;
+                }
+            }
+            let mut st = self.sync_state.lock().await;
+            st.clear_pending_unfile(&id);
+            if let Err(e) = st.save() {
+                warn!(node = %id, error = %e, "owed membership drop: state save failed");
+            }
+        }
+        retry
+    }
+
     async fn reconcile_member_of_removals(
         &self,
         jwt: &str,
@@ -4462,20 +4542,136 @@ mod tests {
 
     #[test]
     fn permanent_push_rejection_only_poisons_check_constraints() {
+        use nodespace_sync::push::postgrest::{classify_insert, classify_mutation};
+        let check_body =
+            r#"{"code":"23514","message":"only the creator may grant admin on open collection"}"#;
         // The observed runaway: pushing another user's node fails a 23514 CHECK
-        // constraint identically forever → permanent, poison it.
-        let check = anyhow::anyhow!(
-            "PostgREST INSERT failed: HTTP 400: {{\"code\":\"23514\",\"message\":\"only the creator may grant admin on open collection\"}}"
-        );
-        assert!(is_permanent_push_rejection(&check));
+        // constraint identically forever -> permanent, poison it (insert and update).
+        assert!(is_permanent_push_rejection(
+            &classify_insert(400, check_body, 1).unwrap_err()
+        ));
+        assert!(is_permanent_push_rejection(
+            &classify_mutation(400, check_body, 1).unwrap_err()
+        ));
         // Transient network errors must stay retryable.
         assert!(!is_permanent_push_rejection(&anyhow::anyhow!(
             "connection reset by peer"
         )));
-        // A missing-FK (23503) can land once the parent is pushed — not permanent.
+        // A missing-FK (23503) can land once the parent is pushed - not permanent.
+        assert!(!is_permanent_push_rejection(
+            &classify_insert(409, r#"{"code":"23503","message":"foreign key"}"#, 1).unwrap_err()
+        ));
+        // Digits 23514 in the TEXT of a different failure (an echoed row, a uuid
+        // segment, a note's own content) are not a CHECK violation.
+        assert!(!is_permanent_push_rejection(
+            &classify_insert(
+                500,
+                r#"{"code":"XX000","message":"Failing row contains (a23514b, note 23514)"}"#,
+                1
+            )
+            .unwrap_err()
+        ));
+        assert!(!is_permanent_push_rejection(
+            &classify_mutation(409, r#"{"code":"23505","details":"Key (id)=(23514-1)"}"#, 1)
+                .unwrap_err()
+        ));
         assert!(!is_permanent_push_rejection(&anyhow::anyhow!(
-            "HTTP 409: {{\"code\":\"23503\",\"message\":\"foreign key\"}}"
+            "PostgREST INSERT failed: HTTP 400: {{\"code\":\"23514\"}}"
         )));
+    }
+
+    const CHECK_REFUSAL: &str =
+        r#"{"code":"23514","message":"only the creator may grant admin on open collection"}"#;
+
+    fn node_posts(seen: &Arc<std::sync::Mutex<Vec<SeenRequest>>>, id: &str) -> usize {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .filter(|(m, p, b)| {
+                b.contains(id)
+                    && m == "POST"
+                    && (p.starts_with("/rest/v1/nodes")
+                        || p.starts_with("/rest/v1/rpc/insert_node"))
+            })
+            .count()
+    }
+
+    /// A genuine CHECK refusal parks the note, and a new local edit re-arms it: the
+    /// refusal can depend on what the edit fixes.
+    #[tokio::test]
+    async fn a_poisoned_note_is_pushed_again_after_a_new_local_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, id) = local_node_with_edits(dir.path(), &[]).await;
+        let script: Arc<CloudScript> = Arc::new(|method, path| match method {
+            "POST"
+                if path.starts_with("/rest/v1/nodes")
+                    || path.starts_with("/rest/v1/rpc/insert_node") =>
+            {
+                (400, CHECK_REFUSAL.to_string())
+            }
+            _ => (200, "[]".to_string()),
+        });
+        let (base, seen) = spawn_scripted_cloud(script).await;
+        let (ctx, _state) = scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        let cancel = CancellationToken::new();
+
+        ctx.push_unsynced_once("jwt", &cancel).await.unwrap();
+        assert_eq!(node_posts(&seen, &id), 1);
+        assert!(ctx.poisoned.lock().await.contains_key(&id));
+
+        // Nothing changed: the sweep converges without re-sending.
+        ctx.push_unsynced_once("jwt", &cancel).await.unwrap();
+        assert_eq!(
+            node_posts(&seen, &id),
+            1,
+            "an unchanged poisoned note is skipped"
+        );
+
+        let current = ns.get_node(&id).await.unwrap().unwrap();
+        ns.update_node(
+            &id,
+            current.version,
+            nodespace_core::NodeUpdate {
+                content: Some("fixed".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        ctx.push_unsynced_once("jwt", &cancel).await.unwrap();
+        assert_eq!(
+            node_posts(&seen, &id),
+            2,
+            "a new local edit is offered again"
+        );
+    }
+
+    /// A transient failure whose body merely contains the digits is never poisoned.
+    #[tokio::test]
+    async fn a_failure_whose_text_contains_23514_does_not_poison_the_note() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, id) = local_node_with_edits(dir.path(), &[]).await;
+        let script: Arc<CloudScript> = Arc::new(|method, path| match method {
+            "POST"
+                if path.starts_with("/rest/v1/nodes")
+                    || path.starts_with("/rest/v1/rpc/insert_node") =>
+            {
+                (
+                    500,
+                    r#"{"code":"XX000","message":"Failing row contains (23514)"}"#.to_string(),
+                )
+            }
+            _ => (200, "[]".to_string()),
+        });
+        let (base, seen) = spawn_scripted_cloud(script).await;
+        let (ctx, _state) = scripted_sweep_ctx(&base, ns, dir.path().join("state.json"));
+        let cancel = CancellationToken::new();
+
+        let retry = ctx.push_unsynced_once("jwt", &cancel).await.unwrap();
+        assert!(retry, "a transient failure asks for another attempt");
+        assert!(!ctx.poisoned.lock().await.contains_key(&id));
+        ctx.push_unsynced_once("jwt", &cancel).await.unwrap();
+        assert_eq!(node_posts(&seen, &id), 2, "the note is retried");
     }
 
     fn envelope(event: DomainEvent, source: Option<&str>) -> EventEnvelope {
@@ -4589,7 +4785,7 @@ mod tests {
             cloud_time: Arc::new(CloudTimeCache::new()),
             echo: Arc::new(EchoGuard::new()),
             collection: "c0000000-0000-0000-0000-000000000001".to_string(),
-            poisoned: Arc::new(Mutex::new(HashSet::new())),
+            poisoned: Arc::new(Mutex::new(HashMap::new())),
             swept_memberships: Default::default(),
             settled_at_local_version: Default::default(),
             conflicts: None,
@@ -4913,6 +5109,77 @@ mod tests {
         assert!(scan.iter().any(|n| n.id == root));
     }
 
+    /// A root that became nested whose cloud `member_of` drop failed stays owed (and
+    /// the retry timer is asked to run) until the cloud answers; then the debt goes.
+    #[tokio::test]
+    async fn an_owed_membership_drop_is_retried_until_the_cloud_answers() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, _own) = local_node_with_edits(dir.path(), &[]).await;
+        let create =
+            |parent: Option<String>, content: &str| nodespace_core::services::CreateNodeParams {
+                id: None,
+                node_type: "text".into(),
+                content: content.into(),
+                parent_id: parent,
+                position: nodespace_core::services::InsertPositionOwned::End,
+                properties: serde_json::json!({}),
+                lifecycle_status: None,
+            };
+        let parent = ns
+            .create_node_with_parent(create(None, "new parent"))
+            .await
+            .unwrap();
+        let child = ns
+            .create_node_with_parent(create(Some(parent), "now nested"))
+            .await
+            .unwrap();
+        let root_again = ns
+            .create_node_with_parent(create(None, "a root"))
+            .await
+            .unwrap();
+
+        let failing = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let f = failing.clone();
+        let script: Arc<CloudScript> = Arc::new(move |method, _path| {
+            if method == "DELETE" && f.load(std::sync::atomic::Ordering::SeqCst) {
+                (500, "boom".to_string())
+            } else {
+                (200, r#"[{"id":"e1"}]"#.to_string())
+            }
+        });
+        let (base, seen) = spawn_scripted_cloud(script).await;
+        let (ctx, state) = scripted_sweep_ctx(&base, ns, dir.path().join("state.json"));
+        {
+            let mut st = state.lock().await;
+            st.mark_pending_unfile(&child);
+            st.mark_pending_unfile(&root_again);
+        }
+        let cancel = CancellationToken::new();
+        let deletes = || {
+            seen.lock()
+                .unwrap()
+                .iter()
+                .filter(|(m, p, _)| m == "DELETE" && p.contains(&child))
+                .count()
+        };
+
+        assert!(
+            ctx.retry_pending_unfiles("jwt", &cancel).await,
+            "asks to run again"
+        );
+        assert_eq!(deletes(), 1);
+        assert_eq!(
+            state.lock().await.pending_unfiles(),
+            std::slice::from_ref(&child),
+            "the failed drop stays owed; a note that is a root again owes nothing"
+        );
+
+        failing.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(!ctx.retry_pending_unfiles("jwt", &cancel).await);
+        assert_eq!(deletes(), 2);
+        assert!(state.lock().await.pending_unfiles().is_empty());
+    }
+
     /// A parent the cloud permanently refused has no row there, so its children's
     /// edges could only fail on the foreign key: they are not attempted, and the
     /// sweep does not ask for a retry on their account.
@@ -4947,7 +5214,8 @@ mod tests {
         let (base, seen) = spawn_scripted_cloud(script).await;
         let (ctx, _sync_state) =
             scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
-        ctx.poisoned.lock().await.insert(parent.clone());
+        let refused_at = ns.get_node(&parent).await.unwrap().unwrap().version as u64;
+        ctx.poisoned.lock().await.insert(parent.clone(), refused_at);
 
         let retry = ctx
             .push_unsynced_once("jwt", &CancellationToken::new())
@@ -5148,7 +5416,7 @@ mod tests {
             cloud_time: Arc::new(CloudTimeCache::new()),
             echo,
             collection: "c0000000-0000-0000-0000-000000000001".to_string(),
-            poisoned: Arc::new(Mutex::new(HashSet::new())),
+            poisoned: Arc::new(Mutex::new(HashMap::new())),
             swept_memberships: Default::default(),
             settled_at_local_version: Default::default(),
             conflicts: None,
@@ -6437,7 +6705,7 @@ mod tests {
             cloud_time: Arc::new(CloudTimeCache::new()),
             echo: Arc::new(EchoGuard::new()),
             collection: "c0000000-0000-0000-0000-000000000001".to_string(),
-            poisoned: Arc::new(Mutex::new(HashSet::new())),
+            poisoned: Arc::new(Mutex::new(HashMap::new())),
             swept_memberships: Default::default(),
             settled_at_local_version: Default::default(),
             conflicts: None,
@@ -9499,7 +9767,7 @@ mod tests {
             cloud_time: Arc::new(CloudTimeCache::new()),
             echo: Arc::new(EchoGuard::new()),
             collection: "c0000000-0000-0000-0000-000000000001".to_string(),
-            poisoned: Arc::new(Mutex::new(HashSet::new())),
+            poisoned: Arc::new(Mutex::new(HashMap::new())),
             swept_memberships: Default::default(),
             settled_at_local_version: Default::default(),
             conflicts: None,
@@ -10247,7 +10515,7 @@ mod tests {
             cloud_time: Arc::new(CloudTimeCache::new()),
             echo: Arc::new(EchoGuard::new()),
             collection: "c0000000-0000-0000-0000-000000000001".to_string(),
-            poisoned: Arc::new(Mutex::new(HashSet::new())),
+            poisoned: Arc::new(Mutex::new(HashMap::new())),
             swept_memberships: Default::default(),
             settled_at_local_version: Default::default(),
             conflicts: None,

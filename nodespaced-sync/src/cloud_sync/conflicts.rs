@@ -4,7 +4,6 @@
 //! drops the node.
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use crate::auth::TokenStore;
 use anyhow::{Context, Result};
@@ -84,11 +83,8 @@ impl DaemonLocalResolver {
         }
     }
 
-    fn http() -> reqwest::Client {
-        reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new())
+    fn http() -> Result<reqwest::Client> {
+        Ok(super::bounded_http_client()?)
     }
 }
 
@@ -123,7 +119,7 @@ impl LocalResolver for DaemonLocalResolver {
                 .await
                 .context("no session to read the cloud version with")?;
             let rows = replay_nodes_by_ids(
-                &Self::http(),
+                &Self::http()?,
                 &self.config.base_url,
                 &self.config.anon_key,
                 &self.config.schema,
@@ -379,6 +375,7 @@ mod tests {
     use crate::auth::TokenEntry;
     use chrono::{Duration as ChronoDuration, Utc};
     use nodespace_core::{InsertPosition, Node, SqliteStore};
+    use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     /// A PostgREST stand-in that answers EVERY request with `(status, body)`.

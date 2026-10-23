@@ -34,7 +34,7 @@ use nodespace_sync::push::postgrest::{PostgrestConfig, PostgrestWriter};
 use nodespace_sync::state::SyncStateManager;
 use tokio::sync::{mpsc, oneshot, watch, Mutex};
 use tokio_util::sync::CancellationToken;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use super::apply::{apply_change, EdgeCache, OrderCache};
 use super::identity::jwt_subject;
@@ -524,6 +524,10 @@ impl ChatPolicyTask {
         let mut collection_verified = false;
         let mut next_verify: Option<tokio::time::Instant> = None;
         let mut last_verify_warn: Option<tokio::time::Instant> = None;
+        // Consecutive failed switch-on passes: the pause between them grows (as the
+        // type-family wait does) and the failure is reported rarely, not every pass.
+        let mut switch_on_failures: u32 = 0;
+        let mut last_switch_on_warn: Option<tokio::time::Instant> = None;
         loop {
             if self.cancel.is_cancelled() {
                 return;
@@ -593,10 +597,18 @@ impl ChatPolicyTask {
                     match self.on_switched_on().await {
                         Ok(()) => {
                             switch_on_owed = false;
+                            switch_on_failures = 0;
                             sweep_owed = true;
                         }
                         Err(e) => {
-                            warn!(error = %format!("{e:#}"), "chat policy: switching on is not complete; trying again");
+                            switch_on_failures = switch_on_failures.saturating_add(1);
+                            let now = tokio::time::Instant::now();
+                            if last_switch_on_warn.is_none_or(|t| now >= t + VERIFY_WARN_EVERY) {
+                                last_switch_on_warn = Some(now);
+                                warn!(error = %format!("{e:#}"), "chat policy: switching on is not complete; trying again");
+                            } else {
+                                debug!(error = %format!("{e:#}"), "chat policy: switching on is not complete; trying again");
+                            }
                             retry = true;
                         }
                     }
@@ -629,7 +641,11 @@ impl ChatPolicyTask {
             }
 
             let wait = if retry || switch_on_owed {
-                RETRY_INTERVAL
+                if switch_on_failures == 0 {
+                    RETRY_INTERVAL
+                } else {
+                    untyped_recheck_interval(switch_on_failures)
+                }
             } else {
                 untyped_wait.unwrap_or(POLL_INTERVAL)
             };

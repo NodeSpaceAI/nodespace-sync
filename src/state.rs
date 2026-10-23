@@ -137,6 +137,16 @@ pub struct SyncStateData {
     #[serde(default)]
     pub pending_deletes: Vec<String>,
 
+    /// Nodes that became nested (were roots, filed in a collection) whose cloud
+    /// `member_of` edge could not be dropped, kept until the drop lands.
+    ///
+    /// The parent edge settles the place, after which every probe short-circuits and
+    /// nobody asks the cloud about the stale membership again; a nested node has no
+    /// local membership, so no membership sweep re-sends anything for it either.
+    /// Durable, so the retry survives a restart.
+    #[serde(default)]
+    pub pending_unfiles: Vec<String>,
+
     /// Collection memberships taken away on this device and not yet deleted in the cloud,
     /// as `(collection, member)`, kept until the cloud delete lands (or is refused).
     ///
@@ -1014,6 +1024,7 @@ impl SyncStateManager {
             || !membership.is_empty()
             || !self.state.pending_member_removals.is_empty()
             || !self.state.held_hard_deletes.is_empty()
+            || !self.state.pending_unfiles.is_empty()
             || !self.state.pending_deletes.is_empty();
         self.state.last_sync_cursor = None;
         self.state.last_rel_cursor = None;
@@ -1024,6 +1035,7 @@ impl SyncStateManager {
         // A delete queued for the old database would tombstone, for everyone, a note the
         // restored database holds again.
         self.state.pending_deletes.clear();
+        self.state.pending_unfiles.clear();
         for id in membership {
             self.edge_endpoints.remove(&id);
             self.edges_dirty.remove(&id);
@@ -1233,6 +1245,7 @@ impl SyncStateManager {
         self.state.last_full_sync = None;
         self.state.known_collections.clear();
         self.state.pending_deletes.clear();
+        self.state.pending_unfiles.clear();
         self.state.pending_member_removals.clear();
         self.state.held_hard_deletes.clear();
         self.pull_gap_open = false;
@@ -1314,6 +1327,24 @@ impl SyncStateManager {
     /// Node ids still owed a cloud delete, oldest first.
     pub fn pending_deletes(&self) -> &[String] {
         &self.state.pending_deletes
+    }
+
+    /// Park the drop of a now-nested node's cloud `member_of` edge for a retry.
+    /// Idempotent. Caller persists via `save`.
+    pub fn mark_pending_unfile(&mut self, node_id: &str) {
+        if !self.state.pending_unfiles.iter().any(|id| id == node_id) {
+            self.state.pending_unfiles.push(node_id.to_owned());
+        }
+    }
+
+    /// The owed drop landed, or no longer applies (the node is a root again, gone, or a person).
+    pub fn clear_pending_unfile(&mut self, node_id: &str) {
+        self.state.pending_unfiles.retain(|id| id != node_id);
+    }
+
+    /// Node ids whose cloud membership drop is still owed, oldest first.
+    pub fn pending_unfiles(&self) -> &[String] {
+        &self.state.pending_unfiles
     }
 
     /// Park a cloud hard delete of `node_id` whose local removal was held back, for a
@@ -3889,6 +3920,28 @@ mod tests {
             reloaded.pending_deletes(),
             ["node-b"],
             "a delete owed at shutdown is still owed on the next start"
+        );
+    }
+
+    #[test]
+    fn pending_unfiles_are_deduped_cleared_and_persisted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let mut mgr = SyncStateManager::load(path.clone()).unwrap();
+        assert!(mgr.pending_unfiles().is_empty());
+        mgr.mark_pending_unfile("a");
+        mgr.mark_pending_unfile("b");
+        mgr.mark_pending_unfile("a");
+        assert_eq!(mgr.pending_unfiles(), ["a", "b"]);
+        mgr.clear_pending_unfile("a");
+        mgr.clear_pending_unfile("zzz");
+        assert_eq!(mgr.pending_unfiles(), ["b"]);
+        mgr.save().unwrap();
+        let reloaded = SyncStateManager::load(path).unwrap();
+        assert_eq!(
+            reloaded.pending_unfiles(),
+            ["b"],
+            "a membership drop owed at shutdown is still owed on the next start"
         );
     }
 

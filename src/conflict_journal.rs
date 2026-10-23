@@ -734,8 +734,14 @@ impl ConflictJournal {
             // below then moves them into `.1` together with it. Only after that is
             // the old `.1` replaced, so a failed write here leaves it intact.
             if !carried.is_empty() {
+                // A record already in the current file (an earlier rotation carried it
+                // and its rename then failed) is not written a second time.
+                let present: std::collections::HashSet<String> =
+                    std::fs::read_to_string(&self.path)
+                        .map(|t| t.lines().map(str::to_owned).collect())
+                        .unwrap_or_default();
                 let mut f = self.open_for_append()?;
-                for l in &carried {
+                for l in carried.iter().filter(|l| !present.contains(l.as_str())) {
                     f.write_all(format!("{l}\n").as_bytes())?;
                 }
                 flush_to_disk(&f)?;
