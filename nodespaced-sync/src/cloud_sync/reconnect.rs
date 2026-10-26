@@ -3146,4 +3146,231 @@ mod tests {
         cycle().await;
         assert!(!live.take_pulled(), "the same row again is not");
     }
+
+    /// The values of a PostgREST `eq.` or `in.(...)` filter (plain or quoted items).
+    fn postgrest_values(filter: &str) -> Vec<String> {
+        if let Some(value) = filter.strip_prefix("eq.") {
+            return vec![value.to_string()];
+        }
+        filter
+            .strip_prefix("in.(")
+            .and_then(|list| list.strip_suffix(')'))
+            .unwrap_or_default()
+            .split(',')
+            .map(|item| item.trim_matches('"').to_string())
+            .filter(|item| !item.is_empty())
+            .collect()
+    }
+
+    /// A workspace for the membership reconcile that answers the accessibility probe
+    /// the way PostgREST does: it applies the probe's `node_type` and `id` filters to
+    /// the `collections` rows (`(id, cloud node_type)`). `my_collection_ids` answers
+    /// `current`, the reachability call `reachable`, a node fetch by id the matching
+    /// `rows`, everything else an empty list.
+    async fn spawn_membership_cloud(
+        collections: Vec<(String, String)>,
+        current: Vec<String>,
+        reachable: Vec<String>,
+        rows: Vec<serde_json::Value>,
+    ) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let (collections, current, reachable, rows) = (
+                    collections.clone(),
+                    current.clone(),
+                    reachable.clone(),
+                    rows.clone(),
+                );
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let head = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let target = head
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .unwrap_or("/")
+                        .to_string();
+                    let url = reqwest::Url::parse(&format!("http://mock{target}")).unwrap();
+                    let param = |name: &str| {
+                        url.query_pairs()
+                            .find(|(k, _)| k == name)
+                            .map(|(_, v)| v.into_owned())
+                    };
+                    let body = match url.path() {
+                        "/rest/v1/rpc/my_collection_ids" => serde_json::json!(current).to_string(),
+                        "/rest/v1/rpc/collection_reachable_node_ids" => {
+                            serde_json::json!(reachable).to_string()
+                        }
+                        "/rest/v1/nodes" => match (param("node_type"), param("id")) {
+                            (Some(types), Some(ids)) => {
+                                let (types, ids) =
+                                    (postgrest_values(&types), postgrest_values(&ids));
+                                let visible: Vec<serde_json::Value> = collections
+                                    .iter()
+                                    .filter(|(id, ty)| ids.contains(id) && types.contains(ty))
+                                    .map(|(id, _)| serde_json::json!({ "id": id }))
+                                    .collect();
+                                serde_json::Value::Array(visible).to_string()
+                            }
+                            (None, Some(ids)) => {
+                                let ids = postgrest_values(&ids);
+                                let found: Vec<serde_json::Value> = rows
+                                    .iter()
+                                    .filter(|r| {
+                                        r["id"]
+                                            .as_str()
+                                            .is_some_and(|id| ids.iter().any(|i| i == id))
+                                    })
+                                    .cloned()
+                                    .collect();
+                                serde_json::Value::Array(found).to_string()
+                            }
+                            _ => "[]".to_string(),
+                        },
+                        _ => "[]".to_string(),
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    /// A database with the Sync types registered (a `sync-collection` row can apply)
+    /// and its Sync state, both in `dir`.
+    async fn membership_fixture(
+        dir: &std::path::Path,
+        known: &[&str],
+    ) -> (Arc<NodeService>, Arc<Mutex<SyncStateManager>>) {
+        let mut store = Arc::new(SqliteStore::new(dir.join("db")).await.unwrap());
+        let ns = Arc::new(nodespace_sync::echo::replicated_apply_service(
+            &NodeService::new_with_extensions(
+                &mut store,
+                crate::sync_settings::daemon_extensions().data(),
+            )
+            .await
+            .unwrap(),
+        ));
+        let sync_state = Arc::new(Mutex::new(
+            SyncStateManager::load(dir.join("state.json")).unwrap(),
+        ));
+        sync_state
+            .lock()
+            .await
+            .set_known_collections(known.iter().map(|c| c.to_string()).collect());
+        (ns, sync_state)
+    }
+
+    const PLAIN_COLLECTION: &str = "00000000-0000-4000-8000-0000000000e1";
+    const TYPED_COLLECTION: &str = "00000000-0000-4000-8000-0000000000e2";
+    const FILED_NOTE: &str = "00000000-0000-4000-8000-0000000000e3";
+
+    /// Both cloud rows of the workspace's collections: one under the core name, one
+    /// under the Sync subtype name a typed device writes (ADR-083).
+    fn mixed_collection_rows() -> Vec<(String, String)> {
+        vec![
+            (PLAIN_COLLECTION.into(), "collection".into()),
+            (TYPED_COLLECTION.into(), "sync-collection".into()),
+        ]
+    }
+
+    /// A known collection whose cloud row is typed `sync-collection` (renamed on a
+    /// typed device, or made on one) is still accessible, so the reconcile keeps it
+    /// and the notes under it on this device.
+    #[tokio::test]
+    async fn a_known_collection_typed_sync_collection_in_the_cloud_is_kept() {
+        let cloud = spawn_membership_cloud(
+            mixed_collection_rows(),
+            vec![PLAIN_COLLECTION.into(), TYPED_COLLECTION.into()],
+            vec![],
+            vec![],
+        )
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, sync_state) =
+            membership_fixture(dir.path(), &[PLAIN_COLLECTION, TYPED_COLLECTION]).await;
+        // The local type plays no part here: the probe reads the cloud row's type.
+        for (id, content) in [(TYPED_COLLECTION, "Team"), (FILED_NOTE, "a note in Team")] {
+            ns.create_node(Node::new_with_id(
+                id.into(),
+                "text".into(),
+                content.into(),
+                serde_json::json!({}),
+            ))
+            .await
+            .unwrap();
+        }
+        ns.create_parent_edge(FILED_NOTE, TYPED_COLLECTION, InsertPosition::End)
+            .await
+            .unwrap();
+        let config = crate::cloud_sync::subtree_gate::test_support::test_config(cloud);
+
+        let _witness =
+            reconcile_membership(&config, "jwt", &ns, &sync_state, CycleToken::mint()).await;
+
+        for id in [TYPED_COLLECTION, FILED_NOTE] {
+            assert!(
+                ns.get_node(id).await.unwrap().is_some(),
+                "{id} must stay: the collection is still accessible"
+            );
+        }
+        assert_eq!(
+            sync_state.lock().await.known_collections(),
+            [PLAIN_COLLECTION.to_string(), TYPED_COLLECTION.to_string()],
+            "the typed collection stays known"
+        );
+    }
+
+    /// A collection gained while offline whose cloud row is typed `sync-collection` is
+    /// caught up: the notes filed into it before the gain (below the cursor) arrive.
+    #[tokio::test]
+    async fn a_gained_collection_typed_sync_collection_in_the_cloud_is_caught_up() {
+        let rows = vec![
+            serde_json::json!({
+                "id": TYPED_COLLECTION, "node_type": "sync-collection", "content": "Team",
+                "properties": {}, "version": 1, "modified_at": "2026-01-01T00:00:00Z",
+                "sync_seq": 3, "is_deleted": false
+            }),
+            serde_json::json!({
+                "id": FILED_NOTE, "node_type": "text", "content": "filed before the gain",
+                "properties": {}, "version": 1, "modified_at": "2026-01-01T00:00:00Z",
+                "sync_seq": 4, "is_deleted": false
+            }),
+        ];
+        let cloud = spawn_membership_cloud(
+            mixed_collection_rows(),
+            vec![PLAIN_COLLECTION.into(), TYPED_COLLECTION.into()],
+            vec![TYPED_COLLECTION.into(), FILED_NOTE.into()],
+            rows,
+        )
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, sync_state) = membership_fixture(dir.path(), &[PLAIN_COLLECTION]).await;
+        let config = crate::cloud_sync::subtree_gate::test_support::test_config(cloud);
+
+        let _witness =
+            reconcile_membership(&config, "jwt", &ns, &sync_state, CycleToken::mint()).await;
+
+        assert!(
+            ns.get_node(FILED_NOTE).await.unwrap().is_some(),
+            "the note filed into the gained collection is pulled"
+        );
+        assert_eq!(
+            sync_state.lock().await.known_collections(),
+            [PLAIN_COLLECTION.to_string(), TYPED_COLLECTION.to_string()],
+            "the gained collection is known once caught up"
+        );
+    }
 }
