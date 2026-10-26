@@ -1868,7 +1868,12 @@ pub async fn apply_change(
             // conflict journal first, so the text is recoverable (the node is
             // not).
             if node.is_deleted {
-                if let Some(existing) = ns.get_node(&node.id).await.ok().flatten() {
+                // A read error is not "absent": the tombstone is reported failed, so the
+                // cursor stays below it and the replay applies it again.
+                let existing = ns.get_node(&node.id).await.map_err(|e| {
+                    error!(node_id = %node.id, error = %e, "apply: tombstone not applied — the local node could not be read");
+                })?;
+                if let Some(existing) = existing {
                     drop_local_subtree_journaled(
                         ns,
                         order_cache,
@@ -10787,6 +10792,118 @@ mod tests {
         for id in [&root, &child, &grandchild] {
             assert!(ns.get_node(id).await.unwrap().is_some(), "{id} kept");
         }
+    }
+
+    /// Make the stored row of `id` unreadable (`get_node` then errors) and return
+    /// what [`make_readable`] needs to put it back.
+    fn make_unreadable(dir: &std::path::Path, id: &str) -> String {
+        let conn = rusqlite::Connection::open(dir.join("db")).unwrap();
+        let created: String = conn
+            .query_row("SELECT created_at FROM node WHERE id = ?1", [id], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        conn.execute(
+            "UPDATE node SET created_at = 'not a time' WHERE id = ?1",
+            [id],
+        )
+        .unwrap();
+        created
+    }
+
+    fn make_readable(dir: &std::path::Path, id: &str, created: &str) {
+        let conn = rusqlite::Connection::open(dir.join("db")).unwrap();
+        conn.execute(
+            "UPDATE node SET created_at = ?2 WHERE id = ?1",
+            [id, created],
+        )
+        .unwrap();
+    }
+
+    /// A tombstone whose local node cannot be read is not settled as "absent": the
+    /// live apply fails, so the cursor stays below it and a catch-up is asked for,
+    /// and the replayed tombstone removes the node once it reads again.
+    #[tokio::test]
+    async fn a_live_tombstone_over_an_unreadable_node_holds_the_cursor() {
+        const LATER: &str = "00000000-0000-4000-8000-000000b00016";
+        let (apply, dir) = daemon_apply(199).await;
+        local_text(&apply.ns, JID, "my unsent edit").await;
+        let created = make_unreadable(dir.path(), JID);
+        assert!(
+            apply.ns.get_node(JID).await.is_err(),
+            "the fixture node is unreadable"
+        );
+        let journal = test_journal(dir.path());
+
+        with_task_journal(journal.clone(), async {
+            apply.apply(tombstone(JID, 4, 200)).await.unwrap();
+            apply.apply(live_upsert(LATER, 1, 202)).await.unwrap();
+        })
+        .await;
+
+        {
+            let st = apply.sync_state.lock().await;
+            assert_eq!(st.failed_live_apply_floor(), Some(200), "held at its seq");
+            assert_eq!(
+                st.last_sync_cursor(),
+                Some(199),
+                "the later row must not move the cursor past the tombstone"
+            );
+        }
+        tokio::time::timeout(Duration::from_secs(1), apply.gap_catch_up.notified())
+            .await
+            .expect("a catch-up was requested");
+
+        // The read error clears; the catch-up replays the tombstone.
+        make_readable(dir.path(), JID, &created);
+        assert!(apply.ns.get_node(JID).await.unwrap().is_some(), "kept");
+        with_task_journal(journal.clone(), async {
+            apply_change(
+                &apply.ns,
+                &apply.pending_edges,
+                &apply.order_cache,
+                tombstone(JID, 4, 200),
+            )
+            .await
+            .unwrap();
+        })
+        .await;
+        assert!(apply.ns.get_node(JID).await.unwrap().is_none(), "removed");
+        assert_eq!(journal.read_all().len(), 1, "the text was journaled first");
+    }
+
+    /// A replay page whose batched read fails takes the per-row path; a tombstone in
+    /// it whose node cannot be read halts the page instead of counting as caught up.
+    #[tokio::test]
+    async fn a_replayed_tombstone_over_an_unreadable_node_halts_the_page() {
+        const LATER: &str = "00000000-0000-4000-8000-000000b00017";
+        let (ns, dir) = test_ns().await;
+        let pe = Arc::new(Mutex::new(Vec::new()));
+        let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
+        local_text(&ns, JID, "my unsent edit").await;
+        let created = make_unreadable(dir.path(), JID);
+        let journal = test_journal(dir.path());
+        let page = [
+            tombstone(JID, 4, 10),
+            upsert(LATER, 1, "later", "2026-07-20T10:00:00+00:00", 11),
+        ];
+
+        let outcome = with_task_journal(journal.clone(), async {
+            apply_node_upserts_batched(&ns, &pe, &oc, &page).await
+        })
+        .await;
+        assert!(outcome.halted, "the cursor must not advance past it");
+        assert_eq!(outcome.applied_up_to, None);
+
+        make_readable(dir.path(), JID, &created);
+        let outcome = with_task_journal(journal.clone(), async {
+            apply_node_upserts_batched(&ns, &pe, &oc, &page).await
+        })
+        .await;
+        assert!(!outcome.halted);
+        assert_eq!(outcome.applied_up_to, Some(11));
+        assert!(ns.get_node(JID).await.unwrap().is_none(), "removed");
+        assert_eq!(journal.read_all().len(), 1, "the text was journaled first");
     }
 
     const LATE_CHILD: &str = "00000000-0000-4000-8000-0000000000e4";
