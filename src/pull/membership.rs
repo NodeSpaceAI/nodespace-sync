@@ -55,7 +55,12 @@ pub async fn fetch_my_collections(
 }
 
 /// The RLS-visible subset of `ids` among the tenant's collection nodes, via
-/// `GET /rest/v1/nodes?id=in.(...)&node_type=eq.collection&is_deleted=eq.false`.
+/// `GET /rest/v1/nodes?id=in.(...)&node_type=in.(collection,sync-collection)&is_deleted=eq.false`.
+///
+/// A collection's cloud row carries either name of the collection kind (ADR-083): a
+/// row written before the workspace accepted the Sync subtypes is `collection`, one
+/// written or edited by a device of a typed workspace (and every private collection)
+/// is `sync-collection`. The probe asks for both, so neither reads as inaccessible.
 ///
 /// `my_collection_ids()` returns raw MEMBERSHIPS, which a transitive access change
 /// doesn't touch: a `has_child` re-parent that puts a sub-collection under a
@@ -110,11 +115,18 @@ pub async fn fetch_accessible_collections(
 }
 
 /// Query params for the accessible-collections probe. Passed through reqwest
-/// `.query()` so the quoted `in.(...)` value is percent-encoded.
+/// `.query()` so the quoted `in.(...)` values are percent-encoded.
 fn accessible_collections_query(chunk: &[String]) -> Vec<(&'static str, String)> {
+    let collection_kinds: Vec<String> = crate::node_kinds::COLLECTION_KINDS
+        .iter()
+        .map(|kind| kind.to_string())
+        .collect();
     vec![
         ("select", "id".to_string()),
-        ("node_type", "eq.collection".to_string()),
+        (
+            "node_type",
+            crate::postgrest_filter::in_filter(&collection_kinds),
+        ),
         ("is_deleted", "eq.false".to_string()),
         ("id", crate::postgrest_filter::in_filter(chunk)),
     ]
@@ -560,6 +572,23 @@ mod tests {
         assert!(raw.contains("%22") && raw.contains("%5C") && raw.contains("%2C"));
         let id = url.query_pairs().find(|(k, _)| k == "id").unwrap().1;
         assert_eq!(id, params[3].1);
+    }
+
+    /// A collection's cloud row is typed `collection` or, once a device of a typed
+    /// workspace wrote it, `sync-collection` (ADR-083). The probe asks for both names,
+    /// or every `sync-collection` row reads as inaccessible.
+    #[test]
+    fn accessible_query_asks_for_every_collection_type_name() {
+        let params = accessible_collections_query(&v(&["c"]));
+        let node_type: Vec<&String> = params
+            .iter()
+            .filter(|(k, _)| *k == "node_type")
+            .map(|(_, v)| v)
+            .collect();
+        assert_eq!(
+            node_type,
+            vec![&r#"in.("collection","sync-collection")"#.to_string()]
+        );
     }
 
     #[tokio::test]
