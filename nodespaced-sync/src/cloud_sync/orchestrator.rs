@@ -343,7 +343,36 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
                     backoff = (backoff * 2).min(BACKOFF_CAP);
                     continue;
                 }
-                Err(e) => debug!(error = %e, "proactive refresh: debounced / transient"),
+                Err(e) => {
+                    // Transient or debounced: the store and the saved session are kept,
+                    // as an outage says nothing about the token. A token that still
+                    // authenticates carries the session until the in-session refresh
+                    // renews it. One that does not (the entry a resumed session is
+                    // seeded with has no access token, and is already expired) would
+                    // start the live session unauthenticated and with no email to
+                    // report for its whole life, so wait out the refresh gate and try
+                    // again instead.
+                    if handles
+                        .current_token()
+                        .await
+                        .is_some_and(|t| !authenticates(&t, Utc::now()))
+                    {
+                        let retry_at = handles.refresh_lock.lock().await.retry_at();
+                        let wait = in_session_error_retry_delay(retry_at, Utc::now());
+                        debug!(
+                            error = %e,
+                            wait_secs = wait.as_secs(),
+                            "proactive refresh: debounced / transient and no usable token — retrying before the session starts"
+                        );
+                        tokio::select! {
+                            _ = cancel.cancelled() => {}
+                            _ = tokio::time::sleep(wait) => {}
+                            _ = handles.token_store.wait_for_change() => {}
+                        }
+                        continue;
+                    }
+                    debug!(error = %e, "proactive refresh: debounced / transient");
+                }
             }
         }
         let Some(token) = handles.current_token().await else {
@@ -4153,6 +4182,12 @@ fn in_session_refresh_delay(expires_at: DateTime<Utc>, now: DateTime<Utc>) -> Du
         .max(IN_SESSION_MIN_SLEEP)
 }
 
+/// Whether `entry` can authenticate a request now: it holds an access token that
+/// has not expired.
+fn authenticates(entry: &TokenEntry, now: DateTime<Utc>) -> bool {
+    !entry.access_token.is_empty() && entry.expires_at > now
+}
+
 /// How long to wait after a transient/debounced refresh failure: until the
 /// refresh gate's `retry_at` (a throttled Worker's `Retry-After`), never less
 /// than a second and never more than [`IN_SESSION_ERR_RETRY_MAX`]; the fixed
@@ -4395,8 +4430,10 @@ async fn wait_or_cancel(cancel: &CancellationToken, dur: Duration) {
 /// an already-expired entry (so the first refresh tick fires immediately); the
 /// refresh grant targets the Worker host from the plist environment. A revoked/expired token
 /// simply fails that refresh → the orchestrator surfaces `ReauthRequired` and falls
-/// back to a normal sign-in (no crash, no spin). Identity correctness on resume is
-/// guaranteed by the reconciling bind (1a); the tenant-recognition gate is S4.
+/// back to a normal sign-in (no crash, no spin). A transient failure keeps the entry,
+/// and the orchestrator retries the refresh before it starts the session. Identity
+/// correctness on resume is guaranteed by the reconciling bind (1a); the
+/// tenant-recognition gate is S4.
 pub async fn seed_resumed_session(
     handles: &OrchestratorHandles,
     session: crate::auth::session::PersistedSession,
@@ -11225,6 +11262,31 @@ mod tests {
             entry.expires_at <= Utc::now() && entry.expires_at >= before,
             "seeded already-expired so the first refresh tick fires immediately"
         );
+    }
+
+    /// Only an access token that has not expired starts a session after a failed
+    /// refresh: not the seeded entry of a resumed session, nor an expired token.
+    #[test]
+    fn only_an_unexpired_access_token_authenticates() {
+        let now = ts("2026-06-16T10:00:00+00:00");
+        let entry = |access_token: &str, expires_at| TokenEntry {
+            access_token: access_token.into(),
+            refresh_token: Some("rt".into()),
+            expires_at,
+        };
+        assert!(authenticates(
+            &entry("jwt", now + ChronoDuration::minutes(2)),
+            now
+        ));
+        assert!(!authenticates(
+            &entry("", now + ChronoDuration::hours(1)),
+            now
+        ));
+        assert!(!authenticates(&entry("jwt", now), now));
+        assert!(!authenticates(
+            &entry("jwt", now - ChronoDuration::minutes(5)),
+            now
+        ));
     }
 
     /// sync#463 regression: sign-out must not just stop OBSERVING `svc.run()` — it
