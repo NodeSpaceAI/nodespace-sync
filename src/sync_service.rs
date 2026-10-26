@@ -11,13 +11,15 @@
 pub enum SyncStatus {
     /// No active session. Initial state and post-shutdown state.
     Disconnected,
-    /// Setup in progress — the orchestrator has started but the transports have
-    /// not all come up yet.
+    /// The transports are not all up: the orchestrator has started and the
+    /// realtime connection has not joined every channel yet, or it dropped and is
+    /// reconnecting (a lost network, a cloud outage).
     Connecting,
-    /// Pull (Realtime + apply) and push have been spawned. **Not a strong
-    /// "healthy" signal**: it means setup finished, not that a row has flowed. A
-    /// receiver wanting fire-and-forget readiness should wait for the first
-    /// applied change instead of treating `Connected` as a liveness proof.
+    /// The realtime connection has every channel joined, with pull (Realtime +
+    /// apply) and push running. **Not a strong "healthy" signal**: it means the
+    /// subscription is up, not that a row has flowed. A receiver wanting
+    /// fire-and-forget readiness should wait for the first applied change instead
+    /// of treating `Connected` as a liveness proof.
     Connected,
     /// A task exited before cancellation (transport ended, channel closed,
     /// panic). The supervising layer (T9) is expected to drive recovery.

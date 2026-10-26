@@ -78,6 +78,17 @@ describe('viewOfStatus', () => {
     });
   });
 
+  it('CONNECTING with an account is a session whose connection is down, still signed in', () => {
+    // The daemon reports CONNECTING while a live session's realtime connection is lost and
+    // reconnecting: the card keeps the account (and Sign out), never shows a sign-in.
+    expect(viewOfStatus(status('CONNECTING', { user_email: 'a@example.com' }))).toEqual({
+      kind: 'signed-in',
+      email: 'a@example.com',
+      health: 'connecting',
+      detail: ''
+    });
+  });
+
   it('CONNECTED and SYNCING are signed in with the account', () => {
     expect(viewOfStatus(status('CONNECTED', { user_email: 'a@example.com' }))).toEqual({
       kind: 'signed-in',

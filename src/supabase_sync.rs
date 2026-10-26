@@ -173,9 +173,11 @@ where
     /// Drive pull (Realtime + apply) and push concurrently until cancellation or
     /// a premature task exit. Joins every spawned task before returning.
     ///
-    /// Status: `Disconnected → Connecting` on entry, `→ Connected` once all three
-    /// tasks are spawned, `→ Degraded` if any task exits before cancellation, or
-    /// `→ Disconnected` on a cancelled (clean) shutdown.
+    /// Status: `Disconnected → Connecting` on entry, `→ Connected` each time the
+    /// realtime connection has every channel joined, back `→ Connecting` while that
+    /// connection is down (the client reconnects on its own, so a lost network or a
+    /// cloud outage never ends a task), `→ Degraded` if any task exits before
+    /// cancellation, or `→ Disconnected` on a cancelled (clean) shutdown.
     pub async fn run(self) -> Result<()> {
         let SupabaseSyncService {
             config,
@@ -223,8 +225,9 @@ where
 
         // Pull: Realtime transport → channel → apply loop. The `established`
         // signal gates `Connected` on a real, confirmed channel join rather than
-        // on bare task spawn — so a daemon that can't reach Supabase stays
-        // `Connecting` (honest) instead of falsely reporting `Connected`.
+        // on bare task spawn, and drops with the connection — so a daemon that
+        // can't reach Supabase, at the start or after a drop, reports `Connecting`
+        // (honest) instead of falsely reporting `Connected`.
         let (tx, rx) = mpsc::channel(DEFAULT_CHANNEL_CAPACITY);
         let (established_tx, mut established_rx) = watch::channel(false);
         let client = RealtimeClient::new(realtime)
@@ -291,17 +294,29 @@ where
         let apply_handle = tokio::spawn(apply_loop.run());
         let push_handle = tokio::spawn(push.run());
 
-        // Flip to Connected only on the first confirmed join.
-        let connected_status = status_tx.clone();
-        let connected_cancel = cancel.clone();
-        tokio::spawn(async move {
+        // Follow the realtime connection for the whole run: `Connected` while every
+        // channel is joined, `Connecting` while the connection is down.
+        let coverage_status = status_tx.clone();
+        let coverage_cancel = cancel.clone();
+        let coverage_watch = tokio::spawn(async move {
             loop {
-                if *established_rx.borrow() {
-                    let _ = connected_status.send(SyncStatus::Connected);
+                let next = if *established_rx.borrow_and_update() {
+                    SyncStatus::Connected
+                } else {
+                    SyncStatus::Connecting
+                };
+                if coverage_cancel.is_cancelled() {
                     return;
                 }
+                coverage_status.send_if_modified(|current| {
+                    if *current == next {
+                        return false;
+                    }
+                    *current = next;
+                    true
+                });
                 tokio::select! {
-                    _ = connected_cancel.cancelled() => return,
+                    _ = coverage_cancel.cancelled() => return,
                     changed = established_rx.changed() => {
                         if changed.is_err() {
                             return;
@@ -341,6 +356,9 @@ where
         if let Some(h) = refresh_handle {
             let _ = h.await;
         }
+        // Joined before the final status, so a late `Connected`/`Connecting` from
+        // it can never land after the `Degraded`/`Disconnected` below.
+        let _ = coverage_watch.await;
 
         if degraded {
             let reason = format!("{label} task exited before cancellation");
@@ -462,5 +480,152 @@ mod tests {
             *status.borrow(),
             SyncStatus::Disconnected | SyncStatus::Connected | SyncStatus::Connecting
         ));
+    }
+
+    /// A stand-in for Supabase Realtime over a loopback socket: it acks every frame
+    /// of its one open connection, closes that connection when `drop_conn` is
+    /// notified, and accepts the next connection only once `restore` is notified (a
+    /// reconnect meanwhile waits in its handshake, as one to an unreachable cloud
+    /// does). Returns the base URL and the server task.
+    async fn controllable_realtime(
+        drop_conn: Arc<Notify>,
+        restore: Arc<Notify>,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        use futures::{SinkExt, StreamExt};
+        use tokio_tungstenite::{accept_async, tungstenite::Message};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        let server = tokio::spawn(async move {
+            let mut first = true;
+            loop {
+                if !std::mem::take(&mut first) {
+                    restore.notified().await;
+                }
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let Ok(mut ws) = accept_async(stream).await else {
+                    return;
+                };
+                loop {
+                    tokio::select! {
+                        _ = drop_conn.notified() => {
+                            let _ = ws.send(Message::Close(None)).await;
+                            break;
+                        }
+                        msg = ws.next() => {
+                            let text = match msg {
+                                Some(Ok(Message::Text(text))) => text,
+                                Some(Ok(_)) => continue,
+                                _ => break,
+                            };
+                            let Ok(frame) = serde_json::from_str::<serde_json::Value>(&text) else {
+                                continue;
+                            };
+                            let reply = serde_json::json!({
+                                "topic": frame["topic"],
+                                "event": "phx_reply",
+                                "ref": frame["ref"],
+                                "payload": { "status": "ok", "response": {} },
+                            });
+                            if ws.send(Message::Text(reply.to_string())).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        (format!("http://{addr}"), server)
+    }
+
+    /// Wait until `status` reads `want`, failing the test after a few seconds.
+    async fn wait_for(status: &mut watch::Receiver<SyncStatus>, want: SyncStatus, what: &str) {
+        let reached = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if *status.borrow_and_update() == want {
+                    return;
+                }
+                if status.changed().await.is_err() {
+                    return;
+                }
+            }
+        })
+        .await;
+        assert!(
+            reached.is_ok() && *status.borrow() == want,
+            "{what}: status is {:?}",
+            *status.borrow()
+        );
+    }
+
+    /// The status follows the realtime connection for the whole run: `Connected`
+    /// once every channel is joined, back to `Connecting` when the socket drops (a
+    /// lost network, a cloud outage) and for as long as the reconnect cannot get
+    /// through, and `Connected` again once the channels are joined again. A run
+    /// that is then cancelled still ends `Disconnected`.
+    #[tokio::test]
+    async fn status_leaves_connected_while_the_realtime_connection_is_down() {
+        let (drop_conn, restore) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let (url, server) = controllable_realtime(drop_conn.clone(), restore.clone()).await;
+        let cancel = CancellationToken::new();
+        let (_tx, rx) = broadcast::channel::<EventEnvelope>(1);
+        let svc = SupabaseSyncService::new(SupabaseSyncConfig {
+            realtime: RealtimeConfig::new(
+                url.as_str(),
+                "anon",
+                "jwt",
+                "tenant_demo",
+                vec!["nodes".into(), "relationships".into()],
+            ),
+            postgrest: PostgrestConfig::new(url.as_str(), "anon", "tenant_demo"),
+            echo: Arc::new(EchoGuard::new()),
+            cloud_time: Arc::new(CloudTimeCache::new()),
+            domain_events: rx,
+            sync_enabled_rx: watch::channel(true).1,
+            fetch: stub_fetch as fn(String) -> FetchFut,
+            apply: StubApply,
+            session: None,
+            external_token_rx: None,
+            cancel: cancel.clone(),
+            sync_state: None,
+            conflicts: None,
+            rls_rejection: None,
+            push_failed: None,
+            chat_gate: ChatGate::by_type_only(),
+            built_in_gate: BuiltInGate::default(),
+        });
+        let mut status = svc.subscribe_status();
+        let run = tokio::spawn(svc.run());
+
+        wait_for(&mut status, SyncStatus::Connected, "every channel joined").await;
+
+        drop_conn.notify_one();
+        wait_for(
+            &mut status,
+            SyncStatus::Connecting,
+            "the socket dropped and the reconnect cannot get through",
+        )
+        .await;
+
+        restore.notify_one();
+        wait_for(
+            &mut status,
+            SyncStatus::Connected,
+            "the reconnect joined every channel again",
+        )
+        .await;
+
+        cancel.cancel();
+        tokio::time::timeout(std::time::Duration::from_secs(5), run)
+            .await
+            .expect("run returns after cancel")
+            .expect("join")
+            .expect("run ok");
+        assert_eq!(*status.borrow(), SyncStatus::Disconnected);
+        server.abort();
     }
 }
