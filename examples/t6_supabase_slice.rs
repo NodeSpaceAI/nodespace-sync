@@ -119,6 +119,17 @@ impl ApplySupabase for LocalApply {
             Ok(landed)
         })
     }
+
+    /// The slice keeps no cursor and runs no catch-up: a row Realtime could not carry
+    /// whole is only reported.
+    fn refetch_node(&self, sync_seq: u64) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async move {
+            info!(
+                sync_seq,
+                "slice: a node row arrived incomplete and was not applied"
+            );
+        })
+    }
 }
 
 /// A running "device": its user-facing NodeService + the orchestrator task.

@@ -374,6 +374,10 @@ mod tests {
         ) -> Pin<Box<dyn Future<Output = Result<Option<u64>>> + Send + '_>> {
             Box::pin(async { Ok(None) })
         }
+
+        fn refetch_node(&self, _sync_seq: u64) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+            Box::pin(async {})
+        }
     }
 
     fn stub_service() -> SupabaseSyncService<fn(String) -> FetchFut, FetchFut, StubApply> {

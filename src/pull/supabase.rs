@@ -45,9 +45,10 @@ fn default_lifecycle() -> String {
 pub struct SupabaseNode {
     pub id: String,
     pub node_type: String,
-    #[serde(default)]
+    /// Required, like `properties`: both columns are `NOT NULL`, so a row without one
+    /// was cut short (Realtime leaves long columns out of an oversized record), and a
+    /// default would apply a long note as an empty one.
     pub content: String,
-    #[serde(default)]
     pub properties: Value,
     #[serde(default)]
     pub title: Option<String>,
@@ -281,25 +282,47 @@ impl RemoteApply {
     }
 }
 
+/// Why a `postgres_changes` row was not mapped to a [`RemoteApply`].
+#[derive(Debug, thiserror::Error)]
+pub enum MapError {
+    /// A `nodes` INSERT/UPDATE that does not carry the whole row: the server reported
+    /// an error for it (Realtime leaves every column longer than 64 bytes out of a row
+    /// over its `max_record_bytes`, so a long note arrives without `content`), or the
+    /// record does not decode. Applying it would write what is missing as empty, so it
+    /// is fetched again instead (see [`ApplySupabase::refetch_node`]). `id` is for the
+    /// log only.
+    #[error("nodes row at sync_seq {sync_seq} arrived incomplete: {reason}")]
+    IncompleteNode {
+        id: Option<String>,
+        sync_seq: u64,
+        reason: String,
+    },
+    /// Anything else structurally invalid: logged and skipped.
+    #[error(transparent)]
+    Invalid(#[from] anyhow::Error),
+}
+
 /// Map a raw `postgres_changes` row to a Core-shaped [`RemoteApply`].
 ///
 /// Returns `Ok(None)` for changes on any table the pull path doesn't apply
 /// directly (any table other than `nodes` / `relationships`).
 ///
-/// Errors on a structurally invalid row (missing table, or a record that fails
-/// to deserialize) so the caller can log + skip without crashing the loop.
-pub fn map_change(change: &PostgresChange) -> Result<Option<RemoteApply>> {
+/// Errors on a row it must not apply: a `nodes` row that is not whole
+/// ([`MapError::IncompleteNode`]), or a structurally invalid one (missing table, or a
+/// record that fails to deserialize), so the caller can act without crashing the loop.
+pub fn map_change(change: &PostgresChange) -> Result<Option<RemoteApply>, MapError> {
     if change.table.is_empty() {
-        bail!("postgres_changes row has empty table");
+        return Err(anyhow::anyhow!("postgres_changes row has empty table").into());
     }
     match change.table.as_str() {
         TABLE_NODES => match change.kind {
             ChangeKind::Insert | ChangeKind::Update => {
-                let node: SupabaseNode = parse_record(&change.record, "nodes")?;
+                let node = parse_node_record(change)?;
                 Ok(Some(RemoteApply::NodeUpsert {
                     node: Box::new(node),
                 }))
             }
+            // A delete reads only the id, a short column a cut record keeps.
             ChangeKind::Delete => {
                 let id = delete_id(&change.old_record, "nodes")?;
                 Ok(Some(RemoteApply::NodeDelete { id }))
@@ -307,6 +330,17 @@ pub fn map_change(change: &PostgresChange) -> Result<Option<RemoteApply>> {
         },
         TABLE_RELATIONSHIPS => match change.kind {
             ChangeKind::Insert | ChangeKind::Update => {
+                // An edge row is a few short columns, far below the size Realtime cuts
+                // at; one reported incomplete anyway is skipped, never applied without
+                // its properties. The live path never moves the relationship cursor, so
+                // the next catch-up's relationship replay fetches it.
+                if !change.errors.is_empty() {
+                    return Err(anyhow::anyhow!(
+                        "relationships row arrived incomplete: {}",
+                        change.errors.join("; ")
+                    )
+                    .into());
+                }
                 let rel: SupabaseRelationship = parse_record(&change.record, "relationships")?;
                 Ok(Some(RemoteApply::RelUpsert { rel: Box::new(rel) }))
             }
@@ -333,6 +367,36 @@ pub fn map_change(change: &PostgresChange) -> Result<Option<RemoteApply>> {
             }
         },
         _ => Ok(None),
+    }
+}
+
+/// The `nodes` row an INSERT/UPDATE carries, or [`MapError::IncompleteNode`] when it is
+/// not the whole row: the server reported an error for it, or it does not decode (the
+/// columns it needs are `NOT NULL`, so a missing one means the record was cut). Without
+/// a `sync_seq` nothing can hold the row for a catch-up, and the change is invalid.
+fn parse_node_record(change: &PostgresChange) -> Result<SupabaseNode, MapError> {
+    let reason = if change.errors.is_empty() {
+        match parse_record(&change.record, TABLE_NODES) {
+            Ok(node) => return Ok(node),
+            Err(e) => e.to_string(),
+        }
+    } else {
+        change.errors.join("; ")
+    };
+    let record = &change.record;
+    match record
+        .get("sync_seq")
+        .and_then(Value::as_i64)
+        .filter(|s| *s >= 0)
+    {
+        Some(seq) => Err(MapError::IncompleteNode {
+            id: record.get("id").and_then(Value::as_str).map(str::to_string),
+            sync_seq: seq as u64,
+            reason,
+        }),
+        None => Err(
+            anyhow::anyhow!("nodes row arrived incomplete, without a sync_seq: {reason}").into(),
+        ),
     }
 }
 
@@ -384,6 +448,15 @@ pub trait ApplySupabase: Send + Sync + 'static {
         &self,
         change: RemoteApply,
     ) -> Pin<Box<dyn Future<Output = Result<Option<u64>>> + Send + '_>>;
+
+    /// The live stream delivered a `nodes` row it could not carry whole
+    /// ([`MapError::IncompleteNode`]), and nothing of it was applied. Hold the node
+    /// cursor strictly below `sync_seq` and ask for the catch-up that fetches the row
+    /// from PostgREST, as for a row whose apply failed: a later row moving the cursor
+    /// past it would leave this device without the change for good.
+    ///
+    /// No default, so a sink that wraps another cannot drop it.
+    fn refetch_node(&self, sync_seq: u64) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
 
     /// The realtime subscription stopped covering every replicated table. Rows
     /// committed on cloud from now until [`Self::subscribed`] are never broadcast,
@@ -488,7 +561,25 @@ impl<A: ApplySupabase> SupabaseApplyLoop<A> {
         let apply = match map_change(&change) {
             Ok(Some(a)) => a,
             Ok(None) => return, // unknown table — not applied here
-            Err(e) => {
+            Err(MapError::IncompleteNode {
+                id,
+                sync_seq,
+                reason,
+            }) => {
+                // Still a genuine server commit for this node, recorded as below.
+                if let (Some(id), Some(ts)) = (&id, commit_time(&change)) {
+                    self.cloud_time.record(id, ts);
+                }
+                warn!(
+                    node_id = id.as_deref().unwrap_or("?"),
+                    sync_seq,
+                    %reason,
+                    "supabase pull: node row arrived incomplete, not applied; a catch-up fetches it whole"
+                );
+                self.apply.refetch_node(sync_seq).await;
+                return;
+            }
+            Err(MapError::Invalid(e)) => {
                 error!(error = %e, table = %change.table, "supabase pull: undecodable change, skipping");
                 return;
             }
@@ -506,12 +597,7 @@ impl<A: ApplySupabase> SupabaseApplyLoop<A> {
         // unconditionally, not only on the branch that goes on to apply locally.
         // Do not hoist this after the `return` on the echo-skip path.
         if change.table == TABLE_NODES {
-            if let Some(ts) = change
-                .commit_timestamp
-                .as_deref()
-                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-                .map(|d| d.with_timezone(&Utc))
-            {
+            if let Some(ts) = commit_time(&change) {
                 self.cloud_time.record(apply.id(), ts);
             }
         }
@@ -570,6 +656,15 @@ impl<A: ApplySupabase> SupabaseApplyLoop<A> {
     }
 }
 
+/// The server commit timestamp a change carries, when it parses.
+fn commit_time(change: &PostgresChange) -> Option<DateTime<Utc>> {
+    change
+        .commit_timestamp
+        .as_deref()
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|d| d.with_timezone(&Utc))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -587,6 +682,7 @@ mod tests {
             record,
             old_record: old,
             commit_timestamp: None,
+            errors: Vec::new(),
         }
     }
 
@@ -606,7 +702,7 @@ mod tests {
             change(
                 "nodes",
                 "INSERT",
-                json!({ "id": "n1", "node_type": "sync-collection", "version": 1, "properties": props }),
+                json!({ "id": "n1", "node_type": "sync-collection", "content": "", "version": 1, "properties": props }),
                 Value::Null,
             )
         };
@@ -642,7 +738,7 @@ mod tests {
         let own = change(
             "nodes",
             "INSERT",
-            json!({ "id": "mine", "node_type": "sync-collection", "version": 1, "properties": {} }),
+            json!({ "id": "mine", "node_type": "sync-collection", "content": "", "version": 1, "properties": {} }),
             Value::Null,
         );
         assert!(own.concerns_private_collection(Some("mine")));
@@ -655,7 +751,7 @@ mod tests {
     #[test]
     fn device_local_changes_are_recognised() {
         use crate::device_local::SETTINGS_NODE_ID;
-        let node_row = |id: &str| json!({ "id": id, "node_type": "text", "version": 1 });
+        let node_row = |id: &str| json!({ "id": id, "node_type": "text", "content": "", "properties": {}, "version": 1 });
         let edge_row = |a: &str, b: &str, ty: &str| json!({ "id": "e1", "in_node": a, "out_node": b, "relationship_type": ty });
 
         let settings_upsert = change("nodes", "UPDATE", node_row(SETTINGS_NODE_ID), Value::Null);
@@ -663,7 +759,7 @@ mod tests {
         let tombstone = change(
             "nodes",
             "UPDATE",
-            json!({ "id": SETTINGS_NODE_ID, "node_type": "text", "version": 2, "is_deleted": true }),
+            json!({ "id": SETTINGS_NODE_ID, "node_type": "text", "content": "", "properties": {}, "version": 2, "is_deleted": true }),
             Value::Null,
         );
         assert!(tombstone.touches_device_local_state());
@@ -732,8 +828,9 @@ mod tests {
 
     #[test]
     fn node_record_defaults_missing_optional_fields() {
-        // Minimal row: required id/node_type/version, everything else defaulted.
-        let rec = json!({ "id": "x", "node_type": "text", "version": 1 });
+        // Minimal row: required id/node_type/content/properties/version, everything
+        // else defaulted.
+        let rec = json!({ "id": "x", "node_type": "text", "content": "", "properties": {}, "version": 1 });
         let apply = map_change(&node_change("UPDATE", rec, Value::Null))
             .unwrap()
             .unwrap();
@@ -741,8 +838,110 @@ mod tests {
             panic!("expected upsert")
         };
         assert_eq!(node.lifecycle_status, "active");
-        assert_eq!(node.content, "");
         assert_eq!(node.title, None);
+    }
+
+    /// `content` and `properties` are never defaulted: both columns are `NOT NULL`, so
+    /// a row without one was cut short, and an empty default would blank the note.
+    #[test]
+    fn a_node_row_without_content_or_properties_does_not_decode() {
+        let whole = json!({ "id": "x", "node_type": "text", "content": "c", "properties": {}, "version": 1 });
+        assert!(serde_json::from_value::<SupabaseNode>(whole.clone()).is_ok());
+        for missing in ["content", "properties"] {
+            let mut cut = whole.clone();
+            cut.as_object_mut().unwrap().remove(missing);
+            let err = serde_json::from_value::<SupabaseNode>(cut).unwrap_err();
+            assert!(err.to_string().contains(missing), "{missing}: {err}");
+        }
+    }
+
+    /// A `nodes` INSERT/UPDATE that is not the whole row is never mapped to an upsert:
+    /// one the server reported an error for (even when every column it needs seems to
+    /// be there: the error says the row was cut), one missing `content` or
+    /// `properties`, or one that does not decode. It names its `sync_seq`, so the
+    /// sink can hold the row for a catch-up.
+    #[test]
+    fn an_incomplete_node_row_is_not_mapped_to_an_upsert() {
+        let whole = json!({
+            "id": "n1", "node_type": "text", "content": "short", "properties": {},
+            "version": 2, "sync_seq": 101,
+        });
+        let mut reported = node_change("UPDATE", whole.clone(), Value::Null);
+        reported.errors = vec!["Error 413: Payload Too Large".into()];
+        let mut cut_content = whole.clone();
+        cut_content.as_object_mut().unwrap().remove("content");
+        let mut cut_properties = whole.clone();
+        cut_properties.as_object_mut().unwrap().remove("properties");
+        let mut bad_version = whole.clone();
+        bad_version["version"] = json!("two");
+        for (what, change) in [
+            ("reported by the server", reported),
+            (
+                "no content",
+                node_change("UPDATE", cut_content, Value::Null),
+            ),
+            (
+                "no properties",
+                node_change("INSERT", cut_properties, Value::Null),
+            ),
+            (
+                "undecodable",
+                node_change("UPDATE", bad_version, Value::Null),
+            ),
+        ] {
+            match map_change(&change) {
+                Err(MapError::IncompleteNode {
+                    id,
+                    sync_seq,
+                    reason,
+                }) => {
+                    assert_eq!(id.as_deref(), Some("n1"), "{what}");
+                    assert_eq!(sync_seq, 101, "{what}");
+                    assert!(!reason.is_empty(), "{what}");
+                }
+                other => panic!("{what}: expected IncompleteNode, got {other:?}"),
+            }
+        }
+        assert!(
+            matches!(
+                map_change(&node_change("UPDATE", whole, Value::Null)),
+                Ok(Some(RemoteApply::NodeUpsert { .. }))
+            ),
+            "the whole row maps"
+        );
+
+        // Without a sync_seq nothing can hold the row: an ordinary invalid change.
+        let mut no_seq = node_change(
+            "UPDATE",
+            json!({ "id": "n1", "node_type": "text", "version": 2 }),
+            Value::Null,
+        );
+        no_seq.errors = vec!["Error 413: Payload Too Large".into()];
+        assert!(matches!(map_change(&no_seq), Err(MapError::Invalid(_))));
+    }
+
+    /// A delete reads only the id, which a cut record keeps, so it still applies; an
+    /// edge row reported cut is skipped rather than applied without its properties.
+    #[test]
+    fn a_reported_cut_delete_applies_and_a_cut_edge_is_skipped() {
+        let mut del = node_change("DELETE", Value::Null, json!({ "id": "gone" }));
+        del.errors = vec!["Error 413: Payload Too Large".into()];
+        assert!(
+            matches!(map_change(&del), Ok(Some(RemoteApply::NodeDelete { id })) if id == "gone")
+        );
+
+        let mut edge = node_change(
+            "INSERT",
+            json!({ "id": "r1", "in_node": "p", "out_node": "c", "relationship_type": "has_child" }),
+            Value::Null,
+        );
+        edge.table = "relationships".into();
+        assert!(matches!(
+            map_change(&edge),
+            Ok(Some(RemoteApply::RelUpsert { .. }))
+        ));
+        edge.errors = vec!["Error 413: Payload Too Large".into()];
+        assert!(matches!(map_change(&edge), Err(MapError::Invalid(_))));
     }
 
     #[test]
@@ -757,7 +956,7 @@ mod tests {
 
     #[test]
     fn negative_sync_seq_is_dropped() {
-        let rec = json!({ "id": "x", "node_type": "text", "version": 1, "sync_seq": -5 });
+        let rec = json!({ "id": "x", "node_type": "text", "content": "", "properties": {}, "version": 1, "sync_seq": -5 });
         let apply = map_change(&node_change("INSERT", rec, Value::Null))
             .unwrap()
             .unwrap();
@@ -770,7 +969,7 @@ mod tests {
         // push sweep won't re-upload a just-pulled node (#332 convergence).
         let live = map_change(&node_change(
             "INSERT",
-            json!({ "id": "n1", "node_type": "text", "version": 7, "sync_seq": 3 }),
+            json!({ "id": "n1", "node_type": "text", "content": "", "properties": {}, "version": 7, "sync_seq": 3 }),
             Value::Null,
         ))
         .unwrap()
@@ -781,7 +980,7 @@ mod tests {
         // node isn't recorded synced while it's being removed.
         let tombstone = map_change(&node_change(
             "UPDATE",
-            json!({ "id": "n2", "node_type": "text", "version": 5, "is_deleted": true }),
+            json!({ "id": "n2", "node_type": "text", "content": "", "properties": {}, "version": 5, "is_deleted": true }),
             Value::Null,
         ))
         .unwrap()
@@ -909,12 +1108,21 @@ mod tests {
                 Ok(landed)
             })
         }
+
+        /// Recorded in the same list, so a test sees the order of both.
+        fn refetch_node(&self, sync_seq: u64) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+            self.applied
+                .lock()
+                .unwrap()
+                .push(format!("refetch@{sync_seq}"));
+            Box::pin(async {})
+        }
     }
 
     fn upsert_change(id: &str, version: i64) -> PostgresChange {
         node_change(
             "INSERT",
-            json!({ "id": id, "node_type": "text", "version": version }),
+            json!({ "id": id, "node_type": "text", "content": "", "properties": {}, "version": version }),
             Value::Null,
         )
     }
@@ -925,9 +1133,80 @@ mod tests {
     fn tombstone_change(id: &str, version: i64) -> PostgresChange {
         node_change(
             "UPDATE",
-            json!({ "id": id, "node_type": "text", "version": version, "is_deleted": true }),
+            json!({ "id": id, "node_type": "text", "content": "", "properties": {}, "version": version, "is_deleted": true }),
             Value::Null,
         )
+    }
+
+    /// An edit of a long note as Realtime delivers it when the row is over its
+    /// `max_record_bytes`: every short column, no `content`, and the error saying so.
+    fn cut_change(id: &str, version: i64, sync_seq: i64, ts: &str) -> PostgresChange {
+        let mut change = node_change(
+            "UPDATE",
+            json!({
+                "id": id, "node_type": "text", "properties": {}, "version": version,
+                "sync_seq": sync_seq, "lifecycle_status": "active", "is_deleted": false,
+            }),
+            json!({ "id": id }),
+        );
+        change.commit_timestamp = Some(ts.to_string());
+        change.errors = vec!["Error 413: Payload Too Large".into()];
+        change
+    }
+
+    /// A cut row is handed to the sink to fetch again, never applied; its commit time
+    /// is still recorded, and the rows after it apply as usual.
+    #[tokio::test]
+    async fn loop_hands_a_cut_node_row_to_the_sink_to_fetch_instead_of_applying_it() {
+        let echo = Arc::new(EchoGuard::new());
+        let cloud_time = Arc::new(CloudTimeCache::new());
+        let applied = Arc::new(Mutex::new(Vec::new()));
+        let apply = RecordingApply {
+            applied: applied.clone(),
+            landed: Some(2),
+        };
+        let (tx, rx) = mpsc::channel(8);
+        let handle = tokio::spawn(
+            SupabaseApplyLoop::new(
+                rx,
+                echo.clone(),
+                cloud_time.clone(),
+                apply,
+                CancellationToken::new(),
+            )
+            .run(),
+        );
+
+        tx.send(PullEvent::Change(cut_change(
+            "n1",
+            2,
+            101,
+            "2026-10-24T10:05:00Z",
+        )))
+        .await
+        .unwrap();
+        tx.send(PullEvent::Change(upsert_change("n2", 2)))
+            .await
+            .unwrap();
+        drop(tx);
+        handle.await.unwrap();
+
+        assert_eq!(
+            *applied.lock().unwrap(),
+            vec!["refetch@101".to_string(), "n2".to_string()]
+        );
+        assert!(
+            !echo.is_local_echo("n1", 2),
+            "nothing was written for the cut row, so no echo is armed for it"
+        );
+        assert_eq!(
+            cloud_time.get("n1"),
+            Some(
+                DateTime::parse_from_rfc3339("2026-10-24T10:05:00Z")
+                    .unwrap()
+                    .with_timezone(&Utc)
+            )
+        );
     }
 
     fn upsert_change_with_commit_timestamp(id: &str, version: i64, ts: &str) -> PostgresChange {

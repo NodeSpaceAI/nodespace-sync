@@ -1821,6 +1821,7 @@ mod tests {
                 serde_json::from_value(serde_json::json!({
                     "id": id,
                     "node_type": "text",
+                    "content": "",
                     "properties": {},
                     "version": version,
                     "sync_seq": sync_seq,

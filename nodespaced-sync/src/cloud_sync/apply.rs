@@ -1578,6 +1578,33 @@ impl ApplySupabase for DaemonApply {
         })
     }
 
+    /// Held like a row whose live apply failed (see `apply`): the floor keeps the row
+    /// inside the next catch-up's `sync_seq > cursor` window, the signal starts that
+    /// catch-up, and its replay applies the whole row read from PostgREST. Until then
+    /// the local note keeps the text it has.
+    fn refetch_node(&self, sync_seq: u64) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        let sync_state = self.sync_state.clone();
+        let gap_catch_up = self.gap_catch_up.clone();
+        Box::pin(async move {
+            match sync_state.lock().await.record_failed_live_apply(sync_seq) {
+                Some(generation) => {
+                    warn!(
+                        sync_seq,
+                        generation,
+                        "pull: live row arrived incomplete — holding the node cursor below it until a catch-up fetches it"
+                    );
+                    gap_catch_up.notify_one();
+                }
+                // As for a failed apply at or below the cursor: most likely a catch-up
+                // already fetched the row; no replay window covers it otherwise.
+                None => warn!(
+                    sync_seq,
+                    "pull: live row arrived incomplete at or below the node cursor — no replay window covers it"
+                ),
+            }
+        })
+    }
+
     /// Freeze the node cursor for the duration of the gap, and drop the coverage
     /// mark so no catch-up running inside the gap can claim it closed. Runs on the
     /// same sequential path as `apply`, so it lands before the first row broadcast
@@ -4645,6 +4672,106 @@ mod tests {
         );
     }
 
+    /// A row Realtime truncated is never applied: the local note keeps its text, and the
+    /// row is held above the cursor for the catch-up to fetch whole.
+    ///
+    /// Realtime drops every column longer than 64 bytes from a record over its
+    /// `max_record_bytes` and reports `Error 413: Payload Too Large` in `errors`. The
+    /// message below is the shape it sends for an edit of a large note: `content` is
+    /// missing, everything short is there. Decoding it with a defaulted `content`
+    /// wrote an empty note over the local text, marked it synced and moved the cursor
+    /// past it.
+    #[tokio::test]
+    async fn a_truncated_realtime_row_does_not_blank_the_local_note() {
+        use nodespace_sync::conflict::CloudTimeCache;
+        use nodespace_sync::echo::EchoGuard;
+        use nodespace_sync::pull::realtime::protocol::{classify, Inbound, PhxMessage};
+        use nodespace_sync::pull::realtime::PullEvent;
+        use nodespace_sync::pull::supabase::SupabaseApplyLoop;
+        use tokio_util::sync::CancellationToken;
+
+        const ID: &str = "00000000-0000-4000-8000-000000b00858";
+        const TEXT: &str = "the real text of a long note";
+        let (apply, _dir) = daemon_apply(99).await;
+        apply
+            .apply(RemoteApply::NodeUpsert {
+                node: Box::new(
+                    serde_json::from_value(serde_json::json!({
+                        "id": ID, "node_type": "text", "content": TEXT, "properties": {},
+                        "version": 1, "sync_seq": 100,
+                    }))
+                    .unwrap(),
+                ),
+            })
+            .await
+            .unwrap();
+        assert_eq!(apply.sync_state.lock().await.last_sync_cursor(), Some(100));
+
+        let raw = serde_json::json!({
+            "topic": "realtime:tenant_demo:nodes", "event": "postgres_changes", "ref": null,
+            "payload": { "ids": [1], "data": {
+                "schema": "tenant_demo", "table": "nodes", "type": "UPDATE",
+                "columns": [{ "name": "id", "type": "text" }, { "name": "content", "type": "text" }],
+                "record": {
+                    "id": ID, "node_type": "text", "properties": {}, "version": 2,
+                    "sync_seq": 101, "lifecycle_status": "active", "is_deleted": false,
+                    "created_at": "2026-10-24T10:00:00.000000+00:00",
+                    "modified_at": "2026-10-24T10:05:00.000000+00:00",
+                },
+                "old_record": { "id": ID, "version": 1, "sync_seq": 100 },
+                "commit_timestamp": "2026-10-24T10:05:00.000Z",
+                "errors": ["Error 413: Payload Too Large"],
+            }},
+        })
+        .to_string();
+        let Inbound::Change(change) = classify(&PhxMessage::decode(&raw).unwrap()) else {
+            panic!("a postgres_changes message is a change");
+        };
+
+        let ns = apply.ns.clone();
+        let sync_state = apply.sync_state.clone();
+        let gap_catch_up = apply.gap_catch_up.clone();
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        let run = tokio::spawn(
+            SupabaseApplyLoop::new(
+                rx,
+                Arc::new(EchoGuard::new()),
+                Arc::new(CloudTimeCache::new()),
+                apply,
+                CancellationToken::new(),
+            )
+            .run(),
+        );
+        tx.send(PullEvent::Change(change)).await.unwrap();
+        drop(tx);
+        run.await.unwrap();
+
+        let local = ns
+            .get_node(ID)
+            .await
+            .unwrap()
+            .expect("the note is still here");
+        assert_eq!(
+            local.content, TEXT,
+            "a truncated row must not blank the note"
+        );
+        let st = sync_state.lock().await;
+        assert_eq!(
+            st.last_sync_cursor(),
+            Some(100),
+            "the cursor must stay below the row so a catch-up fetches it"
+        );
+        assert_eq!(
+            st.failed_live_apply_floor(),
+            Some(101),
+            "the row is held for the catch-up"
+        );
+        drop(st);
+        tokio::time::timeout(Duration::from_secs(1), gap_catch_up.notified())
+            .await
+            .expect("a truncated row must request the catch-up that fetches it");
+    }
+
     // ── Pull-apply version reporting ─────────────────────────────────────────
 
     /// Persist a local row at an exact version, standing in for a node this device
@@ -5556,6 +5683,7 @@ mod tests {
                 serde_json::from_value(serde_json::json!({
                     "id": "00000000-0000-4000-8000-000000b00004",
                     "node_type": "text",
+                    "content": "",
                     "properties": {},
                     "version": 2,
                     "is_deleted": is_deleted,
@@ -6282,6 +6410,7 @@ mod tests {
                 serde_json::from_value(serde_json::json!({
                     "id": id,
                     "node_type": "text",
+                    "content": "",
                     "properties": {},
                     "version": version,
                     "sync_seq": sync_seq,
@@ -11389,7 +11518,7 @@ mod tests {
             RemoteApply::NodeUpsert {
                 node: Box::new(
                     serde_json::from_value(serde_json::json!({
-                        "id": CLOUD_CHAT, "node_type": "ai-chat-native", "properties": {},
+                        "id": CLOUD_CHAT, "node_type": "ai-chat-native", "content": "", "properties": {},
                         "version": before.version + 9, "sync_seq": 13, "is_deleted": true,
                     }))
                     .unwrap(),
