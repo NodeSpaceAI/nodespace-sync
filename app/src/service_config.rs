@@ -58,6 +58,13 @@ fn is_bare_host(host: &str) -> bool {
         && bytes[bytes.len() - 1].is_ascii_alphanumeric()
 }
 
+/// Whether `host` starts with `scheme` (e.g. `"http://"`), without regard to case. The one
+/// scheme test shared by `resolve` and `update_feed::origin_for_host` so the two cannot drift.
+pub(crate) fn has_scheme(host: &str, scheme: &str) -> bool {
+    host.get(..scheme.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(scheme))
+}
+
 /// `http://127.0.0.1[:port]` or `http://localhost[:port]`, the one http form a debug build
 /// accepts (the daemon's rule, `worker_url_from_host` in nodespaced-sync).
 fn is_loopback_http(host: &str) -> bool {
@@ -131,7 +138,7 @@ pub fn resolve(
     };
 
     let host = nonempty(host).unwrap_or(DEFAULT_SYNC_HOST);
-    if host.starts_with("http://") {
+    if has_scheme(host, "http://") {
         if release {
             problems.push(format!(
                 "{HOST_VAR} must not be an http host (the Worker is https only)"
@@ -169,6 +176,17 @@ mod tests {
         host: Option<&str>,
     ) -> Result<ServiceConfig, Vec<String>> {
         resolve(url, key, host, true)
+    }
+
+    #[test]
+    fn an_uppercase_http_scheme_is_treated_as_http_not_as_a_bare_host() {
+        let err = release(Some(URL), Some(KEY), Some("HTTP://sync.example.org")).unwrap_err();
+        assert!(
+            err.iter().any(|p| p.contains("must not be an http host")),
+            "{err:?}"
+        );
+        let err = resolve(Some(URL), Some(KEY), Some("Http://example.com"), false).unwrap_err();
+        assert!(err.iter().any(|p| p.contains("loopback")), "{err:?}");
     }
 
     #[test]
