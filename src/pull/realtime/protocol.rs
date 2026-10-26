@@ -122,6 +122,12 @@ pub struct PostgresChange {
     pub old_record: Value,
     /// Server commit timestamp, if present.
     pub commit_timestamp: Option<String>,
+    /// What the server reports it could not deliver with this change; empty when the
+    /// change arrived whole. For a row over its `max_record_bytes` (1 MiB by default)
+    /// Realtime sends `Error 413: Payload Too Large` and leaves out of `record` and
+    /// `old_record` every column whose value is longer than 64 bytes, so a long note
+    /// arrives without its `content`.
+    pub errors: Vec<String>,
 }
 
 /// Status of a `phx_reply`.
@@ -203,7 +209,22 @@ pub fn decode_change(payload: &Value) -> Option<PostgresChange> {
             .get("commit_timestamp")
             .and_then(Value::as_str)
             .map(str::to_string),
+        errors: decode_errors(data.get("errors")),
     })
+}
+
+/// The `errors` of a change. Realtime sends `null` when there are none and a list of
+/// strings otherwise; any other value counts as an error, so an unexpected shape is
+/// never read as a whole row.
+fn decode_errors(errors: Option<&Value>) -> Vec<String> {
+    match errors {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|e| e.as_str().map_or_else(|| e.to_string(), str::to_string))
+            .collect(),
+        Some(other) => vec![other.to_string()],
+    }
 }
 
 #[cfg(test)]
@@ -351,6 +372,41 @@ mod tests {
             classify(&PhxMessage::decode(other).unwrap()),
             Inbound::Other { .. }
         ));
+    }
+
+    /// The `errors` Realtime attaches to a change it could not carry whole are kept;
+    /// `null` (what it sends otherwise), an empty list and an absent field mean none.
+    #[test]
+    fn decode_change_keeps_the_errors_the_server_reports() {
+        let raw = r#"{"topic":"realtime:s:nodes","event":"postgres_changes","ref":null,
+            "payload":{"ids":[1],"data":{
+                "schema":"s","table":"nodes","type":"UPDATE",
+                "columns":[{"name":"id","type":"text"},{"name":"content","type":"text"}],
+                "record":{"id":"a","version":2},"old_record":{"id":"a"},
+                "commit_timestamp":"2026-10-24T10:05:00.000Z",
+                "errors":["Error 413: Payload Too Large"]}}}"#;
+        let Inbound::Change(c) = classify(&PhxMessage::decode(raw).unwrap()) else {
+            panic!("expected change")
+        };
+        assert_eq!(c.errors, vec!["Error 413: Payload Too Large".to_string()]);
+
+        let with = |errors: Value| {
+            json!({"data":{"type":"INSERT","schema":"s","table":"nodes",
+                "record":{"id":"a"},"errors":errors}})
+        };
+        assert!(decode_change(&with(Value::Null)).unwrap().errors.is_empty());
+        assert!(decode_change(&with(json!([]))).unwrap().errors.is_empty());
+        let absent =
+            json!({"data":{"type":"INSERT","schema":"s","table":"nodes","record":{"id":"a"}}});
+        assert!(decode_change(&absent).unwrap().errors.is_empty());
+        assert_eq!(
+            decode_change(&with(json!("unexpected"))).unwrap().errors,
+            vec!["\"unexpected\"".to_string()]
+        );
+        assert_eq!(
+            decode_change(&with(json!([413]))).unwrap().errors,
+            vec!["413".to_string()]
+        );
     }
 
     #[test]
