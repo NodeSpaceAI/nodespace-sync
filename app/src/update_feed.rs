@@ -16,7 +16,7 @@ use std::time::Duration;
 use nodespace_app_lib::update_check::UpdateStatus;
 use nodespace_app_lib::{LatestVersionSource, UpdateSource};
 
-use crate::service_config::DEFAULT_SYNC_HOST;
+use crate::service_config::{has_scheme, DEFAULT_SYNC_HOST};
 
 /// The path of the Worker's latest-version endpoint.
 const LATEST_VERSION_PATH: &str = "/sync/latest-version";
@@ -39,11 +39,7 @@ pub fn origin_for_host(host: Option<&str>) -> String {
     let host = host.map(str::trim).filter(|h| !h.is_empty());
     let host = host.unwrap_or(DEFAULT_SYNC_HOST);
     let host = host.trim_end_matches('/');
-    let has_scheme = |scheme: &str| {
-        host.get(..scheme.len())
-            .is_some_and(|head| head.eq_ignore_ascii_case(scheme))
-    };
-    if has_scheme("http://") || has_scheme("https://") {
+    if has_scheme(host, "http://") || has_scheme(host, "https://") {
         host.to_string()
     } else {
         format!("https://{host}")
