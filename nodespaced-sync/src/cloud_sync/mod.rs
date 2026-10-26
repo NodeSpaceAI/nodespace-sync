@@ -419,6 +419,11 @@ pub struct CloudSyncSvc {
     /// calls the public `activate`, which takes the lock fresh for just that
     /// call, so a bind never re-enters while already holding it — the
     /// reentrancy hazard the issue this lock closes explicitly calls out.
+    ///
+    /// Completing a browser sign-in holds it too (`SigninTask::complete`), and so does the
+    /// orchestrator loop while it ends a session whose refresh token was rejected
+    /// (`end_rejected_session`, through [`OrchestratorHandles::transition_lock`]), holding
+    /// nothing else. Nothing that holds this lock waits for an orchestrator loop.
     transition_lock: Arc<Mutex<()>>,
     /// The parked launch of a first sync the person has not confirmed yet.
     first_sync: FirstSyncGate,
@@ -789,6 +794,7 @@ impl CloudSyncSvc {
             user_email_tx: self.user_email_tx.clone(),
             conflict_tx: self.conflict_tx.clone(),
             state_root: self.state_root.clone(),
+            transition_lock: self.transition_lock.clone(),
         }
     }
 }
@@ -841,6 +847,10 @@ pub struct OrchestratorHandles {
     /// Where this session's conflict journal reports each superseded edit, for the
     /// daemon's `WatchConflicts` stream.
     pub conflict_tx: broadcast::Sender<ConflictNotice>,
+    /// The service's transition lock (`CloudSyncSvc::transition_lock`): the loop holds
+    /// it while it ends a session whose refresh token was rejected, so that ending never
+    /// interleaves with a sign-in, a sign-out or a switch.
+    pub transition_lock: Arc<Mutex<()>>,
 }
 
 impl OrchestratorHandles {

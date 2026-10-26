@@ -60,6 +60,9 @@ struct Inner {
     refresh_requests: Vec<serde_json::Value>,
     refresh_status: &'static str,
     refresh_body: String,
+    /// While set, a refresh grant is recorded on arrival and answered only once this is
+    /// cancelled ([`FakeWorker::release_refresh`]), with the answer configured by then.
+    refresh_hold: Option<tokio_util::sync::CancellationToken>,
     next_code: u32,
 }
 
@@ -87,6 +90,7 @@ impl FakeWorker {
             refresh_status: "200 OK",
             refresh_body: r#"{"access_token":"refreshed-jwt","refresh_token":"refreshed-rt","expires_in":3600}"#
                 .to_string(),
+            refresh_hold: None,
             next_code: 0,
         }));
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -146,6 +150,20 @@ impl FakeWorker {
         g.refresh_status = status_line;
         g.refresh_body = body.to_string();
     }
+
+    /// Hold every refresh grant from now on: it is recorded when it arrives
+    /// ([`Self::refresh_requests`]) and answered at [`Self::release_refresh`], so a test
+    /// can act while a refresh is in flight.
+    pub fn hold_refresh(&self) {
+        self.inner.lock().unwrap().refresh_hold = Some(tokio_util::sync::CancellationToken::new());
+    }
+
+    /// Answer the held refresh grants (with the answer set now) and stop holding.
+    pub fn release_refresh(&self) {
+        if let Some(hold) = self.inner.lock().unwrap().refresh_hold.take() {
+            hold.cancel();
+        }
+    }
 }
 
 async fn serve(mut sock: tokio::net::TcpStream, shared: Arc<Mutex<Inner>>) {
@@ -179,8 +197,15 @@ async fn serve(mut sock: tokio::net::TcpStream, shared: Arc<Mutex<Inner>>) {
     let (status, body) = if first.starts_with("POST /auth/v1/token?grant_type=refresh_token ") {
         let req: serde_json::Value =
             serde_json::from_slice(&buf[header_end..]).unwrap_or(serde_json::Value::Null);
-        let mut g = shared.lock().unwrap();
-        g.refresh_requests.push(req);
+        let hold = {
+            let mut g = shared.lock().unwrap();
+            g.refresh_requests.push(req);
+            g.refresh_hold.clone()
+        };
+        if let Some(hold) = hold {
+            hold.cancelled().await;
+        }
+        let g = shared.lock().unwrap();
         (g.refresh_status, g.refresh_body.clone())
     } else if first.starts_with("POST /token ") {
         let req: serde_json::Value =
