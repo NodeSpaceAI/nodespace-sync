@@ -1,8 +1,10 @@
 //! Auth state machine.
 //!
-//! The orchestrator emits transitions on a `tokio::sync::watch`
-//! channel that the gRPC `WatchSyncStatus` stream observes; the
-//! desktop sees one of:
+//! The orchestrator, the refresh and the sign-in/sign-out handlers emit
+//! transitions on a `tokio::sync::watch` channel owned by the gRPC
+//! service, which keeps the latest one. Nothing streams it to the
+//! desktop: `WatchSyncStatus` reports the session's own
+//! `SyncStatusEvent`s. The states:
 //!
 //! ```text
 //! Authenticated              — JWT valid, no action needed
@@ -15,8 +17,7 @@
 //! [`crate::pb::sync_status_event::State`]: the proto enum is a flat
 //! list shared with the sync-status story; the auth substate carries
 //! richer context (the specific reauth reason; the retry-at instant
-//! for unavailability) that the proto layer flattens before
-//! transmission.
+//! for unavailability) than that flat enum holds.
 
 use chrono::{DateTime, Utc};
 

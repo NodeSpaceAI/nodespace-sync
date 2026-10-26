@@ -503,7 +503,7 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
         // "signed in as <email>" (S6) — the internal emitters leave it empty
         // (they don't know the identity); this read path injects the latest value,
         // which is set on connect and cleared on sign-out.
-        let email_rx = self.user_email_tx.subscribe();
+        let email_rx = self.user_email_rx.clone();
         let stream = WatchStream::new(self.status_rx.clone())
             .map(move |mut ev| {
                 ev.user_email = email_rx.borrow().clone();
@@ -4154,6 +4154,11 @@ mod tests {
             })
             .await;
         let _ = svc.user_email_tx.send("mayank@nodespace.dev".into());
+        assert_eq!(
+            *svc.user_email_tx.borrow(),
+            "mayank@nodespace.dev",
+            "precondition: identity surfaced"
+        );
         svc.sync_state
             .lock()
             .await
@@ -4196,7 +4201,7 @@ mod tests {
             "bound_person_id cleared → a different user's next sign-in re-binds (S1 invariant 3)"
         );
         assert!(
-            svc.user_email_tx.subscribe().borrow().is_empty(),
+            svc.user_email_tx.borrow().is_empty(),
             "surfaced email cleared → UI drops 'signed in as …'"
         );
         assert!(
@@ -6007,8 +6012,6 @@ mod tests {
     ) {
         let worker = Arc::new(crate::auth::fake_worker::FakeWorker::start().await);
         let (svc, dir, pg) = svc_for_worker(&worker, "").await;
-        // A watcher of the signed-in email, as the app's status stream is in production.
-        let _email_rx = svc.user_email_tx.subscribe();
         browser_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
         let before = svc.token_store.current().await.unwrap().access_token;
         // Files the discard must never touch: the first workspace's sync state under its
@@ -7963,11 +7966,13 @@ mod tests {
                 matches!(outcome, Ok(RefreshOutcome::ReauthRequired)),
                 "{status}: {outcome:?}"
             );
-            assert!(
-                matches!(
-                    *svc.auth_state_tx.borrow(),
-                    crate::auth::AuthState::ReauthRequired { .. }
-                ),
+            // `TokenExpired`, not the service's initial `NeverAuthenticated`: the
+            // refresh's own transition was kept.
+            assert_eq!(
+                *svc.auth_state_tx.borrow(),
+                crate::auth::AuthState::ReauthRequired {
+                    reason: crate::auth::ReauthReason::TokenExpired,
+                },
                 "{status}: sign in again"
             );
             // Local data is untouched and writable.
@@ -8132,6 +8137,121 @@ mod tests {
             .unwrap()
             .into_inner();
         assert_eq!(resp.person_node_id, "person-boot");
+    }
+
+    /// The daemon starts at login with the app closed: the boot path resumes the
+    /// saved session the way `main.rs` does, before the gRPC server is bound, and
+    /// the orchestrator publishes the signed-in email while nothing is subscribed to
+    /// the status stream. When the app opens afterwards, its status stream and
+    /// `GetIdentity` both carry that email.
+    #[tokio::test]
+    async fn the_email_of_a_session_resumed_before_the_app_opens_reaches_the_app() {
+        use tokio_stream::StreamExt;
+
+        let auth = crate::auth::fake_worker::FakeWorker::start().await;
+        let jwt = crate::auth::fake_worker::jwt("uid-alice", "alice@example.test");
+        auth.set_refresh_response(
+            "200 OK",
+            &serde_json::json!({
+                "access_token": jwt,
+                "refresh_token": "rt-rotated",
+                "expires_in": 3600,
+            })
+            .to_string(),
+        );
+        let (svc, _dir) = svc_for_auth_at(&auth, "http://127.0.0.1:1", "tenant_demo").await;
+        crate::sync_settings::set_sync_enabled(&svc.node_service, true)
+            .await
+            .unwrap();
+        let store = svc.secrets.store_for(&svc.config.schema);
+        crate::auth::session::save(&*store, &svc.config.user_id, "rt-saved").unwrap();
+        // The first status the resumed session publishes comes after it has published
+        // the email. Watched on the status channel, so nothing subscribes to the email.
+        let mut status = svc.status_rx.clone();
+        status.borrow_and_update();
+
+        let saved = crate::auth::session::load(&*store, &svc.config.user_id).expect("saved");
+        let handles = svc.handles();
+        super::super::seed_resumed_session(&handles, saved).await;
+        let child = svc
+            .session_registrar()
+            .begin(svc.default_db_id.clone(), svc.config.schema.clone())
+            .await;
+        let started = svc
+            .first_sync_gate()
+            .start_or_await(super::super::Launch {
+                handles,
+                node_service: svc.node_service.clone(),
+                config: svc.config.clone(),
+                child,
+                user_email: String::new(),
+            })
+            .await;
+        assert_eq!(started, super::super::first_sync::Started::Running);
+        tokio::time::timeout(std::time::Duration::from_secs(10), status.changed())
+            .await
+            .expect("the resumed session publishes its status")
+            .unwrap();
+        assert_eq!(
+            svc.token_store.current().await.unwrap().access_token,
+            jwt,
+            "precondition: the resume refreshed into the signed-in token"
+        );
+
+        // The app opens.
+        let mut stream = svc
+            .watch_sync_status(Request::new(WatchSyncStatusRequest {}))
+            .await
+            .unwrap()
+            .into_inner();
+        let ev = stream.next().await.unwrap().unwrap();
+        assert_eq!(ev.user_email, "alice@example.test", "{ev:?}");
+        let identity = svc
+            .get_identity(Request::new(GetIdentityRequest {}))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(identity.email, "alice@example.test");
+        drop(stream);
+        svc.deactivate_locked().await;
+    }
+
+    /// The app was open, then closed, and the session ended while no status stream
+    /// was open (a sign-out from the CLI): the next time the app opens it reads no
+    /// email, not the address of the session that ended.
+    #[tokio::test]
+    async fn a_sign_out_while_the_app_is_closed_clears_the_email_the_app_reads_next() {
+        use tokio_stream::StreamExt;
+
+        let (svc, _dir) = make_test_svc().await;
+        let open = svc
+            .watch_sync_status(Request::new(WatchSyncStatusRequest {}))
+            .await
+            .unwrap()
+            .into_inner();
+        // What the orchestrator publishes on connect.
+        let _ = svc
+            .handles()
+            .user_email_tx
+            .send("alice@example.test".into());
+        // The app closes.
+        drop(open);
+
+        svc.do_sign_out().await;
+
+        let mut reopened = svc
+            .watch_sync_status(Request::new(WatchSyncStatusRequest {}))
+            .await
+            .unwrap()
+            .into_inner();
+        let ev = reopened.next().await.unwrap().unwrap();
+        assert_eq!(ev.user_email, "", "{ev:?}");
+        let identity = svc
+            .get_identity(Request::new(GetIdentityRequest {}))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(identity.email, "");
     }
 
     /// Structural proof of the disconnect→cancel wiring: dropping the

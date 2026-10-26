@@ -309,6 +309,11 @@ pub struct CloudSyncSvc {
     pub cancel: CancellationToken,
     token_store: TokenStore,
     auth_state_tx: watch::Sender<AuthState>,
+    /// Held for the service's lifetime only to keep the auth-state channel open: a
+    /// `watch` sender with no receiver discards what it is sent, so without it every
+    /// transition would be lost and `auth_state_tx.borrow()` would stay at the
+    /// initial value.
+    _auth_state_rx: watch::Receiver<AuthState>,
     refresh_lock: Arc<Mutex<RefreshGate>>,
     sync_state: Arc<Mutex<SyncStateManager>>,
     status_tx: watch::Sender<SyncStatusEvent>,
@@ -333,6 +338,13 @@ pub struct CloudSyncSvc {
     /// `WatchSyncStatus` event so the UI can show "signed in as <email>" (S6).
     /// Empty when signed out.
     user_email_tx: watch::Sender<String>,
+    /// The receiver every status stream reads the email through, held for the
+    /// service's lifetime so the channel always keeps the latest write. A `watch`
+    /// sender with no receiver discards what it is sent, and the email is written
+    /// whether or not a status stream is open: a session resumed at login before the
+    /// app starts publishes it with nobody subscribed, and a sign-out or an expiry
+    /// can clear it after the app has closed.
+    user_email_rx: watch::Receiver<String>,
     /// Conflict notifications. ONE channel for the daemon's lifetime, so a
     /// `WatchConflicts` stream survives a database switch (each orchestrator
     /// session writes its own journal but reports on this channel).
@@ -647,12 +659,16 @@ impl CloudSyncSvc {
         };
         let (status_tx, status_rx) = watch::channel(init);
         let first_sync = FirstSyncGate::new(status_tx.clone());
-        let (auth_state_tx, _auth_state_rx) = watch::channel(AuthState::ReauthRequired {
+        // The auth-state and email receivers are kept on the service (see the fields):
+        // dropping them here would make every later `send` on these channels a no-op.
+        let (auth_state_tx, auth_state_rx) = watch::channel(AuthState::ReauthRequired {
             reason: crate::auth::ReauthReason::NeverAuthenticated,
         });
+        // Every write to these two goes through `send_modify`, which stores the value
+        // with or without a receiver.
         let (signout_tx, _) = watch::channel(0u64);
         let (enable_sync_tx, _) = watch::channel(0u64);
-        let (user_email_tx, _) = watch::channel(String::new());
+        let (user_email_tx, user_email_rx) = watch::channel(String::new());
         let conflict_tx = notice_channel();
         Self {
             config,
@@ -660,6 +676,7 @@ impl CloudSyncSvc {
             cancel,
             token_store: TokenStore::new(),
             auth_state_tx,
+            _auth_state_rx: auth_state_rx,
             refresh_lock: Arc::new(Mutex::new(RefreshGate::default())),
             sync_state,
             status_tx,
@@ -668,6 +685,7 @@ impl CloudSyncSvc {
             enable_sync_tx,
             chat_policy: ChatPolicyHub::default(),
             user_email_tx,
+            user_email_rx,
             conflict_tx,
             serving_ended: CancellationToken::new(),
             manager,

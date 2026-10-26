@@ -22,8 +22,9 @@
 //! Authenticated → Refreshing → { Authenticated | ReauthRequired | AuthUnavailable }
 //! ```
 //!
-//! Caller passes the `state_tx` so the gRPC `WatchSyncStatus` stream
-//! observes these transitions in real time without a polling layer.
+//! Caller passes the `state_tx`; the service's channel keeps the latest
+//! transition. No RPC streams it: `WatchSyncStatus` carries the session's
+//! own `SyncStatusEvent`s.
 
 use anyhow::{anyhow, Result};
 use chrono::{Duration, Utc};
