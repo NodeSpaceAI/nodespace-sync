@@ -289,12 +289,15 @@ pub enum MapError {
     /// an error for it (Realtime leaves every column longer than 64 bytes out of a row
     /// over its `max_record_bytes`, so a long note arrives without `content`), or the
     /// record does not decode. Applying it would write what is missing as empty, so it
-    /// is fetched again instead (see [`ApplySupabase::refetch_node`]). `id` is for the
-    /// log only.
+    /// is fetched again instead (see [`ApplySupabase::refetch_node`]). `id`, `version`
+    /// and `is_deleted` are short columns a cut record keeps: the loop's echo gate reads
+    /// them, so a cut copy of this device's own push is skipped like a whole one.
     #[error("nodes row at sync_seq {sync_seq} arrived incomplete: {reason}")]
     IncompleteNode {
         id: Option<String>,
         sync_seq: u64,
+        version: Option<i64>,
+        is_deleted: Option<bool>,
         reason: String,
     },
     /// Anything else structurally invalid: logged and skipped.
@@ -392,6 +395,8 @@ fn parse_node_record(change: &PostgresChange) -> Result<SupabaseNode, MapError> 
         Some(seq) => Err(MapError::IncompleteNode {
             id: record.get("id").and_then(Value::as_str).map(str::to_string),
             sync_seq: seq as u64,
+            version: record.get("version").and_then(Value::as_i64),
+            is_deleted: record.get("is_deleted").and_then(Value::as_bool),
             reason,
         }),
         None => Err(
@@ -564,11 +569,29 @@ impl<A: ApplySupabase> SupabaseApplyLoop<A> {
             Err(MapError::IncompleteNode {
                 id,
                 sync_seq,
+                version,
+                is_deleted,
                 reason,
             }) => {
                 // Still a genuine server commit for this node, recorded as below.
                 if let (Some(id), Some(ts)) = (&id, commit_time(&change)) {
                     self.cloud_time.record(id, ts);
+                }
+                // The echo gate below, for a cut row: a cut copy of a content write this
+                // device just pushed is that write coming back, and is skipped, so
+                // editing a long note does not start a catch-up per push. Only a row
+                // that says it is no tombstone: a tombstone keeps the version of the
+                // content write before it, so a version match proves nothing for it,
+                // and a cut one is fetched.
+                if let (Some(id), Some(version), Some(false)) = (&id, version, is_deleted) {
+                    if version >= 0 && self.echo.should_skip_live_select(id, version as u64) {
+                        trace!(
+                            node_id = %id,
+                            version,
+                            "supabase pull: skipping cut cloud echo"
+                        );
+                        return;
+                    }
                 }
                 warn!(
                     node_id = id.as_deref().unwrap_or("?"),
@@ -893,10 +916,15 @@ mod tests {
                 Err(MapError::IncompleteNode {
                     id,
                     sync_seq,
+                    version,
+                    is_deleted,
                     reason,
                 }) => {
                     assert_eq!(id.as_deref(), Some("n1"), "{what}");
                     assert_eq!(sync_seq, 101, "{what}");
+                    let expected_version = (what != "undecodable").then_some(2);
+                    assert_eq!(version, expected_version, "{what}");
+                    assert_eq!(is_deleted, None, "{what}: the row names none");
                     assert!(!reason.is_empty(), "{what}");
                 }
                 other => panic!("{what}: expected IncompleteNode, got {other:?}"),
@@ -1206,6 +1234,51 @@ mod tests {
                     .unwrap()
                     .with_timezone(&Utc)
             )
+        );
+    }
+
+    /// The echo gate reads a cut row too: the cut copy of a content write this device
+    /// pushed is skipped, with no fetch. A cut row at another version is fetched, and so
+    /// is a cut tombstone at the very version we pushed: a tombstone keeps the version
+    /// of the content write before it, so the match proves nothing for it.
+    #[tokio::test]
+    async fn loop_skips_a_cut_echo_of_our_own_push_but_fetches_other_cut_rows() {
+        let echo = Arc::new(EchoGuard::new());
+        // This device pushed n1 at v2.
+        echo.record_cloud_write("n1", 2);
+        let applied = Arc::new(Mutex::new(Vec::new()));
+        let apply = RecordingApply {
+            applied: applied.clone(),
+            landed: None,
+        };
+        let (tx, rx) = mpsc::channel(8);
+        let handle = tokio::spawn(
+            SupabaseApplyLoop::new(
+                rx,
+                echo,
+                Arc::new(CloudTimeCache::new()),
+                apply,
+                CancellationToken::new(),
+            )
+            .run(),
+        );
+
+        const TS: &str = "2026-10-24T10:05:00Z";
+        let mut peer_delete = cut_change("n1", 2, 103, TS);
+        peer_delete.record["is_deleted"] = json!(true);
+        for change in [
+            cut_change("n1", 2, 101, TS), // our own push coming back: skipped
+            cut_change("n1", 3, 102, TS), // a later write: fetched
+            peer_delete,                  // a delete at our version: fetched
+        ] {
+            tx.send(PullEvent::Change(change)).await.unwrap();
+        }
+        drop(tx);
+        handle.await.unwrap();
+
+        assert_eq!(
+            *applied.lock().unwrap(),
+            vec!["refetch@102".to_string(), "refetch@103".to_string()]
         );
     }
 

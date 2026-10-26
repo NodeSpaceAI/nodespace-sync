@@ -4672,53 +4672,28 @@ mod tests {
         );
     }
 
-    /// A row Realtime truncated is never applied: the local note keeps its text, and the
-    /// row is held above the cursor for the catch-up to fetch whole.
-    ///
-    /// Realtime drops every column longer than 64 bytes from a record over its
-    /// `max_record_bytes` and reports `Error 413: Payload Too Large` in `errors`. The
-    /// message below is the shape it sends for an edit of a large note: `content` is
-    /// missing, everything short is there. Decoding it with a defaulted `content`
-    /// wrote an empty note over the local text, marked it synced and moved the cursor
-    /// past it.
-    #[tokio::test]
-    async fn a_truncated_realtime_row_does_not_blank_the_local_note() {
-        use nodespace_sync::conflict::CloudTimeCache;
-        use nodespace_sync::echo::EchoGuard;
+    /// A `nodes` UPDATE as Realtime sends it for a row over its `max_record_bytes`: it
+    /// drops every column longer than 64 bytes and reports `Error 413: Payload Too
+    /// Large` in `errors`. For an edit of a long note `content` is missing and
+    /// everything short is there. Decoded from the wire through `classify`.
+    fn cut_live_change(
+        id: &str,
+        version: i64,
+        sync_seq: i64,
+    ) -> nodespace_sync::pull::realtime::PostgresChange {
         use nodespace_sync::pull::realtime::protocol::{classify, Inbound, PhxMessage};
-        use nodespace_sync::pull::realtime::PullEvent;
-        use nodespace_sync::pull::supabase::SupabaseApplyLoop;
-        use tokio_util::sync::CancellationToken;
-
-        const ID: &str = "00000000-0000-4000-8000-000000b00858";
-        const TEXT: &str = "the real text of a long note";
-        let (apply, _dir) = daemon_apply(99).await;
-        apply
-            .apply(RemoteApply::NodeUpsert {
-                node: Box::new(
-                    serde_json::from_value(serde_json::json!({
-                        "id": ID, "node_type": "text", "content": TEXT, "properties": {},
-                        "version": 1, "sync_seq": 100,
-                    }))
-                    .unwrap(),
-                ),
-            })
-            .await
-            .unwrap();
-        assert_eq!(apply.sync_state.lock().await.last_sync_cursor(), Some(100));
-
         let raw = serde_json::json!({
             "topic": "realtime:tenant_demo:nodes", "event": "postgres_changes", "ref": null,
             "payload": { "ids": [1], "data": {
                 "schema": "tenant_demo", "table": "nodes", "type": "UPDATE",
                 "columns": [{ "name": "id", "type": "text" }, { "name": "content", "type": "text" }],
                 "record": {
-                    "id": ID, "node_type": "text", "properties": {}, "version": 2,
-                    "sync_seq": 101, "lifecycle_status": "active", "is_deleted": false,
+                    "id": id, "node_type": "text", "properties": {}, "version": version,
+                    "sync_seq": sync_seq, "lifecycle_status": "active", "is_deleted": false,
                     "created_at": "2026-10-24T10:00:00.000000+00:00",
                     "modified_at": "2026-10-24T10:05:00.000000+00:00",
                 },
-                "old_record": { "id": ID, "version": 1, "sync_seq": 100 },
+                "old_record": { "id": id, "version": version - 1 },
                 "commit_timestamp": "2026-10-24T10:05:00.000Z",
                 "errors": ["Error 413: Payload Too Large"],
             }},
@@ -4727,26 +4702,79 @@ mod tests {
         let Inbound::Change(change) = classify(&PhxMessage::decode(&raw).unwrap()) else {
             panic!("a postgres_changes message is a change");
         };
+        change
+    }
 
-        let ns = apply.ns.clone();
-        let sync_state = apply.sync_state.clone();
-        let gap_catch_up = apply.gap_catch_up.clone();
-        let (tx, rx) = tokio::sync::mpsc::channel(4);
+    /// Run `changes` through the live apply loop into a sink sharing `apply`'s state,
+    /// with `echo` as the loop's echo gate, until the loop has handled them all.
+    async fn pull_live(
+        apply: &DaemonApply,
+        echo: Arc<nodespace_sync::echo::EchoGuard>,
+        changes: Vec<nodespace_sync::pull::realtime::PostgresChange>,
+    ) {
+        use nodespace_sync::conflict::CloudTimeCache;
+        use nodespace_sync::pull::realtime::PullEvent;
+        use nodespace_sync::pull::supabase::SupabaseApplyLoop;
+        use tokio_util::sync::CancellationToken;
+
+        let sink = DaemonApply {
+            ns: apply.ns.clone(),
+            sync_state: apply.sync_state.clone(),
+            pending_edges: apply.pending_edges.clone(),
+            order_cache: apply.order_cache.clone(),
+            gap_catch_up: apply.gap_catch_up.clone(),
+        };
+        let (tx, rx) = tokio::sync::mpsc::channel(changes.len().max(1));
         let run = tokio::spawn(
             SupabaseApplyLoop::new(
                 rx,
-                Arc::new(EchoGuard::new()),
+                echo,
                 Arc::new(CloudTimeCache::new()),
-                apply,
+                sink,
                 CancellationToken::new(),
             )
             .run(),
         );
-        tx.send(PullEvent::Change(change)).await.unwrap();
+        for change in changes {
+            tx.send(PullEvent::Change(change)).await.unwrap();
+        }
         drop(tx);
         run.await.unwrap();
+    }
 
-        let local = ns
+    /// The note `id` at version 1 with `text`, applied live at `sync_seq` 100.
+    async fn seed_synced_note(apply: &DaemonApply, id: &str, text: &str) {
+        apply
+            .apply(RemoteApply::NodeUpsert {
+                node: Box::new(
+                    serde_json::from_value(serde_json::json!({
+                        "id": id, "node_type": "text", "content": text, "properties": {},
+                        "version": 1, "sync_seq": 100,
+                    }))
+                    .unwrap(),
+                ),
+            })
+            .await
+            .unwrap();
+        assert_eq!(apply.sync_state.lock().await.last_sync_cursor(), Some(100));
+    }
+
+    /// A row Realtime truncated is never applied: the local note keeps its text, and the
+    /// row is held above the cursor for the catch-up to fetch whole. Decoding it with a
+    /// defaulted `content` wrote an empty note over the local text, marked it synced and
+    /// moved the cursor past it.
+    #[tokio::test]
+    async fn a_truncated_realtime_row_does_not_blank_the_local_note() {
+        const ID: &str = "00000000-0000-4000-8000-000000b00858";
+        const TEXT: &str = "the real text of a long note";
+        let (apply, _dir) = daemon_apply(99).await;
+        seed_synced_note(&apply, ID, TEXT).await;
+
+        let echo = Arc::new(nodespace_sync::echo::EchoGuard::new());
+        pull_live(&apply, echo, vec![cut_live_change(ID, 2, 101)]).await;
+
+        let local = apply
+            .ns
             .get_node(ID)
             .await
             .unwrap()
@@ -4755,7 +4783,7 @@ mod tests {
             local.content, TEXT,
             "a truncated row must not blank the note"
         );
-        let st = sync_state.lock().await;
+        let st = apply.sync_state.lock().await;
         assert_eq!(
             st.last_sync_cursor(),
             Some(100),
@@ -4767,9 +4795,51 @@ mod tests {
             "the row is held for the catch-up"
         );
         drop(st);
-        tokio::time::timeout(Duration::from_secs(1), gap_catch_up.notified())
+        tokio::time::timeout(Duration::from_secs(1), apply.gap_catch_up.notified())
             .await
             .expect("a truncated row must request the catch-up that fetches it");
+    }
+
+    /// The cut echo of a long note this device just pushed is skipped like a whole echo:
+    /// it holds nothing and starts no catch-up, so editing a long note does not run a
+    /// catch-up per push. A cut row at another version is still held and fetched.
+    #[tokio::test]
+    async fn a_cut_echo_of_our_own_push_holds_nothing_but_a_peers_cut_row_is_held() {
+        const ID: &str = "00000000-0000-4000-8000-000000b00859";
+        const TEXT: &str = "a long note edited here";
+        let (apply, _dir) = daemon_apply(99).await;
+        seed_synced_note(&apply, ID, TEXT).await;
+        let echo = Arc::new(nodespace_sync::echo::EchoGuard::new());
+        // This device pushed v2 of the note.
+        echo.record_cloud_write(ID, 2);
+
+        pull_live(&apply, echo.clone(), vec![cut_live_change(ID, 2, 101)]).await;
+        assert_eq!(
+            apply.sync_state.lock().await.failed_live_apply_floor(),
+            None,
+            "our own cut echo holds nothing"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), apply.gap_catch_up.notified())
+                .await
+                .is_err(),
+            "our own cut echo starts no catch-up"
+        );
+
+        // A peer's later edit, cut the same way, is held and fetched as before.
+        pull_live(&apply, echo, vec![cut_live_change(ID, 3, 102)]).await;
+        assert_eq!(
+            apply.sync_state.lock().await.failed_live_apply_floor(),
+            Some(102)
+        );
+        tokio::time::timeout(Duration::from_secs(1), apply.gap_catch_up.notified())
+            .await
+            .expect("a peer's cut row requests the catch-up that fetches it");
+        assert_eq!(
+            apply.ns.get_node(ID).await.unwrap().unwrap().content,
+            TEXT,
+            "nothing cut was applied"
+        );
     }
 
     // ── Pull-apply version reporting ─────────────────────────────────────────
