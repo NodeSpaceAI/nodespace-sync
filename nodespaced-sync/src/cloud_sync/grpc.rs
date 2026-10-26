@@ -8170,24 +8170,7 @@ mod tests {
         let mut status = svc.status_rx.clone();
         status.borrow_and_update();
 
-        let saved = crate::auth::session::load(&*store, &svc.config.user_id).expect("saved");
-        let handles = svc.handles();
-        super::super::seed_resumed_session(&handles, saved).await;
-        let child = svc
-            .session_registrar()
-            .begin(svc.default_db_id.clone(), svc.config.schema.clone())
-            .await;
-        let started = svc
-            .first_sync_gate()
-            .start_or_await(super::super::Launch {
-                handles,
-                node_service: svc.node_service.clone(),
-                config: svc.config.clone(),
-                child,
-                user_email: String::new(),
-            })
-            .await;
-        assert_eq!(started, super::super::first_sync::Started::Running);
+        resume_saved_session_at_boot(&svc).await;
         tokio::time::timeout(std::time::Duration::from_secs(10), status.changed())
             .await
             .expect("the resumed session publishes its status")
@@ -8213,6 +8196,171 @@ mod tests {
             .into_inner();
         assert_eq!(identity.email, "alice@example.test");
         drop(stream);
+        svc.deactivate_locked().await;
+    }
+
+    /// Resume the session saved in `svc`'s keychain item the way `main.rs` does at
+    /// daemon start: seed the saved refresh token, register the session and start it.
+    async fn resume_saved_session_at_boot(svc: &CloudSyncSvc) {
+        let store = svc.secrets.store_for(&svc.config.schema);
+        let saved = crate::auth::session::load(&*store, &svc.config.user_id).expect("saved");
+        let handles = svc.handles();
+        super::super::seed_resumed_session(&handles, saved).await;
+        let child = svc
+            .session_registrar()
+            .begin(svc.default_db_id.clone(), svc.config.schema.clone())
+            .await;
+        let started = svc
+            .first_sync_gate()
+            .start_or_await(super::super::Launch {
+                handles,
+                node_service: svc.node_service.clone(),
+                config: svc.config.clone(),
+                child,
+                user_email: String::new(),
+            })
+            .await;
+        assert_eq!(started, super::super::first_sync::Started::Running);
+    }
+
+    /// A status a live session publishes (the catch-up, the socket's progress).
+    fn is_live_session_status(ev: &SyncStatusEvent) -> bool {
+        [PbState::Syncing, PbState::Connecting, PbState::Connected]
+            .iter()
+            .any(|s| *s as i32 == ev.state)
+    }
+
+    /// The daemon resumes a saved session at login before the network is up, so the
+    /// first refresh fails transiently. The session waits for a token instead of
+    /// starting on the seeded entry, which has no access token and so no email: once
+    /// a retry succeeds, the session's statuses, the status stream and `GetIdentity`
+    /// all carry the signed-in email.
+    #[tokio::test]
+    async fn a_resumed_session_whose_first_refresh_fails_transiently_reports_its_email() {
+        use tokio_stream::StreamExt;
+
+        let auth = crate::auth::fake_worker::FakeWorker::start().await;
+        let jwt = crate::auth::fake_worker::jwt("uid-alice", "alice@example.test");
+        auth.set_refresh_response("503 Service Unavailable", "{}");
+        let (svc, _dir) = svc_for_auth_at(&auth, "http://127.0.0.1:1", "tenant_demo").await;
+        crate::sync_settings::set_sync_enabled(&svc.node_service, true)
+            .await
+            .unwrap();
+        let store = svc.secrets.store_for(&svc.config.schema);
+        crate::auth::session::save(&*store, &svc.config.user_id, "rt-saved").unwrap();
+        let mut status = svc.status_rx.clone();
+        status.borrow_and_update();
+
+        resume_saved_session_at_boot(&svc).await;
+        // The first attempt is answered 503; the network is up for every later one.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while auth.refresh_requests().is_empty() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the resume tries to refresh"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        auth.set_refresh_response(
+            "200 OK",
+            &serde_json::json!({
+                "access_token": jwt,
+                "refresh_token": "rt-rotated",
+                "expires_in": 3600,
+            })
+            .to_string(),
+        );
+
+        let live = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            loop {
+                status.changed().await.unwrap();
+                let ev = status.borrow_and_update().clone();
+                if is_live_session_status(&ev) {
+                    return ev;
+                }
+            }
+        })
+        .await
+        .expect("the session starts once the refresh succeeds");
+        assert_eq!(live.user_email, "alice@example.test", "{live:?}");
+        assert!(
+            auth.refresh_requests().len() >= 2,
+            "the refresh was retried before the session started"
+        );
+        assert_eq!(
+            svc.token_store.current().await.unwrap().access_token,
+            jwt,
+            "the session runs on the refreshed token"
+        );
+
+        let mut stream = svc
+            .watch_sync_status(Request::new(WatchSyncStatusRequest {}))
+            .await
+            .unwrap()
+            .into_inner();
+        let ev = stream.next().await.unwrap().unwrap();
+        assert_eq!(ev.user_email, "alice@example.test", "{ev:?}");
+        let identity = svc
+            .get_identity(Request::new(GetIdentityRequest {}))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(identity.email, "alice@example.test");
+        drop(stream);
+        svc.deactivate_locked().await;
+    }
+
+    /// While the refresh of a resumed session keeps failing transiently, the session
+    /// does not start. It retries on the refresh gate's backoff and keeps the saved
+    /// session, in memory and in the keychain: an outage says nothing about the token.
+    #[tokio::test]
+    async fn a_resumed_session_keeps_its_saved_token_and_retries_while_the_refresh_fails() {
+        let auth = crate::auth::fake_worker::FakeWorker::start().await;
+        auth.set_refresh_response("503 Service Unavailable", "{}");
+        let (svc, _dir) = svc_for_auth_at(&auth, "http://127.0.0.1:1", "tenant_demo").await;
+        crate::sync_settings::set_sync_enabled(&svc.node_service, true)
+            .await
+            .unwrap();
+        let store = svc.secrets.store_for(&svc.config.schema);
+        crate::auth::session::save(&*store, &svc.config.user_id, "rt-saved").unwrap();
+        let status = svc.status_rx.clone();
+
+        resume_saved_session_at_boot(&svc).await;
+        // The gate waits 2s after a first transient failure, 4s after a second.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while auth.refresh_requests().len() < 2 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the refresh is retried while the session waits; requests: {}, status: {:?}",
+                auth.refresh_requests().len(),
+                *status.borrow()
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+
+        assert!(
+            !is_live_session_status(&status.borrow()),
+            "no session starts without a token: {:?}",
+            *status.borrow()
+        );
+        assert!(
+            auth.refresh_requests()
+                .iter()
+                .all(|r| r["refresh_token"] == "rt-saved"),
+            "every retry redeems the saved token"
+        );
+        let entry = svc
+            .token_store
+            .current()
+            .await
+            .expect("the saved session stays in memory");
+        assert_eq!(entry.refresh_token.as_deref(), Some("rt-saved"));
+        assert_eq!(
+            crate::auth::session::load(&*store, &svc.config.user_id)
+                .expect("the saved session stays in the keychain")
+                .refresh_token,
+            "rt-saved"
+        );
         svc.deactivate_locked().await;
     }
 
