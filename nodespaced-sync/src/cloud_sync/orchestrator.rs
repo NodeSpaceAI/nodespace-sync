@@ -328,17 +328,7 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
                 // The rotated refresh token was saved by the refresh itself.
                 Ok(RefreshOutcome::Refreshed | RefreshOutcome::Skipped) => {}
                 Ok(RefreshOutcome::ReauthRequired) => {
-                    // The saved refresh token is dead — drop it so we don't retry it
-                    // every boot; fall back to a real sign-in. A failed delete only
-                    // costs a wasted retry next boot (the token is already dead at the
-                    // IdP), so log and carry on.
-                    if let Err(e) = crate::auth::session::clear(
-                        &*handles.secrets.store_for(&config.schema),
-                        &config.user_id,
-                    ) {
-                        warn!(error = %e, tenant = %config.schema, "could not drop the dead persisted session");
-                    }
-                    announce_session_expired(&handles.user_email_tx, &status_tx, &cancel);
+                    end_rejected_session(&handles, &config, &status_tx, &cancel);
                     wait_or_cancel(&cancel, backoff).await;
                     backoff = (backoff * 2).min(BACKOFF_CAP);
                     continue;
@@ -1232,12 +1222,22 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
         // each rotation onto the live bus so realtime/push switch to the
         // new token before the old one is rejected. Single auth owner (token_store +
         // refresh_lock), so no GoTrue race with the boundary refresh (Step 1.5).
+        // A refresh token Supabase Auth rejects stops the live service (`svc_cancel`);
+        // the teardown below then ends the session as expired.
         let token_refresh = {
             let handles = handles.clone();
             let user_id = config.user_id.clone();
             let refresh_cancel = cancel.clone();
+            let stop_session = svc_cancel.clone();
             tokio::spawn(async move {
-                run_in_session_token_refresh(handles, user_id, token_tx, refresh_cancel).await
+                run_in_session_token_refresh(
+                    handles,
+                    user_id,
+                    token_tx,
+                    refresh_cancel,
+                    stop_session,
+                )
+                .await
             })
         };
 
@@ -1294,7 +1294,9 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
         // iteration's replacement.
         let _ = bridge.await;
         let _ = unsynced_sweep.await;
-        let _ = token_refresh.await;
+        // A refresh task that stopped the session did so as its last act, in the poll
+        // that returned, so the abort above cannot take its answer away.
+        let refresh_end = token_refresh.await;
         let _ = status_watch.await;
         let _ = startup_sweep.await;
         let _ = gap_catch_up_task.await;
@@ -1306,6 +1308,19 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
         if cancel.is_cancelled() {
             info!("orchestrator loop: cancelled mid-run");
             return;
+        }
+
+        // Supabase Auth rejected the refresh token while the session ran: the session
+        // ends the way Step 1.5 ends one whose saved sign-in is rejected.
+        if ended_by_a_rejected_refresh(refresh_end.ok(), &handles).await {
+            warn!(
+                uptime_secs = uptime.as_secs(),
+                "orchestrator loop: the session's refresh token was rejected — sync stopped, awaiting a new sign-in"
+            );
+            end_rejected_session(&handles, &config, &status_tx, &cancel);
+            wait_or_cancel(&cancel, backoff).await;
+            backoff = (backoff * 2).min(BACKOFF_CAP);
+            continue;
         }
 
         match result {
@@ -1391,6 +1406,35 @@ fn announce_session_expired(
 ) {
     let _ = user_email_tx.send(String::new());
     publish_session_status(status_tx, cancel, session_expired_event());
+}
+
+/// Whether the live session that just ended must be reported expired: its in-session
+/// refresh saw the refresh token rejected (and emptied the token store), and no sign-in
+/// has filled the store since. A sign-in that landed during that refresh stands.
+async fn ended_by_a_rejected_refresh(
+    end: Option<InSessionRefreshEnd>,
+    handles: &OrchestratorHandles,
+) -> bool {
+    end == Some(InSessionRefreshEnd::Rejected) && handles.current_token().await.is_none()
+}
+
+/// End a session whose refresh token Supabase Auth rejected, at its start or while it
+/// ran (the refresh has already emptied the token store): drop the saved sign-in, so no
+/// restart retries it, and ask the person to sign in again. A failed delete only costs
+/// a wasted retry at the next start (the token is already dead at the IdP), so it is
+/// logged.
+fn end_rejected_session(
+    handles: &OrchestratorHandles,
+    config: &SyncConfig,
+    status_tx: &watch::Sender<SyncStatusEvent>,
+    cancel: &CancellationToken,
+) {
+    if let Err(e) =
+        crate::auth::session::clear(&*handles.secrets.store_for(&config.schema), &config.user_id)
+    {
+        warn!(error = %e, tenant = %config.schema, "could not drop the dead persisted session");
+    }
+    announce_session_expired(&handles.user_email_tx, status_tx, cancel);
 }
 
 /// The pill state and copy for a state that stops the session. The app pairs the
@@ -4157,7 +4201,7 @@ fn membership_key(collection: &str, member: &str) -> String {
 /// (the only path) — so the two never race the rotating refresh token and the
 /// session survives past the access-token lifetime. Stops on cancel, a
 /// closed bus (sync service gone), a cleared store (logout), or a dead refresh
-/// token.
+/// token, which also stops the live service ([`InSessionRefreshEnd::Rejected`]).
 /// Wake one minute INSIDE `refresh_if_due`'s proactive window (the single
 /// library margin, `REFRESH_MARGIN`, 3 minutes) so the refresh actually fires
 /// and the rotated token reaches the socket before expiry: 2 minutes before
@@ -4171,6 +4215,21 @@ const IN_SESSION_MIN_SLEEP: Duration = Duration::from_secs(30);
 const IN_SESSION_ERR_RETRY: Duration = Duration::from_secs(30);
 /// Ceiling on a gate-directed wait (matches the refresh `Retry-After` cap).
 const IN_SESSION_ERR_RETRY_MAX: Duration = Duration::from_secs(300);
+
+/// Move tokio's clock past the in-session refresh's first sleep (the floor, for a token
+/// close to expiry), so a test reaches the refresh without waiting it out. Only the
+/// sleep is skipped: the clock runs again before the refresh goes out, so its HTTP
+/// timeouts are real. Needs a current-thread runtime.
+#[cfg(test)]
+pub(super) async fn skip_to_the_in_session_refresh() {
+    // Let a refresh task spawned just before reach its sleep.
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    tokio::time::pause();
+    tokio::time::advance(IN_SESSION_MIN_SLEEP + Duration::from_secs(1)).await;
+    tokio::time::resume();
+}
 
 /// How long to sleep before the next refresh, given the token's wall-clock expiry.
 /// Pure so the schedule is unit-testable: `expires_at − WAKE_BEFORE_EXPIRY − now`,
@@ -4202,12 +4261,24 @@ fn in_session_error_retry_delay(retry_at: Option<DateTime<Utc>>, now: DateTime<U
     }
 }
 
+/// Why [`run_in_session_token_refresh`] stopped.
+#[derive(Debug, PartialEq, Eq)]
+enum InSessionRefreshEnd {
+    /// Cancelled, signed out, the sync service gone, or nothing to refresh against.
+    Stopped,
+    /// Supabase Auth rejected the refresh token, or the session holds none: the refresh
+    /// emptied the token store and the live service was stopped, for the loop to end
+    /// the session as expired.
+    Rejected,
+}
+
 async fn run_in_session_token_refresh(
     handles: OrchestratorHandles,
     user_id: String,
     token_tx: watch::Sender<String>,
     cancel: CancellationToken,
-) {
+    stop_session: CancellationToken,
+) -> InSessionRefreshEnd {
     // Set after a transient failure whose wait was already served, so the next
     // pass retries straight away instead of also sleeping the (30s-floored)
     // expiry schedule on top of a `Retry-After`.
@@ -4218,11 +4289,11 @@ async fn run_in_session_token_refresh(
             Some(_) if retry_now => Duration::ZERO,
             Some(entry) => in_session_refresh_delay(entry.expires_at, Utc::now()),
             // No token: logged out / cleared — the outer loop owns re-auth.
-            None => return,
+            None => return InSessionRefreshEnd::Stopped,
         };
         retry_now = false;
         tokio::select! {
-            _ = cancel.cancelled() => return,
+            _ = cancel.cancelled() => return InSessionRefreshEnd::Stopped,
             _ = tokio::time::sleep(sleep_dur) => {}
         }
 
@@ -4234,7 +4305,7 @@ async fn run_in_session_token_refresh(
                 "in-session refresh: Supabase URL or anon key not configured — session cannot be \
                  refreshed; sync will stop when the access token expires. Restart to re-authenticate"
             );
-            return;
+            return InSessionRefreshEnd::Stopped;
         };
         match result {
             Ok(RefreshOutcome::Refreshed) => {
@@ -4245,28 +4316,29 @@ async fn run_in_session_token_refresh(
                         // push JWT. A closed bus means the sync
                         // service is gone — stop.
                         if token_tx.send(entry.access_token).is_err() {
-                            return;
+                            return InSessionRefreshEnd::Stopped;
                         }
                         info!("in-session refresh: rotated token published to live sync");
                     }
-                    None => return,
+                    None => return InSessionRefreshEnd::Stopped,
                 }
             }
             // Not due yet (clock skew); the next loop recomputes the sleep.
             Ok(RefreshOutcome::Skipped) => {}
             // Refresh token is dead / absent (a rotated-out token, a server-side
             // revoke, or an injected access-token session with no refresh token).
-            // The store has been cleared and AuthState is ReauthRequired, so the
-            // outer loop re-auths — for the interactive path via a fresh sign-in,
-            // for `--auto-signin` by parking on AuthRequired (no browser to prompt).
-            // Log the terminal state clearly so a wedged dev/test daemon is
-            // diagnosable rather than silently 401-looping.
+            // The store has been cleared and AuthState is ReauthRequired. The live
+            // service would otherwise run on until the access token expires and then
+            // keep retrying with it, so it is stopped here and the loop ends the
+            // session as expired. Nothing awaits between the stop and the return: the
+            // answer is in place before the loop's teardown aborts this task.
             Ok(RefreshOutcome::ReauthRequired) => {
                 warn!(
                     "in-session refresh: session can no longer be refreshed (refresh token \
-                     dead or absent) — sync stopped. Restart to re-authenticate"
+                     dead or absent) — stopping the live session"
                 );
-                return;
+                stop_session.cancel();
+                return InSessionRefreshEnd::Rejected;
             }
             Err(_) => {
                 // Transient / debounced. Wait out the gate's retry-at, which
@@ -4275,7 +4347,7 @@ async fn run_in_session_token_refresh(
                 let retry_at = handles.refresh_lock.lock().await.retry_at();
                 let wait = in_session_error_retry_delay(retry_at, Utc::now());
                 tokio::select! {
-                    _ = cancel.cancelled() => return,
+                    _ = cancel.cancelled() => return InSessionRefreshEnd::Stopped,
                     _ = tokio::time::sleep(wait) => {}
                 }
                 retry_now = true;
@@ -11128,10 +11200,19 @@ mod tests {
         let (token_tx, _rx) = watch::channel(String::new());
         let res = tokio::time::timeout(
             Duration::from_secs(2),
-            run_in_session_token_refresh(handles, "u".into(), token_tx, CancellationToken::new()),
+            run_in_session_token_refresh(
+                handles,
+                "u".into(),
+                token_tx,
+                CancellationToken::new(),
+                CancellationToken::new(),
+            ),
         )
         .await;
-        assert!(res.is_ok(), "should return promptly when logged out");
+        assert_eq!(
+            res.expect("should return promptly when logged out"),
+            InSessionRefreshEnd::Stopped
+        );
     }
 
     /// A due token is redeemed with the refresh grant directly at the configured
@@ -11206,15 +11287,169 @@ mod tests {
             .await;
         let (token_tx, _rx) = watch::channel(String::new());
         let cancel = CancellationToken::new();
+        let stop_session = CancellationToken::new();
         let handle = tokio::spawn(run_in_session_token_refresh(
             handles,
             "u".into(),
             token_tx,
             cancel.clone(),
+            stop_session.clone(),
         ));
         cancel.cancel();
         let res = tokio::time::timeout(Duration::from_secs(2), handle).await;
-        assert!(res.is_ok(), "should stop on cancel");
+        assert_eq!(
+            res.expect("should stop on cancel").unwrap(),
+            InSessionRefreshEnd::Stopped
+        );
+        assert!(
+            !stop_session.is_cancelled(),
+            "a cancel is not a rejection: the live session is left to its owner"
+        );
+    }
+
+    /// A live session ends as expired only when its in-session refresh saw the refresh
+    /// token rejected and the store is still empty: a sign-in that landed during that
+    /// refresh keeps its token, and a session that ended any other way is not expired.
+    #[tokio::test]
+    async fn only_a_rejected_refresh_with_no_sign_in_since_ends_the_session_as_expired() {
+        let (handles, _dir) = test_handles();
+        assert!(ended_by_a_rejected_refresh(Some(InSessionRefreshEnd::Rejected), &handles).await);
+        assert!(!ended_by_a_rejected_refresh(Some(InSessionRefreshEnd::Stopped), &handles).await);
+        assert!(!ended_by_a_rejected_refresh(None, &handles).await);
+        handles
+            .token_store
+            .set(TokenEntry {
+                access_token: "jwt-new-sign-in".into(),
+                refresh_token: Some("rt-new-sign-in".into()),
+                expires_at: Utc::now() + ChronoDuration::hours(1),
+            })
+            .await;
+        assert!(
+            !ended_by_a_rejected_refresh(Some(InSessionRefreshEnd::Rejected), &handles).await,
+            "a sign-in that landed during the rejected refresh stands"
+        );
+    }
+
+    /// Handles whose refresh grant goes to `supabase_url`, holding a token that is due
+    /// for refresh and still authenticates, as a live session's does an hour in.
+    async fn live_session_handles(supabase_url: &str) -> (OrchestratorHandles, tempfile::TempDir) {
+        let (mut handles, dir) = test_handles();
+        handles.supabase_url = supabase_url.to_string();
+        handles.anon_key = "anon".into();
+        handles
+            .token_store
+            .set(TokenEntry {
+                access_token: "jwt".into(),
+                refresh_token: Some("rt-live".into()),
+                expires_at: Utc::now() + ChronoDuration::seconds(60),
+            })
+            .await;
+        (handles, dir)
+    }
+
+    /// Supabase Auth rejects the refresh token while the session is live (400, a 401
+    /// that names the grant, 403, 422): the refresh empties the token store, and the
+    /// in-session refresh stops the live service and reports the rejection, for the
+    /// loop to end the session as expired. Before, it only stopped itself, and the live
+    /// service ran on with no way to renew its token.
+    #[tokio::test]
+    async fn a_refresh_token_rejected_in_session_stops_the_live_session() {
+        let rejections: [(&'static str, &str); 4] = [
+            ("400 Bad Request", r#"{"error":"invalid_grant"}"#),
+            (
+                "401 Unauthorized",
+                r#"{"error_code":"refresh_token_not_found"}"#,
+            ),
+            ("403 Forbidden", r#"{"error":"user_banned"}"#),
+            ("422 Unprocessable Entity", "{}"),
+        ];
+        for (status, body) in rejections {
+            let auth = crate::auth::fake_worker::FakeWorker::start().await;
+            auth.set_refresh_response(status, body);
+            let (handles, _dir) = live_session_handles(&auth.url).await;
+            let (token_tx, _rx) = watch::channel(String::new());
+            let stop_session = CancellationToken::new();
+            let task = tokio::spawn(run_in_session_token_refresh(
+                handles.clone(),
+                "u1".into(),
+                token_tx,
+                CancellationToken::new(),
+                stop_session.clone(),
+            ));
+            skip_to_the_in_session_refresh().await;
+
+            let end = tokio::time::timeout(Duration::from_secs(10), task)
+                .await
+                .unwrap_or_else(|_| panic!("{status}: the in-session refresh ends"))
+                .unwrap();
+            assert_eq!(end, InSessionRefreshEnd::Rejected, "{status}");
+            assert!(
+                stop_session.is_cancelled(),
+                "{status}: the live service is stopped"
+            );
+            assert_eq!(auth.refresh_requests().len(), 1, "{status}");
+            assert!(
+                handles.token_store.current().await.is_none(),
+                "{status}: the dead token is gone"
+            );
+        }
+    }
+
+    /// A refresh that fails for a reason that says nothing about the token (an outage,
+    /// a throttle, a 401 that does not name the grant, no network) keeps the live
+    /// session and its token, and is retried.
+    #[tokio::test]
+    async fn a_transient_in_session_refresh_failure_keeps_the_live_session() {
+        let auth = crate::auth::fake_worker::FakeWorker::start().await;
+        let answered = |status: &'static str, body: &'static str| {
+            (status, auth.url.clone(), Some((status, body)))
+        };
+        let cases = [
+            answered("503 Service Unavailable", "{}"),
+            answered("429 Too Many Requests", "{}"),
+            answered("401 Unauthorized", r#"{"message":"Invalid API key"}"#),
+            // Nothing listens on port 1.
+            ("no network", "http://127.0.0.1:1".to_string(), None),
+        ];
+        for (case, url, answer) in cases {
+            if let Some((status, body)) = answer {
+                auth.set_refresh_response(status, body);
+            }
+            let (handles, _dir) = live_session_handles(&url).await;
+            let (token_tx, _rx) = watch::channel(String::new());
+            let (cancel, stop_session) = (CancellationToken::new(), CancellationToken::new());
+            let task = tokio::spawn(run_in_session_token_refresh(
+                handles.clone(),
+                "u1".into(),
+                token_tx,
+                cancel.clone(),
+                stop_session.clone(),
+            ));
+            skip_to_the_in_session_refresh().await;
+
+            // The failure is recorded on the refresh gate, which the retry waits out.
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while handles.refresh_lock.lock().await.retry_at().is_none() {
+                assert!(
+                    Instant::now() < deadline,
+                    "{case}: the refresh is attempted"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(!task.is_finished(), "{case}: the refresh is retried");
+            assert!(
+                !stop_session.is_cancelled(),
+                "{case}: the live service keeps running"
+            );
+            let entry = handles
+                .token_store
+                .current()
+                .await
+                .unwrap_or_else(|| panic!("{case}: the token is kept"));
+            assert_eq!(entry.refresh_token.as_deref(), Some("rt-live"), "{case}");
+            cancel.cancel();
+            assert_eq!(task.await.unwrap(), InSessionRefreshEnd::Stopped, "{case}");
+        }
     }
 
     #[tokio::test]

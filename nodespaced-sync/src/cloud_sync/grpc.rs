@@ -8206,6 +8206,12 @@ mod tests {
         let saved = crate::auth::session::load(&*store, &svc.config.user_id).expect("saved");
         let handles = svc.handles();
         super::super::seed_resumed_session(&handles, saved).await;
+        start_session(svc, handles).await;
+    }
+
+    /// Register a session on `svc`'s boot database and start it on whatever the token
+    /// store holds (its first sync already confirmed).
+    async fn start_session(svc: &CloudSyncSvc, handles: super::super::OrchestratorHandles) {
         let child = svc
             .session_registrar()
             .begin(svc.default_db_id.clone(), svc.config.schema.clone())
@@ -8361,6 +8367,88 @@ mod tests {
                 .refresh_token,
             "rt-saved"
         );
+        svc.deactivate_locked().await;
+    }
+
+    /// Supabase Auth rejects the refresh token while the session is live (revoked on the
+    /// server, reuse detected, the account disabled). The session ends the way a
+    /// rejection at its start ends it: the dead sign-in is dropped from the keychain and
+    /// from memory, the email is cleared, and the status asks the person to sign in again.
+    #[tokio::test]
+    async fn a_refresh_token_rejected_during_a_live_session_ends_it_and_asks_to_sign_in_again() {
+        let auth = crate::auth::fake_worker::FakeWorker::start().await;
+        let jwt = crate::auth::fake_worker::jwt("uid-alice", "alice@example.test");
+        // Supabase Auth is down when the session starts; the token still authenticates,
+        // so the session starts on it and the in-session refresh renews it later.
+        auth.set_refresh_response("503 Service Unavailable", "{}");
+        let (svc, _dir) = svc_for_auth_at(&auth, "http://127.0.0.1:1", "tenant_demo").await;
+        crate::sync_settings::set_sync_enabled(&svc.node_service, true)
+            .await
+            .unwrap();
+        let store = svc.secrets.store_for(&svc.config.schema);
+        crate::auth::session::save(&*store, &svc.config.user_id, "rt-live").unwrap();
+        svc.token_store
+            .set(TokenEntry {
+                access_token: jwt,
+                refresh_token: Some("rt-live".into()),
+                expires_at: Utc::now() + ChronoDuration::seconds(60),
+            })
+            .await;
+        let mut status = svc.status_rx.clone();
+        status.borrow_and_update();
+
+        start_session(&svc, svc.handles()).await;
+        let live = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            loop {
+                status.changed().await.unwrap();
+                let ev = status.borrow_and_update().clone();
+                if is_live_session_status(&ev) {
+                    return ev;
+                }
+            }
+        })
+        .await
+        .expect("the session starts on the token that still authenticates");
+        assert_eq!(live.user_email, "alice@example.test", "{live:?}");
+
+        // The refresh token is revoked on the server.
+        auth.set_refresh_response("400 Bad Request", r#"{"error":"invalid_grant"}"#);
+        super::super::orchestrator::skip_to_the_in_session_refresh().await;
+
+        let expired = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            loop {
+                let ev = status.borrow_and_update().clone();
+                if ev.reason == PbReason::SessionExpired as i32 {
+                    return ev;
+                }
+                status.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "a rejected refresh asks the person to sign in again; status: {:?}, refresh requests: {}",
+                *status.borrow(),
+                auth.refresh_requests().len()
+            )
+        });
+        assert_eq!(expired.state, PbState::AuthRequired as i32, "{expired:?}");
+        assert_eq!(expired.user_email, "", "{expired:?}");
+        assert!(
+            auth.refresh_requests()
+                .iter()
+                .any(|r| r["refresh_token"] == "rt-live"),
+            "the live session redeemed its refresh token"
+        );
+        assert!(
+            svc.token_store.current().await.is_none(),
+            "the dead token is gone from memory"
+        );
+        assert!(
+            crate::auth::session::load(&*store, &svc.config.user_id).is_none(),
+            "the dead sign-in is dropped from the keychain"
+        );
+        assert_eq!(svc.user_email_rx.borrow().as_str(), "");
         svc.deactivate_locked().await;
     }
 
