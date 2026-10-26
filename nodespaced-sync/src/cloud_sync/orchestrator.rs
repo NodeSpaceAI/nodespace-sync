@@ -124,6 +124,27 @@ pub(super) fn publish_session_status(
     });
 }
 
+/// Publish `email` as this session's signed-in address, unless the session was cancelled.
+///
+/// The rule of [`publish_session_status`], for the email the status stream stamps on every
+/// event: whoever cancels a session writes the email it leaves behind after cancelling, so
+/// a late write from the cancelled session (the address it connects with, landing after a
+/// sign-out) either lands before that write and is replaced, or sees the cancel and is
+/// dropped.
+pub(super) fn publish_session_email(
+    user_email_tx: &watch::Sender<String>,
+    cancel: &CancellationToken,
+    email: String,
+) {
+    user_email_tx.send_if_modified(|current| {
+        if cancel.is_cancelled() {
+            return false;
+        }
+        *current = email;
+        true
+    });
+}
+
 pub fn spawn_orchestrator(
     handles: OrchestratorHandles,
     node_service: Arc<NodeService>,
@@ -281,6 +302,9 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
     const BACKOFF_CAP: Duration = Duration::from_secs(60);
     const HEALTHY_UPTIME: Duration = Duration::from_secs(30);
     let mut backoff = BACKOFF_BASE;
+    // Set while the loop waits in Step 1 for a sign-in, once the wait has been reported:
+    // by Step 1 itself, or as an expired session by `end_rejected_session`.
+    let mut awaiting_sign_in = false;
 
     // Permanently-rejected push ids, shared across every reconnect's sweep so a
     // node the cloud will always reject isn't re-pushed each iteration (see
@@ -304,15 +328,26 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
             let _ = handles.auth_state_tx.send(AuthState::ReauthRequired {
                 reason: crate::auth::ReauthReason::NeverAuthenticated,
             });
-            publish_session_status(
-                &status_tx,
-                &cancel,
-                SyncStatusEvent {
-                    state: PbState::AuthRequired as i32,
-                    detail: "no token — awaiting sign-in".into(),
-                    ..Default::default()
-                },
-            );
+            // The wait is reported once, when it begins. A wake finds nothing new, and
+            // reporting again would replace what was sent while the loop waits: the
+            // "sign in again" of a session that ended expired (reported by
+            // `end_rejected_session`), or a sign-in that failed or was refused.
+            if !awaiting_sign_in {
+                awaiting_sign_in = true;
+                // Nobody is signed in any more. The store can be emptied without the
+                // session ending here (a refresh rejected outside this loop), and the
+                // status stream would stamp the old address on every later event.
+                publish_session_email(&handles.user_email_tx, &cancel, String::new());
+                publish_session_status(
+                    &status_tx,
+                    &cancel,
+                    SyncStatusEvent {
+                        state: PbState::AuthRequired as i32,
+                        detail: "no token — awaiting sign-in".into(),
+                        ..Default::default()
+                    },
+                );
+            }
             tokio::select! {
                 _ = cancel.cancelled() => continue,
                 _ = tokio::time::sleep(backoff) => {},
@@ -321,6 +356,11 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
             backoff = (backoff * 2).min(BACKOFF_CAP);
             continue;
         }
+        // A sign-in ended the wait: its session starts on the base backoff, not on the one
+        // the wait's wakes grew.
+        if std::mem::take(&mut awaiting_sign_in) {
+            backoff = BACKOFF_BASE;
+        }
 
         // --- Step 1.5 — proactive refresh BEFORE using the token (Worker path only) ---
         if let Some(result) = handles.refresh_if_due(&config.user_id).await {
@@ -328,7 +368,8 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
                 // The rotated refresh token was saved by the refresh itself.
                 Ok(RefreshOutcome::Refreshed | RefreshOutcome::Skipped) => {}
                 Ok(RefreshOutcome::ReauthRequired) => {
-                    end_rejected_session(&handles, &config, &status_tx, &cancel);
+                    awaiting_sign_in =
+                        end_rejected_session(&handles, &config, &status_tx, &cancel).await;
                     wait_or_cancel(&cancel, backoff).await;
                     backoff = (backoff * 2).min(BACKOFF_CAP);
                     continue;
@@ -394,7 +435,7 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
             };
             let (state, detail, reason) = terminal_pill(terminal);
             let user_email = jwt_email(&token.access_token).unwrap_or_default();
-            let _ = handles.user_email_tx.send(user_email.clone());
+            publish_session_email(&handles.user_email_tx, &cancel, user_email.clone());
             publish_session_status(
                 &status_tx,
                 &cancel,
@@ -463,7 +504,7 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
         // S6). Decoded from the JWT so it's present on the silent-resume path where
         // the frontend never sees an OAuth response.
         let user_email = jwt_email(&jwt).unwrap_or_default();
-        let _ = handles.user_email_tx.send(user_email.clone());
+        publish_session_email(&handles.user_email_tx, &cancel, user_email.clone());
         // Cloned for the background startup catch-up task below; `jwt` itself is
         // moved into the live `RealtimeConfig` a few lines down.
         let sweep_jwt = jwt.clone();
@@ -1311,13 +1352,16 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
         }
 
         // Supabase Auth rejected the refresh token while the session ran: the session
-        // ends the way Step 1.5 ends one whose saved sign-in is rejected.
-        if ended_by_a_rejected_refresh(refresh_end.ok(), &handles).await {
+        // ends the way Step 1.5 ends one whose saved sign-in is rejected, unless a
+        // sign-in took over meanwhile.
+        if refresh_end.ok() == Some(InSessionRefreshEnd::Rejected)
+            && end_rejected_session(&handles, &config, &status_tx, &cancel).await
+        {
             warn!(
                 uptime_secs = uptime.as_secs(),
                 "orchestrator loop: the session's refresh token was rejected — sync stopped, awaiting a new sign-in"
             );
-            end_rejected_session(&handles, &config, &status_tx, &cancel);
+            awaiting_sign_in = true;
             wait_or_cancel(&cancel, backoff).await;
             backoff = (backoff * 2).min(BACKOFF_CAP);
             continue;
@@ -1404,37 +1448,42 @@ fn announce_session_expired(
     status_tx: &tokio::sync::watch::Sender<SyncStatusEvent>,
     cancel: &CancellationToken,
 ) {
-    let _ = user_email_tx.send(String::new());
+    publish_session_email(user_email_tx, cancel, String::new());
     publish_session_status(status_tx, cancel, session_expired_event());
-}
-
-/// Whether the live session that just ended must be reported expired: its in-session
-/// refresh saw the refresh token rejected (and emptied the token store), and no sign-in
-/// has filled the store since. A sign-in that landed during that refresh stands.
-async fn ended_by_a_rejected_refresh(
-    end: Option<InSessionRefreshEnd>,
-    handles: &OrchestratorHandles,
-) -> bool {
-    end == Some(InSessionRefreshEnd::Rejected) && handles.current_token().await.is_none()
 }
 
 /// End a session whose refresh token Supabase Auth rejected, at its start or while it
 /// ran (the refresh has already emptied the token store): drop the saved sign-in, so no
-/// restart retries it, and ask the person to sign in again. A failed delete only costs
-/// a wasted retry at the next start (the token is already dead at the IdP), so it is
-/// logged.
-fn end_rejected_session(
+/// restart retries it, and ask the person to sign in again. Returns whether it did.
+///
+/// It does not when a sign-in or a sign-out took over after the rejection: the session
+/// was cancelled, or the store holds a token again (a refresh reports the rejection even
+/// when a sign-in set a newer token during its round-trip). That sign-in's keychain item,
+/// email and status stand. The check and the ending run under the transition lock, which
+/// completing a sign-in, signing out and switching the database hold for their whole
+/// change, so a sign-in finishes either before the check (and is seen) or after the
+/// ending (and writes its item, email and status last).
+///
+/// A failed delete only costs a wasted retry at the next start (the token is already
+/// dead at the IdP), so it is logged.
+async fn end_rejected_session(
     handles: &OrchestratorHandles,
     config: &SyncConfig,
     status_tx: &watch::Sender<SyncStatusEvent>,
     cancel: &CancellationToken,
-) {
+) -> bool {
+    let _transition = handles.transition_lock.lock().await;
+    if cancel.is_cancelled() || handles.current_token().await.is_some() {
+        info!("the rejected session was taken over by a sign-in or a sign-out — it is not reported expired");
+        return false;
+    }
     if let Err(e) =
         crate::auth::session::clear(&*handles.secrets.store_for(&config.schema), &config.user_id)
     {
         warn!(error = %e, tenant = %config.schema, "could not drop the dead persisted session");
     }
     announce_session_expired(&handles.user_email_tx, status_tx, cancel);
+    true
 }
 
 /// The pill state and copy for a state that stops the session. The app pairs the
@@ -4611,6 +4660,19 @@ mod tests {
         announce_session_expired(&email_tx, &status_tx, &CancellationToken::new());
         assert!(email_rx.borrow().is_empty());
         assert_eq!(status_rx.borrow().reason, PbReason::SessionExpired as i32);
+    }
+
+    /// A cancelled session announces nothing: whoever cancelled it owns the email and the
+    /// status it leaves.
+    #[test]
+    fn a_cancelled_session_announces_no_expiry() {
+        let (email_tx, email_rx) = tokio::sync::watch::channel("me@example.com".to_string());
+        let (status_tx, status_rx) = tokio::sync::watch::channel(SyncStatusEvent::default());
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        announce_session_expired(&email_tx, &status_tx, &cancelled);
+        assert_eq!(email_rx.borrow().as_str(), "me@example.com");
+        assert_eq!(status_rx.borrow().reason, PbReason::Unspecified as i32);
     }
 
     #[test]
@@ -11121,6 +11183,7 @@ mod tests {
             user_email_tx: watch::channel(String::new()).0,
             state_root: dir.path().to_path_buf(),
             conflict_tx: nodespace_sync::conflict_journal::notice_channel(),
+            transition_lock: Arc::new(Mutex::new(())),
         };
         (handles, dir)
     }
@@ -11307,15 +11370,52 @@ mod tests {
         );
     }
 
-    /// A live session ends as expired only when its in-session refresh saw the refresh
-    /// token rejected and the store is still empty: a sign-in that landed during that
-    /// refresh keeps its token, and a session that ended any other way is not expired.
+    /// A session whose refresh token was rejected is ended (its saved sign-in dropped, the
+    /// email cleared, "sign in again" reported) only while nothing took over: a sign-in
+    /// that filled the store since keeps its saved sign-in, email and status, and so does
+    /// whoever cancelled the session (a sign-out, a switch, a sign-in).
     #[tokio::test]
-    async fn only_a_rejected_refresh_with_no_sign_in_since_ends_the_session_as_expired() {
-        let (handles, _dir) = test_handles();
-        assert!(ended_by_a_rejected_refresh(Some(InSessionRefreshEnd::Rejected), &handles).await);
-        assert!(!ended_by_a_rejected_refresh(Some(InSessionRefreshEnd::Stopped), &handles).await);
-        assert!(!ended_by_a_rejected_refresh(None, &handles).await);
+    async fn a_rejected_session_is_ended_only_while_no_sign_in_or_sign_out_took_over() {
+        let config = SyncConfig {
+            base_url: String::new(),
+            anon_key: String::new(),
+            schema: "tenant_test".into(),
+            collection: String::new(),
+            user_id: "u1".into(),
+            worker_host: String::new(),
+            #[cfg(debug_assertions)]
+            access_token: String::new(),
+        };
+        let signed_in = SyncStatusEvent {
+            state: PbState::Connected as i32,
+            ..Default::default()
+        };
+        // What each case checks: was the session ended, and what did it leave.
+        let ended = |handles: &OrchestratorHandles, status: &watch::Sender<SyncStatusEvent>| {
+            (
+                crate::auth::session::load(&*handles.secrets.store_for("tenant_test"), "u1")
+                    .is_none(),
+                handles.user_email_tx.borrow().is_empty(),
+                status.borrow().reason == PbReason::SessionExpired as i32,
+            )
+        };
+        let setup = || {
+            let (handles, dir) = test_handles();
+            crate::auth::session::save(&*handles.secrets.store_for("tenant_test"), "u1", "rt")
+                .unwrap();
+            handles
+                .user_email_tx
+                .send_replace("alice@example.test".into());
+            (handles, dir, watch::channel(signed_in.clone()).0)
+        };
+
+        // Nothing took over: the session ends as expired.
+        let (handles, _dir, status) = setup();
+        assert!(end_rejected_session(&handles, &config, &status, &CancellationToken::new()).await);
+        assert_eq!(ended(&handles, &status), (true, true, true));
+
+        // A sign-in filled the store after the rejection.
+        let (handles, _dir, status) = setup();
         handles
             .token_store
             .set(TokenEntry {
@@ -11324,9 +11424,22 @@ mod tests {
                 expires_at: Utc::now() + ChronoDuration::hours(1),
             })
             .await;
-        assert!(
-            !ended_by_a_rejected_refresh(Some(InSessionRefreshEnd::Rejected), &handles).await,
-            "a sign-in that landed during the rejected refresh stands"
+        assert!(!end_rejected_session(&handles, &config, &status, &CancellationToken::new()).await);
+        assert_eq!(
+            ended(&handles, &status),
+            (false, false, false),
+            "a sign-in that landed after the rejection stands"
+        );
+
+        // The session was cancelled.
+        let (handles, _dir, status) = setup();
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        assert!(!end_rejected_session(&handles, &config, &status, &cancelled).await);
+        assert_eq!(
+            ended(&handles, &status),
+            (false, false, false),
+            "whoever cancelled the session owns what it leaves"
         );
     }
 

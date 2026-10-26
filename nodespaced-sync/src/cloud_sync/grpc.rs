@@ -2122,10 +2122,12 @@ impl CloudSyncSvc {
                 c.cancel();
             }
         }
-        // The status is sent again now that the session is cancelled (#726). A session
-        // still in its first catch-up can publish `SYNCING` between the send above and the
-        // cancel; its later writes are dropped (`publish_session_status`), so this one
-        // is the last word and a signed-out device always ends in AUTH_REQUIRED.
+        // The email and the status are written again now that the session is cancelled. A
+        // session still starting can publish its address, or `SYNCING` in its first
+        // catch-up, between the writes above and the cancel; its later writes are dropped
+        // (`publish_session_email`, `publish_session_status`), so these are the last word
+        // and a signed-out device always ends in AUTH_REQUIRED with no email.
+        let _ = self.user_email_tx.send(String::new());
         let _ = self.status_tx.send(SyncStatusEvent {
             state: PbState::AuthRequired as i32,
             detail: "signed out".into(),
@@ -8449,6 +8451,582 @@ mod tests {
             "the dead sign-in is dropped from the keychain"
         );
         assert_eq!(svc.user_email_rx.borrow().as_str(), "");
+
+        // It keeps asking while the loop waits for the sign-in.
+        for wake in 0..8 {
+            sit_out_one_loop_wait().await;
+            let now = svc.status_rx.borrow().clone();
+            assert_eq!(
+                (now.state, now.reason),
+                (
+                    PbState::AuthRequired as i32,
+                    PbReason::SessionExpired as i32
+                ),
+                "wait {wake}: still asks to sign in again: {now:?}"
+            );
+        }
+        svc.deactivate_locked().await;
+    }
+
+    /// The first status on `status` that `pred` accepts, waiting up to `secs`.
+    async fn wait_for_status(
+        status: &mut tokio::sync::watch::Receiver<SyncStatusEvent>,
+        what: &str,
+        secs: u64,
+        pred: impl Fn(&SyncStatusEvent) -> bool,
+    ) -> SyncStatusEvent {
+        let found = tokio::time::timeout(Duration::from_secs(secs), async {
+            loop {
+                let ev = status.borrow_and_update().clone();
+                if pred(&ev) {
+                    return ev;
+                }
+                if status.changed().await.is_err() {
+                    return ev;
+                }
+            }
+        })
+        .await;
+        match found {
+            Ok(ev) if pred(&ev) => ev,
+            _ => panic!("{what}; status: {:?}", *status.borrow()),
+        }
+    }
+
+    /// Move tokio's clock past one wait of the orchestrator loop (the backoff after an
+    /// expiry, or a Step 1 wake, both at most the 60s cap), then let the loop run. Only
+    /// in-memory work runs while the clock is paused, so no HTTP timeout fires early.
+    /// Needs a current-thread runtime.
+    async fn sit_out_one_loop_wait() {
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(61)).await;
+        tokio::time::resume();
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// Wait until the session that reports on `status` has ended: its loop has returned
+    /// and dropped the sender.
+    async fn wait_for_the_session_to_end(
+        status: &mut tokio::sync::watch::Receiver<SyncStatusEvent>,
+    ) {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while status.changed().await.is_ok() {}
+        })
+        .await
+        .expect("the cancelled session ends");
+    }
+
+    /// A saved sign-in that Supabase Auth rejects at start asks the person to sign in
+    /// again, and keeps asking while the loop waits for the sign-in: its wakes report
+    /// nothing new, so "Sign in again" does not turn into a plain signed-out view.
+    #[tokio::test]
+    async fn a_rejected_saved_sign_in_keeps_asking_to_sign_in_again_while_the_loop_waits() {
+        let auth = crate::auth::fake_worker::FakeWorker::start().await;
+        auth.set_refresh_response("400 Bad Request", r#"{"error":"invalid_grant"}"#);
+        let (svc, _dir) = svc_for_auth_at(&auth, "http://127.0.0.1:1", "tenant_demo").await;
+        crate::sync_settings::set_sync_enabled(&svc.node_service, true)
+            .await
+            .unwrap();
+        let store = svc.secrets.store_for(&svc.config.schema);
+        crate::auth::session::save(&*store, &svc.config.user_id, "rt-dead").unwrap();
+        let mut status = svc.status_rx.clone();
+        status.borrow_and_update();
+
+        resume_saved_session_at_boot(&svc).await;
+        let expired = wait_for_status(
+            &mut status,
+            "the rejection asks to sign in again",
+            10,
+            |ev| ev.reason == PbReason::SessionExpired as i32,
+        )
+        .await;
+        assert_eq!(expired.state, PbState::AuthRequired as i32, "{expired:?}");
+        assert!(
+            crate::auth::session::load(&*store, &svc.config.user_id).is_none(),
+            "the dead sign-in is dropped from the keychain"
+        );
+
+        // The backoff after the expiry, then the wait's wakes up to the backoff cap.
+        for wake in 0..8 {
+            sit_out_one_loop_wait().await;
+            let now = svc.status_rx.borrow().clone();
+            assert_eq!(
+                (now.state, now.reason),
+                (
+                    PbState::AuthRequired as i32,
+                    PbReason::SessionExpired as i32
+                ),
+                "wait {wake}: still asks to sign in again: {now:?}"
+            );
+        }
+        let mut stream = svc
+            .watch_sync_status(Request::new(WatchSyncStatusRequest {}))
+            .await
+            .unwrap()
+            .into_inner();
+        let ev = stream.next().await.unwrap().unwrap();
+        assert_eq!(ev.reason, PbReason::SessionExpired as i32, "{ev:?}");
+        assert_eq!(ev.user_email, "", "{ev:?}");
+        drop(stream);
+        svc.deactivate_locked().await;
+    }
+
+    /// A sign-in that fails while the loop waits after an expiry keeps its message: the
+    /// loop's wakes do not put a signed-out status over it.
+    #[tokio::test]
+    async fn a_sign_in_that_fails_after_an_expiry_keeps_its_message_while_the_loop_waits() {
+        let auth = crate::auth::fake_worker::FakeWorker::start().await;
+        auth.set_refresh_response("400 Bad Request", r#"{"error":"invalid_grant"}"#);
+        let (svc, _dir) = svc_for_auth_at(&auth, "http://127.0.0.1:1", "tenant_demo").await;
+        crate::sync_settings::set_sync_enabled(&svc.node_service, true)
+            .await
+            .unwrap();
+        let store = svc.secrets.store_for(&svc.config.schema);
+        crate::auth::session::save(&*store, &svc.config.user_id, "rt-dead").unwrap();
+        let mut status = svc.status_rx.clone();
+        status.borrow_and_update();
+        resume_saved_session_at_boot(&svc).await;
+        wait_for_status(
+            &mut status,
+            "the rejection asks to sign in again",
+            10,
+            |ev| ev.reason == PbReason::SessionExpired as i32,
+        )
+        .await;
+
+        // The person signs in again, and the browser cannot be opened.
+        svc.start_signin("attempt-1".into(), String::new(), |_| {
+            Err(anyhow!("the browser could not be opened"))
+        })
+        .await
+        .unwrap();
+        wait_for_status(&mut status, "the failed sign-in is reported", 10, |ev| {
+            ev.reason == PbReason::SignInFailed as i32
+        })
+        .await;
+
+        for wake in 0..8 {
+            sit_out_one_loop_wait().await;
+            let now = svc.status_rx.borrow().clone();
+            assert_eq!(
+                (now.state, now.reason),
+                (PbState::Error as i32, PbReason::SignInFailed as i32),
+                "wait {wake}: the failure stays on screen: {now:?}"
+            );
+        }
+        svc.deactivate_locked().await;
+    }
+
+    /// A refresh rejected outside the loop (here `TriggerSync`) empties the token store
+    /// without ending the session as expired. When the loop then finds no token, nobody
+    /// is signed in, and the status stream stops stamping the old address.
+    #[tokio::test]
+    async fn the_loop_clears_the_email_when_it_finds_the_token_store_empty() {
+        let auth = crate::auth::fake_worker::FakeWorker::start().await;
+        let (svc, _dir) = svc_for_auth_at(&auth, "http://127.0.0.1:1", "tenant_demo").await;
+        crate::sync_settings::set_sync_enabled(&svc.node_service, true)
+            .await
+            .unwrap();
+        // The session that ran had published its address.
+        let _ = svc.user_email_tx.send("alice@example.test".into());
+        svc.token_store
+            .set(TokenEntry {
+                access_token: crate::auth::fake_worker::jwt("uid-alice", "alice@example.test"),
+                refresh_token: Some("rt-dead".into()),
+                expires_at: Utc::now() + ChronoDuration::seconds(60),
+            })
+            .await;
+        auth.set_refresh_response("400 Bad Request", r#"{"error":"invalid_grant"}"#);
+        let err = svc
+            .trigger_sync(Request::new(TriggerSyncRequest {}))
+            .await
+            .expect_err("the refresh is rejected");
+        assert_eq!(err.code(), tonic::Code::Unauthenticated, "{err:?}");
+        assert!(
+            svc.token_store.current().await.is_none(),
+            "precondition: the rejected refresh emptied the token store"
+        );
+        let mut status = svc.status_rx.clone();
+        status.borrow_and_update();
+
+        start_session(&svc, svc.handles()).await;
+        wait_for_status(&mut status, "the loop waits for a sign-in", 10, |ev| {
+            ev.state == PbState::AuthRequired as i32
+        })
+        .await;
+        assert_eq!(svc.user_email_rx.borrow().as_str(), "");
+        let mut stream = svc
+            .watch_sync_status(Request::new(WatchSyncStatusRequest {}))
+            .await
+            .unwrap()
+            .into_inner();
+        let ev = stream.next().await.unwrap().unwrap();
+        assert_eq!(ev.user_email, "", "{ev:?}");
+        drop(stream);
+        svc.deactivate_locked().await;
+    }
+
+    /// A Supabase stand-in that answers every request `404` at once, except a request
+    /// whose first line contains `held` (an RPC a starting session makes right before it
+    /// publishes its address), which it holds until [`HeldRequest::release`] is
+    /// cancelled.
+    struct HeldRequest {
+        url: String,
+        arrived: Arc<tokio::sync::Notify>,
+        release: CancellationToken,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for HeldRequest {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    impl HeldRequest {
+        async fn start(held: &'static str) -> Self {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+            let arrived = Arc::new(tokio::sync::Notify::new());
+            let release = CancellationToken::new();
+            let (on_arrival, released) = (arrived.clone(), release.clone());
+            let task = tokio::spawn(async move {
+                while let Ok((mut sock, _)) = listener.accept().await {
+                    let (on_arrival, released) = (on_arrival.clone(), released.clone());
+                    tokio::spawn(async move {
+                        let mut buf = Vec::new();
+                        let mut chunk = [0u8; 2048];
+                        while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                            match sock.read(&mut chunk).await {
+                                Ok(0) | Err(_) => return,
+                                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                            }
+                        }
+                        let head = String::from_utf8_lossy(&buf);
+                        if head.lines().next().unwrap_or("").contains(held) {
+                            on_arrival.notify_one();
+                            released.cancelled().await;
+                        }
+                        let _ = sock
+                            .write_all(
+                                b"HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\n\
+                                  Content-Length: 2\r\nConnection: close\r\n\r\n{}",
+                            )
+                            .await;
+                        let _ = sock.flush().await;
+                    });
+                }
+            });
+            Self {
+                url,
+                arrived,
+                release,
+                task,
+            }
+        }
+    }
+
+    /// Start a session for alice on `svc`'s boot database against `server`, sign out
+    /// while `server` holds the request the session makes right before it publishes its
+    /// address, then let the session go on until it ends. Returns the email left behind.
+    async fn sign_out_while_a_session_starts(svc: &CloudSyncSvc, server: &HeldRequest) -> String {
+        super::super::write_tenant_binding(
+            &svc.manager,
+            &svc.default_db_id,
+            "tenant_demo",
+            "c-existing",
+            false,
+        )
+        .await
+        .unwrap();
+        svc.token_store
+            .set(TokenEntry {
+                access_token: crate::auth::fake_worker::jwt("uid-alice", "alice@example.test"),
+                refresh_token: Some("rt-live".into()),
+                expires_at: Utc::now() + ChronoDuration::hours(1),
+            })
+            .await;
+        // The session reports on a channel of its own, so its end can be seen.
+        let (session_status_tx, mut session_status) =
+            tokio::sync::watch::channel(SyncStatusEvent::default());
+        let child = svc
+            .session_registrar()
+            .begin(svc.default_db_id.clone(), svc.config.schema.clone())
+            .await;
+        super::super::spawn_orchestrator(
+            svc.handles(),
+            svc.node_service.clone(),
+            svc.config.clone(),
+            session_status_tx,
+            child,
+        );
+        tokio::time::timeout(Duration::from_secs(15), server.arrived.notified())
+            .await
+            .expect("the session reaches the request it makes before publishing its address");
+
+        svc.do_sign_out().await;
+        assert_eq!(svc.user_email_rx.borrow().as_str(), "");
+        server.release.cancel();
+        wait_for_the_session_to_end(&mut session_status).await;
+        let left = svc.user_email_rx.borrow().clone();
+        left
+    }
+
+    /// A Sync config whose Supabase is `server`, for the workspace `tenant_demo`.
+    fn config_for(server: &HeldRequest) -> super::super::SyncConfig {
+        let mut config = make_test_config();
+        config.base_url = server.url.clone();
+        config.schema = "tenant_demo".into();
+        config
+    }
+
+    /// A sign-out that lands while a session is starting, between its token read and
+    /// the moment it publishes its address, leaves no email behind: the address the
+    /// cancelled session writes afterwards is dropped.
+    #[tokio::test]
+    async fn a_sign_out_while_a_session_starts_leaves_no_email() {
+        // The typed-wire probe comes right before the session publishes its address.
+        let server = HeldRequest::start("typed_wire_level").await;
+        let (svc, _dir) = make_test_svc_with(config_for(&server)).await;
+        assert_eq!(
+            sign_out_while_a_session_starts(&svc, &server).await,
+            "",
+            "the cancelled session's address is not left behind"
+        );
+    }
+
+    /// The same for a session that starts on a suspended workspace: the address it
+    /// reports with the suspension, written after the sign-out, is dropped.
+    #[tokio::test]
+    async fn a_sign_out_while_a_suspended_session_starts_leaves_no_email() {
+        // A suspension recorded earlier stands while the status read fails, and that
+        // read comes right before the session reports the suspension with its address.
+        let server = HeldRequest::start("my_tenant_memberships").await;
+        let (svc, _dir) = make_test_svc_with(config_for(&server)).await;
+        {
+            let mut st = svc.sync_state.lock().await;
+            st.set_workspace_terminal(nodespace_sync::state::WorkspaceTerminal::Suspended);
+            st.save().unwrap();
+        }
+        assert_eq!(
+            sign_out_while_a_session_starts(&svc, &server).await,
+            "",
+            "the cancelled session's address is not left behind"
+        );
+    }
+
+    /// Ending a session whose refresh token was rejected waits for a sign-in, sign-out
+    /// or database switch in progress (each holds the transition lock for its whole
+    /// change), so it never interleaves with one; then it ends.
+    #[tokio::test]
+    async fn a_rejected_session_ends_only_after_a_transition_in_progress() {
+        let auth = crate::auth::fake_worker::FakeWorker::start().await;
+        auth.set_refresh_response("400 Bad Request", r#"{"error":"invalid_grant"}"#);
+        let (svc, _dir) = svc_for_auth_at(&auth, "http://127.0.0.1:1", "tenant_demo").await;
+        crate::sync_settings::set_sync_enabled(&svc.node_service, true)
+            .await
+            .unwrap();
+        let store = svc.secrets.store_for(&svc.config.schema);
+        crate::auth::session::save(&*store, &svc.config.user_id, "rt-dead").unwrap();
+        let mut status = svc.status_rx.clone();
+        status.borrow_and_update();
+
+        let transition = svc.transition_lock.clone().lock_owned().await;
+        resume_saved_session_at_boot(&svc).await;
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while auth.refresh_requests().is_empty() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the resumed session redeems its token"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // Long enough for the rejection to be answered and acted on.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(
+            crate::auth::session::load(&*store, &svc.config.user_id).is_some(),
+            "nothing is ended while the transition runs"
+        );
+        assert_ne!(
+            svc.status_rx.borrow().reason,
+            PbReason::SessionExpired as i32,
+            "{:?}",
+            *svc.status_rx.borrow()
+        );
+
+        drop(transition);
+        wait_for_status(&mut status, "then the session ends as expired", 10, |ev| {
+            ev.reason == PbReason::SessionExpired as i32
+        })
+        .await;
+        assert!(crate::auth::session::load(&*store, &svc.config.user_id).is_none());
+        svc.deactivate_locked().await;
+    }
+
+    /// A session that writes its address between a sign-out's first clear of the email
+    /// and the moment the sign-out cancels it does not leave it behind: the sign-out
+    /// clears the email again once the session is cancelled, and the session's writes
+    /// after that are dropped.
+    #[tokio::test]
+    async fn a_sign_out_clears_an_email_its_session_wrote_before_the_cancel() {
+        let (svc, _dir) = make_test_svc().await;
+        let child = svc
+            .session_registrar()
+            .begin(svc.default_db_id.clone(), "tenant_demo".into())
+            .await;
+        let email_tx = svc.handles().user_email_tx;
+        // The session keeps writing its address the way the loop does, once more after it
+        // sees the cancel.
+        let writer = tokio::spawn(async move {
+            loop {
+                let ended = child.is_cancelled();
+                super::super::orchestrator::publish_session_email(
+                    &email_tx,
+                    &child,
+                    "alice@example.test".into(),
+                );
+                if ended {
+                    return;
+                }
+                tokio::task::yield_now().await;
+            }
+        });
+
+        svc.do_sign_out().await;
+        writer.await.unwrap();
+
+        assert_eq!(svc.user_email_rx.borrow().as_str(), "");
+    }
+
+    /// Supabase Auth rejects a saved refresh token while a browser sign-in finishes
+    /// during that refresh: the new sign-in stands. The session the rejection belonged to
+    /// ends, and the new sign-in's keychain item, email and token are kept.
+    #[tokio::test]
+    async fn a_sign_in_that_finishes_during_a_rejected_refresh_keeps_its_saved_session() {
+        let worker = Arc::new(crate::auth::fake_worker::FakeWorker::start().await);
+        let (svc, _dir, _pg) =
+            svc_for_worker_with(&worker, "tenant_demo", default_postgrest().await).await;
+        let store = svc.secrets.store_for("tenant_demo");
+        crate::auth::session::save(&*store, &svc.config.user_id, "rt-dead").unwrap();
+        // The resumed session redeems its saved token at the fake's Supabase Auth route,
+        // which holds the answer.
+        worker.hold_refresh();
+        let mut handles = svc.handles();
+        handles.supabase_url = worker.url.clone();
+        let saved = crate::auth::session::load(&*store, &svc.config.user_id).unwrap();
+        super::super::seed_resumed_session(&handles, saved).await;
+        let (session_status_tx, mut session_status) =
+            tokio::sync::watch::channel(SyncStatusEvent::default());
+        let child = svc
+            .session_registrar()
+            .begin(svc.default_db_id.clone(), "tenant_demo".into())
+            .await;
+        super::super::spawn_orchestrator(
+            handles,
+            svc.node_service.clone(),
+            svc.config.clone(),
+            session_status_tx,
+            child,
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while worker.refresh_requests().is_empty() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the resumed session redeems its token"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // The person signs in in the browser while that refresh is in flight.
+        browser_sign_in(&svc, &worker, "tenant_demo").await.unwrap();
+        let signed_in = svc.token_store.current().await.expect("signed in");
+        assert_eq!(
+            crate::auth::session::load(&*store, &svc.config.user_id)
+                .expect("the sign-in is saved")
+                .refresh_token,
+            "refresh-1"
+        );
+        assert_eq!(svc.user_email_rx.borrow().as_str(), "alice@example.test");
+
+        // Then Supabase Auth answers the old refresh: the saved token is dead.
+        worker.set_refresh_response("400 Bad Request", r#"{"error":"invalid_grant"}"#);
+        worker.release_refresh();
+        wait_for_the_session_to_end(&mut session_status).await;
+
+        assert_eq!(
+            crate::auth::session::load(&*store, &svc.config.user_id)
+                .map(|s| s.refresh_token)
+                .as_deref(),
+            Some("refresh-1"),
+            "the new sign-in's keychain item stays"
+        );
+        assert_eq!(svc.user_email_rx.borrow().as_str(), "alice@example.test");
+        assert_eq!(
+            svc.token_store.current().await.map(|t| t.access_token),
+            Some(signed_in.access_token),
+            "the new sign-in's token stays"
+        );
+        svc.deactivate_locked().await;
+    }
+
+    /// A token that ends the loop's wait for a sign-in starts its session on the base
+    /// backoff, not on the one the wait's wakes grew to the cap: after that session ends,
+    /// the loop is back within seconds, not a minute later. (The token lands without the
+    /// session being replaced, as a sign-in that keeps the loop would.)
+    #[tokio::test]
+    async fn a_token_that_ends_the_wait_starts_its_session_on_the_base_backoff() {
+        let auth = crate::auth::fake_worker::FakeWorker::start().await;
+        auth.set_refresh_response("400 Bad Request", r#"{"error":"invalid_grant"}"#);
+        let (svc, _dir) = svc_for_auth_at(&auth, "http://127.0.0.1:1", "tenant_demo").await;
+        crate::sync_settings::set_sync_enabled(&svc.node_service, true)
+            .await
+            .unwrap();
+        let mut status = svc.status_rx.clone();
+        status.borrow_and_update();
+        start_session(&svc, svc.handles()).await;
+        wait_for_status(&mut status, "the loop waits for a sign-in", 10, |ev| {
+            ev.state == PbState::AuthRequired as i32
+        })
+        .await;
+        // The wait's wakes grow the backoff to its cap.
+        for _ in 0..8 {
+            sit_out_one_loop_wait().await;
+        }
+
+        // A token lands; its refresh is rejected, so its session ends at once as expired.
+        let due = |refresh: &str| TokenEntry {
+            access_token: String::new(),
+            refresh_token: Some(refresh.into()),
+            expires_at: Utc::now(),
+        };
+        svc.token_store.set(due("rt-first")).await;
+        wait_for_status(
+            &mut status,
+            "the rejected token ends its session",
+            10,
+            |ev| ev.reason == PbReason::SessionExpired as i32,
+        )
+        .await;
+        assert_eq!(auth.refresh_requests().len(), 1);
+
+        // Another token lands while the loop sits out its backoff after that session.
+        svc.token_store.set(due("rt-second")).await;
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(3)).await;
+        tokio::time::resume();
+        // Far less than the 60s cap the old backoff would still be waiting out.
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while auth.refresh_requests().len() < 2 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the loop takes the next token after the base backoff"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(auth.refresh_requests()[1]["refresh_token"], "rt-second");
         svc.deactivate_locked().await;
     }
 
