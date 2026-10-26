@@ -51,7 +51,7 @@ await step("1", "operator provisions workspace A with owner O", "rig", async () 
   const [r] = await q(`select count(*)::int n from ${SCHEMA}.provisioning_owner where supabase_uid = $1`, [O.id]);
   const [c] = await q(`select count(*)::int n from ${SCHEMA}.nodes where id = $1`, [RETIRED_DEFAULT_COLLECTION]);
   if (r.n !== 1) throw new Error("provisioning_owner not seeded");
-  const [cols] = await q(`select count(*)::int n from ${SCHEMA}.nodes where node_type = 'collection'`);
+  const [cols] = await q(`select count(*)::int n from ${SCHEMA}.nodes where node_type in ('collection', 'sync-collection')`);
   // The sync half needs cloud migration 25: a fresh workspace holds no collection row at all.
   if (c.n !== 0 || cols.n !== 0) throw new Error(`the cloud schema still seeds a collection (retired default present=${c.n === 1}, collection rows=${cols.n}): cloud migration 25 is not in this schema`);
   return `schema ${SCHEMA}, provisioning_owner seeded, no collection row in the fresh workspace`;
@@ -574,7 +574,7 @@ await step("10p", "a note moved from the top level to under a parent and back to
   const members = async (id: string) => (await q(`select in_node from ${SCHEMA}.relationships where out_node = $1 and relationship_type = 'member_of'`, [id])).map((r: any) => r.in_node as string);
   const parentEdges = async (id: string) => Number((await q(`select count(*)::int n from ${SCHEMA}.relationships where out_node = $1 and relationship_type = 'has_child'`, [id]))[0].n);
   const move = async (id: string, parent?: string) => dO.client.call("node", "MoveNode", { nodeId: id, version: (await dO.client.call("node", "GetNode", { nodeId: id })).nodeData.version, ...(parent ? { newParentId: parent } : {}) });
-  const collectionRows = async () => Number((await q(`select count(*)::int n from ${SCHEMA}.nodes where node_type = 'collection'`))[0].n);
+  const collectionRows = async () => Number((await q(`select count(*)::int n from ${SCHEMA}.nodes where node_type in ('collection', 'sync-collection')`))[0].n);
   const colsBefore = await collectionRows();
   const parent = await mk("move parent root"), note = await mk("note that moves between root and nested");
   await until("both roots in the cloud", async () => (await cloudNode(parent)) && (await cloudNode(note)), 90000, 1000);
@@ -594,7 +594,7 @@ await step("10p", "a note moved from the top level to under a parent and back to
 // A note made at the top level with no collection reaches the cloud as a plain row (no member_of edge, no collection) and shows up on the other device at the top level.
 await step("10p2", "an unfiled root made on O syncs as a plain node: no member_of edge and no collection in the cloud, and it appears on M at the top level (no parent edge, no collection on M)", "sync", async () => {
   if (!mHasNode) throw new Blocked("M never pulled the shared node (step 10)", "sync");
-  const collectionRows = async () => Number((await q(`select count(*)::int n from ${SCHEMA}.nodes where node_type = 'collection'`))[0].n);
+  const collectionRows = async () => Number((await q(`select count(*)::int n from ${SCHEMA}.nodes where node_type in ('collection', 'sync-collection')`))[0].n);
   const colsBefore = await collectionRows();
   const id = (await dO.client.call("node", "CreateNode", { nodeType: "text", content: `unfiled root ${Date.now()}` })).nodeId as string;
   await until("the root in the cloud", async () => !!(await cloudNode(id)), 90000, 1000);
