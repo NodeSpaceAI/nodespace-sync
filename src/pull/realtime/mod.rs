@@ -145,9 +145,11 @@ impl RealtimeConfig {
 /// A reconnect-capable Supabase Realtime subscriber.
 pub struct RealtimeClient {
     config: RealtimeConfig,
-    /// Optional: set to `true` the first time *every* channel join is confirmed,
-    /// so the orchestrator can gate `Connected` on a fully-subscribed connection
-    /// rather than on task spawn or a single channel (see
+    /// Optional: `true` while the connection has had *every* channel join
+    /// confirmed, `false` from the moment it drops until a reconnect joins every
+    /// channel again. The orchestrator reports `Connected` only while it reads
+    /// `true`, so the status follows a fully-subscribed connection rather than task
+    /// spawn, a single channel, or a connection that has since been lost (see
     /// [`crate::supabase_sync::SupabaseSyncService`]).
     established_tx: Option<tokio::sync::watch::Sender<bool>>,
     /// Optional live token source (auth refresh loop). When present, its current
@@ -223,9 +225,11 @@ struct SessionState {
     next_ref: u32,
     /// One entry per replicated table.
     channels: Vec<Channel>,
-    /// Latches `true` the first time **every** channel is confirmed `Joined`.
-    /// Gates the `established` signal (fire once) and the backoff reset — only a
-    /// connection whose channels all joined decays the retry delay.
+    /// Latches `true` the first time **every** channel of this connection is
+    /// confirmed `Joined`. Raises the `established` signal (once per connection;
+    /// [`RealtimeClient::run`] lowers it when the connection drops) and gates the
+    /// backoff reset — only a connection whose channels all joined decays the retry
+    /// delay.
     established: bool,
     /// Ref of the most recent heartbeat, awaiting its `phx_reply`.
     last_heartbeat_ref: Option<String>,
@@ -310,10 +314,22 @@ impl RealtimeClient {
         }
     }
 
-    /// Attach a signal fired (once) when the first channel join is confirmed.
+    /// Attach the `established` signal: raised each time a connection has every
+    /// channel joined, lowered when that connection drops.
     pub fn with_established_signal(mut self, tx: tokio::sync::watch::Sender<bool>) -> Self {
         self.established_tx = Some(tx);
         self
+    }
+
+    /// Set the `established` signal to `joined`, notifying only on a change.
+    fn signal_established(&self, joined: bool) {
+        if let Some(tx) = &self.established_tx {
+            tx.send_if_modified(|current| {
+                let changed = *current != joined;
+                *current = joined;
+                changed
+            });
+        }
     }
 
     /// Attach a live token source. Its current value is used for `phx_join`, and
@@ -353,6 +369,10 @@ impl RealtimeClient {
             match end {
                 SessionEnd::Stop => return Ok(()),
                 SessionEnd::Disconnected(err) => {
+                    // The connection is gone: lower the `established` signal until a
+                    // reconnect joins every channel again, so the status built on it
+                    // leaves `Connected` while the cloud cannot be reached.
+                    self.signal_established(false);
                     // The socket is gone, so any coverage it had is gone with it.
                     // Announced here rather than in the session so it is emitted
                     // exactly once per drop, on every exit path.
@@ -599,9 +619,7 @@ impl RealtimeClient {
                             // fully-subscribed session (not the first channel).
                             if state.all_joined() && !state.established {
                                 state.established = true;
-                                if let Some(tx) = &self.established_tx {
-                                    let _ = tx.send(true);
-                                }
+                                self.signal_established(true);
                                 debug!("realtime: all channels joined — session established");
                             }
                         }
@@ -1527,6 +1545,49 @@ mod tests {
             ["lost", "subscribed", "change:r2"],
             "a rotation's leave + re-join must open and close a gap, not look continuous"
         );
+
+        cancel.cancel();
+        let _ = run.await;
+        server.abort();
+    }
+
+    /// The `established` signal follows the connection, not only its first join: it
+    /// reads `false` from the moment the socket drops until every channel is joined
+    /// again, so a status built on it can leave `Connected` while the client
+    /// reconnects.
+    ///
+    /// Read at the points the pull stream fixes: the signal is lowered before `lost`
+    /// is sent, and the reconnect waits its backoff (at least 375 ms) after it, so
+    /// it still reads the drop when `lost` arrives; the re-join raises it before the
+    /// second `subscribed` is sent.
+    #[tokio::test]
+    async fn established_signal_drops_with_the_socket_and_returns_with_the_rejoin() {
+        let (url, server) = fake_realtime(1, Some(1)).await;
+        let (est_tx, est_rx) = watch::channel(false);
+        let client = client_for(&url, vec!["nodes".into()]).with_established_signal(est_tx);
+        let cancel = CancellationToken::new();
+        let (tx, mut rx) = mpsc::channel(16);
+        let run = {
+            let cancel = cancel.clone();
+            tokio::spawn(async move { client.run(cancel, tx).await })
+        };
+
+        assert_eq!(
+            labels(&drain(&mut rx, 3).await),
+            ["subscribed", "change:r1", "lost"],
+            "joined, then the socket dropped"
+        );
+        assert!(
+            !*est_rx.borrow(),
+            "the drop lowers the signal until the channels are joined again"
+        );
+
+        assert_eq!(
+            labels(&drain(&mut rx, 2).await),
+            ["subscribed", "change:r2"],
+            "the client reconnected and re-joined"
+        );
+        assert!(*est_rx.borrow(), "the re-join raises the signal again");
 
         cancel.cancel();
         let _ = run.await;

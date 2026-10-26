@@ -8468,6 +8468,125 @@ mod tests {
         svc.deactivate_locked().await;
     }
 
+    /// `TriggerSync` refreshes the live session's token, and Supabase Auth rejects the
+    /// refresh token: the refresh empties the token store outside the session. The
+    /// session ends at once the way an in-session rejection ends it (the dead sign-in
+    /// dropped, the email cleared, "Sign in again"), instead of running on with its old
+    /// email and live status until its own refresh time, and then on with no way to
+    /// renew its token.
+    #[tokio::test]
+    async fn a_refresh_token_rejected_by_trigger_sync_ends_the_live_session() {
+        let auth = crate::auth::fake_worker::FakeWorker::start().await;
+        let jwt = crate::auth::fake_worker::jwt("uid-alice", "alice@example.test");
+        // Supabase Auth is down when the session starts; the token still authenticates,
+        // so the session starts on it, and its own refresh waits half a minute.
+        auth.set_refresh_response("503 Service Unavailable", "{}");
+        let (svc, _dir) = svc_for_auth_at(&auth, "http://127.0.0.1:1", "tenant_demo").await;
+        crate::sync_settings::set_sync_enabled(&svc.node_service, true)
+            .await
+            .unwrap();
+        let store = svc.secrets.store_for(&svc.config.schema);
+        crate::auth::session::save(&*store, &svc.config.user_id, "rt-live").unwrap();
+        svc.token_store
+            .set(TokenEntry {
+                access_token: jwt,
+                refresh_token: Some("rt-live".into()),
+                expires_at: Utc::now() + ChronoDuration::seconds(60),
+            })
+            .await;
+        let mut status = svc.status_rx.clone();
+        status.borrow_and_update();
+
+        start_session(&svc, svc.handles()).await;
+        let live = wait_for_status(&mut status, "the session starts", 15, |ev| {
+            is_live_session_status(ev) && !ev.user_email.is_empty()
+        })
+        .await;
+        assert_eq!(live.user_email, "alice@example.test", "{live:?}");
+
+        // The refresh token is revoked on the server, and the app asks for a sync. The
+        // failed refresh at the session start holds the gate for two seconds.
+        auth.set_refresh_response("400 Bad Request", r#"{"error":"invalid_grant"}"#);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            match svc.trigger_sync(Request::new(TriggerSyncRequest {})).await {
+                Err(e) if e.code() == tonic::Code::Unauthenticated => break,
+                Err(e)
+                    if e.code() == tonic::Code::Unavailable
+                        && std::time::Instant::now() < deadline =>
+                {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                other => panic!("TriggerSync reaches Supabase Auth: {other:?}"),
+            }
+        }
+        assert!(svc.token_store.current().await.is_none());
+
+        let expired = wait_for_status(
+            &mut status,
+            "the session ends as expired at once",
+            10,
+            |ev| ev.reason == PbReason::SessionExpired as i32,
+        )
+        .await;
+        assert_eq!(expired.state, PbState::AuthRequired as i32, "{expired:?}");
+        assert_eq!(expired.user_email, "", "{expired:?}");
+        assert_eq!(svc.user_email_rx.borrow().as_str(), "");
+        assert!(
+            crate::auth::session::load(&*store, &svc.config.user_id).is_none(),
+            "the dead sign-in is dropped from the keychain"
+        );
+        svc.deactivate_locked().await;
+    }
+
+    /// A sign-out empties the token store of a live session too, and the in-session
+    /// refresh stops the live service when it sees that. The session still ends signed
+    /// out, never read as an expired sign-in: the sign-out cancels it under the
+    /// transition lock the expiry has to take.
+    #[tokio::test]
+    async fn a_sign_out_during_a_live_session_is_not_read_as_an_expired_sign_in() {
+        let auth = crate::auth::fake_worker::FakeWorker::start().await;
+        let jwt = crate::auth::fake_worker::jwt("uid-alice", "alice@example.test");
+        let (svc, _dir) = svc_for_auth_at(&auth, "http://127.0.0.1:1", "tenant_demo").await;
+        crate::sync_settings::set_sync_enabled(&svc.node_service, true)
+            .await
+            .unwrap();
+        let store = svc.secrets.store_for(&svc.config.schema);
+        crate::auth::session::save(&*store, &svc.config.user_id, "rt-live").unwrap();
+        svc.token_store
+            .set(TokenEntry {
+                access_token: jwt,
+                refresh_token: Some("rt-live".into()),
+                expires_at: Utc::now() + ChronoDuration::hours(1),
+            })
+            .await;
+        let mut status = svc.status_rx.clone();
+        status.borrow_and_update();
+        start_session(&svc, svc.handles()).await;
+        wait_for_status(&mut status, "the session starts", 15, |ev| {
+            is_live_session_status(ev) && !ev.user_email.is_empty()
+        })
+        .await;
+
+        svc.do_sign_out().await;
+
+        for wake in 0..3 {
+            sit_out_one_loop_wait().await;
+            let now = svc.status_rx.borrow().clone();
+            assert_eq!(
+                (now.state, now.reason, now.detail.as_str()),
+                (
+                    PbState::AuthRequired as i32,
+                    PbReason::Unspecified as i32,
+                    "signed out"
+                ),
+                "wait {wake}: signed out, not asked to sign in again: {now:?}"
+            );
+            assert_eq!(svc.user_email_rx.borrow().as_str(), "");
+        }
+        assert!(auth.refresh_requests().is_empty(), "nothing was refreshed");
+    }
+
     /// The first status on `status` that `pred` accepts, waiting up to `secs`.
     async fn wait_for_status(
         status: &mut tokio::sync::watch::Receiver<SyncStatusEvent>,

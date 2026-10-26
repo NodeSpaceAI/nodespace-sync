@@ -158,12 +158,12 @@ impl TokenStore {
     /// callers re-read via [`Self::current`] after waking.
     ///
     /// Notify semantics: a waiter that registers *after* a
-    /// `notify_waiters` call misses it. The loop pattern is
-    /// register → re-check `current` → only wait if still empty —
-    /// safe because Notify's `notified()` is documented to capture
-    /// notifications that fire between creation and the first poll.
-    pub async fn wait_for_change(&self) {
-        self.notify.notified().await
+    /// `notify_waiters` call misses it. The wait registers when this is
+    /// called, not when it is first polled, so the loop pattern is
+    /// call → re-check `current` → await: a change that lands between
+    /// the call and the first poll still wakes it.
+    pub fn wait_for_change(&self) -> tokio::sync::futures::Notified<'_> {
+        self.notify.notified()
     }
 }
 
@@ -213,6 +213,23 @@ mod tests {
 
         store.clear().await;
         assert!(store.current().await.is_none());
+    }
+
+    /// A wait registers when it is created, not when it is first polled: a change that
+    /// lands in between (the caller re-reads the store there) still wakes it.
+    #[tokio::test]
+    async fn a_wait_for_change_sees_a_change_made_before_it_is_polled() {
+        let store = TokenStore::new();
+        store
+            .set(entry(Utc::now() + Duration::seconds(60), Some("rt")))
+            .await;
+
+        let changed = store.wait_for_change();
+        store.clear().await;
+
+        tokio::time::timeout(std::time::Duration::from_secs(1), changed)
+            .await
+            .expect("the clear wakes the wait created before it");
     }
 
     fn entry_with_token(access: &str, expires_at: DateTime<Utc>) -> TokenEntry {

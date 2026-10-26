@@ -409,21 +409,24 @@ pub struct CloudSyncSvc {
     /// `tenant_ledger`, `active` and `sync_state`, and never acquired while any
     /// of those is already held.
     ///
-    /// `activate` (here) and `do_sign_out` (`grpc.rs`) are the two
-    /// externally-reachable entry points that acquire it, before running their
-    /// locked bodies (`activate_locked`, `do_sign_out_locked`). `deactivate` has
-    /// no public wrapper of its own — a real caller only ever reaches
-    /// `deactivate_locked` through `activate(String::new())` or from within
-    /// `activate_locked` itself, both already holding this lock, so it never
-    /// needs to acquire it. `bind_tenant` does NOT pre-acquire it either: it
-    /// calls the public `activate`, which takes the lock fresh for just that
-    /// call, so a bind never re-enters while already holding it — the
-    /// reentrancy hazard the issue this lock closes explicitly calls out.
+    /// Every place that acquires it, each for its whole body:
+    /// - `activate` (here), around `activate_locked`;
+    /// - `do_sign_out` (`grpc.rs`), around `do_sign_out_locked`;
+    /// - `confirm_first_sync` (`grpc.rs`), which starts the parked first sync;
+    /// - `bind_workspace_rpc` (`grpc.rs`, the `BindTenant` RPC), which binds, or
+    ///   unbinds through `unbind_locked`, calling only `*_locked` bodies;
+    /// - `SigninTask::complete` (`grpc.rs`), which finishes a browser sign-in;
+    /// - `end_rejected_session` (`orchestrator.rs`, through
+    ///   [`OrchestratorHandles::transition_lock`]), which ends a session whose
+    ///   refresh token was rejected, holding nothing else.
     ///
-    /// Completing a browser sign-in holds it too (`SigninTask::complete`), and so does the
-    /// orchestrator loop while it ends a session whose refresh token was rejected
-    /// (`end_rejected_session`, through [`OrchestratorHandles::transition_lock`]), holding
-    /// nothing else. Nothing that holds this lock waits for an orchestrator loop.
+    /// `deactivate` has no public wrapper of its own — a real caller only ever
+    /// reaches `deactivate_locked` through `activate(String::new())` or from within
+    /// `activate_locked` itself, both already holding this lock, so it never needs
+    /// to acquire it. Nothing re-enters it: a holder calls only `*_locked` bodies,
+    /// never `activate` or `do_sign_out` (the test helper `bind_tenant` holds
+    /// nothing and calls the public `activate`). Nothing that holds this lock waits
+    /// for an orchestrator loop.
     transition_lock: Arc<Mutex<()>>,
     /// The parked launch of a first sync the person has not confirmed yet.
     first_sync: FirstSyncGate,
