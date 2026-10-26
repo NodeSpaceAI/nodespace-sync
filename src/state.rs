@@ -92,6 +92,12 @@ pub struct SyncStateData {
     #[serde(default)]
     pub known_collections: Vec<String>,
 
+    /// A membership read that looked like a wholesale loss of `known_collections`,
+    /// held until later reads corroborate it (then it is applied) or a normal read
+    /// ends it. Durable, so a restart does not start the count again.
+    #[serde(default)]
+    pub suspect_collection_loss: Option<crate::pull::membership::SuspectLoss>,
+
     /// Identity of the local DB this state tracks (the DB file's creation stamp).
     /// If the DB is reset/replaced without also clearing this state file, the
     /// cursors above would skip re-pulling rows the fresh DB never received (the
@@ -1138,6 +1144,20 @@ impl SyncStateManager {
         self.state.known_collections = collections;
     }
 
+    /// The suspect wholesale loss the membership reconcile is waiting to corroborate.
+    pub fn suspect_collection_loss(&self) -> Option<&crate::pull::membership::SuspectLoss> {
+        self.state.suspect_collection_loss.as_ref()
+    }
+
+    /// Record (or, with `None`, end) the suspect wholesale loss. Caller persists via
+    /// `save`.
+    pub fn set_suspect_collection_loss(
+        &mut self,
+        loss: Option<crate::pull::membership::SuspectLoss>,
+    ) {
+        self.state.suspect_collection_loss = loss;
+    }
+
     // ── Workspace status and the removal wipe ─────────────────────────────────
 
     /// When this database first bound a person to its workspace, if recorded.
@@ -1232,6 +1252,7 @@ impl SyncStateManager {
         self.state.last_rel_cursor = None;
         self.state.last_full_sync = None;
         self.state.known_collections.clear();
+        self.state.suspect_collection_loss = None;
         self.state.pending_deletes.clear();
         self.state.pending_member_removals.clear();
         self.state.held_hard_deletes.clear();
@@ -2915,6 +2936,32 @@ mod tests {
         assert!(mgr.pending_member_removals().is_empty());
     }
 
+    /// The suspect wholesale loss the reconcile is counting survives a restart, so a
+    /// daemon that restarts often still corroborates a real loss.
+    #[test]
+    fn suspect_collection_loss_round_trips() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("sync_state.json");
+        let mut mgr = SyncStateManager::load(path.clone()).unwrap();
+        assert!(mgr.suspect_collection_loss().is_none());
+        let loss = crate::pull::membership::SuspectLoss {
+            dropped: vec!["c-a".into(), "c-b".into()],
+            first_seen: Utc::now(),
+            sightings: 2,
+        };
+        mgr.set_suspect_collection_loss(Some(loss.clone()));
+        mgr.save().unwrap();
+
+        let mut back = SyncStateManager::load(path.clone()).unwrap();
+        assert_eq!(back.suspect_collection_loss(), Some(&loss));
+        back.set_suspect_collection_loss(None);
+        back.save().unwrap();
+        assert!(SyncStateManager::load(path)
+            .unwrap()
+            .suspect_collection_loss()
+            .is_none());
+    }
+
     #[test]
     fn known_collections_round_trip_sorted_and_deduped() {
         let dir = tempdir().unwrap();
@@ -4310,6 +4357,11 @@ mod tests {
         mgr.set_sync_cursor(9);
         mgr.set_rel_cursor(7);
         mgr.set_known_collections(vec!["c1".into()]);
+        mgr.set_suspect_collection_loss(Some(crate::pull::membership::SuspectLoss {
+            dropped: vec!["c1".into()],
+            first_seen: Utc::now(),
+            sightings: 2,
+        }));
         mgr.mark_pending_delete("gone");
         mgr.set_bound_person_id("p", "u");
         mgr.set_workspace_terminal(WorkspaceTerminal::RemovedPendingWipe);
@@ -4325,6 +4377,7 @@ mod tests {
         assert_eq!(back.last_sync_cursor(), None);
         assert_eq!(back.last_rel_cursor(), None);
         assert!(back.known_collections().is_empty());
+        assert!(back.suspect_collection_loss().is_none());
         assert!(back.pending_deletes().is_empty());
         assert_eq!(back.bound_person_id(), Some("p"));
         assert_eq!(
