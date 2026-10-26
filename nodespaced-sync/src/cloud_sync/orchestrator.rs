@@ -13667,6 +13667,59 @@ mod tests {
         );
     }
 
+    /// An owed removal the cloud answers with 401 (the token expired) was never judged
+    /// by the database: it stays owed, with its synced base, and nobody is told of a
+    /// refusal.
+    #[tokio::test]
+    async fn reconcile_keeps_an_owed_removal_answered_with_an_expired_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, _own) = local_node_with_edits(dir.path(), &[]).await;
+        let (base, seen) = spawn_scripted_cloud(Arc::new(|method, path| {
+            match (method, path.split('?').next().unwrap_or("")) {
+                ("DELETE", _) => (
+                    401,
+                    r#"{"code":"PGRST303","message":"JWT expired"}"#.to_string(),
+                ),
+                ("GET", "/rest/v1/relationships") => (
+                    200,
+                    format!(r#"[{{"in_node":"{COLL}","out_node":"{MEMBER}"}}]"#),
+                ),
+                ("GET", "/rest/v1/nodes") => (200, r#"[{"count":2}]"#.to_string()),
+                _ => (200, "[]".to_string()),
+            }
+        }))
+        .await;
+        let (mut ctx, st) = scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        let (journal, _local) = sweep_with_conflicts(&mut ctx, dir.path());
+        filed_note(&ns, &st, true, false).await;
+        st.lock().await.mark_pending_member_removal(COLL, MEMBER);
+
+        let done = ctx
+            .reconcile_member_of_removals("jwt", &CancellationToken::new())
+            .await
+            .unwrap();
+
+        assert_eq!(
+            deletes(&seen.lock().unwrap()).len(),
+            1,
+            "the delete was sent"
+        );
+        assert_eq!(
+            done,
+            MemberOfReconcile {
+                still_owed: 1,
+                ..Default::default()
+            }
+        );
+        assert!(st.lock().await.has_pending_member_removal(COLL, MEMBER));
+        let edge = nodespace_sync::push::postgrest::member_of_edge_id(COLL, MEMBER);
+        assert!(
+            st.lock().await.edge_endpoints(&edge).is_some(),
+            "the synced base is kept for the retry"
+        );
+        assert!(journal.read_all().is_empty(), "no refusal is reported");
+    }
+
     /// An owed removal the cloud cannot take yet stays owed for the next connect.
     #[tokio::test]
     async fn reconcile_keeps_an_owed_removal_when_it_cannot_be_sent() {

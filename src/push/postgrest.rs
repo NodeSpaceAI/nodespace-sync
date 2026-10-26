@@ -458,6 +458,16 @@ pub fn classify_edge_insert(status: u16, body: &str) -> Result<WriteOutcome> {
     classify_insert(status, body, 1)
 }
 
+/// Is this answer to a write the database's final refusal, one a retry cannot change?
+/// Any client error except a 401 (the token expired or was not accepted, so the
+/// database never judged the request: a refreshed token can change the answer), a 408
+/// (timeout) or a 429 (rate limit). The rest goes to [`classify_mutation`], which
+/// turns a 401 without SQLSTATE `42501` (an expired token: PostgREST's `PGRST303`)
+/// into an error, so the caller keeps the write owed.
+fn is_final_client_error(status: u16) -> bool {
+    (400..500).contains(&status) && !matches!(status, 401 | 408 | 429)
+}
+
 /// Classify an UPDATE/DELETE response sent with `Prefer: return=representation`.
 /// The body is the array of affected rows: empty → `NotApplied` (RLS reject /
 /// OCC miss / absent); non-empty → `Applied` at the returned row's `version`
@@ -1486,7 +1496,7 @@ impl PostgrestWriter {
             .context("DELETE member_of edges of a node")?;
         let status = resp.status().as_u16();
         let body = resp.text().await.unwrap_or_default();
-        if (400..500).contains(&status) && status != 401 && status != 408 && status != 429 {
+        if is_final_client_error(status) {
             tracing::warn!(
                 status,
                 node = node_id,
@@ -1533,10 +1543,10 @@ impl PostgrestWriter {
             .context("DELETE member_of request")?;
         let status = resp.status().as_u16();
         let body = resp.text().await.unwrap_or_default();
-        // A client error other than a timeout or a rate limit (a last-admin trigger, a
-        // policy check) is the database's final answer: retrying cannot change it, and an
-        // `Err` would keep the removal owed and block the pull of this edge for ever.
-        if (400..500).contains(&status) && status != 408 && status != 429 {
+        // The database's final answer (a last-admin trigger, a policy check): retrying
+        // cannot change it, and an `Err` would keep the removal owed and block the pull
+        // of this edge for ever. A 401 is not one (see `is_final_client_error`).
+        if is_final_client_error(status) {
             tracing::warn!(status, "member_of delete refused by the database: {body}");
             return Ok(WriteOutcome::NotApplied);
         }
@@ -4056,6 +4066,21 @@ mod tests {
         assert!(matches!(out, WriteOutcome::NotApplied), "{out:?}");
     }
 
+    /// The nested node's membership delete answered with an expired token is an error to
+    /// retry, never the database's final refusal.
+    #[tokio::test]
+    async fn a_nested_nodes_membership_delete_with_an_expired_token_is_retried() {
+        use crate::push::test_server;
+        let script: Arc<test_server::Script> = Arc::new(|_, _| (401, JWT_EXPIRED.to_string()));
+        let (base, _seen) = test_server::spawn(script).await;
+        let writer = PostgrestWriter::new(
+            PostgrestConfig::new(base, "anon", "tenant_test"),
+            Arc::new(EchoGuard::new()),
+        );
+        let out = writer.delete_member_of_edges_of("jwt", "n-1").await;
+        assert!(out.is_err(), "{out:?}");
+    }
+
     /// The cloud's refusal of a NEW membership edge for a node under a parent (`23514`,
     /// hint `root_only_membership`) is recognised, and no other check violation is.
     /// On the re-push of a row the cloud holds, it leaves the row present and unwritten
@@ -4193,18 +4218,26 @@ mod tests {
         assert!(head.contains("relationship_type=eq.member_of"), "{head}");
     }
 
+    /// PostgREST's answer to a request whose token has expired.
+    const JWT_EXPIRED: &str = r#"{"code":"PGRST303","message":"JWT expired"}"#;
+
     /// A client error from the database is its final answer (not an `Err` that would keep
-    /// the removal owed for ever); a server error or a rate limit stays an error to retry.
+    /// the removal owed for ever); a server error, a rate limit or a token the database
+    /// could not authenticate (401: a fresh token changes the answer) stays an error to
+    /// retry.
     #[tokio::test]
     async fn delete_member_of_settles_a_client_error_and_retries_a_server_one() {
         use crate::push::test_server;
-        for (status, settled) in [(400u16, true), (409, true), (429, false), (503, false)] {
-            let script: Arc<test_server::Script> = Arc::new(move |_, _| {
-                (
-                    status,
-                    r#"{"code":"P0001","message":"last admin"}"#.to_string(),
-                )
-            });
+        const LAST_ADMIN: &str = r#"{"code":"P0001","message":"last admin"}"#;
+        for (status, body, settled) in [
+            (400u16, LAST_ADMIN, true),
+            (409, LAST_ADMIN, true),
+            (401, JWT_EXPIRED, false),
+            (408, LAST_ADMIN, false),
+            (429, LAST_ADMIN, false),
+            (503, LAST_ADMIN, false),
+        ] {
+            let script: Arc<test_server::Script> = Arc::new(move |_, _| (status, body.to_string()));
             let (base, _seen, _requests) = test_server::spawn_recording(script).await;
             let writer = PostgrestWriter::new(
                 PostgrestConfig::new(base, "anon", "tenant_test"),

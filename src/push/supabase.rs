@@ -4660,6 +4660,41 @@ mod tests {
             .has_pending_member_removal("coll-a", "note-1"));
     }
 
+    /// A removal the cloud answers with 401 (the token expired) was never judged by the
+    /// database: it is an error, the removal stays owed for the retry, and nobody is told
+    /// of a refusal that did not happen.
+    #[tokio::test]
+    async fn a_removal_answered_with_an_expired_token_stays_owed() {
+        use crate::push::test_server;
+        let (base, _seen, _requests) = test_server::spawn_recording_with_headers(removal_cloud(
+            (401, r#"{"code":"PGRST303","message":"JWT expired"}"#),
+            true,
+        ))
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(Mutex::new(
+            SyncStateManager::load(dir.path().join("state.json")).unwrap(),
+        ));
+        let (handling, _local, _jdir) = handling(true);
+        let consumer = test_consumer_full(
+            &base,
+            typed_fetch("text"),
+            Some(state.clone()),
+            Some(handling.clone()),
+        );
+
+        let r = consumer
+            .handle_rel_delete("node:note-1", "node:coll-a", "member_of", None)
+            .await;
+
+        assert!(r.is_err(), "the failed send is reported");
+        assert!(state
+            .lock()
+            .await
+            .has_pending_member_removal("coll-a", "note-1"));
+        assert!(handling.journal().read_all().is_empty());
+    }
+
     /// A removal from a collection of an AI chat stays on the device: nothing is sent and
     /// nothing is owed (the debt would never be payable).
     #[tokio::test]
