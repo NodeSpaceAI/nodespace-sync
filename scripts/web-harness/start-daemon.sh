@@ -33,6 +33,9 @@ REAL=$(realpath "$BIN")
 case "$REAL" in */debug/*) ;; *) echo "start-daemon: $REAL is not under a debug/ build directory (cargo build -p nodespaced-sync)" >&2; exit 2;; esac
 case "$REAL" in */release/*|*.app/*) echo "start-daemon: use a debug build from cargo build, not a release or bundled daemon" >&2; exit 2;; esac
 umask 077
+mkdir -p "$DIR"
+[ ! -L "$DIR" ] && [ -d "$DIR" ] && [ -O "$DIR" ] || { echo "start-daemon: $DIR is not a plain directory owned by you (symbolic link or another user's); pick another WEB_HARNESS_DIR" >&2; exit 2; }
+chmod 700 "$DIR"
 mkdir -p "$DIR/home" "$DIR/shim"
 chmod 700 "$DIR" "$DIR/home" "$DIR/shim"
 cat > "$DIR/shim/open" <<SHIM
