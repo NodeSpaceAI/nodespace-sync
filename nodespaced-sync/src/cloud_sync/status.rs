@@ -659,7 +659,9 @@ struct SaveOutcome {
 /// acknowledged push, no pulled landing, no write-ahead flag of an incoming row. A note
 /// is "edited since last sync" only when its version is past the version at which
 /// this device last held the cloud's text (`confirmed_local_version`, which a version
-/// tie the cloud won sets one above the sweep mark).
+/// tie the cloud won sets one above the sweep mark). The write-ahead flag counts as the
+/// cloud's only while the note still holds exactly the row it announced
+/// (`incoming_content`, compared with `merge::same_content`).
 async fn save_unsynced_note_with(
     c: &NoteSaver<'_>,
     node_id: &str,
@@ -704,13 +706,26 @@ async fn save_unsynced_note_with(
                     .map(|s| s.last_synced_cloud_version)
                     .filter(|v| *v > 0),
                 state.map_or(0, |s| s.confirmed_local_version),
-                state.is_some_and(|s| s.incoming_from_cloud),
+                state
+                    .filter(|s| s.incoming_from_cloud)
+                    .map(|s| s.incoming_content.clone()),
             )
         };
-        if incoming {
+        if let Some(incoming_content) = incoming {
             // A pulled row whose apply did not settle (the daemon stopped mid-write):
-            // the cloud holds it.
-            return Ok(not_saved);
+            // the cloud holds it, while the local row still holds the content that was
+            // coming. A row flagged and never written (a page that halted before it, or
+            // was aborted) or edited here since holds the person's own text: the checks
+            // below judge it.
+            let cloud_held = incoming_content.is_none_or(|fingerprint| {
+                nodespace_sync::merge::same_content(
+                    &fingerprint,
+                    &nodespace_sync::merge::fingerprint_of_node(&node),
+                )
+            });
+            if cloud_held {
+                return Ok(not_saved);
+            }
         }
         let why = if confirmed > 0 {
             // The cloud held this note's text at `confirmed`: only a later local

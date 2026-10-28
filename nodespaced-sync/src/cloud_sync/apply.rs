@@ -1469,7 +1469,7 @@ impl ApplySupabase for DaemonApply {
             // evidence that the cloud holds this text (the removal journal reads it).
             if let Some((id, _)) = &synced_node {
                 let mut st = sync_state.lock().await;
-                st.note_incoming(std::slice::from_ref(id));
+                st.note_incoming(&[(id.clone(), synced_content.clone())]);
                 if let Err(e) = st.flush_node_marks() {
                     warn!(node_id = %id, error = %e, "pull: could not persist the incoming-row flag");
                 }
@@ -4946,7 +4946,10 @@ mod tests {
         seed_local(&apply.ns, PEER, PEER_TEXT, 1).await;
         {
             let mut st = apply.sync_state.lock().await;
-            st.note_incoming(&[PEER.to_string()]);
+            st.note_incoming(&[(
+                PEER.to_string(),
+                upsert_active(PEER, 1, PEER_TEXT, "2026-06-16T10:05:00Z", 9).synced_content(),
+            )]);
             st.flush_node_marks().unwrap();
         }
 
@@ -4955,6 +4958,51 @@ mod tests {
 
         assert!(saved.is_empty(), "{saved:?}");
         assert!(apply.ns.get_node(PEER).await.unwrap().is_none());
+    }
+
+    /// The flag stands for the row that was coming, not for whatever the note holds
+    /// later: a pull wrote the peer's text and stopped before settling, then the person
+    /// edited the note here. That edit is theirs and is saved.
+    #[tokio::test]
+    async fn an_edit_made_after_an_unsettled_pull_is_journaled() {
+        let (apply, dir) = daemon_apply(0).await;
+        bind_now(&apply).await;
+        const MINE: &str = "00000000-0000-4000-8000-000000c0000b";
+        seed_local(&apply.ns, MINE, "my note", 1).await;
+        {
+            let mut st = apply.sync_state.lock().await;
+            st.mark_synced(MINE, 1);
+            st.confirm_local(MINE, 1);
+            st.note_incoming(&[(
+                MINE.to_string(),
+                upsert_active(MINE, 2, PEER_TEXT, "2026-06-16T10:05:00Z", 9).synced_content(),
+            )]);
+            st.flush_node_marks().unwrap();
+        }
+        // The pull's write lands, the settle never runs; then the person edits.
+        for (version, content) in [(1, PEER_TEXT), (2, "my edit after the pull")] {
+            apply
+                .ns
+                .update_node(
+                    MINE,
+                    version,
+                    nodespace_core::NodeUpdate {
+                        content: Some(content.into()),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+        }
+
+        let state = restarted_state(&dir);
+        let saved = wipe_and_read(&apply, &state, &dir).await;
+
+        assert!(
+            saved.iter().any(|n| n.content == "my edit after the pull"),
+            "the person's edit escaped the journal: {saved:?}"
+        );
+        assert!(!saved.iter().any(|n| n.content == PEER_TEXT), "{saved:?}");
     }
 
     /// #735: a pull that lands a row one version above the cloud's (a version tie the
@@ -5533,7 +5581,10 @@ mod tests {
             st.mark_synced(MINE, 1);
             st.confirm_local(MINE, 1);
             // the pull starts: write-ahead flag
-            st.note_incoming(&[MINE.to_string()]);
+            st.note_incoming(&[(
+                MINE.to_string(),
+                upsert_active(MINE, 2, PEER_TEXT, "2026-06-16T10:05:00Z", 9).synced_content(),
+            )]);
             st.flush_node_marks().unwrap();
             // the older push ack arrives (record_pushed)
             st.confirm_local(MINE, 1);

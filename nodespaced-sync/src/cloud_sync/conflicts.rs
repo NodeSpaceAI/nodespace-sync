@@ -194,7 +194,15 @@ impl LocalResolver for DaemonLocalResolver {
             // Write-ahead, as on every path that writes the cloud's text locally.
             {
                 let mut st = self.sync_state.lock().await;
-                st.note_incoming(std::slice::from_ref(&core.id));
+                st.note_incoming(&[(
+                    core.id.clone(),
+                    Some(nodespace_sync::merge::content_fingerprint(
+                        &node.node_type,
+                        &node.content,
+                        &node.properties,
+                        &node.lifecycle_status,
+                    )),
+                )]);
                 if let Err(e) = st.flush_node_marks() {
                     warn!(node_id, error = %e, "conflict resolved: could not persist the incoming-row flag");
                 }
