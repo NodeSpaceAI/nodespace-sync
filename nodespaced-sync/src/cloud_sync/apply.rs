@@ -17,7 +17,7 @@ use nodespace_sync::conflict_journal::{ConflictCause, ConflictJournal, Supersede
 use nodespace_sync::pull::supabase::{synced_mark_version, ApplySupabase, RemoteApply};
 use nodespace_sync::state::{PushedEdit, SyncStateManager};
 use tokio::sync::{Mutex, Notify};
-use tracing::{debug, error, warn};
+use tracing::{debug, error, info, warn};
 
 /// Safety cap on the live orphan-edge buffer (see [`DaemonApply::pending_edges`]).
 /// An edge whose endpoint node never arrives (e.g. the node is outside this user's
@@ -2339,17 +2339,35 @@ pub async fn apply_cold_rel_sweep_batched(
         .iter()
         .map(|(_, parent, child, order)| (parent.clone(), child.clone(), *order))
         .collect();
-    if let Err(e) = ns.bulk_create_has_child_edges(&has_child_edges).await {
-        warn!(error = %e, "cold rel sweep: bulk has_child failed — falling back to per-row");
-        return ColdRelSweep::FellBack;
+    match ns.bulk_create_has_child_edges(&has_child_edges).await {
+        Err(e) => {
+            warn!(error = %e, "cold rel sweep: bulk has_child failed — falling back to per-row");
+            return ColdRelSweep::FellBack;
+        }
+        // core skips every edge whose child already has a parent here (it never
+        // re-parents) and creates only the rest. A cold sweep also runs on a database
+        // with parent edges of its own: one restored from a backup, rebuilt or
+        // overwritten in place, or rebound with its data, all of which reset the rel
+        // cursor. A skipped edge may name a parent the note is not under here, or
+        // another order: the per-row path judges each one (a newer cloud move takes
+        // the note, a move made here that the cloud has not seen stays), and re-visits
+        // the edges the batch created harmlessly.
+        Ok(created) if created < has_child_edges.len() => {
+            info!(
+                edges = has_child_edges.len(),
+                created,
+                "cold rel sweep: some notes already have a parent here — falling back to per-row"
+            );
+            return ColdRelSweep::FellBack;
+        }
+        Ok(_) => {}
     }
-    // The batch landed — record each edge's cloud id → endpoints so a later
-    // PK-only realtime DELETE resolves, even from a process that restarts
+    // Every edge of the batch landed — record each edge's cloud id → endpoints so a
+    // later PK-only realtime DELETE resolves, even from a process that restarts
     // before ever seeing another upsert for it. This is the reconnect/cold-sweep
-    // counterpart of the live per-row RelUpsert path. (Only a from-scratch sweep runs
-    // here, on a database with no parent edges of its own, so there is no move made
-    // here for these edges to be checked against; a stale record of one, as a
-    // restored database keeps, is forgotten below.)
+    // counterpart of the live per-row RelUpsert path. (Every child was parentless
+    // here, so there is no move made here for these edges to be checked against; a
+    // stale record of one, as a restored database keeps, is forgotten below.)
     for (id, parent, child, _) in &has_child {
         cache_edge_endpoint(order_cache, id, parent, child).await;
         // The cloud's parent is the note's place now: a record of a move made here
@@ -7191,6 +7209,74 @@ mod tests {
                 .reparented_at(EDGE_CHILD, EDGE_B),
             None,
             "the stale record of a move made here is forgotten"
+        );
+    }
+
+    /// A database with parent edges of its own (restored from a backup, rebuilt,
+    /// overwritten in place, rebound with its data) can reach the cold sweep. Here the
+    /// note is under A, the edge this device held from the cloud, and a peer has since
+    /// moved it under B. core's bulk insert skips a child that already has a parent, so
+    /// the sweep must not record B's edge as held, end the note's move record, or call
+    /// the batch applied: it falls back, and the per-row path moves the note under B.
+    #[tokio::test]
+    async fn a_cold_sweep_over_a_note_that_has_a_parent_here_falls_back() {
+        let (apply, _dir) = apply_with_edge_cache().await;
+        apply
+            .ns
+            .create_parent_edge(EDGE_CHILD, EDGE_A, InsertPosition::End)
+            .await
+            .unwrap();
+        let held = nodespace_sync::push::supabase::edge_id(EDGE_A, EDGE_CHILD, "has_child");
+        cache_edge_endpoint(&apply.order_cache, &held, EDGE_A, EDGE_CHILD).await;
+        {
+            let mut st = apply.sync_state.lock().await;
+            st.mark_synced(EDGE_CHILD, 1);
+            st.note_local_parent_edge(EDGE_CHILD, EDGE_A, false, Utc::now());
+        }
+        let peers_move = parent_edge_at(EDGE_B, EDGE_CHILD, "2099-01-01T00:00:00Z");
+
+        let outcome = apply_cold_rel_sweep_batched(
+            &apply.ns,
+            &apply.pending_edges,
+            &apply.order_cache,
+            std::slice::from_ref(&peers_move),
+        )
+        .await;
+
+        assert_eq!(outcome, ColdRelSweep::FellBack);
+        assert_eq!(
+            parent_of(&apply.ns, EDGE_CHILD).await.as_deref(),
+            Some(EDGE_A)
+        );
+        let peers_edge = nodespace_sync::push::supabase::edge_id(EDGE_B, EDGE_CHILD, "has_child");
+        assert!(
+            resolve_edge_endpoint(&apply.order_cache, &peers_edge)
+                .await
+                .is_none(),
+            "the skipped edge is not recorded as held"
+        );
+        assert!(
+            apply
+                .sync_state
+                .lock()
+                .await
+                .reparented_at(EDGE_CHILD, EDGE_A)
+                .is_some(),
+            "the note's move record stays for the per-row judgement"
+        );
+
+        // The per-row fallback the caller runs on `FellBack`.
+        apply_change(
+            &apply.ns,
+            &apply.pending_edges,
+            &apply.order_cache,
+            peers_move,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            parent_of(&apply.ns, EDGE_CHILD).await.as_deref(),
+            Some(EDGE_B)
         );
     }
 
