@@ -83,6 +83,19 @@ impl DaemonLocalResolver {
         }
     }
 
+    /// Does this device hold no row for `node_id`? A date id without a stored row reads
+    /// back as a synthesised placeholder, which is no row; core says whether the date
+    /// node is stored. A read that fails is not "no row".
+    async fn holds_no_row(&self, node_id: &str) -> bool {
+        match self.ns.get_node(node_id).await {
+            Ok(None) => true,
+            Ok(Some(n)) if n.node_type == "date" => {
+                matches!(self.ns.is_persisted(node_id).await, Ok(false))
+            }
+            Ok(Some(_)) | Err(_) => false,
+        }
+    }
+
     fn http() -> Result<reqwest::Client> {
         Ok(super::bounded_http_client()?)
     }
@@ -166,8 +179,7 @@ impl LocalResolver for DaemonLocalResolver {
             // one it had before the delete (a delete the database refused leaves the
             // sync mark at the cloud version), and refusing the restore on it would
             // leave the cloud's live row missing here.
-            let absent =
-                at_version == Some(0) && matches!(self.ns.get_node(node_id).await, Ok(None));
+            let absent = at_version == Some(0) && self.holds_no_row(node_id).await;
             if !absent && recorded >= core.version.max(0) as u64 {
                 debug!(
                     node_id,
@@ -1316,6 +1328,44 @@ mod tests {
         assert!(
             r.replace_with_cloud("2026-10-08", Some(0)).await.unwrap(),
             "the cloud row was applied over the virtual date row"
+        );
+    }
+
+    /// A synced date page deleted here, the delete refused: the sync mark still stands at
+    /// the cloud's version, and the date id reads back as a synthesised placeholder. The
+    /// page is gone all the same, so the restore goes ahead.
+    #[tokio::test]
+    async fn replace_restores_a_deleted_date_page_although_its_sync_mark_is_current() {
+        const DAY: &str = "2026-10-08";
+        let body = r#"[{"id":"2026-10-08","node_type":"date","content":"2026-10-08","properties":{"custom:note":"kept"},"version":3,"modified_at":"2099-01-01T00:00:00Z","sync_seq":9,"is_deleted":false}]"#;
+        let (r, ns, _dir) = resolver(serve_always(200, body).await, true).await;
+        ns.create_node(Node::new_with_id(
+            DAY.into(),
+            "date".into(),
+            DAY.into(),
+            serde_json::json!({"custom:note": "synced"}),
+        ))
+        .await
+        .unwrap();
+        r.sync_state.lock().await.mark_synced(DAY, 3);
+        let stored = ns.get_node(DAY).await.unwrap().unwrap();
+        ns.delete_node(DAY, stored.version).await.unwrap();
+        assert!(!ns.is_persisted(DAY).await.unwrap(), "the page is deleted");
+        assert!(
+            ns.get_node(DAY).await.unwrap().is_some(),
+            "the virtual date row is synthesised on read"
+        );
+
+        assert!(
+            r.replace_with_cloud(DAY, Some(0)).await.unwrap(),
+            "the cloud row is restored"
+        );
+
+        assert!(ns.is_persisted(DAY).await.unwrap(), "the page is back");
+        let restored = ns.get_node(DAY).await.unwrap().unwrap().properties;
+        assert!(
+            restored.to_string().contains("kept"),
+            "the cloud's row: {restored}"
         );
     }
 
