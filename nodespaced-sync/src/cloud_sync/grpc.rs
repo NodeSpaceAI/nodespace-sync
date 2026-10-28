@@ -219,6 +219,10 @@ fn tenant_member_from_row(m: &serde_json::Value) -> TenantMember {
     }
 }
 
+/// Total time the best-effort IdP logout may take. It runs after the local wipe, so it only
+/// bounds how long a sign-out call stays open, well under the app's own deadline.
+const IDP_LOGOUT_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// How long ListMembers waits for the advisory stakeholder gate before answering
 /// without it: the roster must not stall behind a slow gate call.
 const STAKEHOLDER_GATE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -1968,19 +1972,9 @@ impl CloudSyncSvc {
     async fn do_sign_out_locked(&self) {
         // A first sync still waiting for confirmation ends with the session.
         self.first_sync.clear().await;
-        // User-initiated revoke (S-06): BEFORE wiping local state, best-effort tell
-        // the IdP to invalidate this DEVICE's session (scope `local`: the person's
-        // other devices stay signed in, ADR-096 section 7) so a token captured before
-        // sign-out (keychain read, memory dump) can't keep minting access JWTs
-        // afterward. This is distinct from the existing *server-driven* revoke (a dead
-        // refresh token triggers the local wipe); this is the *user-initiated* path the
-        // user's "I signed out, my token is dead" mental model expects. Non-fatal by
-        // design — an offline sign-out (or an IdP outage) must still clear local state
-        // below. It is the daemon's direct call with its own access token and the anon
-        // key: the Worker has no logout route and no Workers KV record is touched.
-        if let Some(access_token) = self.token_store.current().await.map(|t| t.access_token) {
-            self.revoke_session_at_idp(&access_token).await;
-        }
+        // The access token is captured before the wipe empties the store; the IdP
+        // revoke below needs it and runs only after the local state is gone.
+        let access_token = self.token_store.current().await.map(|t| t.access_token);
 
         // Drop the in-memory token FIRST, then wipe the persisted copies. Order is
         // load-bearing: `persist_session` writes the keychain from whatever
@@ -2133,6 +2127,18 @@ impl CloudSyncSvc {
             detail: "signed out".into(),
             ..Default::default()
         });
+        // User-initiated revoke (S-06), AFTER the local wipe: best-effort tell the IdP
+        // to invalidate this DEVICE's session (scope `local`: the person's other
+        // devices stay signed in, ADR-096 section 7) so a token captured before
+        // sign-out (keychain read, memory dump) can't keep minting access JWTs
+        // afterward. It runs last because the app gives the whole SignOut call a
+        // short deadline and drops the handler future when it passes: a hung IdP must
+        // cost only this revoke, never the local wipe. Non-fatal by design. It is the
+        // daemon's direct call with its own access token and the anon key: the Worker
+        // has no logout route and no Workers KV record is touched.
+        if let Some(access_token) = access_token {
+            self.revoke_session_at_idp(&access_token).await;
+        }
         info!("SignOut: cleared in-memory + persisted session; awaiting re-sign-in");
     }
 
@@ -2146,7 +2152,7 @@ impl CloudSyncSvc {
         let base = self.config.base_url.trim_end_matches('/');
         let url = format!("{base}/auth/v1/logout?scope=local");
         let http = match reqwest::Client::builder()
-            .timeout(Duration::from_secs(10))
+            .timeout(IDP_LOGOUT_TIMEOUT)
             .build()
         {
             Ok(c) => c,
@@ -6426,6 +6432,37 @@ mod tests {
             assert!(svc.token_store.current().await.is_none());
             let _ = &pg;
         }
+    }
+
+    /// A logout endpoint that accepts the connection and never answers must not keep the
+    /// credentials on the device: the app drops the SignOut call at its deadline, so the
+    /// local wipe has to be complete before the revoke is attempted.
+    #[tokio::test]
+    async fn sign_out_wipes_locally_even_when_the_call_is_cancelled_during_a_hung_revoke() {
+        let worker = Arc::new(crate::auth::fake_worker::FakeWorker::start().await);
+        let (svc, _dir, _pg) = svc_for_worker(&worker, "").await;
+        browser_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
+        let hang = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = hang.local_addr().unwrap();
+        let _hold = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((sock, _)) = hang.accept().await {
+                held.push(sock);
+            }
+        });
+        let mut svc = svc;
+        svc.config.base_url = format!("http://{addr}");
+
+        let cancelled = tokio::time::timeout(Duration::from_millis(700), svc.do_sign_out()).await;
+        assert!(cancelled.is_err(), "the hung revoke outlives the deadline");
+
+        assert!(svc.token_store.current().await.is_none());
+        assert!(
+            crate::auth::session::load(&*svc.secrets.store_for("tenant_acme"), &svc.config.user_id)
+                .is_none(),
+            "the persisted session is gone"
+        );
+        assert_eq!(svc.status_rx.borrow().state, PbState::AuthRequired as i32);
     }
 
     /// "Sign out and unbind": the database keeps everything it holds, including a
