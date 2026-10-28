@@ -17,6 +17,7 @@
 use std::collections::BTreeSet;
 
 use anyhow::{bail, Context, Result};
+use chrono::{DateTime, Utc};
 
 /// The user's current collection memberships, via `POST /rest/v1/rpc/my_collection_ids`.
 ///
@@ -465,8 +466,9 @@ const WHOLESALE_LOSS_MIN_SET: usize = 4;
 
 /// `true` when a freshly-fetched membership set looks like a transient bad-but-200
 /// RPC (RLS/JWT hiccup, half-applied server state, regression) rather than a real
-/// change — so the caller skips destructive lost-handling (which would otherwise
-/// `drop_collection_subtree` every dropped collection) until corroborated.
+/// change — so the caller holds destructive lost-handling (which would otherwise
+/// `drop_collection_subtree` every dropped collection) until later reads corroborate
+/// it ([`SuspectLoss`]).
 ///
 /// Two cases:
 /// 1. The fetch is **empty** but memberships were previously known.
@@ -487,6 +489,66 @@ pub fn is_suspicious_wholesale_loss(known: &[String], current: &[String]) -> boo
     let retained = current.iter().filter(|c| known.contains(c)).count();
     let dropped = known.len() - retained;
     dropped * 2 > known.len()
+}
+
+/// How many reads in a row must show the same suspect loss before it is applied.
+pub const SUSPECT_LOSS_SIGHTINGS: u32 = 3;
+
+/// The least time, in minutes, between the first and the latest of those reads. The
+/// reconcile runs on connect, on every token refresh and on a 5-minute timer, so a
+/// burst of reconnects cannot corroborate a loss on its own.
+pub const SUSPECT_LOSS_SPAN_MINUTES: i64 = 10;
+
+/// A membership read that [`is_suspicious_wholesale_loss`] flagged, kept until later
+/// reads either confirm it or end it. A transient bad-but-200 answer does not repeat
+/// itself for ten minutes; a real loss does. Holding the loss forever instead would
+/// keep the lost subtrees on the device and, because the known set then never
+/// changes, flag every later read the same way.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SuspectLoss {
+    /// The known collections the reads left out, sorted.
+    pub dropped: Vec<String>,
+    /// When a read first left out exactly these collections.
+    pub first_seen: DateTime<Utc>,
+    /// How many reads in a row have left out exactly these collections.
+    pub sightings: u32,
+}
+
+impl SuspectLoss {
+    /// Count one more suspect read that left out `dropped` at `now`. The same loss as
+    /// `prev` adds a sighting; any other loss starts over.
+    pub fn observe(prev: Option<&SuspectLoss>, dropped: Vec<String>, now: DateTime<Utc>) -> Self {
+        match prev {
+            Some(prev) if prev.dropped == dropped => SuspectLoss {
+                dropped,
+                first_seen: prev.first_seen,
+                sightings: prev.sightings.saturating_add(1),
+            },
+            _ => SuspectLoss {
+                dropped,
+                first_seen: now,
+                sightings: 1,
+            },
+        }
+    }
+
+    /// Seen often enough, and over long enough, to be taken as a real change.
+    pub fn is_corroborated(&self, now: DateTime<Utc>) -> bool {
+        self.sightings >= SUSPECT_LOSS_SIGHTINGS
+            && now - self.first_seen >= chrono::Duration::minutes(SUSPECT_LOSS_SPAN_MINUTES)
+    }
+}
+
+/// The collections of `known` that `current` leaves out, sorted and deduplicated.
+pub fn dropped_collections(known: &[String], current: &[String]) -> Vec<String> {
+    let current: BTreeSet<&String> = current.iter().collect();
+    known
+        .iter()
+        .filter(|k| !current.contains(k))
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
 }
 
 /// Pure diff: what was gained / lost going from `known` to `current`. Order- and
@@ -731,6 +793,55 @@ mod tests {
             &v(&["a", "b", "c", "d"]),
             &v(&["z"])
         ));
+    }
+
+    #[test]
+    fn dropped_collections_are_the_known_ones_left_out_sorted() {
+        assert_eq!(
+            dropped_collections(&v(&["d", "a", "c", "b", "a"]), &v(&["c", "z"])),
+            v(&["a", "b", "d"])
+        );
+        assert!(dropped_collections(&v(&["a"]), &v(&["a", "b"])).is_empty());
+    }
+
+    fn at(minutes: i64) -> DateTime<Utc> {
+        DateTime::<Utc>::from_timestamp(1_800_000_000, 0).unwrap()
+            + chrono::Duration::minutes(minutes)
+    }
+
+    /// The same loss read again adds a sighting and keeps when it was first seen; any
+    /// other loss starts the count over.
+    #[test]
+    fn a_suspect_loss_counts_only_the_same_loss_in_a_row() {
+        let first = SuspectLoss::observe(None, v(&["b", "c"]), at(0));
+        assert_eq!((first.sightings, first.first_seen), (1, at(0)));
+
+        let again = SuspectLoss::observe(Some(&first), v(&["b", "c"]), at(5));
+        assert_eq!((again.sightings, again.first_seen), (2, at(0)));
+
+        let other = SuspectLoss::observe(Some(&again), v(&["b"]), at(7));
+        assert_eq!((other.sightings, other.first_seen), (1, at(7)));
+        assert_eq!(other.dropped, v(&["b"]));
+    }
+
+    /// Corroboration takes both: enough reads, and enough time between the first and
+    /// the latest. A burst of reconnects is not enough, nor are two reads far apart.
+    #[test]
+    fn a_suspect_loss_is_corroborated_by_three_reads_over_ten_minutes() {
+        let mut loss = SuspectLoss::observe(None, v(&["b"]), at(0));
+        for minute in [1, 2] {
+            loss = SuspectLoss::observe(Some(&loss), v(&["b"]), at(minute));
+        }
+        assert_eq!(loss.sightings, SUSPECT_LOSS_SIGHTINGS);
+        assert!(!loss.is_corroborated(at(SUSPECT_LOSS_SPAN_MINUTES - 1)));
+        assert!(loss.is_corroborated(at(SUSPECT_LOSS_SPAN_MINUTES)));
+
+        let two_reads = SuspectLoss {
+            dropped: v(&["b"]),
+            first_seen: at(0),
+            sightings: SUSPECT_LOSS_SIGHTINGS - 1,
+        };
+        assert!(!two_reads.is_corroborated(at(24 * 60)));
     }
 
     #[test]

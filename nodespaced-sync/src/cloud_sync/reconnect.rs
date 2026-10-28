@@ -14,8 +14,9 @@ use nodespace_core::db::LeafDeleteOutcome;
 use nodespace_core::NodeService;
 use nodespace_sync::chat_policy::ChatGate;
 use nodespace_sync::pull::membership::{
-    diff_membership, diff_membership_with_access, fetch_accessible_collections,
-    fetch_my_collections, fetch_reachable_node_ids, is_suspicious_wholesale_loss,
+    diff_membership, diff_membership_with_access, dropped_collections,
+    fetch_accessible_collections, fetch_my_collections, fetch_reachable_node_ids,
+    is_suspicious_wholesale_loss, SuspectLoss, SUSPECT_LOSS_SPAN_MINUTES,
 };
 use nodespace_sync::pull::replay::{
     replay_nodes_by_ids, replay_nodes_since, replay_relationships_since,
@@ -1086,6 +1087,10 @@ pub async fn persist_reconnect_cursor(
 /// retried next reconnect, never swallowed (the same silent-gap guard the cursor
 /// replay uses).
 ///
+/// A read that looks like a wholesale loss ([`is_suspicious_wholesale_loss`]) still
+/// applies its gains; its losses wait until later reads corroborate them
+/// ([`wholesale_loss_held`]).
+///
 /// Returns a [`ReconcileWitness`] on EVERY path (including the fail-safe early
 /// returns — the reconcile still executed and made its decision this cycle). The
 /// witness is the token [`persist_reconnect_cursor`] requires to release the
@@ -1124,16 +1129,13 @@ pub async fn reconcile_membership(
 
     let known = sync_state.lock().await.known_collections().to_vec();
 
-    // Wholesale-loss guard: an empty `current` when we previously knew memberships
-    // is far more likely a transient bad-but-200 RPC than the user genuinely
-    // leaving every collection. Treat it as suspect — skip (no drops, no persist)
-    // and re-fetch next reconnect, rather than hard-deleting ALL local data on one
-    // successful-looking GET.
-    if is_suspicious_wholesale_loss(&known, &current) {
-        warn!(
-            known = known.len(),
-            "membership reconcile: my_collection_ids returned empty but memberships were known — treating as suspect, skipping"
-        );
+    // Wholesale-loss guard: an empty `current` when memberships were known, or one
+    // that leaves out most of a larger known set, is more likely a transient
+    // bad-but-200 RPC than a real change. Its losses are held (no drop) until later
+    // reads corroborate them; its gains are additive and apply now.
+    let hold_losses = wholesale_loss_held(config, jwt, sync_state, &known, &current).await;
+    if hold_losses && current.iter().all(|c| known.contains(c)) {
+        // Nothing gained, and the losses wait for corroboration.
         return ReconcileWitness { cycle };
     }
 
@@ -1154,7 +1156,7 @@ pub async fn reconcile_membership(
         .collect::<std::collections::BTreeSet<_>>()
         .into_iter()
         .collect();
-    let delta = match fetch_accessible_collections(
+    let mut delta = match fetch_accessible_collections(
         &http,
         &config.base_url,
         &config.anon_key,
@@ -1180,8 +1182,11 @@ pub async fn reconcile_membership(
             diff_membership(&known, &current)
         }
     };
+    if hold_losses {
+        delta.lost.clear();
+    }
     if delta.is_empty() {
-        // Steady state: `known` already equals the accessible set.
+        // Steady state (`known` already equals the accessible set), or only held losses.
         return ReconcileWitness { cycle };
     }
     info!(gained = ?delta.gained, lost = ?delta.lost, "membership reconcile: applying delta");
@@ -1416,6 +1421,89 @@ pub async fn reconcile_membership(
     }
 
     ReconcileWitness { cycle }
+}
+
+/// Whether the losses of this membership read must be held back: `true` while the read
+/// looks like a wholesale loss ([`is_suspicious_wholesale_loss`]) that later reads have
+/// not corroborated yet. The same collections must be missing from several reads in a
+/// row spread over at least [`SUSPECT_LOSS_SPAN_MINUTES`] minutes
+/// ([`SuspectLoss::is_corroborated`]); a read that does not look like a wholesale loss
+/// ends the count.
+///
+/// A suspect read counts only while the workspace status reads active. A suspended or
+/// removed identity also reads an empty set, and that case belongs to the status path,
+/// never to a collection drop.
+async fn wholesale_loss_held(
+    config: &SyncConfig,
+    jwt: &str,
+    sync_state: &Arc<Mutex<SyncStateManager>>,
+    known: &[String],
+    current: &[String],
+) -> bool {
+    // A gain grows the known set, which can make the same omission fall under the
+    // wholesale threshold; a read that still omits every recorded collection keeps
+    // counting, so a gain cannot shorten the corroboration.
+    let still_omits_recorded = sync_state
+        .lock()
+        .await
+        .suspect_collection_loss()
+        .is_some_and(|rec| {
+            !rec.dropped.is_empty()
+                && rec
+                    .dropped
+                    .iter()
+                    .all(|d| known.contains(d) && !current.contains(d))
+        });
+    if !is_suspicious_wholesale_loss(known, current) && !still_omits_recorded {
+        let mut st = sync_state.lock().await;
+        if st.suspect_collection_loss().is_some() {
+            st.set_suspect_collection_loss(None);
+            if let Err(e) = st.save() {
+                warn!(error = %e, "membership reconcile: suspect-loss save failed");
+            }
+        }
+        return false;
+    }
+    let dropped = dropped_collections(known, current);
+    let shape = if current.is_empty() {
+        "returned no collections"
+    } else {
+        "left out more than half of the known collections"
+    };
+    if check_workspace_status(config, jwt).await != WorkspaceStatus::Active {
+        warn!(
+            known = known.len(),
+            dropped = dropped.len(),
+            "membership reconcile: my_collection_ids {shape} and the workspace is not proven active — holding the losses"
+        );
+        return true;
+    }
+    let now = chrono::Utc::now();
+    let mut st = sync_state.lock().await;
+    let seen = SuspectLoss::observe(st.suspect_collection_loss(), dropped, now);
+    let corroborated = seen.is_corroborated(now);
+    let (sightings, dropped) = (seen.sightings, seen.dropped.len());
+    st.set_suspect_collection_loss(Some(seen));
+    if let Err(e) = st.save() {
+        warn!(error = %e, "membership reconcile: suspect-loss save failed");
+    }
+    if corroborated {
+        warn!(
+            known = known.len(),
+            dropped,
+            sightings,
+            "membership reconcile: my_collection_ids {shape} on every read for {SUSPECT_LOSS_SPAN_MINUTES}+ minutes — applying the losses"
+        );
+        false
+    } else {
+        warn!(
+            known = known.len(),
+            dropped,
+            sightings,
+            "membership reconcile: my_collection_ids {shape} — suspect, holding the losses until later reads confirm them"
+        );
+        true
+    }
 }
 
 /// The AI-chat gate of the database `ns` serves, over its Sync state's setting. Each
@@ -3339,8 +3427,19 @@ mod tests {
     /// the way PostgREST does: it applies the probe's `node_type` and `id` filters to
     /// the `collections` rows (`(id, cloud node_type)`). `my_collection_ids` answers
     /// `current`, the reachability call `reachable`, a node fetch by id the matching
-    /// `rows`, everything else an empty list.
+    /// `rows`, the workspace status an active row, everything else an empty list.
     async fn spawn_membership_cloud(
+        collections: Vec<(String, String)>,
+        current: Vec<String>,
+        reachable: Vec<String>,
+        rows: Vec<serde_json::Value>,
+    ) -> String {
+        spawn_membership_cloud_with_status("active", collections, current, reachable, rows).await
+    }
+
+    /// [`spawn_membership_cloud`] whose workspace status row reads `status`.
+    async fn spawn_membership_cloud_with_status(
+        status: &'static str,
         collections: Vec<(String, String)>,
         current: Vec<String>,
         reachable: Vec<String>,
@@ -3377,6 +3476,10 @@ mod tests {
                             .map(|(_, v)| v.into_owned())
                     };
                     let body = match url.path() {
+                        "/rest/v1/rpc/my_tenant_memberships" => serde_json::json!([{
+                            "tenant": "tenant_demo", "schema": "tenant_demo", "status": status
+                        }])
+                        .to_string(),
                         "/rest/v1/rpc/my_collection_ids" => serde_json::json!(current).to_string(),
                         "/rest/v1/rpc/collection_reachable_node_ids" => {
                             serde_json::json!(reachable).to_string()
@@ -3544,6 +3647,292 @@ mod tests {
             sync_state.lock().await.known_collections(),
             [PLAIN_COLLECTION.to_string(), TYPED_COLLECTION.to_string()],
             "the gained collection is known once caught up"
+        );
+    }
+
+    // ── the wholesale-loss guard ────────────────────────────────────────────
+
+    use nodespace_sync::pull::membership::SUSPECT_LOSS_SIGHTINGS;
+
+    /// The id of test collection `n`.
+    fn coll(n: u8) -> String {
+        format!("00000000-0000-4000-8000-0000000001{n:02x}")
+    }
+
+    /// The id of the note filed under test collection `n`.
+    fn coll_note(n: u8) -> String {
+        format!("00000000-0000-4000-8000-0000000002{n:02x}")
+    }
+
+    /// Collections `ns` known to the device, each held locally with a note under it.
+    async fn known_collections_with_notes(
+        dir: &std::path::Path,
+        ns_known: &[u8],
+    ) -> (Arc<NodeService>, Arc<Mutex<SyncStateManager>>) {
+        let ids: Vec<String> = ns_known.iter().map(|n| coll(*n)).collect();
+        let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let (ns, sync_state) = membership_fixture(dir, &refs).await;
+        for n in ns_known {
+            for (id, content) in [(coll(*n), "a collection"), (coll_note(*n), "a note")] {
+                ns.create_node(Node::new_with_id(
+                    id,
+                    "text".into(),
+                    content.into(),
+                    serde_json::json!({}),
+                ))
+                .await
+                .unwrap();
+            }
+            ns.create_parent_edge(&coll_note(*n), &coll(*n), InsertPosition::End)
+                .await
+                .unwrap();
+        }
+        (ns, sync_state)
+    }
+
+    async fn holds(ns: &Arc<NodeService>, n: u8) -> bool {
+        ns.get_node(&coll(n)).await.unwrap().is_some()
+            && ns.get_node(&coll_note(n)).await.unwrap().is_some()
+    }
+
+    fn typed(ids: &[u8]) -> Vec<(String, String)> {
+        ids.iter()
+            .map(|n| (coll(*n), "collection".to_string()))
+            .collect()
+    }
+
+    fn colls(ids: &[u8]) -> Vec<String> {
+        ids.iter().map(|n| coll(*n)).collect()
+    }
+
+    async fn reconcile_against(
+        base: String,
+        ns: &Arc<NodeService>,
+        st: &Arc<Mutex<SyncStateManager>>,
+    ) {
+        let config = crate::cloud_sync::subtree_gate::test_support::test_config(base);
+        let _witness = reconcile_membership(&config, "jwt", ns, st, CycleToken::mint()).await;
+    }
+
+    /// Move the first sighting of the suspect loss on record `minutes` into the past.
+    async fn backdate_suspect_loss(st: &Arc<Mutex<SyncStateManager>>, minutes: i64) {
+        let mut st = st.lock().await;
+        let mut loss = st
+            .suspect_collection_loss()
+            .cloned()
+            .expect("a suspect loss on record");
+        loss.first_seen -= chrono::Duration::minutes(minutes);
+        st.set_suspect_collection_loss(Some(loss));
+    }
+
+    /// The person left three of five collections and joined a sixth. The read leaves
+    /// out more than half of the known set, so the three losses wait for corroboration,
+    /// but the gained collection is caught up at once: the note filed into it before
+    /// the gain arrives. The guard used to return before the gain, and since nothing
+    /// then changed the known set it did so on every later read.
+    #[tokio::test]
+    async fn a_suspect_loss_holds_its_drops_but_still_catches_up_a_gained_collection() {
+        let rows = vec![
+            serde_json::json!({
+                "id": coll(6), "node_type": "collection", "content": "Joined",
+                "properties": {}, "version": 1, "modified_at": "2026-01-01T00:00:00Z",
+                "sync_seq": 3, "is_deleted": false
+            }),
+            serde_json::json!({
+                "id": coll_note(6), "node_type": "text", "content": "filed before the gain",
+                "properties": {}, "version": 1, "modified_at": "2026-01-01T00:00:00Z",
+                "sync_seq": 4, "is_deleted": false
+            }),
+        ];
+        let cloud = spawn_membership_cloud(
+            typed(&[1, 2, 6]),
+            colls(&[1, 2, 6]),
+            vec![coll(6), coll_note(6)],
+            rows,
+        )
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, st) = known_collections_with_notes(dir.path(), &[1, 2, 3, 4, 5]).await;
+
+        reconcile_against(cloud, &ns, &st).await;
+
+        assert!(
+            ns.get_node(&coll_note(6)).await.unwrap().is_some(),
+            "the note filed into the gained collection is pulled"
+        );
+        for n in [3, 4, 5] {
+            assert!(
+                holds(&ns, n).await,
+                "collection {n}: a suspect loss is not dropped yet"
+            );
+        }
+        assert_eq!(
+            st.lock().await.known_collections(),
+            colls(&[1, 2, 3, 4, 5, 6]),
+            "the gain is known; the held losses stay known"
+        );
+        let loss = st.lock().await.suspect_collection_loss().cloned();
+        assert_eq!(
+            loss.map(|l| (l.dropped, l.sightings)),
+            Some((colls(&[3, 4, 5]), 1)),
+            "the suspect loss is on record"
+        );
+    }
+
+    /// The same loss read again and again is real once it has lasted: three reads over
+    /// ten minutes drop the lost collections. Fewer reads, or three in a burst, drop
+    /// nothing. The next normal read ends the record.
+    #[tokio::test]
+    async fn a_suspect_loss_read_three_times_over_ten_minutes_is_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, st) = known_collections_with_notes(dir.path(), &[1, 2, 3, 4, 5]).await;
+        let suspect = || spawn_membership_cloud(typed(&[1]), colls(&[1]), vec![], vec![]);
+
+        for _ in 0..SUSPECT_LOSS_SIGHTINGS {
+            reconcile_against(suspect().await, &ns, &st).await;
+        }
+        for n in [2, 3, 4, 5] {
+            assert!(
+                holds(&ns, n).await,
+                "collection {n}: three reads in a burst drop nothing"
+            );
+        }
+
+        backdate_suspect_loss(&st, SUSPECT_LOSS_SPAN_MINUTES).await;
+        reconcile_against(suspect().await, &ns, &st).await;
+
+        assert!(holds(&ns, 1).await, "the collection still read is kept");
+        for n in [2, 3, 4, 5] {
+            assert!(
+                ns.get_node(&coll(n)).await.unwrap().is_none()
+                    && ns.get_node(&coll_note(n)).await.unwrap().is_none(),
+                "collection {n}: the corroborated loss is dropped"
+            );
+        }
+        assert_eq!(st.lock().await.known_collections(), colls(&[1]));
+
+        reconcile_against(suspect().await, &ns, &st).await;
+        assert!(
+            st.lock().await.suspect_collection_loss().is_none(),
+            "a normal read ends the record"
+        );
+    }
+
+    /// A read that shows the known collections again ends the count: the next suspect
+    /// read starts over, so a flaky answer that comes and goes never adds up.
+    #[tokio::test]
+    async fn a_normal_read_between_suspect_reads_starts_the_count_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, st) = known_collections_with_notes(dir.path(), &[1, 2, 3, 4, 5]).await;
+        let suspect = || spawn_membership_cloud(typed(&[1]), colls(&[1]), vec![], vec![]);
+        let all = [1, 2, 3, 4, 5];
+
+        for _ in 0..2 {
+            reconcile_against(suspect().await, &ns, &st).await;
+        }
+        reconcile_against(
+            spawn_membership_cloud(typed(&all), colls(&all), vec![], vec![]).await,
+            &ns,
+            &st,
+        )
+        .await;
+        assert!(st.lock().await.suspect_collection_loss().is_none());
+
+        reconcile_against(suspect().await, &ns, &st).await;
+        backdate_suspect_loss(&st, SUSPECT_LOSS_SPAN_MINUTES).await;
+        reconcile_against(suspect().await, &ns, &st).await;
+
+        for n in [2, 3, 4, 5] {
+            assert!(
+                holds(&ns, n).await,
+                "collection {n}: two reads since the normal one"
+            );
+        }
+        assert_eq!(
+            st.lock()
+                .await
+                .suspect_collection_loss()
+                .map(|l| l.sightings),
+            Some(2)
+        );
+    }
+
+    /// A gained collection grows the known set, so the same omission can fall under the
+    /// wholesale threshold on the next read. A recorded loss that the read still omits
+    /// keeps counting instead of being applied at once.
+    #[tokio::test]
+    async fn a_gain_does_not_shorten_the_corroboration_of_a_held_loss() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, st) = known_collections_with_notes(dir.path(), &[1, 2, 3, 4, 5]).await;
+        let rows: Vec<serde_json::Value> = [6u8, 7, 8]
+            .iter()
+            .map(|n| {
+                serde_json::json!({
+                    "id": coll(*n), "node_type": "collection", "content": "Joined",
+                    "properties": {}, "version": 1, "modified_at": "2026-01-01T00:00:00Z",
+                    "sync_seq": 3, "is_deleted": false
+                })
+            })
+            .collect();
+        let read = || {
+            spawn_membership_cloud(
+                typed(&[1, 2, 6, 7, 8]),
+                colls(&[1, 2, 6, 7, 8]),
+                colls(&[6, 7, 8]),
+                rows.clone(),
+            )
+        };
+
+        reconcile_against(read().await, &ns, &st).await;
+        assert_eq!(
+            st.lock().await.known_collections(),
+            colls(&[1, 2, 3, 4, 5, 6, 7, 8]),
+            "the gains are known on the first read"
+        );
+        reconcile_against(read().await, &ns, &st).await;
+
+        for n in [3, 4, 5] {
+            assert!(
+                holds(&ns, n).await,
+                "collection {n}: one more read of the same loss is not corroboration"
+            );
+        }
+        assert_eq!(
+            st.lock()
+                .await
+                .suspect_collection_loss()
+                .map(|l| l.sightings),
+            Some(2)
+        );
+    }
+
+    /// A suspended or removed identity also reads no collections. A read taken while
+    /// the workspace is not proven active is never counted and never drops, even with
+    /// a corroborated loss on record: that case belongs to the status path.
+    #[tokio::test]
+    async fn a_suspect_read_while_the_workspace_is_not_active_drops_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, st) = known_collections_with_notes(dir.path(), &[1, 2]).await;
+        let corroborated = SuspectLoss {
+            dropped: colls(&[1, 2]),
+            first_seen: chrono::Utc::now() - chrono::Duration::minutes(60),
+            sightings: SUSPECT_LOSS_SIGHTINGS,
+        };
+        st.lock()
+            .await
+            .set_suspect_collection_loss(Some(corroborated.clone()));
+
+        for status in ["suspended", "removed", "unknown"] {
+            let cloud =
+                spawn_membership_cloud_with_status(status, vec![], vec![], vec![], vec![]).await;
+            reconcile_against(cloud, &ns, &st).await;
+        }
+
+        assert!(holds(&ns, 1).await && holds(&ns, 2).await);
+        assert_eq!(st.lock().await.known_collections(), colls(&[1, 2]));
+        assert_eq!(
+            st.lock().await.suspect_collection_loss(),
+            Some(&corroborated)
         );
     }
 }
