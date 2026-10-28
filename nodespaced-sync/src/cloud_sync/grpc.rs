@@ -6319,6 +6319,44 @@ mod tests {
         svc.deactivate_locked().await;
     }
 
+    /// Switching away from the boot database and back runs its session on the one live
+    /// state the sign-in, bind and sign-out paths also use, so the stamp the session
+    /// renews in the database is the stamp that state records.
+    #[tokio::test]
+    async fn switching_back_to_the_boot_database_keeps_its_one_sync_state() {
+        let worker = Arc::new(crate::auth::fake_worker::FakeWorker::start().await);
+        let (svc, _dir, _pg) = svc_for_worker(&worker, "").await;
+        browser_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
+        browser_sign_in(&svc, &worker, "tenant_beta").await.unwrap();
+        let beta_db = database_of(&svc, "tenant_beta").await.unwrap();
+        let boot = svc.default_db_id.clone();
+        let ns = registry_ns(&svc, &boot).await;
+        // A confirmed first sync, so the switch back starts the session at once.
+        crate::sync_settings::set_sync_enabled(&ns, true)
+            .await
+            .unwrap();
+
+        svc.activate(beta_db).await.unwrap();
+        let before = crate::sync_settings::get_db_stamp(&ns).await.unwrap();
+        svc.activate(boot).await.unwrap();
+
+        let mut agreed = false;
+        for _ in 0..200 {
+            let in_db = crate::sync_settings::get_db_stamp(&ns).await.unwrap();
+            let recorded = svc.sync_state.lock().await.data().db_stamp.clone();
+            if in_db.is_some() && in_db != before && in_db == recorded {
+                agreed = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        svc.deactivate_locked().await;
+        assert!(
+            agreed,
+            "the boot database's session must renew the stamp on the shared state"
+        );
+    }
+
     /// Sign-out ends THIS device's session at Supabase (scope `local`, the person's other
     /// devices stay signed in), with the daemon's own access token and the anon key, then
     /// clears every workspace's keychain item. The Worker is not called at all.

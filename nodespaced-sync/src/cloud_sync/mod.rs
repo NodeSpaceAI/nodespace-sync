@@ -1216,14 +1216,16 @@ impl CloudSyncSvc {
                 Ok((false, String::new()))
             }
             Some((schema, collection)) => {
-                let db_file = self.database_path(&db_id).await?;
-                let sync_state = load_sync_state_for_db(
-                    &self.state_root,
-                    &self.config.user_id,
-                    &db_id,
-                    &db_file,
-                )
-                .await?;
+                // The boot database's state is one live instance shared by sign-in,
+                // bind, unbind and sign-out; a second one loaded here would let the
+                // session and those writers overwrite each other.
+                let sync_state = if id.as_str() == self.default_db_id {
+                    self.sync_state.clone()
+                } else {
+                    let db_file = self.database_path(&db_id).await?;
+                    load_sync_state_for_db(&self.state_root, &self.config.user_id, &db_id, &db_file)
+                        .await?
+                };
                 // Reuse the shared signed-in token across tenants (the Supabase JWT
                 // is tenant-agnostic); if the store is empty, resume from this
                 // tenant's own keychain session, so a switch made before this
