@@ -4,13 +4,13 @@
 //
 //   bun run web-harness [--port 47300] [--signin-port 47301] [--host 127.0.0.1] [--allow-host name[:port]]
 //                       [--state-dir /private/tmp/nswh-<uid>] [--core <core checkout>]
-import { chmodSync, mkdirSync } from 'fs';
 import { hostname, userInfo } from 'os';
 import { join } from 'path';
 import { parseArgs } from 'util';
 import { buildHarness, pluginSurface } from '../ui-browser/harness';
 import { startBridge } from './bridge';
 import { connectDaemon } from './daemon';
+import { ensureStateDir } from './state-dir';
 
 const { values } = parseArgs({
   options: {
@@ -29,8 +29,7 @@ const signin = Number(values['signin-port']);
 if (!Number.isInteger(port) || port < 1024 || port > 65535 || !Number.isInteger(signin) || signin < 1024 || signin > 65535 || port === signin) {
   throw new Error('--port and --signin-port must be two different ports from 1024 to 65535');
 }
-mkdirSync(dir, { recursive: true, mode: 0o700 });
-chmodSync(dir, 0o700);
+ensureStateDir(dir);
 
 console.log('Building the page (core UI + the Sync frontend)...');
 await buildHarness(join(dir, 'dist'), { bridge: 'switch' });

@@ -1,5 +1,5 @@
 import { afterAll, describe, expect, test } from 'bun:test';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'fs';
+import { chmodSync, existsSync, symlinkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 
@@ -47,6 +47,18 @@ describe('start-daemon.sh', () => {
     expect(run(fakeBinary(join(root, 'd7')), { ...GOOD, WEB_HARNESS_DIR: dir }).exitCode).toBe(0);
     expect(statSync(dir).mode & 0o777).toBe(0o700);
     expect(statSync(join(dir, 'home')).mode & 0o777).toBe(0o700);
+  });
+  test('a state directory that is a symbolic link is refused and its target is not touched', () => {
+    const target = join(root, 'w8-target');
+    mkdirSync(target);
+    chmodSync(target, 0o755);
+    const link = join(root, 'w8');
+    symlinkSync(target, link);
+    const r = run(fakeBinary(join(root, 'd8')), { ...GOOD, WEB_HARNESS_DIR: link });
+    expect(r.exitCode).toBe(2);
+    expect(r.stderr.toString()).toContain('not a plain directory');
+    expect(statSync(target).mode & 0o777).toBe(0o755);
+    expect(existsSync(join(target, 'shim'))).toBe(false);
   });
   test('the three variables can come from an env file; only those keys are read', () => {
     const file = join(root, 'daemon-env.txt');
