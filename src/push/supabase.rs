@@ -1986,6 +1986,9 @@ where
         // happened to gate.
         if self.lost_lww_debounce.suppress_repush(&node_id).await {
             debug!(node_id, "supabase push skip: just lost a conflict — debouncing re-push to break the conflict loop");
+            // The edit is withheld, not sent: ask the sweep to arm its backed-off retry so
+            // a person's own edit inside the window still reaches the cloud.
+            self.note_push_failed();
             return Ok(());
         }
 
@@ -8509,6 +8512,27 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(1), signal.notified())
             .await
             .expect("a parked delete must ask for a retry pass");
+    }
+
+    /// An edit withheld by the lost-conflict debounce asks the sweep for a retry pass, so
+    /// it is not left unsent once the window closes.
+    #[tokio::test]
+    async fn a_debounced_edit_raises_the_push_failed_signal() {
+        let signal = Arc::new(Notify::new());
+        let mut consumer = test_consumer_with_state(
+            "http://127.0.0.1:1",
+            no_fetch as fn(String) -> GateFut,
+            None,
+        );
+        consumer.push_failed = Some(signal.clone());
+        consumer.lost_lww_debounce.note_loss("lost-note").await;
+        consumer
+            .handle_node_upsert("lost-note".to_string(), None)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), signal.notified())
+            .await
+            .expect("a debounced edit must ask for a retry pass");
     }
 
     fn fetch_new_node(id: String) -> GateFut {
