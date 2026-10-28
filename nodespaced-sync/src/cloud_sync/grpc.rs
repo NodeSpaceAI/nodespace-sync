@@ -1783,7 +1783,7 @@ impl SigninTask {
         self.handles.schema = workspace.clone();
 
         let user_email = super::identity::jwt_email(&outcome.jwt).unwrap_or_default();
-        let expires_in_secs = outcome.expires_in.unwrap_or(3600).max(60);
+        let expires_in_secs = crate::auth::refresh::sign_in_lifetime_secs(outcome.expires_in);
         self.handles
             .token_store
             .set(TokenEntry {

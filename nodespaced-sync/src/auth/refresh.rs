@@ -181,13 +181,27 @@ const MIN_RETRY_AFTER: Duration = Duration::seconds(1);
 /// token (about an hour) outlives a few minutes of waiting, so cap it.
 const MAX_RETRY_AFTER: Duration = Duration::minutes(5);
 
+/// Longest `expires_in` accepted from the identity provider (one year). A larger value
+/// is a broken or hostile response, and chrono panics building a lifetime from one.
+pub(crate) const MAX_EXPIRES_IN_SECS: i64 = 365 * 24 * 3600;
+
+/// The lifetime, in seconds, to record for a freshly signed-in token: the reported
+/// `expires_in` (one hour when absent), at least a minute and at most
+/// [`MAX_EXPIRES_IN_SECS`].
+pub(crate) fn sign_in_lifetime_secs(expires_in: Option<i64>) -> i64 {
+    expires_in.unwrap_or(3600).clamp(60, MAX_EXPIRES_IN_SECS)
+}
+
 /// Parse a `Retry-After` header value. Only the delta-seconds form is
 /// understood (what the Worker sends); an HTTP-date or garbage yields `None`
 /// so the caller falls back to its default backoff. Clamped to
 /// `[MIN_RETRY_AFTER, MAX_RETRY_AFTER]`.
 fn parse_retry_after(raw: &str) -> Option<Duration> {
     let secs: i64 = raw.trim().parse().ok()?;
-    Some(Duration::seconds(secs.max(0)).clamp(MIN_RETRY_AFTER, MAX_RETRY_AFTER))
+    // Clamp the integer before building the Duration: chrono panics on seconds
+    // beyond its representable range, so a huge value must never reach it.
+    let clamped = secs.clamp(MIN_RETRY_AFTER.num_seconds(), MAX_RETRY_AFTER.num_seconds());
+    Some(Duration::seconds(clamped))
 }
 
 /// Proactive refresh. No-op if the current token has more than
@@ -662,6 +676,11 @@ fn token_entry_from_response(
         return Err(RefreshError::Reauth(format!(
             "expires_in {raw_expires_in}s is at or below proactive_threshold {threshold_secs}s — \
              would refresh-storm; treating as ReauthRequired"
+        )));
+    }
+    if raw_expires_in > MAX_EXPIRES_IN_SECS {
+        return Err(RefreshError::Reauth(format!(
+            "expires_in {raw_expires_in}s is beyond {MAX_EXPIRES_IN_SECS}s — treating as ReauthRequired"
         )));
     }
     Ok(TokenEntry {
@@ -1602,6 +1621,48 @@ mod tests {
         assert_eq!(parse_retry_after(" 60 "), Some(Duration::seconds(60)));
         assert_eq!(parse_retry_after("-5"), Some(Duration::seconds(1)));
         assert_eq!(parse_retry_after("abc"), None);
+    }
+
+    #[test]
+    fn an_out_of_range_retry_after_is_capped_not_a_panic() {
+        for raw in ["9223372036854776", "9223372036854775807"] {
+            assert_eq!(parse_retry_after(raw), Some(MAX_RETRY_AFTER), "{raw}");
+        }
+        assert_eq!(
+            parse_retry_after("-9223372036854775808"),
+            Some(MIN_RETRY_AFTER)
+        );
+    }
+
+    #[test]
+    fn the_sign_in_lifetime_is_bounded_so_chrono_cannot_panic() {
+        assert_eq!(sign_in_lifetime_secs(None), 3600);
+        assert_eq!(sign_in_lifetime_secs(Some(5)), 60);
+        for secs in [i64::MAX, 9_223_372_036_854_776] {
+            let lifetime = sign_in_lifetime_secs(Some(secs));
+            assert_eq!(lifetime, MAX_EXPIRES_IN_SECS);
+            // Building the expiry from it must not panic.
+            let _ = Utc::now() + Duration::seconds(lifetime);
+        }
+    }
+
+    #[test]
+    fn an_out_of_range_expires_in_is_refused_not_a_panic() {
+        for secs in [i64::MAX, 9_223_372_036_854_776, MAX_EXPIRES_IN_SECS + 1] {
+            let parsed = RefreshResponse {
+                access_token: "a".into(),
+                refresh_token: Some("r".into()),
+                expires_in: Some(secs),
+            };
+            let got = token_entry_from_response(parsed, Duration::minutes(3));
+            assert!(matches!(got, Err(RefreshError::Reauth(_))), "{secs}");
+        }
+        let parsed = RefreshResponse {
+            access_token: "a".into(),
+            refresh_token: Some("r".into()),
+            expires_in: Some(MAX_EXPIRES_IN_SECS),
+        };
+        assert!(token_entry_from_response(parsed, Duration::minutes(3)).is_ok());
     }
 
     /// 5xx and 408 are transient too: token kept, no re-auth state.
