@@ -1090,7 +1090,8 @@ async fn journal_subtree_until_stable(
     // unless this device pushed an edit to it that the delete may have taken unseen
     // (#793, see `pushed_edit_to_save`): such a node is not "settled", and the record
     // closure below swaps the copy of its local text for the copy of the pushed text
-    // (they are the same text for a node held as synced).
+    // (they are the same text for a node this pass holds as synced; the map holds only
+    // the running pass's copies).
     let pushed_copies: Arc<std::sync::Mutex<HashMap<String, SupersededEdit>>> = Arc::default();
     let saved: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
     let result = journal_subtree_until_stable_with(
@@ -1104,6 +1105,13 @@ async fn journal_subtree_until_stable(
                 .collect();
             let pushed_copies = pushed_copies.clone();
             async move {
+                // Only this pass's copies: one put in on an earlier pass may belong to a
+                // node edited since, and recording it in place of that node's current text
+                // would let the delete take the edit unsaved.
+                pushed_copies
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clear();
                 if !skip_unedited {
                     return HashSet::new();
                 }
@@ -11244,6 +11252,74 @@ mod tests {
             assert_eq!(
                 newer[0].losing_content.as_deref(),
                 Some("typed after the final pass")
+            );
+        }
+    }
+
+    /// A descendant held as synced with an unsaved pushed edit is recorded with the pushed
+    /// text on the first pass. When the journaling runs on (another descendant changed)
+    /// and the person then edits that descendant, a later pass records the edit itself,
+    /// not the pushed text again: the delete removes no text that is not on disk.
+    #[tokio::test]
+    async fn an_edit_made_after_the_pushed_copy_was_journaled_is_journaled_itself() {
+        for batched in [false, true] {
+            let (apply, _dir, ids, journal) = synced_tree(&[0, 1, 2]).await;
+            pushed(&apply, &[&ids[1]], 1).await;
+            let (ns, child, grandchild) = (apply.ns.clone(), ids[1].clone(), ids[2].clone());
+            // After pass 1 the grandchild is edited, so pass 2 runs and finds it; after
+            // pass 2 the child, whose pushed copy pass 1 wrote, is edited.
+            let hook: PassHook = Arc::new(move |pass| {
+                let target = match pass {
+                    1 => Some(grandchild.clone()),
+                    2 => Some(child.clone()),
+                    _ => None,
+                };
+                let ns = ns.clone();
+                Box::pin(async move {
+                    let Some(target) = target else {
+                        return;
+                    };
+                    let n = ns.get_node(&target).await.unwrap().unwrap();
+                    ns.update_node(
+                        &target,
+                        n.version,
+                        NodeUpdate {
+                            content: Some(format!("typed after pass {pass}")),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .unwrap();
+                })
+            });
+            AFTER_JOURNAL_PASS
+                .scope(
+                    hook,
+                    tombstone_both_ways_at(&apply, &journal, &ids[0], 1, batched),
+                )
+                .await;
+
+            for id in &ids {
+                assert!(apply.ns.get_node(id).await.unwrap().is_none(), "{id}");
+            }
+            let rows = rows_of(&journal, &ids[1]);
+            assert!(
+                rows.iter()
+                    .any(|e| e.losing_content.as_deref() == Some("typed after pass 2")),
+                "batched={batched}: the child's newer text was deleted unsaved: {rows:?}"
+            );
+            assert_eq!(
+                rows.iter()
+                    .filter(|e| e.cause == ConflictCause::PushedEditLost)
+                    .count(),
+                1,
+                "batched={batched}: the pushed text is saved once: {rows:?}"
+            );
+            assert!(
+                rows_of(&journal, &ids[2])
+                    .iter()
+                    .any(|e| e.losing_content.as_deref() == Some("typed after pass 1")),
+                "batched={batched}: the grandchild's edit is saved"
             );
         }
     }
