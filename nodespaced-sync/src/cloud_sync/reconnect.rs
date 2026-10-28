@@ -52,6 +52,44 @@ const PROGRESS_EMIT_EVERY: usize = 500;
 /// peak memory of a single `INSERT … ` statement.
 const APPLY_PAGE_SIZE: usize = 1000;
 
+/// A render-coalescing event batch over a long row loop, closed and reopened every
+/// `every` rows. The batch buffers every node-keyed event raised while it is open,
+/// including a foreground write's, so one guard across an unbounded loop would hold the
+/// person's own edits back until the loop ends. Closing it per chunk flushes them, and
+/// the yield lets a waiting foreground write take the database.
+struct ChunkedBatch<'a> {
+    ns: &'a NodeService,
+    guard: Option<Box<dyn std::any::Any + Send>>,
+    rows: usize,
+    every: usize,
+}
+
+impl<'a> ChunkedBatch<'a> {
+    fn new(ns: &'a NodeService, every: usize) -> Self {
+        Self {
+            ns,
+            guard: Some(Box::new(ns.begin_batch_emit())),
+            rows: 0,
+            every,
+        }
+    }
+
+    /// One row is done: at a chunk boundary, flush the chunk's events and yield.
+    async fn row_done(&mut self) {
+        self.rows += 1;
+        if self.rows.is_multiple_of(self.every) {
+            drop(self.guard.take());
+            tokio::task::yield_now().await;
+            self.guard = Some(Box::new(self.ns.begin_batch_emit()));
+        }
+    }
+
+    /// Flush what is buffered and end the batch.
+    fn finish(self) {
+        drop(self);
+    }
+}
+
 /// Format a count with thousands separators for the sync-progress pill
 /// (`24191` → `24,191`), so a large catch-up count stays readable without
 /// pulling in a formatting crate.
@@ -788,7 +826,7 @@ pub async fn run_reconnect_replay(
                         let mut gap_unbuffered = false;
                         // Same render-coalescing for the edge sweep — one burst, not
                         // one re-render per edge.
-                        let rel_batch = ns.begin_batch_emit();
+                        let mut rel_batch = ChunkedBatch::new(ns, APPLY_PAGE_SIZE);
                         let mut rel_count = 0usize;
                         for change in rel_applies {
                             let seq =
@@ -825,6 +863,7 @@ pub async fn run_reconnect_replay(
                                 }
                             }
                             rel_count += 1;
+                            rel_batch.row_done().await;
                             if rel_count.is_multiple_of(PROGRESS_EMIT_EVERY) {
                                 let _ = progress_tx.send(format!(
                                     "{}/{} links",
@@ -833,9 +872,9 @@ pub async fn run_reconnect_replay(
                                 ));
                             }
                         }
-                        drop(rel_batch); // flush the coalesced edge-apply burst
-                                         // No gap → safe to jump to the batch max (covers no-op RelUpserts
-                                         // that carry a seq but apply trivially); otherwise the low-water mark.
+                        rel_batch.finish(); // flush the coalesced edge-apply burst
+                                            // No gap → safe to jump to the batch max (covers no-op RelUpserts
+                                            // that carry a seq but apply trivially); otherwise the low-water mark.
                         let advance = if gap { applied_through } else { rel_max };
                         if let (true, Some(max)) = (gap && !gap_unbuffered, rel_max) {
                             held_by_buffered = Some((max, deferred_links));
@@ -1294,7 +1333,7 @@ pub async fn reconcile_membership(
                         .with_chat_gate(chat_gate_for(ns, sync_state).await),
                 ));
                 // Coalesce the gained-collection catch-up into one render burst.
-                let gained_batch = ns.begin_batch_emit();
+                let mut gained_batch = ChunkedBatch::new(ns, APPLY_PAGE_SIZE);
                 for change in &applies {
                     // The from-0 gained replay must NOT apply deletes. The
                     // tombstone branch of `apply_change` deletes the local node with
@@ -1313,14 +1352,18 @@ pub async fn reconcile_membership(
                     // forced replace-with-cloud: one row at a time under the apply gate
                     // (`SyncStateManager::apply_gate`), so a replace is never starved
                     // for the length of the whole gained batch.
-                    let apply_gate = sync_state.lock().await.apply_gate();
-                    let _apply_step = apply_gate.lock().await;
-                    if !apply_gained_row(ns, sync_state, &pending_edges, &order_cache, change).await
                     {
-                        all_applied = false;
+                        let apply_gate = sync_state.lock().await.apply_gate();
+                        let _apply_step = apply_gate.lock().await;
+                        if !apply_gained_row(ns, sync_state, &pending_edges, &order_cache, change)
+                            .await
+                        {
+                            all_applied = false;
+                        }
                     }
+                    gained_batch.row_done().await;
                 }
-                drop(gained_batch); // flush the coalesced burst
+                gained_batch.finish(); // flush the coalesced burst
 
                 // The NODE pull above restores node CONTENT but never the has_child /
                 // member_of EDGES. On an already-running daemon whose rel_cursor has
@@ -1354,7 +1397,7 @@ pub async fn reconcile_membership(
                 {
                     Ok((rel_applies, _)) => {
                         rel_n = rel_applies.len();
-                        let rel_batch = ns.begin_batch_emit();
+                        let mut rel_batch = ChunkedBatch::new(ns, APPLY_PAGE_SIZE);
                         for change in rel_applies {
                             if apply_change(ns, &pending_edges, &order_cache, change)
                                 .await
@@ -1362,8 +1405,9 @@ pub async fn reconcile_membership(
                             {
                                 all_applied = false;
                             }
+                            rel_batch.row_done().await;
                         }
-                        drop(rel_batch);
+                        rel_batch.finish();
                     }
                     Err(e) => {
                         all_applied = false;
@@ -2073,6 +2117,30 @@ mod tests {
             "with its message"
         );
         assert!(ns.get_parent(chat).await.unwrap().is_none(), "as a root");
+    }
+
+    /// A foreground write made while a long row loop holds its batch open is delivered at
+    /// the next chunk boundary, not when the whole loop ends.
+    #[tokio::test]
+    async fn a_chunked_batch_flushes_a_foreground_event_at_each_chunk_boundary() {
+        let (ns, _dir) = drop_test_ns().await;
+        let mut events = ns.subscribe_to_events();
+        let mut batch = ChunkedBatch::new(&ns, 3);
+        ns.create_node(drop_test_node(DROP_ROOT, "typed while the loop runs"))
+            .await
+            .unwrap();
+        batch.row_done().await;
+        batch.row_done().await;
+        assert!(
+            events.try_recv().is_err(),
+            "held inside the chunk, before its boundary"
+        );
+        batch.row_done().await;
+        assert!(
+            events.try_recv().is_ok(),
+            "delivered at the chunk boundary while the loop is still running"
+        );
+        batch.finish();
     }
 
     async fn drop_test_ns() -> (Arc<NodeService>, tempfile::TempDir) {
