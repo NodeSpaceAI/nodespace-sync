@@ -471,7 +471,7 @@ pub(super) async fn apply_gained_row(
     let synced_content = change.synced_content();
     if let Some(id) = &incoming_id {
         let mut st = sync_state.lock().await;
-        st.note_incoming(std::slice::from_ref(id));
+        st.note_incoming(&[(id.clone(), synced_content.clone())]);
         if let Err(e) = st.flush_node_marks() {
             warn!(node_id = %id, error = %e, "membership reconcile: could not persist the incoming-row flag");
         }
@@ -586,14 +586,17 @@ pub async fn run_reconnect_replay(
                 let kept = without_owed_deletes(ns, sync_state, page).await;
                 let page: &[RemoteApply] = kept.as_deref().unwrap_or(page);
                 // Write-ahead, durable before the page is written: these rows are
-                // about to come from the cloud (see `note_incoming`).
-                let page_ids: Vec<String> = page
+                // about to come from the cloud (see `note_incoming`), each with the
+                // content it carries, so a row this page never writes (it halts before
+                // it, or is aborted) is not taken for the cloud's text later.
+                let incoming: Vec<(String, Option<String>)> = page
                     .iter()
-                    .filter_map(|c| c.synced_node().map(|(id, _)| id))
+                    .filter_map(|c| c.synced_node().map(|(id, _)| (id, c.synced_content())))
                     .collect();
-                if !page_ids.is_empty() {
+                let page_ids: Vec<String> = incoming.iter().map(|(id, _)| id.clone()).collect();
+                if !incoming.is_empty() {
                     let mut st = sync_state.lock().await;
-                    st.note_incoming(&page_ids);
+                    st.note_incoming(&incoming);
                     if let Err(e) = st.flush_node_marks() {
                         warn!(error = %e, "reconnect: could not persist the incoming-row flags");
                     }
@@ -1437,7 +1440,21 @@ async fn wholesale_loss_held(
     known: &[String],
     current: &[String],
 ) -> bool {
-    if !is_suspicious_wholesale_loss(known, current) {
+    // A gain grows the known set, which can make the same omission fall under the
+    // wholesale threshold; a read that still omits every recorded collection keeps
+    // counting, so a gain cannot shorten the corroboration.
+    let still_omits_recorded = sync_state
+        .lock()
+        .await
+        .suspect_collection_loss()
+        .is_some_and(|rec| {
+            !rec.dropped.is_empty()
+                && rec
+                    .dropped
+                    .iter()
+                    .all(|d| known.contains(d) && !current.contains(d))
+        });
+    if !is_suspicious_wholesale_loss(known, current) && !still_omits_recorded {
         let mut st = sync_state.lock().await;
         if st.suspect_collection_loss().is_some() {
             st.set_suspect_collection_loss(None);
@@ -3038,6 +3055,121 @@ mod tests {
         }
     }
 
+    /// A replay page flags every row before it writes the page. A page that halts on an
+    /// earlier row never reaches a later one, which stays flagged although nothing of
+    /// the cloud's was written: here the person's own unpushed edit of a pushed note.
+    /// A removal before the next replay must still save that edit; the flag used to
+    /// read as "the cloud holds this text" and the edit was wiped unsaved.
+    #[tokio::test]
+    async fn a_row_a_halted_page_never_wrote_keeps_the_persons_unsynced_edit() {
+        const ROOT: &str = "00000000-0000-4000-8000-0000000008a1";
+        const KID: &str = "00000000-0000-4000-8000-0000000008a2";
+        const MINE: &str = "00000000-0000-4000-8000-0000000008a3";
+        const CHAT: &str = "00000000-0000-4000-8000-0000000008a4";
+        // The cloud deleted ROOT, still holds MINE as pushed, and holds an AI chat, which
+        // puts the page on the per-row path while chat sync is off.
+        let page = format!(
+            r#"[{{"id":"{ROOT}","node_type":"text","content":"","properties":{{}},"version":4,"modified_at":"2026-01-01T00:00:00Z","sync_seq":5,"is_deleted":true}},
+                {{"id":"{MINE}","node_type":"text","content":"my note, pushed","properties":{{}},"version":1,"modified_at":"2026-01-01T00:00:00Z","sync_seq":6,"is_deleted":false}},
+                {{"id":"{CHAT}","node_type":"ai-chat","content":"a chat","properties":{{"agent":"a"}},"version":1,"modified_at":"2026-01-01T00:00:00Z","sync_seq":7,"is_deleted":false}}]"#
+        );
+        let (ns, sync_state, config, dir, _requests) =
+            replay_fixture(page, "[]".into(), "[]".into()).await;
+        for (id, content) in [(ROOT, "root text"), (KID, "kid text")] {
+            ns.create_node(Node::new_with_id(
+                id.into(),
+                "text".into(),
+                content.into(),
+                serde_json::json!({}),
+            ))
+            .await
+            .unwrap();
+        }
+        ns.create_parent_edge(KID, ROOT, InsertPosition::End)
+            .await
+            .unwrap();
+        // MINE was pushed at local v1, then edited here and not pushed.
+        ns.create_node(Node::new_with_id(
+            MINE.into(),
+            "text".into(),
+            "my note, pushed".into(),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+        {
+            let mut st = sync_state.lock().await;
+            st.mark_synced(MINE, 1);
+            st.confirm_local(MINE, 1);
+            st.flush_node_marks().unwrap();
+        }
+        ns.update_node(
+            MINE,
+            1,
+            nodespace_core::NodeUpdate {
+                content: Some("my edit, never pushed".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        // ROOT's tombstone cannot journal KID's text (the journal cannot rotate onto a
+        // non-empty `.1`), so the page halts on its first row.
+        let broken = Arc::new(nodespace_sync::conflict_journal::ConflictJournal::at(
+            dir.path().join("broken.jsonl"),
+            1,
+            nodespace_sync::conflict_journal::notice_channel(),
+        ));
+        std::fs::create_dir_all(broken.rotated_path().join("keep")).unwrap();
+
+        let (tx, _rx) = watch::channel(String::new());
+        let pending = super::super::apply::with_task_journal(
+            broken,
+            run_reconnect_replay(
+                &config,
+                "jwt",
+                &ns,
+                &sync_state,
+                CycleToken::mint(),
+                &tx,
+                &LiveEdges::empty(),
+            ),
+        )
+        .await;
+        assert!(pending.is_some_and(|p| p.halted), "the page halted");
+        assert!(ns.get_node(ROOT).await.unwrap().is_some(), "ROOT kept");
+        assert_eq!(
+            ns.get_node(MINE).await.unwrap().unwrap().content,
+            "my edit, never pushed",
+            "the page never wrote MINE"
+        );
+        assert!(
+            sync_state
+                .lock()
+                .await
+                .get_node_state(MINE)
+                .unwrap()
+                .incoming_from_cloud,
+            "the halted page left MINE flagged"
+        );
+
+        let journal = Arc::new(nodespace_sync::conflict_journal::ConflictJournal::at(
+            dir.path().join("journal.jsonl"),
+            nodespace_sync::conflict_journal::ConflictJournal::DEFAULT_MAX_BYTES,
+            nodespace_sync::conflict_journal::notice_channel(),
+        ));
+        super::super::status::wipe_workspace_data(&ns, &sync_state, &journal)
+            .await
+            .unwrap();
+
+        assert!(ns.get_node(MINE).await.unwrap().is_none(), "wiped");
+        let saved = journal.read_unsynced_notes();
+        assert!(
+            saved.iter().any(|n| n.content == "my edit, never pushed"),
+            "the unsynced edit escaped the journal: {saved:?}"
+        );
+    }
+
     /// The gained-collection replay applies rows through `apply_gained_row`: a note
     /// with an owed delete is skipped there too, and a note re-created locally under
     /// the same id is not.
@@ -3079,6 +3211,60 @@ mod tests {
             r#"[{{"id":"{}","in_node":"{REPLAY_PARENT}","out_node":"{REPLAY_CHILD}","relationship_type":"has_child","properties":{{"order":2.0}},"sync_seq":9,"created_at":"2026-01-01T00:00:00Z"}}]"#,
             nodespace_sync::push::supabase::edge_id(REPLAY_PARENT, REPLAY_CHILD, "has_child")
         )
+    }
+
+    /// A database that already holds its notes reaches the cold relationship sweep (a
+    /// restore, a rebuild, a rebind with the data kept: the rel cursor is gone). The
+    /// sibling is under the parent here, as the edge this device held from the cloud
+    /// says, and a peer has since moved it under another note. The sweep must move it,
+    /// not record the skipped edge as applied and move the cursor past it.
+    #[tokio::test]
+    async fn a_cold_sweep_moves_a_note_this_database_holds_under_its_cloud_parent() {
+        const NEW_PARENT: &str = "00000000-0000-4000-8000-0000000000d4";
+        let edges = format!(
+            r#"[{{"id":"{}","in_node":"{NEW_PARENT}","out_node":"{REPLAY_SIBLING}","relationship_type":"has_child","properties":{{"order":1.0}},"sync_seq":9,"created_at":"2099-01-01T00:00:00Z"}}]"#,
+            nodespace_sync::push::supabase::edge_id(NEW_PARENT, REPLAY_SIBLING, "has_child")
+        );
+        let (ns, sync_state, config, _dir, _requests) =
+            replay_fixture("[]".into(), "[]".into(), edges).await;
+        ns.create_node(Node::new_with_id(
+            NEW_PARENT.into(),
+            "text".into(),
+            "new parent".into(),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+        sync_state.lock().await.record_edge_endpoints(
+            &nodespace_sync::push::supabase::edge_id(REPLAY_PARENT, REPLAY_SIBLING, "has_child"),
+            REPLAY_PARENT,
+            REPLAY_SIBLING,
+        );
+        assert_eq!(
+            sync_state.lock().await.last_rel_cursor(),
+            None,
+            "a cold sweep"
+        );
+
+        let (tx, _rx) = watch::channel(String::new());
+        run_reconnect_replay(
+            &config,
+            "jwt",
+            &ns,
+            &sync_state,
+            CycleToken::mint(),
+            &tx,
+            &LiveEdges::empty(),
+        )
+        .await;
+
+        assert_eq!(
+            children_of(&ns, NEW_PARENT).await,
+            vec![REPLAY_SIBLING.to_string()],
+            "the note is under its cloud parent"
+        );
+        assert!(children_of(&ns, REPLAY_PARENT).await.is_empty());
+        assert_eq!(sync_state.lock().await.last_rel_cursor(), Some(9));
     }
 
     /// A note the cloud does not give this person (deleted, or not theirs to read)
@@ -3660,6 +3846,55 @@ mod tests {
             assert!(
                 holds(&ns, n).await,
                 "collection {n}: two reads since the normal one"
+            );
+        }
+        assert_eq!(
+            st.lock()
+                .await
+                .suspect_collection_loss()
+                .map(|l| l.sightings),
+            Some(2)
+        );
+    }
+
+    /// A gained collection grows the known set, so the same omission can fall under the
+    /// wholesale threshold on the next read. A recorded loss that the read still omits
+    /// keeps counting instead of being applied at once.
+    #[tokio::test]
+    async fn a_gain_does_not_shorten_the_corroboration_of_a_held_loss() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, st) = known_collections_with_notes(dir.path(), &[1, 2, 3, 4, 5]).await;
+        let rows: Vec<serde_json::Value> = [6u8, 7, 8]
+            .iter()
+            .map(|n| {
+                serde_json::json!({
+                    "id": coll(*n), "node_type": "collection", "content": "Joined",
+                    "properties": {}, "version": 1, "modified_at": "2026-01-01T00:00:00Z",
+                    "sync_seq": 3, "is_deleted": false
+                })
+            })
+            .collect();
+        let read = || {
+            spawn_membership_cloud(
+                typed(&[1, 2, 6, 7, 8]),
+                colls(&[1, 2, 6, 7, 8]),
+                colls(&[6, 7, 8]),
+                rows.clone(),
+            )
+        };
+
+        reconcile_against(read().await, &ns, &st).await;
+        assert_eq!(
+            st.lock().await.known_collections(),
+            colls(&[1, 2, 3, 4, 5, 6, 7, 8]),
+            "the gains are known on the first read"
+        );
+        reconcile_against(read().await, &ns, &st).await;
+
+        for n in [3, 4, 5] {
+            assert!(
+                holds(&ns, n).await,
+                "collection {n}: one more read of the same loss is not corroboration"
             );
         }
         assert_eq!(

@@ -17,7 +17,7 @@ use nodespace_sync::conflict_journal::{ConflictCause, ConflictJournal, Supersede
 use nodespace_sync::pull::supabase::{synced_mark_version, ApplySupabase, RemoteApply};
 use nodespace_sync::state::{PushedEdit, SyncStateManager};
 use tokio::sync::{Mutex, Notify};
-use tracing::{debug, error, warn};
+use tracing::{debug, error, info, warn};
 
 /// Safety cap on the live orphan-edge buffer (see [`DaemonApply::pending_edges`]).
 /// An edge whose endpoint node never arrives (e.g. the node is outside this user's
@@ -1090,7 +1090,8 @@ async fn journal_subtree_until_stable(
     // unless this device pushed an edit to it that the delete may have taken unseen
     // (#793, see `pushed_edit_to_save`): such a node is not "settled", and the record
     // closure below swaps the copy of its local text for the copy of the pushed text
-    // (they are the same text for a node held as synced).
+    // (they are the same text for a node this pass holds as synced; the map holds only
+    // the running pass's copies).
     let pushed_copies: Arc<std::sync::Mutex<HashMap<String, SupersededEdit>>> = Arc::default();
     let saved: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
     let result = journal_subtree_until_stable_with(
@@ -1104,6 +1105,13 @@ async fn journal_subtree_until_stable(
                 .collect();
             let pushed_copies = pushed_copies.clone();
             async move {
+                // Only this pass's copies: one put in on an earlier pass may belong to a
+                // node edited since, and recording it in place of that node's current text
+                // would let the delete take the edit unsaved.
+                pushed_copies
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clear();
                 if !skip_unedited {
                     return HashSet::new();
                 }
@@ -1461,7 +1469,7 @@ impl ApplySupabase for DaemonApply {
             // evidence that the cloud holds this text (the removal journal reads it).
             if let Some((id, _)) = &synced_node {
                 let mut st = sync_state.lock().await;
-                st.note_incoming(std::slice::from_ref(id));
+                st.note_incoming(&[(id.clone(), synced_content.clone())]);
                 if let Err(e) = st.flush_node_marks() {
                     warn!(node_id = %id, error = %e, "pull: could not persist the incoming-row flag");
                 }
@@ -1868,7 +1876,12 @@ pub async fn apply_change(
             // conflict journal first, so the text is recoverable (the node is
             // not).
             if node.is_deleted {
-                if let Some(existing) = ns.get_node(&node.id).await.ok().flatten() {
+                // A read error is not "absent": the tombstone is reported failed, so the
+                // cursor stays below it and the replay applies it again.
+                let existing = ns.get_node(&node.id).await.map_err(|e| {
+                    error!(node_id = %node.id, error = %e, "apply: tombstone not applied — the local node could not be read");
+                })?;
+                if let Some(existing) = existing {
                     drop_local_subtree_journaled(
                         ns,
                         order_cache,
@@ -2339,17 +2352,35 @@ pub async fn apply_cold_rel_sweep_batched(
         .iter()
         .map(|(_, parent, child, order)| (parent.clone(), child.clone(), *order))
         .collect();
-    if let Err(e) = ns.bulk_create_has_child_edges(&has_child_edges).await {
-        warn!(error = %e, "cold rel sweep: bulk has_child failed — falling back to per-row");
-        return ColdRelSweep::FellBack;
+    match ns.bulk_create_has_child_edges(&has_child_edges).await {
+        Err(e) => {
+            warn!(error = %e, "cold rel sweep: bulk has_child failed — falling back to per-row");
+            return ColdRelSweep::FellBack;
+        }
+        // core skips every edge whose child already has a parent here (it never
+        // re-parents) and creates only the rest. A cold sweep also runs on a database
+        // with parent edges of its own: one restored from a backup, rebuilt or
+        // overwritten in place, or rebound with its data, all of which reset the rel
+        // cursor. A skipped edge may name a parent the note is not under here, or
+        // another order: the per-row path judges each one (a newer cloud move takes
+        // the note, a move made here that the cloud has not seen stays), and re-visits
+        // the edges the batch created harmlessly.
+        Ok(created) if created < has_child_edges.len() => {
+            info!(
+                edges = has_child_edges.len(),
+                created,
+                "cold rel sweep: some notes already have a parent here — falling back to per-row"
+            );
+            return ColdRelSweep::FellBack;
+        }
+        Ok(_) => {}
     }
-    // The batch landed — record each edge's cloud id → endpoints so a later
-    // PK-only realtime DELETE resolves, even from a process that restarts
+    // Every edge of the batch landed — record each edge's cloud id → endpoints so a
+    // later PK-only realtime DELETE resolves, even from a process that restarts
     // before ever seeing another upsert for it. This is the reconnect/cold-sweep
-    // counterpart of the live per-row RelUpsert path. (Only a from-scratch sweep runs
-    // here, on a database with no parent edges of its own, so there is no move made
-    // here for these edges to be checked against; a stale record of one, as a
-    // restored database keeps, is forgotten below.)
+    // counterpart of the live per-row RelUpsert path. (Every child was parentless
+    // here, so there is no move made here for these edges to be checked against; a
+    // stale record of one, as a restored database keeps, is forgotten below.)
     for (id, parent, child, _) in &has_child {
         cache_edge_endpoint(order_cache, id, parent, child).await;
         // The cloud's parent is the note's place now: a record of a move made here
@@ -4938,7 +4969,10 @@ mod tests {
         seed_local(&apply.ns, PEER, PEER_TEXT, 1).await;
         {
             let mut st = apply.sync_state.lock().await;
-            st.note_incoming(&[PEER.to_string()]);
+            st.note_incoming(&[(
+                PEER.to_string(),
+                upsert_active(PEER, 1, PEER_TEXT, "2026-06-16T10:05:00Z", 9).synced_content(),
+            )]);
             st.flush_node_marks().unwrap();
         }
 
@@ -4947,6 +4981,51 @@ mod tests {
 
         assert!(saved.is_empty(), "{saved:?}");
         assert!(apply.ns.get_node(PEER).await.unwrap().is_none());
+    }
+
+    /// The flag stands for the row that was coming, not for whatever the note holds
+    /// later: a pull wrote the peer's text and stopped before settling, then the person
+    /// edited the note here. That edit is theirs and is saved.
+    #[tokio::test]
+    async fn an_edit_made_after_an_unsettled_pull_is_journaled() {
+        let (apply, dir) = daemon_apply(0).await;
+        bind_now(&apply).await;
+        const MINE: &str = "00000000-0000-4000-8000-000000c0000b";
+        seed_local(&apply.ns, MINE, "my note", 1).await;
+        {
+            let mut st = apply.sync_state.lock().await;
+            st.mark_synced(MINE, 1);
+            st.confirm_local(MINE, 1);
+            st.note_incoming(&[(
+                MINE.to_string(),
+                upsert_active(MINE, 2, PEER_TEXT, "2026-06-16T10:05:00Z", 9).synced_content(),
+            )]);
+            st.flush_node_marks().unwrap();
+        }
+        // The pull's write lands, the settle never runs; then the person edits.
+        for (version, content) in [(1, PEER_TEXT), (2, "my edit after the pull")] {
+            apply
+                .ns
+                .update_node(
+                    MINE,
+                    version,
+                    nodespace_core::NodeUpdate {
+                        content: Some(content.into()),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+        }
+
+        let state = restarted_state(&dir);
+        let saved = wipe_and_read(&apply, &state, &dir).await;
+
+        assert!(
+            saved.iter().any(|n| n.content == "my edit after the pull"),
+            "the person's edit escaped the journal: {saved:?}"
+        );
+        assert!(!saved.iter().any(|n| n.content == PEER_TEXT), "{saved:?}");
     }
 
     /// #735: a pull that lands a row one version above the cloud's (a version tie the
@@ -5525,7 +5604,10 @@ mod tests {
             st.mark_synced(MINE, 1);
             st.confirm_local(MINE, 1);
             // the pull starts: write-ahead flag
-            st.note_incoming(&[MINE.to_string()]);
+            st.note_incoming(&[(
+                MINE.to_string(),
+                upsert_active(MINE, 2, PEER_TEXT, "2026-06-16T10:05:00Z", 9).synced_content(),
+            )]);
             st.flush_node_marks().unwrap();
             // the older push ack arrives (record_pushed)
             st.confirm_local(MINE, 1);
@@ -7191,6 +7273,74 @@ mod tests {
                 .reparented_at(EDGE_CHILD, EDGE_B),
             None,
             "the stale record of a move made here is forgotten"
+        );
+    }
+
+    /// A database with parent edges of its own (restored from a backup, rebuilt,
+    /// overwritten in place, rebound with its data) can reach the cold sweep. Here the
+    /// note is under A, the edge this device held from the cloud, and a peer has since
+    /// moved it under B. core's bulk insert skips a child that already has a parent, so
+    /// the sweep must not record B's edge as held, end the note's move record, or call
+    /// the batch applied: it falls back, and the per-row path moves the note under B.
+    #[tokio::test]
+    async fn a_cold_sweep_over_a_note_that_has_a_parent_here_falls_back() {
+        let (apply, _dir) = apply_with_edge_cache().await;
+        apply
+            .ns
+            .create_parent_edge(EDGE_CHILD, EDGE_A, InsertPosition::End)
+            .await
+            .unwrap();
+        let held = nodespace_sync::push::supabase::edge_id(EDGE_A, EDGE_CHILD, "has_child");
+        cache_edge_endpoint(&apply.order_cache, &held, EDGE_A, EDGE_CHILD).await;
+        {
+            let mut st = apply.sync_state.lock().await;
+            st.mark_synced(EDGE_CHILD, 1);
+            st.note_local_parent_edge(EDGE_CHILD, EDGE_A, false, Utc::now());
+        }
+        let peers_move = parent_edge_at(EDGE_B, EDGE_CHILD, "2099-01-01T00:00:00Z");
+
+        let outcome = apply_cold_rel_sweep_batched(
+            &apply.ns,
+            &apply.pending_edges,
+            &apply.order_cache,
+            std::slice::from_ref(&peers_move),
+        )
+        .await;
+
+        assert_eq!(outcome, ColdRelSweep::FellBack);
+        assert_eq!(
+            parent_of(&apply.ns, EDGE_CHILD).await.as_deref(),
+            Some(EDGE_A)
+        );
+        let peers_edge = nodespace_sync::push::supabase::edge_id(EDGE_B, EDGE_CHILD, "has_child");
+        assert!(
+            resolve_edge_endpoint(&apply.order_cache, &peers_edge)
+                .await
+                .is_none(),
+            "the skipped edge is not recorded as held"
+        );
+        assert!(
+            apply
+                .sync_state
+                .lock()
+                .await
+                .reparented_at(EDGE_CHILD, EDGE_A)
+                .is_some(),
+            "the note's move record stays for the per-row judgement"
+        );
+
+        // The per-row fallback the caller runs on `FellBack`.
+        apply_change(
+            &apply.ns,
+            &apply.pending_edges,
+            &apply.order_cache,
+            peers_move,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            parent_of(&apply.ns, EDGE_CHILD).await.as_deref(),
+            Some(EDGE_B)
         );
     }
 
@@ -10789,6 +10939,118 @@ mod tests {
         }
     }
 
+    /// Make the stored row of `id` unreadable (`get_node` then errors) and return
+    /// what [`make_readable`] needs to put it back.
+    fn make_unreadable(dir: &std::path::Path, id: &str) -> String {
+        let conn = rusqlite::Connection::open(dir.join("db")).unwrap();
+        let created: String = conn
+            .query_row("SELECT created_at FROM node WHERE id = ?1", [id], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        conn.execute(
+            "UPDATE node SET created_at = 'not a time' WHERE id = ?1",
+            [id],
+        )
+        .unwrap();
+        created
+    }
+
+    fn make_readable(dir: &std::path::Path, id: &str, created: &str) {
+        let conn = rusqlite::Connection::open(dir.join("db")).unwrap();
+        conn.execute(
+            "UPDATE node SET created_at = ?2 WHERE id = ?1",
+            [id, created],
+        )
+        .unwrap();
+    }
+
+    /// A tombstone whose local node cannot be read is not settled as "absent": the
+    /// live apply fails, so the cursor stays below it and a catch-up is asked for,
+    /// and the replayed tombstone removes the node once it reads again.
+    #[tokio::test]
+    async fn a_live_tombstone_over_an_unreadable_node_holds_the_cursor() {
+        const LATER: &str = "00000000-0000-4000-8000-000000b00016";
+        let (apply, dir) = daemon_apply(199).await;
+        local_text(&apply.ns, JID, "my unsent edit").await;
+        let created = make_unreadable(dir.path(), JID);
+        assert!(
+            apply.ns.get_node(JID).await.is_err(),
+            "the fixture node is unreadable"
+        );
+        let journal = test_journal(dir.path());
+
+        with_task_journal(journal.clone(), async {
+            apply.apply(tombstone(JID, 4, 200)).await.unwrap();
+            apply.apply(live_upsert(LATER, 1, 202)).await.unwrap();
+        })
+        .await;
+
+        {
+            let st = apply.sync_state.lock().await;
+            assert_eq!(st.failed_live_apply_floor(), Some(200), "held at its seq");
+            assert_eq!(
+                st.last_sync_cursor(),
+                Some(199),
+                "the later row must not move the cursor past the tombstone"
+            );
+        }
+        tokio::time::timeout(Duration::from_secs(1), apply.gap_catch_up.notified())
+            .await
+            .expect("a catch-up was requested");
+
+        // The read error clears; the catch-up replays the tombstone.
+        make_readable(dir.path(), JID, &created);
+        assert!(apply.ns.get_node(JID).await.unwrap().is_some(), "kept");
+        with_task_journal(journal.clone(), async {
+            apply_change(
+                &apply.ns,
+                &apply.pending_edges,
+                &apply.order_cache,
+                tombstone(JID, 4, 200),
+            )
+            .await
+            .unwrap();
+        })
+        .await;
+        assert!(apply.ns.get_node(JID).await.unwrap().is_none(), "removed");
+        assert_eq!(journal.read_all().len(), 1, "the text was journaled first");
+    }
+
+    /// A replay page whose batched read fails takes the per-row path; a tombstone in
+    /// it whose node cannot be read halts the page instead of counting as caught up.
+    #[tokio::test]
+    async fn a_replayed_tombstone_over_an_unreadable_node_halts_the_page() {
+        const LATER: &str = "00000000-0000-4000-8000-000000b00017";
+        let (ns, dir) = test_ns().await;
+        let pe = Arc::new(Mutex::new(Vec::new()));
+        let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
+        local_text(&ns, JID, "my unsent edit").await;
+        let created = make_unreadable(dir.path(), JID);
+        let journal = test_journal(dir.path());
+        let page = [
+            tombstone(JID, 4, 10),
+            upsert(LATER, 1, "later", "2026-07-20T10:00:00+00:00", 11),
+        ];
+
+        let outcome = with_task_journal(journal.clone(), async {
+            apply_node_upserts_batched(&ns, &pe, &oc, &page).await
+        })
+        .await;
+        assert!(outcome.halted, "the cursor must not advance past it");
+        assert_eq!(outcome.applied_up_to, None);
+
+        make_readable(dir.path(), JID, &created);
+        let outcome = with_task_journal(journal.clone(), async {
+            apply_node_upserts_batched(&ns, &pe, &oc, &page).await
+        })
+        .await;
+        assert!(!outcome.halted);
+        assert_eq!(outcome.applied_up_to, Some(11));
+        assert!(ns.get_node(JID).await.unwrap().is_none(), "removed");
+        assert_eq!(journal.read_all().len(), 1, "the text was journaled first");
+    }
+
     const LATE_CHILD: &str = "00000000-0000-4000-8000-0000000000e4";
 
     /// Run `apply` with a write landing right after the first journaling pass, i.e.
@@ -11244,6 +11506,74 @@ mod tests {
             assert_eq!(
                 newer[0].losing_content.as_deref(),
                 Some("typed after the final pass")
+            );
+        }
+    }
+
+    /// A descendant held as synced with an unsaved pushed edit is recorded with the pushed
+    /// text on the first pass. When the journaling runs on (another descendant changed)
+    /// and the person then edits that descendant, a later pass records the edit itself,
+    /// not the pushed text again: the delete removes no text that is not on disk.
+    #[tokio::test]
+    async fn an_edit_made_after_the_pushed_copy_was_journaled_is_journaled_itself() {
+        for batched in [false, true] {
+            let (apply, _dir, ids, journal) = synced_tree(&[0, 1, 2]).await;
+            pushed(&apply, &[&ids[1]], 1).await;
+            let (ns, child, grandchild) = (apply.ns.clone(), ids[1].clone(), ids[2].clone());
+            // After pass 1 the grandchild is edited, so pass 2 runs and finds it; after
+            // pass 2 the child, whose pushed copy pass 1 wrote, is edited.
+            let hook: PassHook = Arc::new(move |pass| {
+                let target = match pass {
+                    1 => Some(grandchild.clone()),
+                    2 => Some(child.clone()),
+                    _ => None,
+                };
+                let ns = ns.clone();
+                Box::pin(async move {
+                    let Some(target) = target else {
+                        return;
+                    };
+                    let n = ns.get_node(&target).await.unwrap().unwrap();
+                    ns.update_node(
+                        &target,
+                        n.version,
+                        NodeUpdate {
+                            content: Some(format!("typed after pass {pass}")),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .unwrap();
+                })
+            });
+            AFTER_JOURNAL_PASS
+                .scope(
+                    hook,
+                    tombstone_both_ways_at(&apply, &journal, &ids[0], 1, batched),
+                )
+                .await;
+
+            for id in &ids {
+                assert!(apply.ns.get_node(id).await.unwrap().is_none(), "{id}");
+            }
+            let rows = rows_of(&journal, &ids[1]);
+            assert!(
+                rows.iter()
+                    .any(|e| e.losing_content.as_deref() == Some("typed after pass 2")),
+                "batched={batched}: the child's newer text was deleted unsaved: {rows:?}"
+            );
+            assert_eq!(
+                rows.iter()
+                    .filter(|e| e.cause == ConflictCause::PushedEditLost)
+                    .count(),
+                1,
+                "batched={batched}: the pushed text is saved once: {rows:?}"
+            );
+            assert!(
+                rows_of(&journal, &ids[2])
+                    .iter()
+                    .any(|e| e.losing_content.as_deref() == Some("typed after pass 1")),
+                "batched={batched}: the grandchild's edit is saved"
             );
         }
     }

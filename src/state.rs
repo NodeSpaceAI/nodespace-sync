@@ -576,8 +576,8 @@ impl SyncStateManager {
                          idempotency_key, last_error, confirmed_local_version, \
                          incoming_from_cloud, converged_local_version, \
                          synced_content, synced_cloud_version, pending_move, \
-                         local_parent, local_parent_since) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13) \
+                         local_parent, local_parent_since, incoming_content) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14) \
                      ON CONFLICT(node_id) DO UPDATE SET \
                         last_synced_cloud_version = excluded.last_synced_cloud_version, \
                         pending_confirmation      = excluded.pending_confirmation, \
@@ -590,7 +590,8 @@ impl SyncStateManager {
                         synced_cloud_version      = excluded.synced_cloud_version, \
                         pending_move              = excluded.pending_move, \
                         local_parent              = excluded.local_parent, \
-                        local_parent_since        = excluded.local_parent_since",
+                        local_parent_since        = excluded.local_parent_since, \
+                        incoming_content          = excluded.incoming_content",
                     params![
                         node.node_id,
                         node.last_synced_cloud_version as i64,
@@ -605,6 +606,7 @@ impl SyncStateManager {
                         node.pending_move as i64,
                         node.local_parent,
                         node.local_parent_since.map(|at| at.to_rfc3339()),
+                        node.incoming_content,
                     ],
                 )
                 .context("failed to upsert node sync state row")?;
@@ -1559,6 +1561,7 @@ impl SyncStateManager {
             .or_insert_with(|| NodeSyncState::new(node_id));
         entry.confirmed_local_version = landed_local_version;
         entry.incoming_from_cloud = false;
+        entry.incoming_content = None;
         self.mark_dirty(node_id);
     }
 
@@ -1855,18 +1858,20 @@ impl SyncStateManager {
     }
 
     /// Record, before a pulled row is written locally, that these nodes are about to
-    /// come from the cloud. Call [`Self::flush_node_marks`] before the write; settle
-    /// with [`Self::settle_incoming`] after it.
-    pub fn note_incoming(&mut self, node_ids: &[String]) {
-        for id in node_ids {
+    /// come from the cloud: `(id, content fingerprint of the cloud row)`, the fingerprint
+    /// as [`crate::pull::supabase::RemoteApply::synced_content`] gives it. Call
+    /// [`Self::flush_node_marks`] before the write; settle with
+    /// [`Self::settle_incoming`] after it.
+    pub fn note_incoming(&mut self, rows: &[(String, Option<String>)]) {
+        for (id, content) in rows {
             let entry = self
                 .nodes
                 .entry(id.clone())
                 .or_insert_with(|| NodeSyncState::new(id.as_str()));
-            if !entry.incoming_from_cloud {
-                entry.incoming_from_cloud = true;
-                self.mark_dirty(id);
-            }
+            // The latest announced row is the one the local write is about to land.
+            entry.incoming_from_cloud = true;
+            entry.incoming_content = content.clone();
+            self.mark_dirty(id);
         }
     }
 
@@ -1878,6 +1883,7 @@ impl SyncStateManager {
             let drop_entry = match self.nodes.get_mut(id) {
                 Some(entry) if entry.incoming_from_cloud => {
                     entry.incoming_from_cloud = false;
+                    entry.incoming_content = None;
                     entry.last_synced_cloud_version == 0
                         && entry.pending_confirmation.is_none()
                         && entry.idempotency_key.is_none()
@@ -1915,17 +1921,6 @@ impl SyncStateManager {
                 self.file_path
             )
         })
-    }
-
-    /// The nodes whose text the cloud may hold although no sync mark says so: a
-    /// pulled row flagged before its write. A node in this set is never saved as
-    /// "never synced".
-    pub fn incoming_node_ids(&self) -> HashSet<String> {
-        self.nodes
-            .values()
-            .filter(|n| n.incoming_from_cloud)
-            .map(|n| n.node_id.clone())
-            .collect()
     }
 
     /// The gate that makes a local content write and the sync mark that follows it
@@ -2248,7 +2243,8 @@ fn open_node_table(db_path: &Path) -> Result<Connection, anyhow::Error> {
             synced_cloud_version      INTEGER NOT NULL DEFAULT 0,
             pending_move              INTEGER NOT NULL DEFAULT 0,
             local_parent              TEXT,
-            local_parent_since        TEXT
+            local_parent_since        TEXT,
+            incoming_content          TEXT
         );
         CREATE TABLE IF NOT EXISTS has_child_edge_endpoints (
             edge_id   TEXT PRIMARY KEY,
@@ -2286,6 +2282,7 @@ fn open_node_table(db_path: &Path) -> Result<Connection, anyhow::Error> {
         ("pending_move", "INTEGER NOT NULL DEFAULT 0"),
         ("local_parent", "TEXT"),
         ("local_parent_since", "TEXT"),
+        ("incoming_content", "TEXT"),
     ] {
         if !have.iter().any(|c| c == col) {
             conn.execute(
@@ -2360,7 +2357,7 @@ fn read_node_table(conn: &Connection) -> Result<HashMap<String, NodeSyncState>, 
                     idempotency_key, last_error, confirmed_local_version, \
                     incoming_from_cloud, converged_local_version, \
                     synced_content, synced_cloud_version, pending_move, \
-                    local_parent, local_parent_since \
+                    local_parent, local_parent_since, incoming_content \
              FROM node_sync_state",
         )
         .context("failed to prepare node_sync_state read")?;
@@ -2380,6 +2377,7 @@ fn read_node_table(conn: &Connection) -> Result<HashMap<String, NodeSyncState>, 
             let pending_move: i64 = row.get(10)?;
             let local_parent: Option<String> = row.get(11)?;
             let local_parent_since: Option<String> = row.get(12)?;
+            let incoming_content: Option<String> = row.get(13)?;
             Ok((
                 node_id,
                 last_synced_cloud_version,
@@ -2394,6 +2392,7 @@ fn read_node_table(conn: &Connection) -> Result<HashMap<String, NodeSyncState>, 
                 pending_move,
                 local_parent,
                 local_parent_since,
+                incoming_content,
             ))
         })
         .context("failed to query node_sync_state")?;
@@ -2414,6 +2413,7 @@ fn read_node_table(conn: &Connection) -> Result<HashMap<String, NodeSyncState>, 
             pending_move,
             local_parent,
             local_parent_since,
+            incoming_content,
         ) = row.context("failed to read node_sync_state row")?;
         let last_error = last_error_json
             .map(|json| serde_json::from_str::<SyncError>(&json))
@@ -2429,6 +2429,7 @@ fn read_node_table(conn: &Connection) -> Result<HashMap<String, NodeSyncState>, 
                 last_error,
                 confirmed_local_version: confirmed.max(0) as u64,
                 incoming_from_cloud: incoming != 0,
+                incoming_content,
                 converged_local_version: converged.max(0) as u64,
                 synced_content,
                 synced_cloud_version: synced_cloud_version.max(0) as u64,
@@ -2960,6 +2961,31 @@ mod tests {
             .unwrap()
             .suspect_collection_loss()
             .is_none());
+    }
+
+    /// The write-ahead flag keeps the content of the row it announced across a restart,
+    /// a later announcement replaces it, and the settle drops both.
+    #[test]
+    fn the_incoming_flag_keeps_the_announced_content_until_settled() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("sync_state.json");
+        let mut mgr = SyncStateManager::load(path.clone()).unwrap();
+        mgr.mark_synced("n1", 1);
+        mgr.note_incoming(&[("n1".into(), Some("fp-a".into()))]);
+        mgr.note_incoming(&[("n1".into(), Some("fp-b".into()))]);
+        mgr.flush_node_marks().unwrap();
+
+        let mut back = SyncStateManager::load(path.clone()).unwrap();
+        let state = back.get_node_state("n1").unwrap();
+        assert!(state.incoming_from_cloud);
+        assert_eq!(state.incoming_content.as_deref(), Some("fp-b"));
+
+        back.settle_incoming(&["n1".to_string()]);
+        back.flush_node_marks().unwrap();
+        let settled = SyncStateManager::load(path).unwrap();
+        let state = settled.get_node_state("n1").unwrap();
+        assert!(!state.incoming_from_cloud);
+        assert_eq!(state.incoming_content, None);
     }
 
     #[test]
