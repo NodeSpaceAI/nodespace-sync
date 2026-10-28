@@ -982,8 +982,11 @@ impl SyncStateManager {
             && !known(&self.state.db_stamp)
             && !known(&self.state.db_stamp_next);
         let dropped = foreign && self.forget_database_history();
-        if foreign {
-            // The stamp the foreign database carries is now the one the state goes by.
+        if foreign || (!known(&self.state.db_stamp) && known(&self.state.db_stamp_next)) {
+            // The stamp the database carries is now the one the state goes by: a foreign
+            // database's, or the pending one a crash left in the database. Keeping the
+            // older stamp and replacing the pending one would leave the stamp the database
+            // holds recorded nowhere.
             self.state.db_stamp = in_database.map(str::to_string);
         }
         self.state.db_stamp_next = Some(fresh.to_string());
@@ -2894,6 +2897,27 @@ mod tests {
         // A state wiped while the database kept its stamp: nothing recorded to drop.
         let mut wiped = SyncStateManager::load(dir.path().join("other.json")).unwrap();
         assert!(!session(&mut wiped, Some("old"), "s3"));
+    }
+
+    /// A second renewal that does not land, after a first that crashed before its commit,
+    /// still leaves the database's stamp recorded.
+    #[test]
+    fn an_interrupted_renewal_after_a_crash_keeps_the_databases_stamp_known() {
+        let dir = tempdir().unwrap();
+        let mut mgr = SyncStateManager::load(dir.path().join("sync_state.json")).unwrap();
+        assert!(!session(&mut mgr, None, "s0"));
+        let membership = crate::push::postgrest::member_of_edge_id("coll-a", "note-1");
+        mgr.record_edge_endpoints(&membership, "coll-a", "note-1");
+
+        // The database took s1; the daemon died before the commit.
+        assert!(!mgr.begin_db_stamp(Some("s0"), "s1"));
+        // The next renewal's write (s2) never lands: the database still holds s1.
+        assert!(!mgr.begin_db_stamp(Some("s1"), "s2"));
+        assert!(
+            !mgr.begin_db_stamp(Some("s1"), "s3"),
+            "the database's own stamp is not foreign"
+        );
+        assert!(mgr.edge_endpoints(&membership).is_some());
     }
 
     /// A crash between recording the new stamp and writing it, or between writing it and
