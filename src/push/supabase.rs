@@ -1769,6 +1769,12 @@ where
             // owed delete must not reach it. Cleared before the drain below can send it.
             for env in &batch {
                 self.forget_owed_delete_of_created(env).await;
+                // Coalescing below may fold a chat's creation into its later update, which
+                // is not a creation: record the chat from the burst as it was drained.
+                if matches!(env.event, DomainEvent::NodeCreated { .. }) {
+                    let withheld = self.withheld_by_chat_policy(&env.event).await;
+                    self.record_chat_created_here(env, withheld);
+                }
             }
 
             // Drain any delete the cloud never received before pushing this burst.
@@ -1790,6 +1796,22 @@ where
                 }
             }
         }
+    }
+
+    /// Record a chat (or something under one) created by a local writer as created in
+    /// this database, given that the chat judgement `withheld` has just classified it (no
+    /// lookup). Reports whether it was newly recorded. A node the pull applied carries the
+    /// sync service's origin tag and is never recorded.
+    fn record_chat_created_here(&self, envelope: &EventEnvelope, withheld: bool) -> bool {
+        let DomainEvent::NodeCreated { node_id, .. } = &envelope.event else {
+            return false;
+        };
+        withheld
+            && !EchoGuard::is_own_event(envelope.metadata.source_client_id.as_deref())
+            && self
+                .writer
+                .chat_gate()
+                .note_created_here_if_chat(strip_thing(node_id))
     }
 
     async fn handle_event(&self, envelope: EventEnvelope) -> Result<()> {
@@ -1829,19 +1851,9 @@ where
         let mut withheld = self.withheld_by_chat_policy(&envelope.event).await;
         // A chat (or something under one) created by a local writer is recorded as
         // created in this database: the only chats this device first-uploads (ADR-085
-        // §5). The judgement above has just classified it, so the record needs no
-        // lookup; a newly recorded chat is judged again, now admitted. A node the pull
-        // applied carries the sync service's origin tag and is never recorded.
-        if let DomainEvent::NodeCreated { node_id, .. } = &envelope.event {
-            if withheld
-                && !EchoGuard::is_own_event(envelope.metadata.source_client_id.as_deref())
-                && self
-                    .writer
-                    .chat_gate()
-                    .note_created_here_if_chat(strip_thing(node_id))
-            {
-                withheld = self.withheld_by_chat_policy(&envelope.event).await;
-            }
+        // §5). A newly recorded chat is judged again, now admitted.
+        if self.record_chat_created_here(&envelope, withheld) {
+            withheld = self.withheld_by_chat_policy(&envelope.event).await;
         }
         if withheld {
             debug!("supabase push skip: an AI chat (or something under one) stays on the device");
@@ -8808,6 +8820,27 @@ mod tests {
         // A local creation event: the consumer records the chat as created here and
         // admits it.
         tx.send(chat_events().remove(0)).unwrap();
+        assert!(settle(&connections).await > 0, "the chat is pushed");
+        assert!(setting.is_created_here("chat-1"), "recorded on creation");
+        cancel.cancel();
+        let _ = handle.await;
+    }
+
+    /// A chat's creation folded into its later update by the burst coalescing is still
+    /// recorded as created here, so the chat is admitted to the wire.
+    #[tokio::test]
+    async fn a_coalesced_chat_creation_is_still_recorded_as_created_here() {
+        let (base, connections) = counting_cloud().await;
+        let setting = crate::chat_policy::ChatSyncSetting::unknown();
+        setting.set_read(Some(true));
+        setting.set_private_collection(Some("eeeeeeee-0000-0000-0000-00000000000a"));
+        let gate = crate::chat_policy::ChatGate::by_type_only().with_setting(setting.clone());
+        let (tx, cancel, handle) = chat_consumer(&base, gate);
+        // Both events are queued before the consumer first runs, so they drain as one
+        // burst and only the update survives the coalescing.
+        let mut events = chat_events();
+        tx.send(events.remove(0)).unwrap();
+        tx.send(events.remove(0)).unwrap();
         assert!(settle(&connections).await > 0, "the chat is pushed");
         assert!(setting.is_created_here("chat-1"), "recorded on creation");
         cancel.cancel();
