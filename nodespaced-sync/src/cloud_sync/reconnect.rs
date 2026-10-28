@@ -3125,6 +3125,60 @@ mod tests {
         )
     }
 
+    /// A database that already holds its notes reaches the cold relationship sweep (a
+    /// restore, a rebuild, a rebind with the data kept: the rel cursor is gone). The
+    /// sibling is under the parent here, as the edge this device held from the cloud
+    /// says, and a peer has since moved it under another note. The sweep must move it,
+    /// not record the skipped edge as applied and move the cursor past it.
+    #[tokio::test]
+    async fn a_cold_sweep_moves_a_note_this_database_holds_under_its_cloud_parent() {
+        const NEW_PARENT: &str = "00000000-0000-4000-8000-0000000000d4";
+        let edges = format!(
+            r#"[{{"id":"{}","in_node":"{NEW_PARENT}","out_node":"{REPLAY_SIBLING}","relationship_type":"has_child","properties":{{"order":1.0}},"sync_seq":9,"created_at":"2099-01-01T00:00:00Z"}}]"#,
+            nodespace_sync::push::supabase::edge_id(NEW_PARENT, REPLAY_SIBLING, "has_child")
+        );
+        let (ns, sync_state, config, _dir, _requests) =
+            replay_fixture("[]".into(), "[]".into(), edges).await;
+        ns.create_node(Node::new_with_id(
+            NEW_PARENT.into(),
+            "text".into(),
+            "new parent".into(),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+        sync_state.lock().await.record_edge_endpoints(
+            &nodespace_sync::push::supabase::edge_id(REPLAY_PARENT, REPLAY_SIBLING, "has_child"),
+            REPLAY_PARENT,
+            REPLAY_SIBLING,
+        );
+        assert_eq!(
+            sync_state.lock().await.last_rel_cursor(),
+            None,
+            "a cold sweep"
+        );
+
+        let (tx, _rx) = watch::channel(String::new());
+        run_reconnect_replay(
+            &config,
+            "jwt",
+            &ns,
+            &sync_state,
+            CycleToken::mint(),
+            &tx,
+            &LiveEdges::empty(),
+        )
+        .await;
+
+        assert_eq!(
+            children_of(&ns, NEW_PARENT).await,
+            vec![REPLAY_SIBLING.to_string()],
+            "the note is under its cloud parent"
+        );
+        assert!(children_of(&ns, REPLAY_PARENT).await.is_empty());
+        assert_eq!(sync_state.lock().await.last_rel_cursor(), Some(9));
+    }
+
     /// A note the cloud does not give this person (deleted, or not theirs to read)
     /// is asked for once: its edge stays buffered, and the next cycles do not repeat
     /// the fetch for it.
