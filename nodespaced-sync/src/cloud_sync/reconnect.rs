@@ -470,7 +470,7 @@ pub(super) async fn apply_gained_row(
     let synced_content = change.synced_content();
     if let Some(id) = &incoming_id {
         let mut st = sync_state.lock().await;
-        st.note_incoming(std::slice::from_ref(id));
+        st.note_incoming(&[(id.clone(), synced_content.clone())]);
         if let Err(e) = st.flush_node_marks() {
             warn!(node_id = %id, error = %e, "membership reconcile: could not persist the incoming-row flag");
         }
@@ -585,14 +585,17 @@ pub async fn run_reconnect_replay(
                 let kept = without_owed_deletes(ns, sync_state, page).await;
                 let page: &[RemoteApply] = kept.as_deref().unwrap_or(page);
                 // Write-ahead, durable before the page is written: these rows are
-                // about to come from the cloud (see `note_incoming`).
-                let page_ids: Vec<String> = page
+                // about to come from the cloud (see `note_incoming`), each with the
+                // content it carries, so a row this page never writes (it halts before
+                // it, or is aborted) is not taken for the cloud's text later.
+                let incoming: Vec<(String, Option<String>)> = page
                     .iter()
-                    .filter_map(|c| c.synced_node().map(|(id, _)| id))
+                    .filter_map(|c| c.synced_node().map(|(id, _)| (id, c.synced_content())))
                     .collect();
-                if !page_ids.is_empty() {
+                let page_ids: Vec<String> = incoming.iter().map(|(id, _)| id.clone()).collect();
+                if !incoming.is_empty() {
                     let mut st = sync_state.lock().await;
-                    st.note_incoming(&page_ids);
+                    st.note_incoming(&incoming);
                     if let Err(e) = st.flush_node_marks() {
                         warn!(error = %e, "reconnect: could not persist the incoming-row flags");
                     }
@@ -2962,6 +2965,121 @@ mod tests {
                 "owed delete: {owed}"
             );
         }
+    }
+
+    /// A replay page flags every row before it writes the page. A page that halts on an
+    /// earlier row never reaches a later one, which stays flagged although nothing of
+    /// the cloud's was written: here the person's own unpushed edit of a pushed note.
+    /// A removal before the next replay must still save that edit; the flag used to
+    /// read as "the cloud holds this text" and the edit was wiped unsaved.
+    #[tokio::test]
+    async fn a_row_a_halted_page_never_wrote_keeps_the_persons_unsynced_edit() {
+        const ROOT: &str = "00000000-0000-4000-8000-0000000008a1";
+        const KID: &str = "00000000-0000-4000-8000-0000000008a2";
+        const MINE: &str = "00000000-0000-4000-8000-0000000008a3";
+        const CHAT: &str = "00000000-0000-4000-8000-0000000008a4";
+        // The cloud deleted ROOT, still holds MINE as pushed, and holds an AI chat, which
+        // puts the page on the per-row path while chat sync is off.
+        let page = format!(
+            r#"[{{"id":"{ROOT}","node_type":"text","content":"","properties":{{}},"version":4,"modified_at":"2026-01-01T00:00:00Z","sync_seq":5,"is_deleted":true}},
+                {{"id":"{MINE}","node_type":"text","content":"my note, pushed","properties":{{}},"version":1,"modified_at":"2026-01-01T00:00:00Z","sync_seq":6,"is_deleted":false}},
+                {{"id":"{CHAT}","node_type":"ai-chat","content":"a chat","properties":{{"agent":"a"}},"version":1,"modified_at":"2026-01-01T00:00:00Z","sync_seq":7,"is_deleted":false}}]"#
+        );
+        let (ns, sync_state, config, dir, _requests) =
+            replay_fixture(page, "[]".into(), "[]".into()).await;
+        for (id, content) in [(ROOT, "root text"), (KID, "kid text")] {
+            ns.create_node(Node::new_with_id(
+                id.into(),
+                "text".into(),
+                content.into(),
+                serde_json::json!({}),
+            ))
+            .await
+            .unwrap();
+        }
+        ns.create_parent_edge(KID, ROOT, InsertPosition::End)
+            .await
+            .unwrap();
+        // MINE was pushed at local v1, then edited here and not pushed.
+        ns.create_node(Node::new_with_id(
+            MINE.into(),
+            "text".into(),
+            "my note, pushed".into(),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+        {
+            let mut st = sync_state.lock().await;
+            st.mark_synced(MINE, 1);
+            st.confirm_local(MINE, 1);
+            st.flush_node_marks().unwrap();
+        }
+        ns.update_node(
+            MINE,
+            1,
+            nodespace_core::NodeUpdate {
+                content: Some("my edit, never pushed".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        // ROOT's tombstone cannot journal KID's text (the journal cannot rotate onto a
+        // non-empty `.1`), so the page halts on its first row.
+        let broken = Arc::new(nodespace_sync::conflict_journal::ConflictJournal::at(
+            dir.path().join("broken.jsonl"),
+            1,
+            nodespace_sync::conflict_journal::notice_channel(),
+        ));
+        std::fs::create_dir_all(broken.rotated_path().join("keep")).unwrap();
+
+        let (tx, _rx) = watch::channel(String::new());
+        let pending = super::super::apply::with_task_journal(
+            broken,
+            run_reconnect_replay(
+                &config,
+                "jwt",
+                &ns,
+                &sync_state,
+                CycleToken::mint(),
+                &tx,
+                &LiveEdges::empty(),
+            ),
+        )
+        .await;
+        assert!(pending.is_some_and(|p| p.halted), "the page halted");
+        assert!(ns.get_node(ROOT).await.unwrap().is_some(), "ROOT kept");
+        assert_eq!(
+            ns.get_node(MINE).await.unwrap().unwrap().content,
+            "my edit, never pushed",
+            "the page never wrote MINE"
+        );
+        assert!(
+            sync_state
+                .lock()
+                .await
+                .get_node_state(MINE)
+                .unwrap()
+                .incoming_from_cloud,
+            "the halted page left MINE flagged"
+        );
+
+        let journal = Arc::new(nodespace_sync::conflict_journal::ConflictJournal::at(
+            dir.path().join("journal.jsonl"),
+            nodespace_sync::conflict_journal::ConflictJournal::DEFAULT_MAX_BYTES,
+            nodespace_sync::conflict_journal::notice_channel(),
+        ));
+        super::super::status::wipe_workspace_data(&ns, &sync_state, &journal)
+            .await
+            .unwrap();
+
+        assert!(ns.get_node(MINE).await.unwrap().is_none(), "wiped");
+        let saved = journal.read_unsynced_notes();
+        assert!(
+            saved.iter().any(|n| n.content == "my edit, never pushed"),
+            "the unsynced edit escaped the journal: {saved:?}"
+        );
     }
 
     /// The gained-collection replay applies rows through `apply_gained_row`: a note

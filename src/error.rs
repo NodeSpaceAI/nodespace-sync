@@ -195,6 +195,13 @@ pub struct NodeSyncState {
     /// from the cloud, so the removal journal never saves it as a never-synced note.
     #[serde(default)]
     pub incoming_from_cloud: bool,
+    /// The content fingerprint (`crate::merge::content_fingerprint`) of the cloud row the
+    /// flag above announced, `None` when that row carried none. The flag is evidence only
+    /// while the local row still holds exactly this content: a row flagged and then
+    /// never written (a page that halted before it, or was aborted, or a daemon that
+    /// quit) keeps the person's own text, and so does a row edited here since.
+    #[serde(default)]
+    pub incoming_content: Option<String>,
     /// The LOCAL row version at which a push sweep found the cloud row already holding
     /// exactly this device's content, so nothing needed writing. `0` = never.
     ///
@@ -261,6 +268,7 @@ impl NodeSyncState {
             last_error: None,
             confirmed_local_version: 0,
             incoming_from_cloud: false,
+            incoming_content: None,
             converged_local_version: 0,
             synced_content: None,
             synced_cloud_version: 0,
@@ -530,6 +538,7 @@ mod tests {
             )),
             confirmed_local_version: 0,
             incoming_from_cloud: false,
+            incoming_content: None,
             converged_local_version: 7,
             synced_content: Some("digest".to_string()),
             synced_cloud_version: 9,
