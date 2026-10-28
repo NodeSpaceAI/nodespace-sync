@@ -714,7 +714,14 @@ impl ConflictJournal {
             // operation still needs.
             let mut total = 0usize;
             let mut carried: Vec<String> = Vec::new();
-            if let Ok(old) = std::fs::read_to_string(self.rotated_path()) {
+            // An unreadable old generation stops the rotation: replacing it would destroy
+            // records that are the only copy.
+            let old = match read_text(&self.rotated_path()) {
+                Ok(old) => Some(old),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => return Err(e),
+            };
+            if let Some(old) = old {
                 let b = self.book.lock().unwrap_or_else(|p| p.into_inner());
                 for l in old.lines().filter(|l| !l.trim().is_empty()) {
                     total += 1;
@@ -736,10 +743,9 @@ impl ConflictJournal {
             if !carried.is_empty() {
                 // A record already in the current file (an earlier rotation carried it
                 // and its rename then failed) is not written a second time.
-                let present: std::collections::HashSet<String> =
-                    std::fs::read_to_string(&self.path)
-                        .map(|t| t.lines().map(str::to_owned).collect())
-                        .unwrap_or_default();
+                let present: std::collections::HashSet<String> = read_text(&self.path)
+                    .map(|t| t.lines().map(str::to_owned).collect())
+                    .unwrap_or_default();
                 let mut f = self.open_for_append()?;
                 for l in carried.iter().filter(|l| !present.contains(l.as_str())) {
                     f.write_all(format!("{l}\n").as_bytes())?;
@@ -822,7 +828,7 @@ impl ConflictJournal {
         if b.unsynced_seen.is_none() {
             let mut seen = HashSet::new();
             for path in [self.rotated_path(), self.path.clone()] {
-                let Ok(text) = std::fs::read_to_string(&path) else {
+                let Ok(text) = read_text(&path) else {
                     continue;
                 };
                 for l in text.lines().filter(|l| !l.trim().is_empty()) {
@@ -869,7 +875,7 @@ impl ConflictJournal {
         {
             let b = self.book.lock().unwrap_or_else(|p| p.into_inner());
             for file in [self.rotated_path(), self.path.clone()] {
-                let Ok(text) = std::fs::read_to_string(&file) else {
+                let Ok(text) = read_text(&file) else {
                     continue;
                 };
                 let held = text.lines().filter_map(matches).any(|r| match r {
@@ -943,6 +949,14 @@ impl ConflictJournal {
     }
 }
 
+/// A journal file as text. A torn tail can end inside a multi-byte character, and the
+/// next append puts a newline after it, so invalid bytes can sit mid-file; they are
+/// replaced rather than failing the whole read, which keeps the damage to its own line
+/// (that line then fails to parse and is skipped like any unreadable one).
+fn read_text(path: &Path) -> std::io::Result<String> {
+    Ok(String::from_utf8_lossy(&std::fs::read(path)?).into_owned())
+}
+
 /// Every record in the journal at `path` and its older generation (`….jsonl.1`), oldest
 /// first. A missing file is empty; a line that does not parse is skipped (logged) and the
 /// rest are kept.
@@ -951,7 +965,7 @@ fn read_records_at(path: &Path) -> Vec<JournalRecord> {
     rotated.push(".1");
     let mut out = Vec::new();
     for file in [PathBuf::from(rotated), path.to_path_buf()] {
-        let Ok(text) = std::fs::read_to_string(&file) else {
+        let Ok(text) = read_text(&file) else {
             continue;
         };
         for line in text.lines().filter(|l| !l.trim().is_empty()) {
@@ -979,7 +993,7 @@ pub enum EntryRemoval {
 /// many were dropped. A missing file or nothing to drop changes nothing; a file left
 /// with no lines is removed. Flushed, then renamed over the old file.
 fn rewrite_without(file: &Path, drop_line: impl Fn(&str) -> bool) -> std::io::Result<usize> {
-    let text = match std::fs::read_to_string(file) {
+    let text = match read_text(file) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
         Err(e) => return Err(e),
@@ -1768,6 +1782,48 @@ mod tests {
             "the only copy survived the rotation after a torn tail"
         );
         assert_eq!(notes[0].content, "only copy");
+    }
+
+    /// A torn tail cut inside a multi-byte character costs only its own line: the records
+    /// around it still read, and a rotation still carries the only-copy note out of an
+    /// older generation that holds such a line.
+    #[test]
+    fn a_tail_torn_inside_a_character_costs_only_its_own_line() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let j = journal(&dir, 1_000_000);
+        j.record(&edit("a", ConflictCause::Occ)).unwrap();
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(dir.path().join("j.jsonl"))
+            .unwrap();
+        // The first byte of a two-byte character, then the daemon dies.
+        f.write_all(b"{\"kind\":\"superseded_edit\",\"content\":\"\xC3")
+            .unwrap();
+        drop(f);
+        j.record(&edit("b", ConflictCause::Occ)).unwrap();
+        assert_eq!(j.read_all().len(), 2, "both whole records read");
+
+        let dir = tempfile::tempdir().unwrap();
+        let j = journal(&dir, 1);
+        j.record_unsynced_note(&unsynced("keep", "only copy"))
+            .unwrap();
+        j.record(&edit("a", ConflictCause::Occ)).unwrap(); // "keep" now sits in `.1`
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(j.rotated_path())
+            .unwrap();
+        f.write_all(b"\n{\"kind\":\"superseded_edit\",\"content\":\"\xC3\n")
+            .unwrap();
+        drop(f);
+        j.record(&edit("b", ConflictCause::Occ)).unwrap(); // rotates over that `.1`
+        j.record(&edit("c", ConflictCause::Occ)).unwrap();
+        let notes = j.read_unsynced_notes();
+        assert_eq!(
+            notes.iter().map(|n| n.node_id.as_str()).collect::<Vec<_>>(),
+            vec!["keep"],
+            "the only copy survived the rotation"
+        );
     }
 
     /// A rotation whose rename failed after the carry write leaves the carried note in
