@@ -39,6 +39,8 @@ if [ "$PROFILE" = release ]; then
   source "$REPO/scripts/pkg-lib.sh"
   ns_resolve_release_config || exit 1
   export NODESPACED_SYNC_SUPABASE_URL="$NS_SUPABASE_URL" NODESPACED_SYNC_ANON_KEY="$NS_ANON_KEY" NODESPACED_SYNC_HOST="$NS_HOST"
+  # A release bundle ships the embedding model: fail before the long compile if it is not staged.
+  ns_require_model_in "$REPO/app/resources/models" "the staged models directory" || exit 1
 fi
 TRIPLE="$(rustc -vV | sed -n 's/^host: //p')"
 START=$SECONDS
@@ -77,15 +79,11 @@ cp "$REPO/target/$PROFILE/nodespaced" "$REPO/app/binaries/nodespaced-$TRIPLE"
 chmod +x "$REPO/app/binaries/nodespaced-$TRIPLE"
 
 # The embedding model is not staged by this script (a release build stages it from the model
-# store). The bundler fails on core's `resources/models/**/*` entry when nothing matches it, and
-# the debug build's own drop of unstaged entries does not reach the bundler, so a local build
-# with no model stages one marker file. It is not a model: the app finds no model and the
-# bundle is for inspection only.
-MODELS="$REPO/app/resources/models"
-mkdir -p "$MODELS"
-if [ -z "$(find "$MODELS" -type f -print -quit)" ]; then
-  echo "no embedding model staged: this local build has none" > "$MODELS/NO-MODEL-STAGED.txt"
-fi
+# store). The bundler fails on core's `resources/models/**/*` entry when nothing matches it, so a
+# DEBUG build with no model stages one marker file; it is not a model: the app finds no model and
+# the bundle is for inspection only. A release build must already have the real model staged.
+source "$REPO/scripts/pkg-lib.sh"
+ns_stage_model_dir "$REPO/app/resources/models" "$PROFILE" || exit 1
 
 step "the .app bundle ($PROFILE)"
 # The Tauri CLI comes from core's node_modules, so it is the version core's lock was built with.

@@ -117,6 +117,7 @@ echo "    supabase: $NS_SUPABASE_URL"
 
 step "Checking the app bundle"
 ns_check_app_bundle "$TAURI_APP_PATH" "$PKG_VERSION" || exit 1
+ns_check_bundled_model "$TAURI_APP_PATH" || exit 1
 CORE_VERSION="$(ns_plist_value "$TAURI_APP_PATH" NodeSpaceCoreVersion)"
 BUNDLE_DAEMON="$TAURI_APP_PATH/Contents/MacOS/$DAEMON_BIN_NAME"
 BUNDLE_CLI="$TAURI_APP_PATH/Contents/MacOS/nodespace"
