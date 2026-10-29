@@ -131,7 +131,8 @@ production project ref or `NODESPACED_SYNC_HOST` is `sync.nodespace.ai`. The rig
 and inject the token (`scripts/two-daemon-smoke.sh`, `two-window-demo.sh`, `structural-sync-check.sh`,
 `conflict-*-check.sh`) take a non-production project from `NS_SUPABASE_REF`; there is no default and
 the production ref is refused (`scripts/lib/dev-ref.sh`). `scripts/device-sync.sh` is different on
-purpose: it signs in through the browser like a user (no token) and targets the production project;
+purpose: it builds and launches the Sync app (`nodespace-sync-app`, via `scripts/build-sync-app.sh`), signs in through
+the browser like a user (no token) and targets the production project;
 do not copy its defaults into a script that injects the token.
 
 ## Documentation
