@@ -55,6 +55,19 @@ describe('the scripts that inject the token', () => {
   });
 });
 
+describe('daemon path assignment', () => {
+  test.each(TOKEN_SCRIPTS)('%s assigns BIN or DAEMON on a line of code, not inside a comment', (f) => {
+    const lines = read(f).split('\n');
+    const assigns = lines.filter((l) => /^(BIN|DAEMON)=/.test(l));
+    expect(assigns.length).toBeGreaterThan(0);
+    const swallowed = lines.filter((l) => /^[^#]*#.*\b(BIN|DAEMON)=/.test(l));
+    expect(swallowed).toEqual([]);
+  });
+  test.each(TOKEN_SCRIPTS)('%s parses', (f) => {
+    expect(Bun.spawnSync(['bash', '-n', join(ROOT, f)]).exitCode).toBe(0);
+  });
+});
+
 describe('the daemon', () => {
   test('reads the token only inside a debug-only function', () => {
     const main = read('nodespaced-sync/src/main.rs');

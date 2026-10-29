@@ -16,7 +16,9 @@ set -uo pipefail
 SYNC=/Users/mayanktomar/nodespace/sync
 CORE=/Users/mayanktomar/nodespace/core
 . "$(dirname "${BASH_SOURCE[0]}")/lib/dev-ref.sh"; ns_dev_ref || exit 1   # REF/URL from NS_SUPABASE_REF (non-production only)
-SCHEMA=tenant_demo; COLL=c0000000-0000-0000-0000-000000000001   # the retired default id: no collection row exists any more; as a binding it means "unfiled", so new nodes are pushed with no collectionDAEMON="$SYNC/target/debug/nodespaced"
+# the retired default id: no collection row exists any more; as a binding it means "unfiled", so new nodes are pushed with no collection
+SCHEMA=tenant_demo; COLL=c0000000-0000-0000-0000-000000000001
+DAEMON="$SYNC/target/debug/nodespaced"
 # The built app's inner binary (run directly so we can pass per-instance env).
 # tauri emits into the workspace target dir; CFBundleExecutable is `nodespace-app`.
 APP_BIN="$CORE/target/release/bundle/macos/NodeSpace.app/Contents/MacOS/nodespace-app"
