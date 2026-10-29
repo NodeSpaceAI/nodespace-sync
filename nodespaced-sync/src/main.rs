@@ -1559,11 +1559,16 @@ mod tests {
     // The binary is the ONE daemon name, `nodespaced`: the CLI name clap shows must be
     // the name Cargo builds (`[[bin]] name`), and the product must be `sync`.
     #[test]
+    fn the_built_binary_and_product_names_are_the_shipped_ones() {
+        assert_eq!(env!("CARGO_BIN_NAME"), "nodespaced");
+        assert_eq!(PRODUCT, "sync");
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
     fn cli_name_matches_the_built_binary_name() {
         use clap::CommandFactory;
         assert_eq!(Args::command().get_name(), env!("CARGO_BIN_NAME"));
-        assert_eq!(env!("CARGO_BIN_NAME"), "nodespaced");
-        assert_eq!(PRODUCT, "sync");
     }
 
     // The TCP dev surface must exist only in debug builds. These two tests are
@@ -1584,7 +1589,7 @@ mod tests {
     #[cfg(not(debug_assertions))]
     #[test]
     fn grpc_addr_flag_is_rejected_in_release_builds() {
-        let parsed = Args::try_parse_from(["nodespaced", "--grpc-addr", "[::1]:50071"]);
+        let parsed = Args::from_launch(&argv(&["--grpc-addr", "[::1]:50071"]), &|_| None);
         assert!(
             parsed.is_err(),
             "release builds must reject --grpc-addr: TCP gRPC has no socket-permission boundary (ADR-052)"
@@ -1698,6 +1703,8 @@ mod tests {
         assert!(err.is_err());
     }
 
+    // Parses flags with clap, which only a debug build derives.
+    #[cfg(debug_assertions)]
     #[test]
     fn a_fresh_database_is_never_seeded_to_a_default_workspace() {
         // Debug builds accept `--schema` for the dev harnesses, but with no flag
@@ -1867,6 +1874,8 @@ mod tests {
         assert!(cloud_sync::check_supabase_url_scheme("wss://x", false).is_err());
     }
 
+    // Parses flags with clap, which only a debug build derives.
+    #[cfg(debug_assertions)]
     #[test]
     fn registry_path_is_shared_for_default_user_per_user_otherwise() {
         // The default user shares the standard registry so the desktop app and
@@ -1887,15 +1896,18 @@ mod tests {
     // env vars — `cargo test` runs every test in this binary on a shared thread pool, so two
     // tests racing on the same process-global env var would flake or clobber each other's
     // expectations (the same class of bug CLAUDE.md's umask lesson warns about generally).
+    #[cfg(debug_assertions)]
     static NODESPACE_HOME_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// Restores a snapshotted env var on drop, so a test that mutates process-global
     /// state can't leave it mutated for whatever runs next even if an assertion panics.
+    #[cfg(debug_assertions)]
     struct EnvVarRestore {
         key: &'static str,
         previous: Option<String>,
     }
 
+    #[cfg(debug_assertions)]
     impl EnvVarRestore {
         fn snapshot(key: &'static str) -> Self {
             Self {
@@ -1905,6 +1917,7 @@ mod tests {
         }
     }
 
+    #[cfg(debug_assertions)]
     impl Drop for EnvVarRestore {
         fn drop(&mut self) {
             match &self.previous {
@@ -1919,6 +1932,8 @@ mod tests {
     /// fixed, the function read `$HOME` directly and ignored `NODESPACE_HOME` entirely, so an
     /// isolated test/dev harness silently resolved against the real user's home directory
     /// instead of the isolated one it asked for.
+    // Parses flags with clap, which only a debug build derives.
+    #[cfg(debug_assertions)]
     #[test]
     fn resolve_db_path_honors_nodespace_home_when_no_explicit_db_path() {
         let _guard = NODESPACE_HOME_ENV_LOCK.lock().unwrap();
@@ -1940,6 +1955,8 @@ mod tests {
 
     /// An explicit `--db-path` always wins over `NODESPACE_HOME` — the flag is a stronger,
     /// per-invocation override than the environment-wide one.
+    // Parses flags with clap, which only a debug build derives.
+    #[cfg(debug_assertions)]
     #[test]
     fn resolve_db_path_prefers_an_explicit_db_path_over_nodespace_home() {
         let _guard = NODESPACE_HOME_ENV_LOCK.lock().unwrap();
@@ -1957,6 +1974,8 @@ mod tests {
     /// `resolve_socket_path()` must fall through to `nodespace_dir()` — and therefore
     /// honor `NODESPACE_HOME` — whenever `--socket` is not given, the same gap that
     /// `resolve_db_path` had before it was fixed.
+    // Parses flags with clap, which only a debug build derives.
+    #[cfg(debug_assertions)]
     #[test]
     fn resolve_socket_path_honors_nodespace_home_when_no_explicit_socket() {
         let _guard = NODESPACE_HOME_ENV_LOCK.lock().unwrap();
@@ -1979,6 +1998,8 @@ mod tests {
     }
 
     /// An explicit `--socket` always wins over `NODESPACE_HOME`.
+    // Parses flags with clap, which only a debug build derives.
+    #[cfg(debug_assertions)]
     #[test]
     fn resolve_socket_path_prefers_an_explicit_socket_over_nodespace_home() {
         let _guard = NODESPACE_HOME_ENV_LOCK.lock().unwrap();
@@ -1995,6 +2016,8 @@ mod tests {
 
     /// A `--user-id` containing a path separator must be rejected rather than used to
     /// synthesize a socket path that could escape the resolved base directory.
+    // Parses flags with clap, which only a debug build derives.
+    #[cfg(debug_assertions)]
     #[test]
     fn resolve_socket_path_rejects_a_user_id_with_a_path_separator() {
         let _guard = NODESPACE_HOME_ENV_LOCK.lock().unwrap();
@@ -2009,6 +2032,8 @@ mod tests {
     /// `resolve_registry_path()` must fall through to `nodespace_dir()` — and therefore
     /// honor `NODESPACE_HOME` — for a non-default `--user-id`, the same gap that
     /// `resolve_db_path` had before it was fixed.
+    // Parses flags with clap, which only a debug build derives.
+    #[cfg(debug_assertions)]
     #[test]
     fn resolve_registry_path_honors_nodespace_home_for_a_non_default_user_id() {
         let _guard = NODESPACE_HOME_ENV_LOCK.lock().unwrap();
@@ -2028,6 +2053,8 @@ mod tests {
 
     /// A `--user-id` containing a path separator must be rejected rather than used to
     /// synthesize a registry path that could escape the resolved base directory.
+    // Parses flags with clap, which only a debug build derives.
+    #[cfg(debug_assertions)]
     #[test]
     fn resolve_registry_path_rejects_a_user_id_with_a_path_separator() {
         let _guard = NODESPACE_HOME_ENV_LOCK.lock().unwrap();
