@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
@@ -7,6 +7,8 @@ import {
   APP_CHECKS,
   APP_PREPARE,
   CHECKS,
+  appTestsCheck,
+  cargoCheck,
   MANIFEST_FILES,
   currentPin,
   extractPins,
@@ -23,8 +25,10 @@ import {
   panicMessages,
   summarizeSvelteCheck,
   runCanary,
+  runtime,
   sha256,
   type Check,
+  type Ctx,
   type Deps,
   type MirrorEntry,
   type Options,
@@ -515,5 +519,66 @@ describe('scrubCredentials', () => {
       GIT_CONFIG_GLOBAL: '/dev/null',
     });
     expect(Object.keys(env).sort()).toEqual(['GIT_CONFIG_GLOBAL', 'PATH']);
+  });
+});
+
+describe('the cargo steps do not see the core credential', () => {
+  const secrets = {
+    CORE_REPO_PAT: 'ghp_secret',
+    GIT_CONFIG_COUNT: '1',
+    GIT_CONFIG_KEY_0: 'http.https://github.com/.extraheader',
+    GIT_CONFIG_VALUE_0: 'AUTHORIZATION: basic c2VjcmV0',
+  };
+  const realSpawn = runtime.spawn;
+  const saved: Record<string, string | undefined> = {};
+  let calls: { cmd: string[]; env: Record<string, string | undefined> }[] = [];
+
+  beforeEach(() => {
+    calls = [];
+    for (const [k, v] of Object.entries(secrets)) {
+      saved[k] = process.env[k];
+      process.env[k] = v;
+    }
+    runtime.spawn = ((cmd: string[], o: { env: Record<string, string | undefined> }) => {
+      calls.push({ cmd, env: o.env });
+      return { stdout: new Blob(['']), stderr: new Blob(['']), exited: Promise.resolve(0) };
+    }) as unknown as typeof Bun.spawn;
+  });
+  afterEach(() => {
+    runtime.spawn = realSpawn;
+    for (const k of Object.keys(secrets)) {
+      if (saved[k] === undefined) delete process.env[k];
+      else process.env[k] = saved[k];
+    }
+  });
+
+  const ctx = { root: tmpdir(), opts: { coreRef: 'main', maxErrors: 5, restore: false } } as unknown as Ctx;
+  const leaked = (env: Record<string, string | undefined>) => Object.keys(env).filter((k) => k in secrets);
+
+  test('cargo check builds offline with the credential removed; only the fetch carries it', async () => {
+    await cargoCheck.run(ctx);
+    const [fetch, check] = calls;
+    expect(fetch.cmd).toEqual(['cargo', 'fetch']);
+    expect(leaked(fetch.env).sort()).toEqual(Object.keys(secrets).sort());
+    expect(check.cmd.slice(0, 3)).toEqual(['cargo', 'check', '--offline']);
+    expect(leaked(check.env)).toEqual([]);
+  });
+
+  test('cargo test builds and runs offline with the credential removed', async () => {
+    await appTestsCheck.run(ctx);
+    const test = calls.find((c) => c.cmd[1] === 'test')!;
+    expect(test.cmd.slice(0, 3)).toEqual(['cargo', 'test', '--offline']);
+    expect(leaked(test.env)).toEqual([]);
+    expect(test.env.NODESPACE_HOME).toBeTruthy(); // the isolated test environment still applies
+  });
+
+  test('a failed fetch stops before the build', async () => {
+    runtime.spawn = ((cmd: string[]) => {
+      calls.push({ cmd, env: {} });
+      return { stdout: new Blob(['']), stderr: new Blob(['auth failed']), exited: Promise.resolve(101) };
+    }) as unknown as typeof Bun.spawn;
+    const r = await cargoCheck.run(ctx);
+    expect(r.ok).toBe(false);
+    expect(calls.map((c) => c.cmd[1])).toEqual(['fetch']);
   });
 });
