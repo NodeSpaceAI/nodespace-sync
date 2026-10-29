@@ -425,10 +425,21 @@ impl ChatPolicyTask {
     }
 
     /// A failed row write: the setting is as it was before the call (a switch-off had
-    /// blocked the gates for the write and is put back to on).
-    async fn restore_after_failed_write(&self, enabled: bool, e: PreferenceError) -> ChatSyncError {
+    /// blocked the gates for the write and is put back to the state it had, so an off or
+    /// unreadable setting never becomes on).
+    async fn restore_after_failed_write(
+        &self,
+        enabled: bool,
+        before: SettingState,
+        e: PreferenceError,
+    ) -> ChatSyncError {
         if !enabled {
-            self.sync_state.lock().await.set_sync_ai_chats(true);
+            let mut st = self.sync_state.lock().await;
+            match before {
+                SettingState::On => st.set_sync_ai_chats(true),
+                SettingState::Off => st.set_sync_ai_chats(false),
+                SettingState::Unknown => st.set_sync_ai_chats_unreadable(),
+            }
         }
         ChatSyncError::Cloud {
             permission: matches!(&e, PreferenceError::Status { status, .. } if *status == 401 || *status == 403),
@@ -447,6 +458,7 @@ impl ChatPolicyTask {
         let jwt = self.jwt();
         let uid = jwt_subject(&jwt).ok_or(ChatSyncError::NotConnected)?;
         let mut chats_to_lift = Vec::new();
+        let before = self.gate.setting().state();
         if enabled {
             if self.gate.allows_chats() {
                 return Ok(self.snapshot().await);
@@ -488,10 +500,10 @@ impl ChatPolicyTask {
         }
         let client = match self.client() {
             Ok(c) => c,
-            Err(e) => return Err(self.restore_after_failed_write(enabled, e).await),
+            Err(e) => return Err(self.restore_after_failed_write(enabled, before, e).await),
         };
         if let Err(e) = client.write(&jwt, &uid, enabled).await {
-            return Err(self.restore_after_failed_write(enabled, e).await);
+            return Err(self.restore_after_failed_write(enabled, before, e).await);
         }
         {
             let mut st = self.sync_state.lock().await;
@@ -1334,6 +1346,32 @@ mod tests {
             "blocked while the row was written"
         );
         assert!(f.task.gate.allows_chats(), "and back on after the refusal");
+    }
+
+    /// A failed turn-off write puts back the state the setting had, so a setting that
+    /// was off or unreadable never becomes on.
+    #[tokio::test]
+    async fn a_failed_turn_off_write_never_turns_chats_on() {
+        for start in [SettingState::Off, SettingState::Unknown] {
+            let script: Script = Arc::new(|method, path| {
+                if path.starts_with("/rest/v1/member_sync_preferences") && method == "POST" {
+                    (500, "{}".to_string())
+                } else {
+                    (200, "[]".to_string())
+                }
+            });
+            let f = fixture(script).await;
+            {
+                let mut st = f.task.sync_state.lock().await;
+                match start {
+                    SettingState::Off => st.set_sync_ai_chats(false),
+                    _ => st.set_sync_ai_chats_unreadable(),
+                }
+            }
+            assert!(f.task.set(false, 0).await.is_err());
+            assert!(!f.task.gate.allows_chats(), "{start:?} stays blocked");
+            assert_eq!(f.task.gate.setting().state(), start);
+        }
     }
 
     /// A setter whose caller gave up is dropped, not run later.
