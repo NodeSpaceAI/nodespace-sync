@@ -16,7 +16,9 @@ SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 SYNC=$(cd "$SCRIPT_DIR/.." && pwd)
 ENV_FILE="${NS_ENV_FILE:-$SYNC/../.env}"
 . "$SCRIPT_DIR/lib/dev-ref.sh"; ns_dev_ref || exit 1   # REF/URL from NS_SUPABASE_REF (non-production only)
-SCHEMA=tenant_demo; COLL=c0000000-0000-0000-0000-000000000001   # the retired default id: no collection row exists any more; as a binding it means "unfiled", so new nodes are pushed with no collectionBIN="$SYNC/target/debug/nodespaced"
+# the retired default id: no collection row exists any more; as a binding it means "unfiled", so new nodes are pushed with no collection
+SCHEMA=tenant_demo; COLL=c0000000-0000-0000-0000-000000000001
+BIN="$SYNC/target/debug/nodespaced"
 
 [ -f "$ENV_FILE" ] || { echo "missing env file: $ENV_FILE (set NS_ENV_FILE)"; exit 1; }
 set -a; . "$ENV_FILE"; set +a
