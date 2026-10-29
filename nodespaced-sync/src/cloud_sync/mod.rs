@@ -1916,9 +1916,15 @@ mod tests {
             persisted_tenants_path(&state_root, "alice"),
             state_root.join("persisted-tenants-alice.json")
         );
-        assert!(state_root.is_dir(), "the ledger directory is created under state_root");
         assert!(
-            std::fs::read_dir(real_home.path()).unwrap().next().is_none(),
+            state_root.is_dir(),
+            "the ledger directory is created under state_root"
+        );
+        assert!(
+            std::fs::read_dir(real_home.path())
+                .unwrap()
+                .next()
+                .is_none(),
             "nothing may be created under the ambient $HOME"
         );
     }
