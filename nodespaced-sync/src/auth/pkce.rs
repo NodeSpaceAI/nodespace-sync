@@ -544,9 +544,15 @@ fn webbrowser_open(url: &str) -> Result<()> {
         .status()
         .context("spawn `open`")?;
     if !status.success() {
-        bail!("`open {url}` exited with {status}");
+        return Err(open_exit_error(status));
     }
     Ok(())
+}
+
+/// The error for a non-zero `open`. The message is logged by
+/// `announce_manual_signin_url`, so it must not carry the authorize URL.
+fn open_exit_error(status: std::process::ExitStatus) -> anyhow::Error {
+    anyhow!("`open` exited with {status}")
 }
 
 #[cfg(test)]
@@ -561,6 +567,65 @@ mod tests {
         let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
         let expected = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
         assert_eq!(challenge_from_verifier(verifier), expected);
+    }
+
+    const SECRET_URL: &str = "https://sync.nodespace.ai/authorize?user_hint=me%40example.com&code_challenge=CHAL123&state=STATE456";
+
+    fn failed_status() -> std::process::ExitStatus {
+        std::os::unix::process::ExitStatusExt::from_raw(1 << 8)
+    }
+
+    fn assert_no_authorize_parts(text: &str) {
+        for needle in [
+            "example.com",
+            "user_hint",
+            "CHAL123",
+            "STATE456",
+            "code_challenge",
+            "?",
+        ] {
+            assert!(!text.contains(needle), "leaked {needle:?} in {text:?}");
+        }
+    }
+
+    #[test]
+    fn open_failure_message_omits_the_authorize_url() {
+        let msg = format!("{:#}", open_exit_error(failed_status()));
+        assert!(msg.contains("open"), "{msg}");
+        assert_no_authorize_parts(&msg);
+    }
+
+    #[derive(Clone, Default)]
+    struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for SharedBuf {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for SharedBuf {
+        type Writer = SharedBuf;
+        fn make_writer(&'a self) -> SharedBuf {
+            self.clone()
+        }
+    }
+
+    #[test]
+    fn manual_signin_announcement_logs_no_authorize_parts() {
+        let buf = SharedBuf::default();
+        let sub = tracing_subscriber::fmt()
+            .with_writer(buf.clone())
+            .with_max_level(tracing::Level::TRACE)
+            .finish();
+        let _g = tracing::subscriber::set_default(sub);
+        let err = open_exit_error(failed_status());
+        announce_manual_signin_url(SECRET_URL, &err);
+        let logged = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        assert!(logged.contains("could not open browser"), "{logged}");
+        assert_no_authorize_parts(&logged);
     }
 
     #[test]
