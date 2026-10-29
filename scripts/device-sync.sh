@@ -20,7 +20,7 @@
 #   - THIS runs ONE daemon + ONE app per device and uses the REAL pill → Worker
 #     auth, so it exercises the production sign-in path across TWO devices.
 #
-# No local Worker needed: the release app talks to the deployed sync.nodespace.ai
+# No local Worker needed: the app talks to the deployed sync.nodespace.ai
 # directly (the old per-device `wrangler dev` step is gone).
 #
 # ── Logs (for debugging a broken run later) ────────────────────────────────────
@@ -35,13 +35,15 @@
 #   `tar -czf device-logs.tgz -C ~/nodespace/logs/device-sync <device>/latest/`.
 #
 # ── Prereqs on each device ─────────────────────────────────────────────────────
-#   1. Repo checked out with the sibling layout: ~/nodespace/{sync,core}
+#   1. Repo checked out at ~/nodespace/sync
 #      (adjust ROOT/NODESPACE_ROOT below if yours differs).
 #   2. ~/nodespace/.env present with SUPABASE_ACCESS_TOKEN (used to read the
 #      publishable anon key for the daemon's Supabase data access).
-#   3. Toolchain: Rust (cargo) + bun. A RELEASE-built NodeSpace.app (this script
-#      builds it if missing; rebuild with REBUILD_APP=1 after a core change so the
-#      app's sync.nodespace.ai default is baked in).
+#   3. Toolchain: Rust (cargo) + bun. The Sync app bundle (nodespace-sync-app, built by
+#      scripts/build-sync-app.sh; this script builds it if missing; rebuild with
+#      REBUILD_APP=1 after a change, PROFILE=release for a release bundle). The
+#      build needs the pinned core clone at <sync>/.core (see the header of
+#      scripts/build-sync-app.sh).
 #   4. A Supabase account to sign into on both devices (same account = shared notes).
 #
 #   Usage:  bash scripts/device-sync.sh
@@ -51,7 +53,7 @@ set -uo pipefail
 # ── Config ─────────────────────────────────────────────────────────────────────
 ROOT="${NODESPACE_ROOT:-$HOME/nodespace}"
 SYNC="$ROOT/sync"
-CORE="$ROOT/core"
+CORE="$SYNC/.core"   # the pinned core checkout build-sync-app.sh uses
 
 REF="vorydxpabgkmikbhwdse"
 SUPABASE_URL="https://$REF.supabase.co"
@@ -59,7 +61,9 @@ SCHEMA="tenant_demo"
 COLLECTION="c0000000-0000-0000-0000-000000000001"   # the retired default id: no collection row exists any more; as a binding it means "unfiled", so new nodes are pushed with no collection
 
 DAEMON="$SYNC/target/debug/nodespaced"
-APP_BIN="$CORE/target/release/bundle/macos/NodeSpace.app/Contents/MacOS/nodespace-app"
+# The Sync app (the one with the sign-in pill), built by scripts/build-sync-app.sh into this repo's target/.
+PROFILE="${PROFILE:-debug}"
+APP_BIN="$SYNC/target/$PROFILE/bundle/macos/NodeSpace.app/Contents/MacOS/nodespace-sync-app"
 
 # Device-unique identity so two devices (or this + the demo) never collide.
 DEVICE="$(hostname -s 2>/dev/null || hostname)"
@@ -94,10 +98,8 @@ echo "✓ fetched publishable anon key"
 echo "▶ building daemon (cargo build -p nodespaced-sync)…"
 ( cd "$SYNC" && cargo build -p nodespaced-sync --bin nodespaced ) || exit 1
 if [ ! -x "$APP_BIN" ] || [ "${REBUILD_APP:-0}" = "1" ]; then
-  echo "▶ building desktop app (bunx tauri build) — this takes a while…"
-  # The final bundle_dmg.sh step exits non-zero (harmless — only the optional .dmg
-  # fails); the .app itself is complete, so verify it rather than aborting.
-  ( cd "$CORE/packages/desktop-app" && bunx tauri build ) || true
+  echo "▶ building the Sync app ($PROFILE, scripts/build-sync-app.sh) — this takes a while…"
+  ( cd "$SYNC" && PROFILE="$PROFILE" bash scripts/build-sync-app.sh ) || exit 1
   [ -x "$APP_BIN" ] || { echo "app build failed (no $APP_BIN)"; exit 1; }
 fi
 
@@ -113,7 +115,7 @@ RUST_LOG_LEVEL="${RUST_LOG:-info}"
   echo "supabase_url   : $SUPABASE_URL"
   echo "schema         : $SCHEMA"
   echo "collection     : $COLLECTION"
-  echo "auth_worker    : https://sync.nodespace.ai (release app default)"
+  echo "auth_worker    : https://sync.nodespace.ai (app default)"
   echo "RUST_LOG       : $RUST_LOG_LEVEL"
   echo "sync_commit    : $(git -C "$SYNC" rev-parse --short HEAD 2>/dev/null)  ($(git -C "$SYNC" rev-parse --abbrev-ref HEAD 2>/dev/null))"
   echo "core_commit    : $(git -C "$CORE" rev-parse --short HEAD 2>/dev/null)  ($(git -C "$CORE" rev-parse --abbrev-ref HEAD 2>/dev/null))"
@@ -151,7 +153,7 @@ sleep 3
 echo "  daemon up on $SOCK (log: $DLOG)"
 
 # ── 2. Desktop app, pointed at this device's daemon ────────────────────────────
-echo "▶ starting NodeSpace app…"
+echo "▶ starting NodeSpace Sync app…"
 NODESPACED_SOCKET="$SOCK" NODESPACE_DB_PATH="$APP_DB" \
   "$APP_BIN" >"$ALOG" 2>&1 &
 PID_A=$!
