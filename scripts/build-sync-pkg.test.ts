@@ -315,3 +315,23 @@ describe('what the scripts and the build refer to', () => {
     expect(text).toMatch(/export HOME="\$TMP\//);
   });
 });
+
+describe.skipIf(!can)('the embedding model', () => {
+  test('a bundle with the model builds', () => {
+    expect(build(['--dry-run']).r.status).toBe(0);
+  });
+
+  test('a bundle with no model is refused', () => {
+    const b = build(['--dry-run'], {}, { model: false });
+    expect(b.r.status).not.toBe(0);
+    expect(b.r.err).toContain('has no embedding model');
+    expect(b.pkgs).toEqual([]);
+  });
+
+  test('a bundle with only the placeholder-sized model is refused', () => {
+    const b = build(['--dry-run'], {}, { model: 'placeholder' });
+    expect(b.r.status).not.toBe(0);
+    expect(b.r.err).toContain('too small to be the embedding model');
+    expect(b.pkgs).toEqual([]);
+  });
+});

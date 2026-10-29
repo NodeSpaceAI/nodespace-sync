@@ -3,7 +3,7 @@
 // Nothing here runs the installer, launchctl or any installed binary, and nothing touches
 // /Applications, ~/Library/LaunchAgents or the real ~/.nodespace: every script runs against a
 // temporary tree, with tool shims in front of the system tools it would call.
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, truncateSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
 
@@ -78,6 +78,7 @@ export interface AppOptions {
   coreVersion?: string | null;   // NodeSpaceCoreVersion
   version?: string;              // CFBundleShortVersionString
   identifier?: string;
+  model?: boolean | 'placeholder';    // ship the embedding model, a sparse file over the size floor (default true)
   skill?: boolean | 'installer-only'; // ship the skill installer sidecar and its resources (default true)
 }
 
@@ -123,6 +124,12 @@ export function makeSyncApp(root: string, bin: string, o: AppOptions = {}): stri
     chmodSync(dest, 0o755);
   }
   mkdirSync(join(app, 'Contents', 'Resources'), { recursive: true });
+  if (o.model !== false) {
+    const model = join(app, 'Contents', 'Resources', 'resources', 'models', 'nomic-embed-text-v1.5.Q8_0.gguf');
+    mkdirSync(dirname(model), { recursive: true });
+    if (o.model === 'placeholder') writeFileSync(model, 'no embedding model staged\n');
+    else writeSparse(model, 100_000_001);
+  }
   if (o.skill !== false) {
     // The skill installer is an externalBin (Contents/MacOS); its resources are bundle resources.
     const installer = join(app, 'Contents', 'MacOS', 'nodespace-skill-installer');
@@ -135,4 +142,10 @@ export function makeSyncApp(root: string, bin: string, o: AppOptions = {}): stri
 
 export function read(p: string): string {
   return readFileSync(p, 'utf8');
+}
+
+/** A file of the given size without the bytes on disk. */
+export function writeSparse(path: string, size: number): void {
+  writeFileSync(path, '');
+  truncateSync(path, size);
 }

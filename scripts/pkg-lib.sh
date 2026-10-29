@@ -293,6 +293,44 @@ ns_plist_value() {
     /usr/bin/plutil -extract "$2" raw -o - "$1/Contents/Info.plist" 2>/dev/null || true
 }
 
+# The embedding model a release ships, and the smallest size it can be (the placeholder a debug
+# build stages is a few bytes; release.yml asserts the same floor on the built bundle).
+NS_MODEL_FILE="nomic-embed-text-v1.5.Q8_0.gguf"
+NS_MODEL_MIN_BYTES=100000000
+
+# ns_require_model_in <dir> <label>: the model file must exist under <dir> and be large enough to
+# be the model, not the debug placeholder.
+ns_require_model_in() {
+    local dir="$1" label="$2" model size
+    model="$(find "$dir" -name "$NS_MODEL_FILE" -type f -print -quit 2>/dev/null || true)"
+    [ -n "$model" ] || { echo "error: $label has no embedding model ($NS_MODEL_FILE under $dir); a release must ship it" >&2; return 1; }
+    size="$(wc -c < "$model" | tr -d ' ')"
+    [ "$size" -gt "$NS_MODEL_MIN_BYTES" ] || { echo "error: $model is $size bytes, too small to be the embedding model (a placeholder?)" >&2; return 1; }
+}
+
+# ns_check_bundled_model <app>: the built bundle carries the real embedding model.
+ns_check_bundled_model() {
+    ns_require_model_in "$1" "the app bundle $1"
+}
+
+# ns_stage_model_dir <models-dir> <profile>: the bundler fails on core's resources/models glob
+# when nothing matches it. A debug build with no model stages a placeholder marker (the app then
+# finds no model); a release build must have the real model staged and fails otherwise.
+ns_stage_model_dir() {
+    local dir="$1" profile="$2"
+    mkdir -p "$dir"
+    if [ "$profile" = release ]; then
+        ns_require_model_in "$dir" "the staged models directory" || return 1
+        rm -f "$dir/NO-MODEL-STAGED.txt"
+        return 0
+    fi
+    if [ -z "$(find "$dir" -type f ! -name NO-MODEL-STAGED.txt -print -quit)" ]; then
+        echo "no embedding model staged: this local build has none" > "$dir/NO-MODEL-STAGED.txt"
+    else
+        rm -f "$dir/NO-MODEL-STAGED.txt"
+    fi
+}
+
 # Checks the app bundle declares what the installer assumes (ADR-084 section 5): product
 # `sync`, the bundle identifier core's app has, the core version this Sync is built on, and
 # the Sync release version.
