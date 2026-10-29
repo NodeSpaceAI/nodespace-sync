@@ -159,6 +159,33 @@ describe('the commands', () => {
     daemon.unary.AddPerson = () => { throw { code: 7, details: '' }; };
     expect((await invoke('add_person', { email: 'a@b.test', role: 'member' })).body).toBe('The request was refused (PermissionDenied).');
   });
+  test('collection admin commands reject with { message, marker } as the plugin does', async () => {
+    const calls: [string, Record<string, string>][] = [
+      ['list_members', { collectionId: 'c1' }],
+      ['set_member', { collectionId: 'c1', personId: 'p1', permission: 'modify' }],
+      ['remove_member', { collectionId: 'c1', personId: 'p1' }],
+      ['open_collection_to_everyone', { collectionId: 'c1' }],
+      ['collection_admin_state', { collectionId: 'c1' }]
+    ];
+    const rpc: Record<string, string> = { list_members: 'ListMembers', set_member: 'SetMember', remove_member: 'RemoveMember', open_collection_to_everyone: 'OpenCollectionToEveryone', collection_admin_state: 'GetCollectionAdminState' };
+    for (const [command, args] of calls) {
+      daemon.unary[rpc[command]] = () => { throw { code: 7, details: 'not authorized to change members of collection c1' }; };
+      expect(await invoke(command, args)).toEqual({ status: 422, body: { message: 'not authorized to change members of collection c1', marker: 'access_refused' } });
+      daemon.unary[rpc[command]] = () => { throw { code: 9, details: "You can't remove or demote the last admin" }; };
+      expect(await invoke(command, args)).toEqual({ status: 422, body: { message: "You can't remove or demote the last admin" } });
+      daemon.unary[rpc[command]] = () => { throw { code: 12, details: '' }; };
+      expect(await invoke(command, args)).toEqual({
+        status: 422,
+        body: { message: 'This version of NodeSpace Sync does not support that yet. Update NodeSpace Sync and try again.' }
+      });
+      daemon.unary[rpc[command]] = () => { throw { code: 12, details: 'the workspace has no such function' }; };
+      expect((await invoke(command, args)).body).toEqual({ message: 'the workspace has no such function' });
+    }
+  });
+  test('a standing refusal on a People command stays a bare string, as in the plugin', async () => {
+    daemon.unary.RemovePerson = () => { throw { code: 7, details: 'permission denied' }; };
+    expect(await invoke('remove_person', { email: 'a@b.test' })).toEqual({ status: 422, body: 'permission denied' });
+  });
   test('people commands map the fields as the plugin does', async () => {
     daemon.unary.ListPeople = () => ({ people: [{ email: 'a@b.test', role: 'member', status: 'active', claimed: false, personNodeId: 'n7' }] });
     daemon.unary.ListTenantMembers = () => ({ members: [{ personId: 'p1', email: 'a@b.test', role: 'owner', status: 'active' }] });
