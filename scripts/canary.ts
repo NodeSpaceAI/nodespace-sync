@@ -551,23 +551,39 @@ export async function runCanary(
 
 // ─── Real implementations (not unit-tested; exercised by the nightly run) ────────────
 
-/** Variables that carry the credential for private core; only git and cargo may see them. */
+/** Variables that carry the credential for private core; only git and `cargo fetch` may see them. */
 export const CREDENTIAL_ENV = /^(CORE_REPO_PAT|GIT_CONFIG_(COUNT|KEY_\d+|VALUE_\d+))$/;
 
 export function scrubCredentials(env: Record<string, string | undefined>): Record<string, string | undefined> {
   return Object.fromEntries(Object.entries(env).filter(([k]) => !CREDENTIAL_ENV.test(k)));
 }
 
+/** The process launcher behind `sh`; a test swaps it to see the environment a child would get. */
+export const runtime = { spawn: Bun.spawn as typeof Bun.spawn };
+
 /**
  * Runs a command. `scrub` drops the core credential from its environment: the JavaScript
  * tooling (bun install, vite, vitest, svelte-check) runs third-party code from core's whole
- * dependency tree and has no use for it.
+ * dependency tree and has no use for it, and so do cargo's build scripts, proc macros and
+ * test binaries once the dependencies are fetched.
  */
 async function sh(cmd: string[], cwd: string, env?: Record<string, string>, scrub = false) {
   const base = scrub ? scrubCredentials(process.env) : process.env;
-  const p = Bun.spawn(cmd, { cwd, stdout: 'pipe', stderr: 'pipe', env: { ...base, ...env } });
+  const p = runtime.spawn(cmd, { cwd, stdout: 'pipe', stderr: 'pipe', env: { ...base, ...env } });
   const [stdout, stderr, code] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]);
   return { stdout, stderr, code };
+}
+
+/**
+ * Runs cargo so that only the fetch sees the credential. `cargo fetch` (git dependencies need
+ * the token) runs with it; the build itself runs offline and scrubbed, because cargo hands its
+ * environment to every dependency's build script and every test binary.
+ */
+async function cargo(args: string[], cwd: string, env?: Record<string, string>) {
+  const fetched = await sh(['cargo', 'fetch'], cwd);
+  if (fetched.code !== 0) return fetched;
+  const [sub, ...rest] = args;
+  return sh(['cargo', sub, '--offline', ...rest], cwd, env, true);
 }
 
 function gitShow(dir: string, rev: string, path: string): string | null {
@@ -627,7 +643,7 @@ async function restore(root: string): Promise<void> {
 export const cargoCheck: Check = {
   name: 'cargo check --workspace --all-targets',
   run: async (ctx) => {
-    const r = await sh(['cargo', 'check', '--workspace', '--all-targets', '--message-format=json'], ctx.root);
+    const r = await cargo(['check', '--workspace', '--all-targets', '--message-format=json'], ctx.root);
     if (r.code === 0) return { name: cargoCheck.name, ok: true, lines: ['compiles'] };
     const summary = groupCargoErrors(r.stdout);
     if (summary.errorCount > 0) {
@@ -759,7 +775,7 @@ export const tauriConfigCheck: Check = {
 export const appTestsCheck: Check = {
   name: 'app crate tests',
   run: async (ctx) => {
-    const r = await sh(['cargo', 'test', '-p', 'tauri-plugin-nodespace-sync', '-p', 'nodespace-sync-app'], ctx.root, isolatedTestEnv());
+    const r = await cargo(['test', '-p', 'tauri-plugin-nodespace-sync', '-p', 'nodespace-sync-app'], ctx.root, isolatedTestEnv());
     return outcome(appTestsCheck.name, r.code === 0, r.code === 0 ? ['passed'] : summarizeCargoTest(r.stdout + r.stderr, ctx.opts.maxErrors));
   },
 };
