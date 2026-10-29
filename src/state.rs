@@ -1126,13 +1126,13 @@ impl SyncStateManager {
         }
     }
 
-    /// Forget the bind record (and the bound person) after an unbind. Caller
-    /// persists via `save`.
+    /// Forget the workspace name and the bound person after an unbind. The local
+    /// seed and whether it was adopted stay: they describe this database, and once
+    /// the seed is archived a later bind could not find it again. Caller persists
+    /// via `save`.
     pub fn clear_bind_record(&mut self) {
         self.clear_bound_person_id();
         self.state.workspace_name = None;
-        self.state.local_seed_person_id = None;
-        self.state.local_seed_adopted = false;
     }
 
     /// The collection set recorded at the last reconnect (T9 membership reconcile).
@@ -3562,9 +3562,10 @@ mod tests {
 
     // ── bind record ───────────────────────────────────────────────────────────
 
-    /// What the bind step records survives a restart, and an unbind forgets all of it.
+    /// What the bind step records survives a restart; an unbind forgets the workspace and
+    /// the bound person but keeps the seed and its adoption.
     #[test]
-    fn the_bind_record_persists_and_an_unbind_clears_it() {
+    fn the_bind_record_persists_and_an_unbind_keeps_the_seed() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("s.json");
         let mut mgr = SyncStateManager::load(path.clone()).unwrap();
@@ -3584,7 +3585,7 @@ mod tests {
         reloaded.set_bind_record("Acme Inc", Some("another-person"));
         assert_eq!(reloaded.local_seed_person_id(), Some("seed-person"));
 
-        // The adoption of the seed survives a restart; an unbind forgets it.
+        // The adoption of the seed survives a restart and an unbind, like the seed.
         assert!(!reloaded.local_seed_adopted());
         reloaded.set_local_seed_adopted(true);
         reloaded.save().unwrap();
@@ -3593,10 +3594,10 @@ mod tests {
         again.clear_bind_record();
         again.save().unwrap();
         let cleared = SyncStateManager::load(path).unwrap();
-        assert!(!cleared.local_seed_adopted());
+        assert!(cleared.local_seed_adopted());
         assert_eq!(cleared.bound_person_id(), None);
         assert_eq!(cleared.workspace_name(), None);
-        assert_eq!(cleared.local_seed_person_id(), None);
+        assert_eq!(cleared.local_seed_person_id(), Some("seed-person"));
     }
 
     // ── "Sync AI chats" (ADR-085 §4) ──────────────────────────────────────────
