@@ -6790,6 +6790,44 @@ mod tests {
         svc.deactivate_locked().await;
     }
 
+    /// A seed left over from an earlier member bind of this database is dropped when
+    /// the database is later bound as the workspace owner: the owner's own person is
+    /// the one bound and must stay pushable.
+    #[tokio::test]
+    async fn an_owner_bind_drops_a_seed_recorded_by_an_earlier_member_bind() {
+        let worker = Arc::new(crate::auth::fake_worker::FakeWorker::start().await);
+        let pg = postgrest_with(
+            &[owner_row("tenant_acme", "Acme Inc")],
+            r#"{"outcome":"bound","status":"active","role":"owner"}"#,
+        )
+        .await;
+        let (svc, _dir, _pg) = svc_for_worker_with(&worker, "", pg).await;
+        let default_ns = registry_ns(&svc, &svc.default_db_id).await;
+        let local = super::super::bind::first_local_person(&default_ns)
+            .await
+            .unwrap()
+            .unwrap();
+        {
+            let mut st = svc.sync_state.lock().await;
+            st.set_bind_record("Old", Some(&local.id));
+            st.set_local_seed_adopted(true);
+            st.clear_bind_record();
+        }
+
+        browser_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
+
+        let st = svc.sync_state.lock().await;
+        assert_eq!(st.bound_person_id(), Some(local.id.as_str()));
+        assert_eq!(st.local_seed_person_id(), None);
+        assert!(!st.local_seed_adopted());
+        assert!(super::super::bind::is_pushable(
+            &local.id,
+            st.local_seed_person_id()
+        ));
+        drop(st);
+        svc.deactivate_locked().await;
+    }
+
     #[tokio::test]
     async fn bound_already_bound_and_readmitted_all_proceed_to_the_confirmation() {
         for body in [

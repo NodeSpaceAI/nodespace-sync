@@ -208,7 +208,7 @@ pub struct SyncStateData {
     /// Set once the member's local seeded person has been adopted into the
     /// workspace person node the member is bound to (same email = same person):
     /// the seed is archived and merged into the bound person, so there is nothing
-    /// left to reconcile. Cleared with the bind record.
+    /// left to reconcile. Cleared together with the seed (`clear_local_seed`).
     #[serde(default)]
     pub local_seed_adopted: bool,
 
@@ -1124,6 +1124,14 @@ impl SyncStateManager {
         if self.state.local_seed_person_id.is_none() {
             self.state.local_seed_person_id = local_seed_person_id.map(str::to_string);
         }
+    }
+
+    /// Forget the recorded local seed and its adoption: the workspace owner has
+    /// none, since the owner's first local person is the one bound. Caller persists
+    /// via `save`.
+    pub fn clear_local_seed(&mut self) {
+        self.state.local_seed_person_id = None;
+        self.state.local_seed_adopted = false;
     }
 
     /// Forget the workspace name and the bound person after an unbind. The local

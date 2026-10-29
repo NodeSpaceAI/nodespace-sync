@@ -510,8 +510,10 @@ mod tests {
         {
             let mut st = r.state.lock().await;
             st.clear_bind_record();
+            st.clear_local_seed();
             st.set_bound_person_id(&r.seed, "uid-1");
             st.set_bind_record("W", None);
+            assert_eq!(st.local_seed_person_id(), None);
         }
         assert_eq!(
             adopt_local_seed(&r.ns, &r.state, Some(EMAIL), Phase::SessionStart)
