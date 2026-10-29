@@ -1005,7 +1005,7 @@ async fn run(
     // Unlike the per-database sync state, it survives a database being unbound or
     // dropped from the registry — which is what keeps sign-out able to destroy that
     // tenant's keychain item once nothing else names it.
-    let tenant_ledger = cloud_sync::load_tenant_ledger(&sync_config.user_id).await?;
+    let tenant_ledger = cloud_sync::load_tenant_ledger(&state_root, &sync_config.user_id).await?;
 
     let cloud_sync = CloudSyncSvc::new(
         sync_config.clone(),

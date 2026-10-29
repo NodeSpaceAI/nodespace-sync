@@ -1077,18 +1077,20 @@ pub fn sync_state_path(state_root: &Path, user_id: &str, db_id: &str) -> PathBuf
 /// to destroy is keyed by the user id, and the whole point of the ledger is to name
 /// tenants whose database is no longer registered, so a per-database file could not
 /// hold them.
-pub fn persisted_tenants_path(user_id: &str) -> anyhow::Result<PathBuf> {
-    let home = std::env::var("HOME").context("HOME unset; cannot resolve tenant-ledger path")?;
-    Ok(PathBuf::from(home)
-        .join(".nodespace")
-        .join(format!("persisted-tenants-{user_id}.json")))
+///
+/// Takes its root by injection, like [`sync_state_path`], so an isolated
+/// `NODESPACE_HOME` redirects the ledger too and the function never reads `$HOME`.
+pub fn persisted_tenants_path(state_root: &Path, user_id: &str) -> PathBuf {
+    state_root.join(format!("persisted-tenants-{user_id}.json"))
 }
 
-/// Open the durable per-user tenant ledger, creating its directory if needed.
+/// Open the durable per-user tenant ledger under `state_root`, creating its
+/// directory if needed.
 pub async fn load_tenant_ledger(
+    state_root: &Path,
     user_id: &str,
 ) -> anyhow::Result<Arc<Mutex<PersistedTenantLedger>>> {
-    let path = persisted_tenants_path(user_id)?;
+    let path = persisted_tenants_path(state_root, user_id);
     if let Some(parent) = path.parent() {
         tokio::fs::create_dir_all(parent)
             .await
@@ -1887,6 +1889,43 @@ mod tests {
             "different state_root must produce a different path — proves the root \
              is actually what determines the path, not a red herring next to a \
              hidden $HOME read"
+        );
+    }
+
+    /// The tenant ledger is a pure function of the injected `state_root`, never of
+    /// `$HOME`: an isolated run (`NODESPACE_HOME` -> `state_root`) must not create or
+    /// rewrite the real user's ledger.
+    #[tokio::test]
+    async fn tenant_ledger_lives_under_the_injected_state_root_not_home() {
+        let _lock = HOME_ENV_LOCK.lock().await;
+        let prev_home = std::env::var("HOME").ok();
+        let real_home = tempfile::tempdir().unwrap();
+        std::env::set_var("HOME", real_home.path());
+
+        let iso = tempfile::tempdir().unwrap();
+        let state_root = iso.path().join("state-root");
+        let ledger = load_tenant_ledger(&state_root, "alice").await;
+
+        match prev_home {
+            Some(v) => std::env::set_var("HOME", v),
+            None => std::env::remove_var("HOME"),
+        }
+
+        ledger.unwrap();
+        assert_eq!(
+            persisted_tenants_path(&state_root, "alice"),
+            state_root.join("persisted-tenants-alice.json")
+        );
+        assert!(
+            state_root.is_dir(),
+            "the ledger directory is created under state_root"
+        );
+        assert!(
+            std::fs::read_dir(real_home.path())
+                .unwrap()
+                .next()
+                .is_none(),
+            "nothing may be created under the ambient $HOME"
         );
     }
 
