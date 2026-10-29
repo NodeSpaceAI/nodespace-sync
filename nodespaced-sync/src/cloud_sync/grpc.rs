@@ -1250,16 +1250,12 @@ impl CloudSyncSvc {
 
     /// The live sync state of `db_id`: the daemon's own handle for the boot database
     /// (the orchestrator and every other writer share that one instance, so the bind
-    /// record must go through it), the database's file otherwise.
+    /// record must go through it), the database's one live instance otherwise.
     async fn sync_state_for(
         &self,
         db_id: &str,
     ) -> anyhow::Result<Arc<tokio::sync::Mutex<nodespace_sync::state::SyncStateManager>>> {
-        if db_id == self.default_db_id {
-            return Ok(self.sync_state.clone());
-        }
-        let db_file = self.database_path(db_id).await?;
-        super::load_sync_state_for_db(&self.state_root, &self.config.user_id, db_id, &db_file).await
+        self.sync_state_of(db_id).await
     }
 
     /// Unbind `db_id` (the database goes local-only) and forget what its bind
@@ -1360,9 +1356,8 @@ pub(crate) struct SigninTask {
     transition_lock: Arc<tokio::sync::Mutex<()>>,
     active: Arc<tokio::sync::Mutex<Option<super::ActiveSession>>>,
     default_db_id: String,
-    /// The boot database's own sync state: the one live instance every writer of that
-    /// database shares, which a sign-in retargeted onto it must use.
-    boot_sync_state: Arc<tokio::sync::Mutex<nodespace_sync::state::SyncStateManager>>,
+    /// The one live sync state of each database, which a retargeted sign-in must use.
+    states: Arc<super::SyncStates>,
     /// Where a freshly bound database waits for the person's first-sync
     /// confirmation instead of starting to sync.
     first_sync: FirstSyncGate,
@@ -1503,26 +1498,16 @@ impl SigninTask {
             .await?
             .node_service_grpc
             .node_service();
-        let sync_state = if id == self.default_db_id {
-            self.boot_sync_state.clone()
-        } else {
-            let db_file = self
-                .manager
-                .list()
-                .await
-                .databases
-                .into_iter()
-                .find(|l| l.entry.id.as_str() == id)
-                .map(|l| l.entry.path)
-                .ok_or_else(|| anyhow!("no registry entry for database {id}"))?;
-            super::load_sync_state_for_db(
-                &self.handles.state_root,
-                &self.config.user_id,
-                id,
-                &db_file,
-            )
-            .await?
-        };
+        let db_file = self
+            .manager
+            .list()
+            .await
+            .databases
+            .into_iter()
+            .find(|l| l.entry.id.as_str() == id)
+            .map(|l| l.entry.path)
+            .ok_or_else(|| anyhow!("no registry entry for database {id}"))?;
+        let sync_state = self.states.get(id, &db_file).await?;
         self.handles.sync_state = sync_state;
         Ok((id.to_string(), ns))
     }
@@ -1552,6 +1537,7 @@ impl SigninTask {
                 warn!(error = %e, database = %created.id, "sign-in: the discarded database is not registered");
             }
         }
+        self.states.evict(created.id.as_str()).await;
         let mut files = vec![created.path.clone()];
         for suffix in ["-wal", "-shm"] {
             let mut f = created.path.as_os_str().to_owned();
@@ -1859,7 +1845,7 @@ impl CloudSyncSvc {
             transition_lock: self.transition_lock.clone(),
             active: self.active.clone(),
             default_db_id: self.default_db_id.clone(),
-            boot_sync_state: self.sync_state.clone(),
+            states: self.states.clone(),
             first_sync: self.first_sync.clone(),
             signin: self.signin.clone(),
             attempt_id: String::new(),
@@ -7507,14 +7493,7 @@ mod tests {
                 .0,
             "tenant_beta"
         );
-        let second_state = super::super::load_sync_state_for_db(
-            &svc.state_root,
-            &svc.config.user_id,
-            &second.id.to_string(),
-            &svc.database_path(&second.id.to_string()).await.unwrap(),
-        )
-        .await
-        .unwrap();
+        let second_state = svc.sync_state_of(&second.id.to_string()).await.unwrap();
         assert_eq!(
             second_state.lock().await.bound_person_id(),
             Some("person-beta")
@@ -8265,15 +8244,7 @@ mod tests {
         // Record the switched database's OWN identity bind directly in its own
         // per-database sync-state file — what the bind step
         // does.
-        let db_file = svc.database_path(&db_id).await.unwrap();
-        let switched_state = super::super::load_sync_state_for_db(
-            &svc.state_root,
-            &svc.config.user_id,
-            &db_id,
-            &db_file,
-        )
-        .await
-        .unwrap();
+        let switched_state = svc.sync_state_of(&db_id).await.unwrap();
         {
             let mut st = switched_state.lock().await;
             st.set_bound_person_id("person-switched", "uid-switched");
@@ -8291,6 +8262,49 @@ mod tests {
         );
 
         svc.deactivate_locked().await;
+    }
+
+    /// A switched database has ONE live sync state: an unbind that runs while a session
+    /// still holds the state must not be overwritten by that session's later save.
+    #[tokio::test]
+    async fn a_switched_databases_unbind_is_not_overwritten_by_the_sessions_late_save() {
+        let (svc, dir) = make_test_svc().await;
+        let entry = svc
+            .manager
+            .create("Ws".into(), Some(dir.path().join("ws.db")))
+            .await
+            .unwrap();
+        let db_id = entry.id.to_string();
+
+        let session = svc.sync_state_for(&db_id).await.unwrap();
+        {
+            let mut st = session.lock().await;
+            st.set_bound_person_id("person-1", "uid-1");
+            st.save().unwrap();
+        }
+        // Unbind: reaches the state through `sync_state_for`, as `unbind_locked` does.
+        {
+            let unbind = svc.sync_state_for(&db_id).await.unwrap();
+            let mut st = unbind.lock().await;
+            st.clear_bind_record();
+            st.clear_workspace_binding();
+            st.save().unwrap();
+        }
+        // The session's teardown saves its own handle afterwards.
+        session.lock().await.save().unwrap();
+
+        let on_disk = SyncStateManager::load(super::super::sync_state_path(
+            &svc.state_root,
+            &svc.config.user_id,
+            &db_id,
+        ))
+        .unwrap();
+        assert_eq!(
+            on_disk.bound_person_id(),
+            None,
+            "the session's late save must not bring the unbound person back"
+        );
+        assert_eq!(svc.active_bound_person_id().await, None);
     }
 
     /// With no active session, `GetIdentity` keeps its original behavior —
