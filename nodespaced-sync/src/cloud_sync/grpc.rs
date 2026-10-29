@@ -6689,6 +6689,63 @@ mod tests {
         svc.deactivate_locked().await;
     }
 
+    /// The recorded seed is a fact about the database: after the seed was archived
+    /// (adopted) and the member unbinds and signs in again, the seed stays the one
+    /// withheld, and an active person that is not the seed is not recorded in its place.
+    #[tokio::test]
+    async fn a_rebind_after_an_unbind_keeps_the_archived_seed_withheld() {
+        let worker = Arc::new(crate::auth::fake_worker::FakeWorker::start().await);
+        let pg = postgrest_with(
+            &[entry_row("tenant_acme", "Acme Inc", "person-ws-1")],
+            MEMBER_BOUND,
+        )
+        .await;
+        let (svc, _dir, _pg) = svc_for_worker_with(&worker, "", pg).await;
+        let default_ns = registry_ns(&svc, &svc.default_db_id).await;
+        let seed = super::super::bind::first_local_person(&default_ns)
+            .await
+            .unwrap()
+            .unwrap();
+
+        browser_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
+        assert_eq!(
+            svc.sync_state.lock().await.local_seed_person_id(),
+            Some(seed.id.as_str())
+        );
+
+        // Adoption archived the seed; a person pulled from the workspace is active.
+        default_ns
+            .update_node(
+                &seed.id,
+                seed.version,
+                nodespace_core::NodeUpdate::new().with_lifecycle_status("archived".to_string()),
+            )
+            .await
+            .unwrap();
+        default_ns
+            .create_node(nodespace_core::Node::new_with_id(
+                "00000000-0000-4000-8000-0000000000b2".into(),
+                "person".into(),
+                String::new(),
+                serde_json::json!({ "person": { "email": "owner@example.test" } }),
+            ))
+            .await
+            .unwrap();
+
+        CloudSyncServiceGrpc::bind_tenant(&svc, bind_request("", ""))
+            .await
+            .unwrap();
+        svc.do_sign_out().await;
+        browser_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
+
+        assert_eq!(
+            svc.sync_state.lock().await.local_seed_person_id(),
+            Some(seed.id.as_str()),
+            "the archived seed is still the person withheld"
+        );
+        svc.deactivate_locked().await;
+    }
+
     #[tokio::test]
     async fn the_owners_first_bind_passes_its_local_person_with_the_fields() {
         let worker = Arc::new(crate::auth::fake_worker::FakeWorker::start().await);
@@ -6730,6 +6787,44 @@ mod tests {
             assert!(st.find_unsynced_nodes(&versions).is_empty());
         }
         assert!(pg.writes_other_than_bind().is_empty());
+        svc.deactivate_locked().await;
+    }
+
+    /// A seed left over from an earlier member bind of this database is dropped when
+    /// the database is later bound as the workspace owner: the owner's own person is
+    /// the one bound and must stay pushable.
+    #[tokio::test]
+    async fn an_owner_bind_drops_a_seed_recorded_by_an_earlier_member_bind() {
+        let worker = Arc::new(crate::auth::fake_worker::FakeWorker::start().await);
+        let pg = postgrest_with(
+            &[owner_row("tenant_acme", "Acme Inc")],
+            r#"{"outcome":"bound","status":"active","role":"owner"}"#,
+        )
+        .await;
+        let (svc, _dir, _pg) = svc_for_worker_with(&worker, "", pg).await;
+        let default_ns = registry_ns(&svc, &svc.default_db_id).await;
+        let local = super::super::bind::first_local_person(&default_ns)
+            .await
+            .unwrap()
+            .unwrap();
+        {
+            let mut st = svc.sync_state.lock().await;
+            st.set_bind_record("Old", Some(&local.id));
+            st.set_local_seed_adopted(true);
+            st.clear_bind_record();
+        }
+
+        browser_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
+
+        let st = svc.sync_state.lock().await;
+        assert_eq!(st.bound_person_id(), Some(local.id.as_str()));
+        assert_eq!(st.local_seed_person_id(), None);
+        assert!(!st.local_seed_adopted());
+        assert!(super::super::bind::is_pushable(
+            &local.id,
+            st.local_seed_person_id()
+        ));
+        drop(st);
         svc.deactivate_locked().await;
     }
 

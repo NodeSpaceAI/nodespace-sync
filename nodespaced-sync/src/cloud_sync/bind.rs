@@ -527,6 +527,11 @@ pub(crate) async fn bind_workspace(
             // who is removed again is wiped again rather than resumed.
             st.clear_workspace_terminal();
         }
+        if plan.owner_version.is_some() {
+            // The owner binds their own first person: no seed survives from an earlier
+            // member bind of this database, or that person would be withheld.
+            st.clear_local_seed();
+        }
         st.set_bind_record(&plan.workspace_name, plan.local_seed.as_deref());
         if let (Some(version), Outcome::Bound) = (plan.owner_version, result.outcome) {
             // `bind_identity` created the owner's person in the workspace at this
