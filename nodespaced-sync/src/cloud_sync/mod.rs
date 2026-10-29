@@ -47,6 +47,7 @@ pub use orchestrator::AutoSignin;
 pub use orchestrator::{seed_resumed_session, spawn_orchestrator};
 pub use subtree_gate::SyncSubtreeAccessGate;
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -362,6 +363,9 @@ pub struct CloudSyncSvc {
     /// Registry id of the default database — the initial sync target and the
     /// fallback for an interactive sign-in that predates any switch.
     default_db_id: String,
+    /// One live sync state per database; every path that touches a database's state goes
+    /// through it.
+    states: Arc<SyncStates>,
     /// The live cloud-sync session (ADR-053 single-active sync): which database
     /// is currently syncing, its tenant schema, and the child cancel token that
     /// stops just that session. Replaces the old "spawn-once, never-reset" latch:
@@ -665,6 +669,12 @@ impl CloudSyncSvc {
             state: PbState::Disconnected as i32,
             ..Default::default()
         };
+        let states = Arc::new(SyncStates::new(
+            state_root.clone(),
+            config.user_id.clone(),
+            default_db_id.clone(),
+            sync_state.clone(),
+        ));
         let (status_tx, status_rx) = watch::channel(init);
         let first_sync = FirstSyncGate::new(status_tx.clone());
         // The auth-state and email receivers are kept on the service (see the fields):
@@ -698,6 +708,7 @@ impl CloudSyncSvc {
             serving_ended: CancellationToken::new(),
             manager,
             default_db_id,
+            states,
             active: Arc::new(Mutex::new(None)),
             tenant_ledger,
             secrets: Arc::new(KeychainStoreFactory),
@@ -1143,7 +1154,69 @@ pub async fn load_sync_state_for_db(
     Ok(sync_state)
 }
 
+/// The live sync state of every database: one `SyncStateManager` per database id, handed out
+/// as the same `Arc` to every caller. Each instance writes its whole file on save, so two
+/// instances of one database would let whichever saves last overwrite the other (an unbind
+/// undone by a session's late save, or the reverse).
+pub struct SyncStates {
+    state_root: PathBuf,
+    user_id: String,
+    boot_id: String,
+    boot: Arc<Mutex<SyncStateManager>>,
+    others: Mutex<HashMap<String, Arc<Mutex<SyncStateManager>>>>,
+}
+
+impl SyncStates {
+    pub fn new(
+        state_root: PathBuf,
+        user_id: String,
+        boot_id: String,
+        boot: Arc<Mutex<SyncStateManager>>,
+    ) -> Self {
+        Self {
+            state_root,
+            user_id,
+            boot_id,
+            boot,
+            others: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// The one live state of `db_id`, loaded from its file on first use.
+    pub async fn get(
+        &self,
+        db_id: &str,
+        db_file: &Path,
+    ) -> anyhow::Result<Arc<Mutex<SyncStateManager>>> {
+        if db_id == self.boot_id {
+            return Ok(self.boot.clone());
+        }
+        let mut others = self.others.lock().await;
+        if let Some(live) = others.get(db_id) {
+            return Ok(live.clone());
+        }
+        let loaded =
+            load_sync_state_for_db(&self.state_root, &self.user_id, db_id, db_file).await?;
+        others.insert(db_id.to_string(), loaded.clone());
+        Ok(loaded)
+    }
+
+    /// Forget `db_id`'s live state, for a database whose files were deleted.
+    pub async fn evict(&self, db_id: &str) {
+        self.others.lock().await.remove(db_id);
+    }
+}
+
 impl CloudSyncSvc {
+    /// The one live sync state of `db_id`.
+    pub(crate) async fn sync_state_of(
+        &self,
+        db_id: &str,
+    ) -> anyhow::Result<Arc<Mutex<SyncStateManager>>> {
+        let db_file = self.database_path(db_id).await?;
+        self.states.get(db_id, &db_file).await
+    }
+
     /// Switch the live cloud-sync session to follow `db_id` (ADR-053 single-active
     /// sync). Deactivates the outgoing session, opens the target through the
     /// manager, reads its bound tenant, and — when bound — starts a fresh
@@ -1218,16 +1291,10 @@ impl CloudSyncSvc {
                 Ok((false, String::new()))
             }
             Some((schema, collection)) => {
-                // The boot database's state is one live instance shared by sign-in,
-                // bind, unbind and sign-out; a second one loaded here would let the
-                // session and those writers overwrite each other.
-                let sync_state = if id.as_str() == self.default_db_id {
-                    self.sync_state.clone()
-                } else {
-                    let db_file = self.database_path(&db_id).await?;
-                    load_sync_state_for_db(&self.state_root, &self.config.user_id, &db_id, &db_file)
-                        .await?
-                };
+                // One live instance per database, shared by the session, sign-in, bind,
+                // unbind and sign-out; a second one loaded here would let them overwrite
+                // each other.
+                let sync_state = self.sync_state_of(&db_id).await?;
                 // Reuse the shared signed-in token across tenants (the Supabase JWT
                 // is tenant-agnostic); if the store is empty, resume from this
                 // tenant's own keychain session, so a switch made before this
@@ -1553,10 +1620,7 @@ impl CloudSyncSvc {
         // A local-only database is a valid sign-in target: the workspace the
         // browser sign-in names is bound to it once the code is exchanged.
         let (schema, collection) = bound.unwrap_or_default();
-        let db_file = self.database_path(&db_id).await?;
-        let sync_state =
-            load_sync_state_for_db(&self.state_root, &self.config.user_id, &db_id, &db_file)
-                .await?;
+        let sync_state = self.sync_state_of(&db_id).await?;
         let config = SyncConfig {
             schema,
             collection,
@@ -1571,8 +1635,7 @@ impl CloudSyncSvc {
     /// sync-state file (the bind step is handed the session's `sync_state`, which for a switched
     /// database is its own, via [`Self::handles_for`]) — `self.sync_state` never sees it, so reading that
     /// field unconditionally returns the boot database's binding (or none) even
-    /// after a switch. Re-reads the active database's file fresh rather than
-    /// caching it, matching every other active-database resolver in this file.
+    /// after a switch. Reads the database's one live state.
     /// `None` when nothing is bound yet, or when the active database's sync-state
     /// can't be read (logged, not propagated — `GetIdentity` is best-effort and
     /// the UI already treats an empty id as "role unknown").
@@ -1581,29 +1644,13 @@ impl CloudSyncSvc {
         let sync_state = match db_id {
             None => self.sync_state.clone(),
             Some(db_id) if db_id == self.default_db_id => self.sync_state.clone(),
-            Some(db_id) => {
-                let db_file = match self.database_path(&db_id).await {
-                    Ok(p) => p,
-                    Err(e) => {
-                        warn!(error = %e, database = %db_id, "GetIdentity: could not resolve active database's path");
-                        return None;
-                    }
-                };
-                match load_sync_state_for_db(
-                    &self.state_root,
-                    &self.config.user_id,
-                    &db_id,
-                    &db_file,
-                )
-                .await
-                {
-                    Ok(s) => s,
-                    Err(e) => {
-                        warn!(error = %e, database = %db_id, "GetIdentity: could not load active database's sync state");
-                        return None;
-                    }
+            Some(db_id) => match self.sync_state_of(&db_id).await {
+                Ok(s) => s,
+                Err(e) => {
+                    warn!(error = %e, database = %db_id, "GetIdentity: could not load active database's sync state");
+                    return None;
                 }
-            }
+            },
         };
         let guard = sync_state.lock().await;
         guard.bound_person_id().map(|s| s.to_string())
