@@ -35,7 +35,9 @@ export async function invoke<T>(command: string, args?: Record<string, unknown>)
   }
   const body = await response.json().catch(() => null);
   if (response.ok) return body as T;
-  throw typeof body === 'string' ? body : `The web bridge refused the request (${response.status}).`;
+  // A string, or the collection admin commands' `{ message, marker? }`, exactly as the plugin rejects.
+  if (typeof body === 'string' || (body !== null && typeof body === 'object' && typeof (body as { message?: unknown }).message === 'string')) throw body;
+  throw `The web bridge refused the request (${response.status}).`;
 }
 
 const listeners = new Map<string, Set<Listener>>();

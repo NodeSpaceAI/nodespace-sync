@@ -1,12 +1,30 @@
 // The plugin's commands (app/plugin/src), re-implemented over the daemon's gRPC for a browser. Each
 // handler returns what the Tauri command returns (same JSON shape, snake_case fields) and refuses with
-// the message string the plugin would reject with. A command the plugin registers and this table lacks,
+// the message string the plugin would reject with (the collection admin commands: `{ message, marker? }`). A command the plugin registers and this table lacks,
 // or the reverse, fails scripts/web-harness/commands-agree.test.ts.
 import type { DaemonLink } from './daemon';
 import { GrpcStatus } from './daemon';
 
-/** What a command reports as its failure: Tauri rejects with this string. */
-export class CommandError extends Error {}
+/**
+ * What a command reports as its failure: Tauri rejects with this string. The collection admin commands
+ * reject with `{ message, marker? }` instead (collections.rs `CollectionAdminError`): they pass a marker
+ * argument, `null` for a failure with no marker, and the bridge then sends that object.
+ */
+export class CommandError extends Error {
+  constructor(message: string, readonly marker?: string | null) {
+    super(message);
+  }
+  /** The body of a refused call: the plugin's rejection value. */
+  get body(): string | { message: string; marker?: string } {
+    if (this.marker === undefined) return this.message;
+    return this.marker === null ? { message: this.message } : { message: this.message, marker: this.marker };
+  }
+}
+
+/** collections.rs `ACCESS_REFUSED`: the marker on a refusal of the caller's standing. */
+export const ACCESS_REFUSED = 'access_refused';
+/** collections.rs `NOT_SUPPORTED`: shown when the daemon does not offer a collection admin call. */
+export const NOT_SUPPORTED = 'This version of NodeSpace Sync does not support that yet. Update NodeSpace Sync and try again.';
 
 export interface Surface {
   states: Record<string, number>;
@@ -33,14 +51,22 @@ const isDeadline = (e: unknown) => e instanceof GrpcStatus && e.code === 4;
 /** people.rs `refusal`: the daemon's message, or a generic line naming the code. */
 const refusal = (e: GrpcStatus) => (e.details.trim() ? e.details.trim() : `The request was refused (${codeName(e.code)}).`);
 
-/** people.rs `call`: a refusal or a timeout becomes the user-facing string. */
-async function people<T>(ctx: Ctx, method: string, request: object = {}): Promise<T> {
+/**
+ * people.rs `call`: a refusal or a timeout becomes the user-facing string. With `asCollection` the failure is
+ * in the collection commands' shape (collections.rs): PERMISSION_DENIED carries the access_refused marker and an
+ * UNIMPLEMENTED with no text says to update; every failure then has a (possibly null) marker.
+ */
+async function people<T>(ctx: Ctx, method: string, request: object = {}, asCollection = false): Promise<T> {
+  const none = asCollection ? null : undefined;
   try {
     return await ctx.daemon.call<T>(method, request, 15_000);
   } catch (e) {
-    if (isDeadline(e)) throw new CommandError('The request timed out. Try again.');
-    if (e instanceof GrpcStatus) throw new CommandError(refusal(e));
-    throw new CommandError(String((e as Error)?.message ?? e));
+    if (isDeadline(e)) throw new CommandError('The request timed out. Try again.', none);
+    if (e instanceof GrpcStatus) {
+      if (asCollection && e.code === 12 && !e.details.trim()) throw new CommandError(NOT_SUPPORTED, null);
+      throw new CommandError(refusal(e), asCollection && e.code === 7 ? ACCESS_REFUSED : none);
+    }
+    throw new CommandError(String((e as Error)?.message ?? e), none);
   }
 }
 
@@ -163,7 +189,7 @@ export const COMMANDS: Record<string, Command> = {
   list_members: {
     args: { collectionId: 'string' },
     run: async (ctx, a) => {
-      const r = await people<any>(ctx, 'ListMembers', { collectionId: a.collectionId });
+      const r = await people<any>(ctx, 'ListMembers', { collectionId: a.collectionId }, true);
       return {
         members: (r.members ?? []).map((m: any) => ({ person_id: m.personId, permission: m.permission })),
         stakeholder_gate_allows_caller: typeof r.stakeholderGateAllowsCaller === 'boolean' ? r.stakeholderGateAllowsCaller : null
@@ -173,28 +199,28 @@ export const COMMANDS: Record<string, Command> = {
   set_member: {
     args: { collectionId: 'string', personId: 'string', permission: 'string' },
     run: async (ctx, a) => {
-      await people(ctx, 'SetMember', { collectionId: a.collectionId, personId: a.personId, permission: a.permission });
+      await people(ctx, 'SetMember', { collectionId: a.collectionId, personId: a.personId, permission: a.permission }, true);
       return null;
     }
   },
   remove_member: {
     args: { collectionId: 'string', personId: 'string' },
     run: async (ctx, a) => {
-      await people(ctx, 'RemoveMember', { collectionId: a.collectionId, personId: a.personId });
+      await people(ctx, 'RemoveMember', { collectionId: a.collectionId, personId: a.personId }, true);
       return null;
     }
   },
   open_collection_to_everyone: {
     args: { collectionId: 'string' },
     run: async (ctx, a) => {
-      await people(ctx, 'OpenCollectionToEveryone', { collectionId: a.collectionId });
+      await people(ctx, 'OpenCollectionToEveryone', { collectionId: a.collectionId }, true);
       return null;
     }
   },
   collection_admin_state: {
     args: { collectionId: 'string' },
     run: async (ctx, a) => {
-      const s = await people<any>(ctx, 'GetCollectionAdminState', { collectionId: a.collectionId });
+      const s = await people<any>(ctx, 'GetCollectionAdminState', { collectionId: a.collectionId }, true);
       return {
         caller_is_admin: Boolean(s.callerIsAdmin),
         has_active_admin: Boolean(s.hasActiveAdmin),

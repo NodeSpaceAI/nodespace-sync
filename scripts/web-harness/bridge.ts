@@ -206,7 +206,7 @@ export async function startBridge(opts: BridgeOptions): Promise<Bridge> {
       const result = await command.run(ctx, checkArgs(command, args));
       return json(200, result === undefined ? null : result);
     } catch (e) {
-      if (e instanceof CommandError) return json(422, e.message);
+      if (e instanceof CommandError) return json(422, e.body);
       console.error(`[web-harness] ${name} failed unexpectedly:`, e);
       return json(422, `${name} failed: ${String((e as Error)?.message ?? e)}`);
     }

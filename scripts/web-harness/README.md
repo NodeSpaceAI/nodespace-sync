@@ -20,7 +20,7 @@ Debug builds only. A release daemon never reads the sign-in port variable, and n
   sign-in with "the sign-in port N on 127.0.0.1 is already in use". The Worker's redirect check
   (`http://127.0.0.1:<port>/cb`) is unchanged. `scripts/loopback-port-guard.test.ts` holds it to debug builds.
 - **`bridge.ts` + `commands.ts`**: `POST /invoke/<command>` (JSON arguments in, the plugin command's JSON result
-  out; a command the plugin would reject answers 422 with the message as a JSON string), `GET /events`
+  out; a command the plugin would reject answers 422 with the message as a JSON string, or `{ message, marker? }` for the collection admin commands), `GET /events`
   (Server-Sent Events: `sync:status`, `sync:conflict`, and `web:open`, the sign-in URL for your browser) and the
   static page. Every command in `app/plugin/build.rs` is served; `commands-agree.test.ts` fails if the plugin and
   the bridge differ in commands or argument names. `uninstall_sync` never runs the uninstaller (it answers a
