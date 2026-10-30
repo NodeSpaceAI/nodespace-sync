@@ -1913,14 +1913,15 @@ impl CloudSyncSvc {
     }
 
     /// Forward a membership operation to its cloud `/rpc/<rpc>` as the signed-in
-    /// user (M5), mapping the outcome to a precise gRPC status:
+    /// user, mapping the outcome to a precise gRPC status:
     /// UNAUTHENTICATED if not signed in; a transport failure → UNAVAILABLE
-    /// (retryable); and a PostgREST error code →
-    /// `42501`→PERMISSION_DENIED (gate rejection — NOT a retryable fault),
-    /// `23514`→FAILED_PRECONDITION (last-admin protection),
-    /// `22023`→INVALID_ARGUMENT (bad permission / invalid-or-expired code / no such
-    /// request), `P0002`→NOT_FOUND (no such tenant identity); anything else →
-    /// INTERNAL. On success returns the raw body.
+    /// (retryable); and a PostgREST error to the status below. A refusal carrying the
+    /// `access_refused` HINT is PERMISSION_DENIED whatever its SQLSTATE and is checked
+    /// first. Otherwise by code: `42501`→PERMISSION_DENIED (gate rejection, NOT a
+    /// retryable fault), `23514`→FAILED_PRECONDITION (last-admin protection),
+    /// `22023`→INVALID_ARGUMENT (bad argument, such as an invalid permission),
+    /// `23505`→ALREADY_EXISTS, `P0002`→NOT_FOUND (no such tenant identity); anything
+    /// else → INTERNAL. On success returns the raw body.
     pub(super) async fn membership_call(
         &self,
         rpc: &str,
