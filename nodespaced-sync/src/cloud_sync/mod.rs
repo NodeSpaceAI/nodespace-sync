@@ -772,7 +772,8 @@ impl CloudSyncSvc {
     }
 
     /// Clone the status sender so `--auto-signin` can drive the same channel
-    /// `WatchSyncStatus` subscribers see.
+    /// `WatchSyncStatus` subscribers see. Debug builds only, like `--auto-signin`.
+    #[cfg(debug_assertions)]
     pub fn status_tx_handle(&self) -> watch::Sender<SyncStatusEvent> {
         self.status_tx.clone()
     }
