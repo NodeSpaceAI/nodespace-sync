@@ -126,11 +126,37 @@ RUST_LOG_LEVEL="${RUST_LOG:-info}"
 echo "✓ wrote manifest: $MANIFEST"
 
 # ── Clean this device's previous run (NOT the demo's paths) ────────────────────
+# Recursive delete only of a directory this script owns: a real directory (not a
+# symlink) owned by the current user, named exactly the expected name ($USER_ID or
+# ns-$USER_ID), and directly under an allowed parent (the daemon's /tmp scratch root
+# or the per-user app database directory). Anything else is refused, never deleted,
+# so an unexpected HOME or USER_ID, or another user's directory under the shared /tmp,
+# cannot widen it.
+safe_rm_scratch() { # $1 = directory, $2 = its exact expected name, $3.. = allowed parent directories
+  local target="$1" expected="$2"; shift 2
+  local name parent
+  name="$(basename "$target")"
+  parent="$(cd "$(dirname "$target")" 2>/dev/null && pwd -P)" || return 0   # parent missing: nothing to delete
+  [ -e "$target" ] || [ -L "$target" ] || return 0
+  if [ -L "$target" ]; then echo "✗ refusing to delete symlink: $target" >&2; return 1; fi
+  [ "$name" = "$expected" ] || { echo "✗ refusing to delete $target: not the expected name $expected" >&2; return 1; }
+  [ -d "$target" ] || { echo "✗ refusing to delete $target: not a directory" >&2; return 1; }
+  [ -O "$target" ] || { echo "✗ refusing to delete $target: not owned by the current user" >&2; return 1; }
+  local ok="" allowed
+  for allowed in "$@"; do
+    allowed="$(cd "$allowed" 2>/dev/null && pwd -P)" || continue
+    [ "$parent" = "$allowed" ] && ok=1
+  done
+  [ -n "$ok" ] || { echo "✗ refusing to delete $target: parent is not an allowed scratch directory" >&2; return 1; }
+  rm -rf -- "$target"
+}
 pkill -f "nodespaced --user-id $USER_ID" 2>/dev/null
-rm -rf "/tmp/ns-$USER_ID" "$SOCK"
+safe_rm_scratch "/tmp/ns-$USER_ID" "ns-$USER_ID" /tmp || exit 1
+rm -f "$SOCK"
 # Fresh local app+daemon state so the device re-pulls cleanly from cloud (avoids
 # an empty DB booting with a stale sync cursor — the two-window-demo wipe fix).
-rm -rf "$APP_DB" "$HOME/.nodespace/sync-state-$USER_ID.json"
+safe_rm_scratch "$APP_DB" "$USER_ID" "$HOME/.nodespace/database" || exit 1
+rm -f "$HOME/.nodespace/sync-state-$USER_ID.json"
 # By default also drop the persisted Sync session for a clean run. Set
 # KEEP_SESSION=1 to preserve it and exercise the resume-without-re-login path
 # across runs (the daemon refreshes the saved token at boot — no pill).
@@ -154,7 +180,7 @@ echo "  daemon up on $SOCK (log: $DLOG)"
 
 # ── 2. Desktop app, pointed at this device's daemon ────────────────────────────
 echo "▶ starting NodeSpace Sync app…"
-NODESPACED_SOCKET="$SOCK" NODESPACE_DB_PATH="$APP_DB" \
+NODESPACED_SOCKET="$SOCK" \
   "$APP_BIN" >"$ALOG" 2>&1 &
 PID_A=$!
 
