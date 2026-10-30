@@ -844,14 +844,7 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
         let db_id = req.into_inner().database_id;
         match self.activate(db_id).await {
             Ok((synced, schema)) => Ok(Response::new(ActivateDatabaseResponse { synced, schema })),
-            Err(e) => {
-                let msg = e.to_string();
-                if msg.contains("unknown database") {
-                    Err(Status::not_found(msg))
-                } else {
-                    Err(Status::internal(format!("activate database: {msg}")))
-                }
-            }
+            Err(e) => Err(activate_error_status(&e)),
         }
     }
 
@@ -1108,6 +1101,20 @@ pub(crate) struct SigninTask {
     /// Fired by `CancelSignIn` (or a newer attempt): ends the browser step and
     /// drops the loopback listener.
     cancel: tokio_util::sync::CancellationToken,
+}
+
+/// The gRPC status for a failed activation. The message carries the whole
+/// context chain (`{e:#}`), not just the outermost context, so the app shows the
+/// underlying reason instead of only "activate: open database X".
+fn activate_error_status(e: &anyhow::Error) -> Status {
+    // `unknown database` is looked for in the whole chain, not only the outermost
+    // context, so it still maps to NOT_FOUND when a later wrapper is added above it.
+    let msg = format!("{e:#}");
+    if msg.contains("unknown database") {
+        Status::not_found(msg)
+    } else {
+        Status::internal(format!("activate database: {msg}"))
+    }
 }
 
 /// Which local database a sign-in binds (ADR-096 section 7, ADR-053).
@@ -2138,6 +2145,26 @@ fn people_status(status: Status) -> Status {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn activate_error_status_keeps_the_underlying_cause() {
+        use anyhow::Context;
+        let e = Err::<(), _>(anyhow::anyhow!("database file is from a newer version"))
+            .context("activate: open database 01J")
+            .unwrap_err();
+        let status = super::activate_error_status(&e);
+        assert_eq!(status.code(), tonic::Code::Internal);
+        assert!(
+            status.message().contains("newer version"),
+            "cause dropped: {}",
+            status.message()
+        );
+        let missing = anyhow::anyhow!("unknown database 01J");
+        assert_eq!(
+            super::activate_error_status(&missing).code(),
+            tonic::Code::NotFound
+        );
+    }
+
     use super::*;
     use crate::auth::TokenEntry;
     use crate::pb::BindOutcome;
