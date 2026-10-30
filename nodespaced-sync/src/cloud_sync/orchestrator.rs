@@ -1030,11 +1030,12 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
                             }
                         }
                     }
-                    let jwt = task_token_rx.borrow().clone();
                     info!(
                         "realtime gap catch-up: replaying the window the live cursor is held below"
                     );
                     let cycle = catch_up_lock.lock().await;
+                    // Read after the lock: a long wait on it spans token refreshes.
+                    let jwt = task_token_rx.borrow().clone();
                     let completed = run_catch_up_cycle(
                         &config,
                         &jwt,
