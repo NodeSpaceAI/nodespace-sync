@@ -3419,18 +3419,10 @@ async fn apply_node_upsert_inner(
         }
         // A create persists the node's own `version`, so the local row lands
         // exactly on the cloud version here.
-        None => match write_create(None).await {
-            Ok(_) => landed = core.version,
-            Err(e) if is_already_exists_error(&e) => {
-                let Some(existing) = ns.get_node(id).await.ok().flatten() else {
-                    return Err(e);
-                };
-                let updated =
-                    write_update(existing.version, Some(existing.properties.clone())).await?;
-                landed = updated.version;
-            }
-            Err(e) => return Err(e),
-        },
+        None => {
+            write_create(None).await?;
+            landed = core.version;
+        }
     }
 
     // The node is now written. Flag it as a possible duplicate if a
@@ -3583,16 +3575,6 @@ fn base_type_of(ty: &str) -> Option<&'static str> {
         crate::sync_types::SYNC_PERSON_TYPE => Some(nodespace_sync::node_kinds::PERSON),
         _ => None,
     }
-}
-
-/// True when `e` is SurrealDB's duplicate-id "already exists" failure (wrapped
-/// textually as `QueryFailed`). Requires both distinctive fragments so unrelated
-/// `QueryFailed`s don't trigger the retry.
-fn is_already_exists_error(e: &NodeServiceError) -> bool {
-    let NodeServiceError::QueryFailed(msg) = e else {
-        return false;
-    };
-    msg.contains("Database record") && msg.contains("already exists")
 }
 
 /// Substring the local store embeds in the error it raises when it PERMANENTLY
@@ -3808,9 +3790,9 @@ async fn apply_page_per_row(
 ///   `delete_node`) — never `bulk_delete`/`bulk_create_hierarchy_trusted`.
 /// - Any batch-write error (e.g. a live realtime insert raced the batched read and
 ///   the `bulk_create` INSERT hit a duplicate id) falls back to [`apply_page_per_row`]
-///   for the WHOLE page. That path is idempotent (create→exists→update, stale-echo
-///   skip), so re-applying rows a rolled-back/committed transaction already touched
-///   is a no-op — no correctness is lost, only the fast path is skipped.
+///   for the WHOLE page. That path is idempotent (each row is read first: update when
+///   held, create when absent, stale-echo skip), so re-applying rows a
+///   rolled-back/committed transaction already touched is a no-op — no correctness is lost, only the fast path is skipped.
 /// - `pending_edges`/`order_cache` serve the fallback and the drain: edges buffered
 ///   ahead of the nodes this page lands (by the live stream, or by an earlier cycle)
 ///   attach once the page has committed.

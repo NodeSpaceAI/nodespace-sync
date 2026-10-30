@@ -49,7 +49,7 @@ use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 
 use crate::chat_policy::ChatSyncSetting;
-use crate::error::{NodeSyncState, SyncError};
+use crate::error::NodeSyncState;
 
 /// The durability-critical sync metadata written to and read from the JSON file.
 ///
@@ -79,9 +79,6 @@ pub struct SyncStateData {
     /// reconnect" approach.
     #[serde(default)]
     pub last_rel_cursor: Option<u64>,
-
-    /// Timestamp of the last successful full sync cycle.
-    pub last_full_sync: Option<DateTime<Utc>>,
 
     /// Collections the user was a member of as of the last reconnect (T9).
     ///
@@ -564,25 +561,15 @@ impl SyncStateManager {
 
         for id in &self.dirty {
             if let Some(node) = self.nodes.get(id) {
-                let last_error = node
-                    .last_error
-                    .as_ref()
-                    .map(serde_json::to_string)
-                    .transpose()
-                    .context("failed to serialise node last_error")?;
                 tx.execute(
                     "INSERT INTO node_sync_state \
-                        (node_id, last_synced_cloud_version, pending_confirmation, \
-                         idempotency_key, last_error, confirmed_local_version, \
+                        (node_id, last_synced_cloud_version, confirmed_local_version, \
                          incoming_from_cloud, converged_local_version, \
                          synced_content, synced_cloud_version, pending_move, \
                          local_parent, local_parent_since, incoming_content) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) \
                      ON CONFLICT(node_id) DO UPDATE SET \
                         last_synced_cloud_version = excluded.last_synced_cloud_version, \
-                        pending_confirmation      = excluded.pending_confirmation, \
-                        idempotency_key           = excluded.idempotency_key, \
-                        last_error                = excluded.last_error, \
                         confirmed_local_version   = excluded.confirmed_local_version, \
                         incoming_from_cloud       = excluded.incoming_from_cloud, \
                         converged_local_version   = excluded.converged_local_version, \
@@ -595,9 +582,6 @@ impl SyncStateManager {
                     params![
                         node.node_id,
                         node.last_synced_cloud_version as i64,
-                        node.pending_confirmation.map(|v| v as i64),
-                        node.idempotency_key,
-                        last_error,
                         node.confirmed_local_version as i64,
                         node.incoming_from_cloud as i64,
                         node.converged_local_version as i64,
@@ -1226,8 +1210,8 @@ impl SyncStateManager {
 
     /// Ids of the nodes this database has actually synced with its workspace: a
     /// confirmed push or a pull that landed (`last_synced_cloud_version > 0`). A
-    /// node that only has an error or a pending-confirmation entry never reached the
-    /// cloud and is not in this set. This is the node half of the synced-state map the
+    /// node whose entry is still at version zero never reached the cloud and is not
+    /// in this set. This is the node half of the synced-state map the
     /// removal wipe is driven by.
     pub fn synced_node_ids(&self) -> HashSet<String> {
         self.nodes
@@ -1263,7 +1247,6 @@ impl SyncStateManager {
         self.pushed_clear_pending = true;
         self.state.last_sync_cursor = None;
         self.state.last_rel_cursor = None;
-        self.state.last_full_sync = None;
         self.state.known_collections.clear();
         self.state.suspect_collection_loss = None;
         self.state.pending_deletes.clear();
@@ -1406,8 +1389,7 @@ impl SyncStateManager {
         self.nodes.get(node_id)
     }
 
-    /// Record convergence with the cloud row: advance the synced version and clear
-    /// transient fields (`pending_confirmation`, `last_error`).
+    /// Record convergence with the cloud row: advance the synced version.
     ///
     /// Call this ONLY when this device's row and the cloud row are known to have
     /// held the same content at `cloud_version` — a confirmed push, or a pull apply
@@ -1424,8 +1406,6 @@ impl SyncStateManager {
             .or_insert_with(|| NodeSyncState::new(node_id));
         if cloud_version >= entry.last_synced_cloud_version {
             entry.last_synced_cloud_version = cloud_version;
-            entry.pending_confirmation = None;
-            entry.last_error = None;
         }
         self.mark_dirty(node_id);
     }
@@ -1895,11 +1875,7 @@ impl SyncStateManager {
                 Some(entry) if entry.incoming_from_cloud => {
                     entry.incoming_from_cloud = false;
                     entry.incoming_content = None;
-                    entry.last_synced_cloud_version == 0
-                        && entry.pending_confirmation.is_none()
-                        && entry.idempotency_key.is_none()
-                        && entry.last_error.is_none()
-                        && entry.confirmed_local_version == 0
+                    entry.last_synced_cloud_version == 0 && entry.confirmed_local_version == 0
                 }
                 _ => continue,
             };
@@ -1950,58 +1926,6 @@ impl SyncStateManager {
         self.apply_gate.clone()
     }
 
-    /// Mark a node as pending write confirmation.
-    ///
-    /// Called after sending a write to cloud before the acknowledgement arrives.
-    /// The reconciliation sweep uses this to retry partial writes on reconnect.
-    pub fn mark_pending_confirmation(&mut self, node_id: &str, expected_version: u64) {
-        let entry = self
-            .nodes
-            .entry(node_id.to_owned())
-            .or_insert_with(|| NodeSyncState::new(node_id));
-        entry.pending_confirmation = Some(expected_version);
-        self.mark_dirty(node_id);
-    }
-
-    /// Clear the pending-confirmation flag (write confirmed or abandoned).
-    pub fn clear_pending_confirmation(&mut self, node_id: &str) {
-        if let Some(entry) = self.nodes.get_mut(node_id) {
-            entry.pending_confirmation = None;
-            self.mark_dirty(node_id);
-        }
-    }
-
-    /// Store the last error encountered for a node (for debugging and UI).
-    ///
-    /// The error's `node_id` context is stamped to `node_id` regardless of how
-    /// the caller constructed the error.
-    pub fn record_node_error(&mut self, node_id: &str, error: SyncError) {
-        let entry = self
-            .nodes
-            .entry(node_id.to_owned())
-            .or_insert_with(|| NodeSyncState::new(node_id));
-        entry.last_error = Some(error.with_node_id(node_id));
-        self.mark_dirty(node_id);
-    }
-
-    /// Clear the stored error after a successful retry.
-    pub fn clear_node_error(&mut self, node_id: &str) {
-        if let Some(entry) = self.nodes.get_mut(node_id) {
-            entry.last_error = None;
-            self.mark_dirty(node_id);
-        }
-    }
-
-    /// Set an idempotency key for a non-idempotent operation on a node.
-    pub fn set_idempotency_key(&mut self, node_id: &str, key: String) {
-        let entry = self
-            .nodes
-            .entry(node_id.to_owned())
-            .or_insert_with(|| NodeSyncState::new(node_id));
-        entry.idempotency_key = Some(key);
-        self.mark_dirty(node_id);
-    }
-
     /// Remove a node's sync state entirely (node was deleted).
     pub fn remove_node(&mut self, node_id: &str) {
         self.nodes.remove(node_id);
@@ -2009,22 +1933,7 @@ impl SyncStateManager {
         self.removed.insert(node_id.to_owned());
     }
 
-    /// Record that a full sync cycle completed successfully.
-    pub fn mark_full_sync_complete(&mut self) {
-        self.state.last_full_sync = Some(Utc::now());
-    }
-
     // ── Batch queries ─────────────────────────────────────────────────────────
-
-    /// Return all nodes with an unconfirmed pending write.
-    ///
-    /// Used by reconnect Phase 3 to retry partial writes.
-    pub fn pending_confirmations(&self) -> Vec<(&str, u64)> {
-        self.nodes
-            .values()
-            .filter_map(|n| n.pending_confirmation.map(|v| (n.node_id.as_str(), v)))
-            .collect()
-    }
 
     /// Return IDs of nodes whose local version exceeds the last synced version.
     ///
@@ -2244,9 +2153,6 @@ fn open_node_table(db_path: &Path) -> Result<Connection, anyhow::Error> {
         "CREATE TABLE IF NOT EXISTS node_sync_state (
             node_id                   TEXT PRIMARY KEY,
             last_synced_cloud_version INTEGER NOT NULL,
-            pending_confirmation      INTEGER,
-            idempotency_key           TEXT,
-            last_error                TEXT,
             confirmed_local_version   INTEGER NOT NULL DEFAULT 0,
             incoming_from_cloud       INTEGER NOT NULL DEFAULT 0,
             converged_local_version   INTEGER NOT NULL DEFAULT 0,
@@ -2364,8 +2270,7 @@ fn read_edge_table(conn: &Connection) -> Result<HashMap<String, (String, String)
 fn read_node_table(conn: &Connection) -> Result<HashMap<String, NodeSyncState>, anyhow::Error> {
     let mut stmt = conn
         .prepare(
-            "SELECT node_id, last_synced_cloud_version, pending_confirmation, \
-                    idempotency_key, last_error, confirmed_local_version, \
+            "SELECT node_id, last_synced_cloud_version, confirmed_local_version, \
                     incoming_from_cloud, converged_local_version, \
                     synced_content, synced_cloud_version, pending_move, \
                     local_parent, local_parent_since, incoming_content \
@@ -2377,24 +2282,18 @@ fn read_node_table(conn: &Connection) -> Result<HashMap<String, NodeSyncState>, 
         .query_map([], |row| {
             let node_id: String = row.get(0)?;
             let last_synced_cloud_version: i64 = row.get(1)?;
-            let pending_confirmation: Option<i64> = row.get(2)?;
-            let idempotency_key: Option<String> = row.get(3)?;
-            let last_error_json: Option<String> = row.get(4)?;
-            let confirmed: i64 = row.get(5)?;
-            let incoming: i64 = row.get(6)?;
-            let converged: i64 = row.get(7)?;
-            let synced_content: Option<String> = row.get(8)?;
-            let synced_cloud_version: i64 = row.get(9)?;
-            let pending_move: i64 = row.get(10)?;
-            let local_parent: Option<String> = row.get(11)?;
-            let local_parent_since: Option<String> = row.get(12)?;
-            let incoming_content: Option<String> = row.get(13)?;
+            let confirmed: i64 = row.get(2)?;
+            let incoming: i64 = row.get(3)?;
+            let converged: i64 = row.get(4)?;
+            let synced_content: Option<String> = row.get(5)?;
+            let synced_cloud_version: i64 = row.get(6)?;
+            let pending_move: i64 = row.get(7)?;
+            let local_parent: Option<String> = row.get(8)?;
+            let local_parent_since: Option<String> = row.get(9)?;
+            let incoming_content: Option<String> = row.get(10)?;
             Ok((
                 node_id,
                 last_synced_cloud_version,
-                pending_confirmation,
-                idempotency_key,
-                last_error_json,
                 confirmed,
                 incoming,
                 converged,
@@ -2413,9 +2312,6 @@ fn read_node_table(conn: &Connection) -> Result<HashMap<String, NodeSyncState>, 
         let (
             node_id,
             version,
-            pending,
-            idempotency_key,
-            last_error_json,
             confirmed,
             incoming,
             converged,
@@ -2426,18 +2322,11 @@ fn read_node_table(conn: &Connection) -> Result<HashMap<String, NodeSyncState>, 
             local_parent_since,
             incoming_content,
         ) = row.context("failed to read node_sync_state row")?;
-        let last_error = last_error_json
-            .map(|json| serde_json::from_str::<SyncError>(&json))
-            .transpose()
-            .context("failed to deserialise node last_error")?;
         nodes.insert(
             node_id.clone(),
             NodeSyncState {
                 node_id,
                 last_synced_cloud_version: version as u64,
-                pending_confirmation: pending.map(|v| v as u64),
-                idempotency_key,
-                last_error,
                 confirmed_local_version: confirmed.max(0) as u64,
                 incoming_from_cloud: incoming != 0,
                 incoming_content,
@@ -2496,12 +2385,7 @@ fn atomic_write(path: &Path, data: &[u8]) -> Result<(), anyhow::Error> {
 mod tests {
     use super::*;
     use crate::chat_policy::SettingState;
-    use crate::error::SyncError;
     use tempfile::tempdir;
-
-    fn make_error() -> SyncError {
-        SyncError::network("TEST_ERR", "test error")
-    }
 
     #[test]
     fn deleted_rows_are_overwritten_in_the_node_table() {
@@ -2718,7 +2602,6 @@ mod tests {
         let mgr = SyncStateManager::load(path).unwrap();
         assert!(mgr.last_sync_cursor().is_none());
         assert!(mgr.get_node_state("anything").is_none());
-        assert!(mgr.data().last_full_sync.is_none());
     }
 
     #[test]
@@ -3063,8 +2946,6 @@ mod tests {
         let mut mgr = SyncStateManager::load(path.clone()).unwrap();
         mgr.set_sync_cursor(100);
         mgr.mark_synced("node-a", 3);
-        mgr.mark_pending_confirmation("node-b", 5);
-        mgr.mark_full_sync_complete();
         mgr.save().unwrap();
 
         let mgr2 = SyncStateManager::load(path).unwrap();
@@ -3074,34 +2955,6 @@ mod tests {
                 .unwrap()
                 .last_synced_cloud_version,
             3
-        );
-        assert_eq!(
-            mgr2.get_node_state("node-b").unwrap().pending_confirmation,
-            Some(5)
-        );
-        assert!(mgr2.data().last_full_sync.is_some());
-    }
-
-    #[test]
-    fn node_state_error_round_trips_through_table() {
-        let dir = tempdir().unwrap();
-        let path = dir.path().join("sync_state.json");
-
-        let mut mgr = SyncStateManager::load(path.clone()).unwrap();
-        mgr.record_node_error("node-e", make_error());
-        mgr.set_idempotency_key("node-e", "op-key-1".to_owned());
-        mgr.save().unwrap();
-
-        let mgr2 = SyncStateManager::load(path).unwrap();
-        let node = mgr2.get_node_state("node-e").unwrap();
-        assert!(node.last_error.is_some());
-        assert_eq!(node.idempotency_key.as_deref(), Some("op-key-1"));
-        assert_eq!(
-            node.last_error
-                .as_ref()
-                .and_then(|e| e.context.as_ref())
-                .and_then(|c| c.node_id.as_deref()),
-            Some("node-e")
         );
     }
 
@@ -3797,14 +3650,10 @@ mod tests {
         let dir = tempdir().unwrap();
         let mut mgr = SyncStateManager::load(dir.path().join("s.json")).unwrap();
 
-        mgr.mark_pending_confirmation("node-1", 4);
-        mgr.record_node_error("node-1", make_error());
         mgr.mark_synced("node-1", 4);
 
         let state = mgr.get_node_state("node-1").unwrap();
         assert_eq!(state.last_synced_cloud_version, 4);
-        assert!(state.pending_confirmation.is_none());
-        assert!(state.last_error.is_none());
     }
 
     #[test]
@@ -3819,72 +3668,6 @@ mod tests {
                 .unwrap()
                 .last_synced_cloud_version,
             10
-        );
-    }
-
-    // ── pending confirmation ──────────────────────────────────────────────────
-
-    #[test]
-    fn pending_confirmation_tracked_and_listed() {
-        let dir = tempdir().unwrap();
-        let mut mgr = SyncStateManager::load(dir.path().join("s.json")).unwrap();
-
-        mgr.mark_pending_confirmation("node-1", 7);
-        mgr.mark_pending_confirmation("node-2", 3);
-
-        let pending = mgr.pending_confirmations();
-        assert_eq!(pending.len(), 2);
-        assert!(pending.iter().any(|&(id, v)| id == "node-1" && v == 7));
-        assert!(pending.iter().any(|&(id, v)| id == "node-2" && v == 3));
-    }
-
-    #[test]
-    fn clear_pending_confirmation_removes_flag() {
-        let dir = tempdir().unwrap();
-        let mut mgr = SyncStateManager::load(dir.path().join("s.json")).unwrap();
-
-        mgr.mark_pending_confirmation("node-1", 7);
-        mgr.clear_pending_confirmation("node-1");
-
-        assert!(mgr.pending_confirmations().is_empty());
-        assert!(mgr
-            .get_node_state("node-1")
-            .unwrap()
-            .pending_confirmation
-            .is_none());
-    }
-
-    // ── error tracking ────────────────────────────────────────────────────────
-
-    #[test]
-    fn error_recorded_and_cleared() {
-        let dir = tempdir().unwrap();
-        let mut mgr = SyncStateManager::load(dir.path().join("s.json")).unwrap();
-
-        mgr.record_node_error("node-1", make_error());
-        assert!(mgr.get_node_state("node-1").unwrap().last_error.is_some());
-
-        mgr.clear_node_error("node-1");
-        assert!(mgr.get_node_state("node-1").unwrap().last_error.is_none());
-    }
-
-    #[test]
-    fn error_node_id_stamped_on_record() {
-        let dir = tempdir().unwrap();
-        let mut mgr = SyncStateManager::load(dir.path().join("s.json")).unwrap();
-
-        // Error built without node_id context
-        mgr.record_node_error("node-1", make_error());
-
-        let stored = mgr
-            .get_node_state("node-1")
-            .unwrap()
-            .last_error
-            .as_ref()
-            .unwrap();
-        assert_eq!(
-            stored.context.as_ref().and_then(|c| c.node_id.as_deref()),
-            Some("node-1")
         );
     }
 
@@ -4097,23 +3880,6 @@ mod tests {
         assert!(mgr.get_node_state("node-1").is_none());
     }
 
-    // ── idempotency key ───────────────────────────────────────────────────────
-
-    #[test]
-    fn idempotency_key_stored_and_retrievable() {
-        let dir = tempdir().unwrap();
-        let mut mgr = SyncStateManager::load(dir.path().join("s.json")).unwrap();
-
-        mgr.set_idempotency_key("node-1", "key-abc-123".to_owned());
-        assert_eq!(
-            mgr.get_node_state("node-1")
-                .unwrap()
-                .idempotency_key
-                .as_deref(),
-            Some("key-abc-123")
-        );
-    }
-
     // ── atomic write ─────────────────────────────────────────────────────────
 
     // ── persisted-tenant ledger ───────────────────────────────────────────────
@@ -4249,15 +4015,13 @@ mod tests {
 
     // ── workspace status and the removal wipe ─────────────────────────────────
 
-    /// Only a node that actually reached the cloud counts as synced: an entry holding
-    /// nothing but an error or a pending confirmation is not workspace data.
+    /// Only a node that actually reached the cloud counts as synced: an entry still at
+    /// version zero is not workspace data.
     #[test]
     fn synced_node_ids_lists_only_nodes_that_landed() {
         let dir = tempdir().unwrap();
         let mut mgr = SyncStateManager::load(dir.path().join("s.json")).unwrap();
         mgr.mark_synced("landed", 2);
-        mgr.mark_pending_confirmation("pending-only", 1);
-        mgr.record_node_error("errored-only", make_error());
         mgr.mark_synced("zero", 0);
 
         let ids = mgr.synced_node_ids();

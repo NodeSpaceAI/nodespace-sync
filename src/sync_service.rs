@@ -2,9 +2,7 @@
 //! consumers via a `tokio::sync::watch` channel.
 //!
 //! The orchestrator itself is [`crate::supabase_sync::SupabaseSyncService`]
-//! (ADR-036). This module is just the shared
-//! status enum — the SurrealDB `CloudSyncService` it used to host was removed
-//! with the rest of the SurrealDB sync transport in T6.
+//! (ADR-036). This module is just the shared status enum.
 
 /// High-level sync state surfaced to UI consumers via the status `watch` channel.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -22,10 +20,8 @@ pub enum SyncStatus {
     /// of treating `Connected` as a liveness proof.
     Connected,
     /// A task exited before cancellation (transport ended, channel closed,
-    /// panic). The supervising layer (T9) is expected to drive recovery.
+    /// panic). The supervising layer is expected to drive recovery.
     Degraded { reason: String },
-    /// Token expired / signin failed. Reserved for the auth broker (T13).
-    AuthRequired,
 }
 
 #[cfg(test)]

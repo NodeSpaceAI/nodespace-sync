@@ -116,7 +116,6 @@ const WRITER_CALLERS: &[&str] = &[
     "src/push/postgrest.rs",
     "src/push/supabase.rs",
     "src/migration/push.rs",
-    "src/migration/plan.rs",
     // Creates and finds the member's private collection (a collection node, never a chat);
     // the chat writer calls stay in the files above.
     "src/chat_sync.rs",
@@ -177,11 +176,6 @@ fn the_push_entry_points_consult_the_chat_gate() {
     assert!(
         fn_body(&bind, "count_nodes_to_share").contains("permits_node"),
         "the first-sync count must exclude what the sweep would not send"
-    );
-    let plan = fs::read_to_string(root().join("src/migration/plan.rs")).unwrap();
-    assert!(
-        fn_body(&plan, "run").contains("chat_gate()"),
-        "the migration scan must apply the chat policy"
     );
     let push = fs::read_to_string(root().join("src/migration/push.rs")).unwrap();
     assert!(

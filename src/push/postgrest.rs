@@ -1464,49 +1464,6 @@ impl PostgrestWriter {
         classify_mutation(status, &body, 0)
     }
 
-    /// DELETE every `member_of` edge of a node, whichever collection it names: the node
-    /// was a root filed into a collection and now sits under a parent, where the cloud
-    /// holds no membership for it (ADR-059 section 2). `Applied` when a row was removed,
-    /// `NotApplied` when none was (nothing to remove, or the database refused it: final).
-    /// A chat keeps the private-collection edge its commit-time classification needs,
-    /// so it is left alone.
-    pub async fn delete_member_of_edges_of(
-        &self,
-        jwt: &str,
-        node_id: &str,
-    ) -> Result<WriteOutcome> {
-        if self.permit(Subject::Id(node_id), node_id).await? {
-            return Ok(WriteOutcome::NotApplied);
-        }
-        let resp = self
-            .auth(
-                self.http
-                    .delete(table_url(&self.config.base_url, "relationships")),
-                jwt,
-            )
-            .query(&[
-                ("out_node", format!("eq.{node_id}")),
-                ("relationship_type", "eq.member_of".to_string()),
-            ])
-            .header("Content-Profile", &self.config.schema)
-            .header("Accept-Profile", &self.config.schema)
-            .header("Prefer", "return=representation")
-            .send()
-            .await
-            .context("DELETE member_of edges of a node")?;
-        let status = resp.status().as_u16();
-        let body = resp.text().await.unwrap_or_default();
-        if is_final_client_error(status) {
-            tracing::warn!(
-                status,
-                node = node_id,
-                "member_of delete refused by the database: {body}"
-            );
-            return Ok(WriteOutcome::NotApplied);
-        }
-        classify_mutation(status, &body, 0)
-    }
-
     /// DELETE the `member_of(collection -> member)` edge: the node leaves that
     /// collection in the cloud. `Applied` when a row was removed; `NotApplied` when
     /// none was (the edge is already gone, or row-level security hides it or refuses
@@ -1896,13 +1853,12 @@ impl PostgrestWriter {
         Ok(found)
     }
 
-    /// Count how many of `ids` exist in the cloud `nodes` table (RLS-gated). Used
-    /// by the Core→Sync migration (T16) to verify the **migrated set** specifically
-    /// landed — scoped to the pushed ids so unrelated pre-existing rows can't mask
-    /// a dropped node (a plain `count(*)` would). Queries in batches (PostgREST
+    /// Count how many of `ids` exist in the cloud `nodes` table (RLS-gated). Scoped
+    /// to the given ids so unrelated pre-existing rows can't mask a dropped node (a
+    /// plain `count(*)` would). Queries in batches (PostgREST
     /// `id=in.(…)` + `select=count`) to bound URL length.
     pub async fn count_present(&self, jwt: &str, ids: &[String]) -> Result<usize> {
-        // The caller passes the ids it migrated, so a chat is not in the list; a
+        // The caller passes the ids it pushed, so a chat is not in the list; a
         // list that does name one is refused whole rather than partly asked about.
         for id in ids {
             self.permit_id(id).await?;
@@ -4002,11 +3958,6 @@ mod tests {
             .unwrap_err();
         assert!(is_withheld(&e), "delete_member_of: {e:#}");
         let e = writer
-            .delete_member_of_edges_of("jwt", "chat-1")
-            .await
-            .unwrap_err();
-        assert!(is_withheld(&e), "delete_member_of_edges_of: {e:#}");
-        let e = writer
             .member_of_edges_present("jwt", &[("chat-1".to_string(), "c-1".to_string())])
             .await
             .unwrap_err();
@@ -4017,68 +3968,6 @@ mod tests {
             "no request reached the cloud: {:?}",
             requests.lock().unwrap()
         );
-    }
-
-    /// A root that is nested now loses every `member_of` edge it was filed with: one
-    /// DELETE by the member alone (whichever collection the edge names), and a refusal
-    /// by the database is final (`NotApplied`, never an error to retry).
-    #[tokio::test]
-    async fn a_nested_nodes_membership_is_deleted_by_member_alone() {
-        use crate::push::test_server;
-        let script: Arc<test_server::Script> =
-            Arc::new(|_, _| (200, r#"[{"id":"e1"},{"id":"e2"}]"#.to_string()));
-        let (base, _seen, requests) = test_server::spawn_recording(script).await;
-        let writer = PostgrestWriter::new(
-            PostgrestConfig::new(base, "anon", "tenant_test"),
-            Arc::new(EchoGuard::new()),
-        );
-        let out = writer
-            .delete_member_of_edges_of("jwt", "n-1")
-            .await
-            .unwrap();
-        assert!(matches!(out, WriteOutcome::Applied { .. }), "{out:?}");
-        {
-            let requests = requests.lock().unwrap();
-            assert_eq!(requests.len(), 1);
-            let head = requests[0]
-                .head
-                .lines()
-                .next()
-                .unwrap_or_default()
-                .to_string();
-            assert!(head.starts_with("DELETE "), "{head}");
-            assert!(head.contains("out_node=eq.n-1"), "{head}");
-            assert!(head.contains("relationship_type=eq.member_of"), "{head}");
-            assert!(!head.contains("in_node"), "any collection: {head}");
-        }
-
-        let refused: Arc<test_server::Script> =
-            Arc::new(|_, _| (403, r#"{"code":"42501","message":"no"}"#.to_string()));
-        let (base, _seen) = test_server::spawn(refused).await;
-        let writer = PostgrestWriter::new(
-            PostgrestConfig::new(base, "anon", "tenant_test"),
-            Arc::new(EchoGuard::new()),
-        );
-        let out = writer
-            .delete_member_of_edges_of("jwt", "n-1")
-            .await
-            .unwrap();
-        assert!(matches!(out, WriteOutcome::NotApplied), "{out:?}");
-    }
-
-    /// The nested node's membership delete answered with an expired token is an error to
-    /// retry, never the database's final refusal.
-    #[tokio::test]
-    async fn a_nested_nodes_membership_delete_with_an_expired_token_is_retried() {
-        use crate::push::test_server;
-        let script: Arc<test_server::Script> = Arc::new(|_, _| (401, JWT_EXPIRED.to_string()));
-        let (base, _seen) = test_server::spawn(script).await;
-        let writer = PostgrestWriter::new(
-            PostgrestConfig::new(base, "anon", "tenant_test"),
-            Arc::new(EchoGuard::new()),
-        );
-        let out = writer.delete_member_of_edges_of("jwt", "n-1").await;
-        assert!(out.is_err(), "{out:?}");
     }
 
     /// The cloud's refusal of a NEW membership edge for a node under a parent (`23514`,
