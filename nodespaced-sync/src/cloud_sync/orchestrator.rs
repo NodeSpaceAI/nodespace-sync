@@ -145,6 +145,15 @@ pub(super) fn publish_session_email(
     });
 }
 
+/// Spawn the Supabase orchestrator loop.
+///
+/// Each iteration: read the current JWT from [`crate::auth::TokenStore`]
+/// (proactively refreshing if a Worker is configured), build a
+/// [`SupabaseSyncService`] on it, run until it exits `Degraded`, then back off and
+/// loop. Each session also starts a background catch-up (cursor replay, relationship
+/// reconciliation and membership reconcile) and the push sweeps; the Realtime client
+/// handles socket-level reconnect. The loop never exits on its own; it stops when
+/// `cancel` fires.
 pub fn spawn_orchestrator(
     handles: OrchestratorHandles,
     node_service: Arc<NodeService>,
@@ -880,11 +889,10 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
 
         // Background startup catch-up: one reconnect
         // catch-up cycle (cursor replay + relationship reconciliation + membership
-        // reconcile). These formerly ran inline BEFORE the live service was built,
-        // gating first paint on a multi-minute sweep; they now run concurrently with
-        // the live socket, so the daemon serves local reads immediately. (Identity
-        // bind was hoisted out to run inline above; the membership steps here still
-        // run strictly after it.)
+        // reconcile). It runs concurrently with the live socket rather than before
+        // the live service is built, so the daemon serves local reads immediately.
+        // The identity is already bound by now (see above), so the membership steps
+        // run against a bound identity.
         //
         // Race safety: every step here uses the same idempotent apply path the live
         // pull uses (stale-version gate skips already-applied rows; edge creation is
@@ -2517,9 +2525,13 @@ impl PushSweepContext {
         // or already there). Drives the `has_child` edge sweep below, which only
         // needs the endpoints to exist — independent of whose content won.
         let mut landed: Vec<String> = Vec::new();
-        // `(id, cloud_version)` marks to record. Kept separate from `landed` because
-        // the version to record is the one the CLOUD row holds, which equals the
-        // local version only for a genuine INSERT.
+        // `(id, sweep_mark, local_version, cloud_version)` marks to record. Kept
+        // separate from `landed` because the versions to record are the ones the CLOUD
+        // row holds, which equal the local version only for a genuine INSERT.
+        // `sweep_mark` goes to `mark_synced` (the OCC base, in local version space),
+        // `local_version` to `confirm_local` (the local row version holding the cloud's
+        // content) and `cloud_version` to `record_synced_content` (the cloud's own
+        // counter, never lowered).
         let mut synced: Vec<(String, u64, u64, u64)> = Vec::new();
         // Ids the cloud already held — reconciled against the live cloud row after
         // the insert pass (below) instead of being recorded as pushed.
@@ -2828,9 +2840,6 @@ impl PushSweepContext {
                             cloud_version,
                         ));
                     }
-                    // Undecidable this pass. Record the local version it was
-                    // undecidable AT, so the node stops being re-probed on every
-                    // trigger but starts again the moment a real local edit lands.
                     // A transport fault or 5xx while probing or writing. Unlike a deferral
                     // it is NOT recorded as settled: the node must be picked up again
                     // on the next attempt, with no new local edit to re-arm it.
@@ -2838,6 +2847,9 @@ impl PushSweepContext {
                         retry = true;
                         failed += 1;
                     }
+                    // Undecidable this pass. Record the local version it was
+                    // undecidable AT, so the node stops being re-probed on every
+                    // trigger but starts again the moment a real local edit lands.
                     ReconcileOutcome::Deferred => {
                         deferred += 1;
                         if let Some(&local_v) = local_versions.get(&id) {
@@ -3058,21 +3070,6 @@ impl PushSweepContext {
         }
     }
 
-    /// Reconcile one node whose atomic insert came back
-    /// [`NodePushOutcome::AlreadyPresent`]: the cloud holds a row under this id
-    /// that this push did not write. Decides which side's content the cloud keeps,
-    /// under the same ADR-026 rules the live push path applies to an OCC miss.
-    ///
-    /// The OCC base is this device's `last_synced_cloud_version`, and `0` (never
-    /// synced from here) is the load-bearing case, not a degenerate one: a fresh
-    /// install regenerates scaffolding — today's date page, core-schema slugs —
-    /// under ids a peer's tenant already holds, all stamped with a `modified_at`
-    /// of *now*. Those local rows never descended from the cloud rows, so LWW does
-    /// not apply to them; running it would let a brand-new empty date page, being
-    /// the "newer" write, clobber a peer's day of notes. First contact therefore
-    /// always yields to the cloud, and only a node this device previously synced —
-    /// i.e. one whose local version genuinely diverged from a known cloud base —
-    /// is eligible to win.
     /// The cloud version of this node's row when the cloud holds it live with exactly
     /// the content the device holds; `None` for anything else, including a failed
     /// probe (the caller then takes the ordinary insert-and-reconcile path).
@@ -3124,6 +3121,21 @@ impl PushSweepContext {
             .await
     }
 
+    /// Reconcile one node whose atomic insert came back
+    /// [`NodePushOutcome::AlreadyPresent`]: the cloud holds a row under this id
+    /// that this push did not write. Decides which side's content the cloud keeps,
+    /// under the same ADR-026 rules the live push path applies to an OCC miss.
+    ///
+    /// The OCC base is this device's `last_synced_cloud_version`, and `0` (never
+    /// synced from here) is the load-bearing case, not a degenerate one: a fresh
+    /// install regenerates scaffolding — today's date page, core-schema slugs —
+    /// under ids a peer's tenant already holds, all stamped with a `modified_at`
+    /// of *now*. Those local rows never descended from the cloud rows, so LWW does
+    /// not apply to them; running it would let a brand-new empty date page, being
+    /// the "newer" write, clobber a peer's day of notes. First contact therefore
+    /// always yields to the cloud, and only a node this device previously synced —
+    /// i.e. one whose local version genuinely diverged from a known cloud base —
+    /// is eligible to win.
     async fn reconcile_already_present(
         &self,
         jwt: &str,
@@ -4234,25 +4246,6 @@ fn membership_key(collection: &str, member: &str) -> String {
     format!("{collection}:{member}")
 }
 
-/// Keep one live sync connection's access token fresh for its WHOLE lifetime —
-/// not just at orchestrator-iteration boundaries — and publish each rotation on
-/// the live token bus (`token_tx`) so the realtime channel (leave+re-join via
-/// `with_token_source`) and the push path switch to the new
-/// JWT *before* the old one is rejected. Without this the seed token expired
-/// (~60 min), realtime's `phx_join` was rejected, and the internal reconnect loop
-/// spun on the stale token forever (the iteration never returned to refresh) —
-/// sync silently died until a manual restart.
-///
-/// The session therefore lasts **until logout** (or until the refresh token dies),
-/// never the access-token lifetime. Single auth owner: it refreshes through the
-/// same `token_store` + `refresh_lock` as the boundary refresh (Step 1.5) via
-/// `refresh_if_due`, which redeems the refresh grant directly at Supabase Auth
-/// (the only path) — so the two never race the rotating refresh token and the
-/// session survives past the access-token lifetime. Stops on cancel or a
-/// closed bus (sync service gone). A dead refresh token, or a token store emptied
-/// while the session runs (a refresh rejected outside it, such as `TriggerSync`'s,
-/// or a sign-out), also stops the live service ([`InSessionRefreshEnd::Rejected`]):
-/// the store is watched through every wait, so that happens at once.
 /// Wake one minute INSIDE `refresh_if_due`'s proactive window (the single
 /// library margin, `REFRESH_MARGIN`, 3 minutes) so the refresh actually fires
 /// and the rotated token reaches the socket before expiry: 2 minutes before
@@ -4359,6 +4352,25 @@ fn stop_signed_out_session(stop_session: &CancellationToken) -> InSessionRefresh
     InSessionRefreshEnd::Rejected
 }
 
+/// Keep one live sync connection's access token fresh for its WHOLE lifetime —
+/// not just at orchestrator-iteration boundaries — and publish each rotation on
+/// the live token bus (`token_tx`) so the realtime channel (leave+re-join via
+/// `with_token_source`) and the push path switch to the new
+/// JWT *before* the old one is rejected. Without this the seed token expired
+/// (~60 min), realtime's `phx_join` was rejected, and the internal reconnect loop
+/// spun on the stale token forever (the iteration never returned to refresh) —
+/// sync silently died until a manual restart.
+///
+/// The session therefore lasts **until logout** (or until the refresh token dies),
+/// never the access-token lifetime. Single auth owner: it refreshes through the
+/// same `token_store` + `refresh_lock` as the boundary refresh (Step 1.5) via
+/// `refresh_if_due`, which redeems the refresh grant directly at Supabase Auth
+/// (the only path) — so the two never race the rotating refresh token and the
+/// session survives past the access-token lifetime. Stops on cancel or a
+/// closed bus (sync service gone). A dead refresh token, or a token store emptied
+/// while the session runs (a refresh rejected outside it, such as `TriggerSync`'s,
+/// or a sign-out), also stops the live service ([`InSessionRefreshEnd::Rejected`]):
+/// the store is watched through every wait, so that happens at once.
 async fn run_in_session_token_refresh(
     handles: OrchestratorHandles,
     user_id: String,
@@ -4514,8 +4526,8 @@ fn build_fetch(
             // node pattern (cloud's version tracks local's previous push). This is
             // the load-bearing OCC `expected` value now, not a slice shortcut — a
             // concurrent cross-writer edit makes the UPDATE miss, which is resolved
-            // by the ConflictResolver wired in (T8). must not face a real
-            // user without stacked on top, or a NotApplied UPDATE is lost.
+            // by the ConflictResolver; a NotApplied UPDATE must be resolved there,
+            // or the edit is lost.
             let expected = if node.version <= 1 {
                 None
             } else {
@@ -4576,13 +4588,7 @@ async fn wait_or_cancel(cancel: &CancellationToken, dur: Duration) {
     }
 }
 
-/// Spawn the Supabase orchestrator loop.
-///
-/// Each iteration: read the current JWT from [`crate::auth::TokenStore`]
-/// (proactively refreshing if a Worker is configured), build a
-/// [`SupabaseSyncService`] on it, run until it exits `Degraded`, then back off and
-/// loop. Reconnect/replay/sweep are deferred to T9/T10 — the Realtime client
-/// handles socket-level reconnect. Seed a resumed Sync session (S3) into the
+/// Seed a resumed Sync session into the
 /// orchestrator handles so the proactive-refresh step mints a fresh JWT and starts
 /// sync with no sign-in UI. Loads the saved **refresh token** into the token bus as
 /// an already-expired entry (so the first refresh tick fires immediately); the
