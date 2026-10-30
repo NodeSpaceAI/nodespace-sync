@@ -24,8 +24,6 @@ pub enum SyncStatus {
     /// A task exited before cancellation (transport ended, channel closed,
     /// panic). The supervising layer (T9) is expected to drive recovery.
     Degraded { reason: String },
-    /// Token expired / signin failed. Reserved for the auth broker (T13).
-    AuthRequired,
 }
 
 #[cfg(test)]

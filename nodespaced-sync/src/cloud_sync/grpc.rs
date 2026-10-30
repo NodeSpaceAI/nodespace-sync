@@ -180,10 +180,6 @@ pub fn sync_status_to_pb(s: &SyncStatus) -> SyncStatusEvent {
         SyncStatus::Connecting => (PbState::Connecting, String::new()),
         SyncStatus::Connected => (PbState::Connected, String::new()),
         SyncStatus::Degraded { reason } => (PbState::Error, reason.clone()),
-        SyncStatus::AuthRequired => (
-            PbState::AuthRequired,
-            "orchestrator reports AuthRequired".into(),
-        ),
     };
     SyncStatusEvent {
         state: state as i32,
