@@ -161,6 +161,11 @@ fn tenant_member_from_row(m: &serde_json::Value) -> TenantMember {
 /// bounds how long a sign-out call stays open, well under the app's own deadline.
 const IDP_LOGOUT_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Total time all IdP revokes of one sign-out (the live session and any other
+/// workspace's) may take together, run concurrently. Under the app's own SignOut
+/// deadline, so a slow IdP never makes a completed sign-out look timed out.
+const IDP_REVOKE_TOTAL: Duration = Duration::from_secs(3);
+
 /// How long ListMembers waits for the advisory stakeholder gate before answering
 /// without it: the roster must not stall behind a slow gate call.
 const STAKEHOLDER_GATE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -1724,7 +1729,12 @@ impl CloudSyncSvc {
         self.first_sync.clear().await;
         // The access token is captured before the wipe empties the store; the IdP
         // revoke below needs it and runs only after the local state is gone.
-        let access_token = self.token_store.current().await.map(|t| t.access_token);
+        let live = self.token_store.current().await;
+        let access_token = live.as_ref().map(|t| t.access_token.clone());
+        // Other workspaces' persisted sessions are separate IdP sessions (one per
+        // browser sign-in). Their refresh tokens are read now, before the wipe
+        // deletes them, so the revoke below can end those sessions as well.
+        let other_sessions = self.other_persisted_refresh_tokens(live.as_ref()).await;
 
         // Drop the in-memory token FIRST, then wipe the persisted copies. Order is
         // load-bearing: `persist_session` writes the keychain from whatever
@@ -1886,10 +1896,91 @@ impl CloudSyncSvc {
         // cost only this revoke, never the local wipe. Non-fatal by design. It is the
         // daemon's direct call with its own access token and the anon key: the Worker
         // has no logout route and no Workers KV record is touched.
-        if let Some(access_token) = access_token {
-            self.revoke_session_at_idp(&access_token).await;
-        }
+        self.revoke_sessions_at_idp(access_token, other_sessions)
+            .await;
         info!("SignOut: cleared in-memory + persisted session; awaiting re-sign-in");
+    }
+
+    /// The refresh tokens persisted for every workspace this daemon can name, except
+    /// the one the live session already holds (that session is revoked with its
+    /// access token). Read before the wipe; empty when nothing else is stored.
+    async fn other_persisted_refresh_tokens(
+        &self,
+        live: Option<&crate::auth::token::TokenEntry>,
+    ) -> Vec<String> {
+        let live_refresh = live.and_then(|t| t.refresh_token.as_deref());
+        let mut tokens: Vec<String> = Vec::new();
+        for schema in self.persisted_session_schemas().await {
+            let store = self.secrets.store_for(&schema);
+            let Some(saved) = crate::auth::session::load(&*store, &self.config.user_id) else {
+                continue;
+            };
+            if Some(saved.refresh_token.as_str()) == live_refresh
+                || tokens.contains(&saved.refresh_token)
+            {
+                continue;
+            }
+            tokens.push(saved.refresh_token);
+        }
+        tokens
+    }
+
+    /// Best-effort revoke of this device's live session (by its access token) and of the
+    /// sessions behind `refresh_tokens` (each redeemed once at the IdP for an access
+    /// token, which then ends that session, scope `local`; the redeemed token is never
+    /// stored). All run concurrently under ONE total bound, [`IDP_REVOKE_TOTAL`], so a
+    /// slow or hung IdP keeps the SignOut call open for that long at most (the app gives
+    /// it a longer deadline) and holds the transition lock no longer. Never an error:
+    /// the local wipe is already complete.
+    async fn revoke_sessions_at_idp(
+        &self,
+        access_token: Option<String>,
+        refresh_tokens: Vec<String>,
+    ) {
+        let live = async {
+            if let Some(access_token) = access_token {
+                self.revoke_session_at_idp(&access_token).await;
+            }
+        };
+        let others = futures::future::join_all(refresh_tokens.iter().map(|refresh_token| async {
+            match self.access_token_for_revoke(refresh_token).await {
+                Some(access) => self.revoke_session_at_idp(&access).await,
+                None => warn!(
+                    "SignOut: could not redeem another workspace's session for revoke; \
+                     it stays valid at the IdP until it expires"
+                ),
+            }
+        }));
+        if tokio::time::timeout(IDP_REVOKE_TOTAL, futures::future::join(live, others))
+            .await
+            .is_err()
+        {
+            warn!("SignOut: the IdP revoke did not finish in time; continuing");
+        }
+    }
+
+    /// An access token for the session `refresh_token` belongs to, from the IdP's
+    /// refresh grant; `None` when the grant fails (offline, already revoked, expired).
+    async fn access_token_for_revoke(&self, refresh_token: &str) -> Option<String> {
+        let base = self.config.base_url.trim_end_matches('/');
+        let http = reqwest::Client::builder()
+            .timeout(IDP_LOGOUT_TIMEOUT)
+            .build()
+            .ok()?;
+        let resp = http
+            .post(format!("{base}/auth/v1/token?grant_type=refresh_token"))
+            .header("apikey", &self.config.anon_key)
+            .json(&serde_json::json!({ "refresh_token": refresh_token }))
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let body: serde_json::Value = resp.json().await.ok()?;
+        body.get("access_token")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
     }
 
     /// Best-effort POST to the IdP's `/auth/v1/logout?scope=local` to revoke this
@@ -5942,6 +6033,170 @@ mod tests {
         assert_eq!(worker.token_requests().len(), worker_calls);
         assert!(database_of(&svc, "tenant_acme").await.is_some());
         assert!(database_of(&svc, "tenant_beta").await.is_some());
+        assert_eq!(svc.status_rx.borrow().state, PbState::AuthRequired as i32);
+    }
+
+    /// An earlier workspace's sign-in is its own IdP session. Sign-out ends it too,
+    /// not only the session the daemon holds in memory: its refresh token is redeemed
+    /// once for an access token that then logs that session out.
+    #[tokio::test]
+    async fn sign_out_also_revokes_the_session_an_earlier_workspace_persisted() {
+        let worker = Arc::new(crate::auth::fake_worker::FakeWorker::start().await);
+        let (svc, _dir, pg) = svc_for_worker(&worker, "").await;
+        browser_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
+        browser_sign_in(&svc, &worker, "tenant_beta").await.unwrap();
+        // The first workspace's item holds its own session, distinct from the live one.
+        crate::auth::session::save(
+            &*svc.secrets.store_for("tenant_acme"),
+            &svc.config.user_id,
+            "acme-session-refresh",
+        )
+        .unwrap();
+        pg.route(
+            "/auth/v1/token?grant_type=refresh_token",
+            "200 OK",
+            r#"{"access_token":"acme-session-access","refresh_token":"rotated","expires_in":3600}"#,
+        );
+
+        svc.do_sign_out().await;
+
+        let grants: Vec<_> = pg
+            .requests()
+            .into_iter()
+            .filter(|r| r.path.starts_with("/auth/v1/token"))
+            .collect();
+        assert_eq!(grants.len(), 1, "{grants:?}");
+        assert_eq!(
+            grants[0].json(),
+            serde_json::json!({"refresh_token": "acme-session-refresh"})
+        );
+        let mut bearers: Vec<String> = pg
+            .requests()
+            .into_iter()
+            .filter(|r| r.path.starts_with("/auth/v1/logout"))
+            .filter_map(|r| r.header("authorization").map(String::from))
+            .collect();
+        // The live session and the earlier one are revoked concurrently: order is free.
+        bearers.sort();
+        let mut expected = vec![
+            format!("Bearer {}", crate::auth::fake_worker::access_token()),
+            "Bearer acme-session-access".to_string(),
+        ];
+        expected.sort();
+        assert_eq!(bearers, expected);
+        for schema in ["tenant_acme", "tenant_beta"] {
+            assert!(
+                crate::auth::session::load(&*svc.secrets.store_for(schema), &svc.config.user_id)
+                    .is_none(),
+                "item for {schema} cleared"
+            );
+        }
+    }
+
+    /// Persist `token` as `schema`'s session, as an earlier sign-in to that workspace did.
+    fn persist_other_session(svc: &CloudSyncSvc, schema: &str, token: &str) {
+        crate::auth::session::save(&*svc.secrets.store_for(schema), &svc.config.user_id, token)
+            .unwrap();
+    }
+
+    /// A refresh grant the IdP refuses (the session is already gone) costs nothing: no
+    /// logout for it, the sign-out completes and every item is cleared.
+    #[tokio::test]
+    async fn sign_out_survives_another_session_the_idp_will_not_redeem() {
+        let worker = Arc::new(crate::auth::fake_worker::FakeWorker::start().await);
+        let (svc, _dir, pg) = svc_for_worker(&worker, "").await;
+        browser_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
+        browser_sign_in(&svc, &worker, "tenant_beta").await.unwrap();
+        persist_other_session(&svc, "tenant_acme", "gone-refresh");
+        pg.route(
+            "/auth/v1/token?grant_type=refresh_token",
+            "400 Bad Request",
+            r#"{"error":"invalid_grant"}"#,
+        );
+
+        svc.do_sign_out().await;
+
+        let logouts = pg
+            .requests()
+            .into_iter()
+            .filter(|r| r.path.starts_with("/auth/v1/logout"))
+            .count();
+        assert_eq!(logouts, 1, "only the live session had anything to log out");
+        for schema in ["tenant_acme", "tenant_beta"] {
+            assert!(
+                crate::auth::session::load(&*svc.secrets.store_for(schema), &svc.config.user_id)
+                    .is_none(),
+                "item for {schema} cleared"
+            );
+        }
+        assert_eq!(svc.status_rx.borrow().state, PbState::AuthRequired as i32);
+    }
+
+    /// The same refresh token persisted under several workspaces, or equal to the live
+    /// session's, is redeemed once or not at all.
+    #[tokio::test]
+    async fn sign_out_redeems_a_shared_refresh_token_once() {
+        let worker = Arc::new(crate::auth::fake_worker::FakeWorker::start().await);
+        let (svc, _dir, pg) = svc_for_worker(&worker, "").await;
+        browser_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
+        browser_sign_in(&svc, &worker, "tenant_beta").await.unwrap();
+        browser_sign_in(&svc, &worker, "tenant_demo").await.unwrap();
+        persist_other_session(&svc, "tenant_acme", "dup-refresh");
+        persist_other_session(&svc, "tenant_beta", "dup-refresh");
+        pg.route(
+            "/auth/v1/token?grant_type=refresh_token",
+            "200 OK",
+            r#"{"access_token":"dup-access","refresh_token":"rotated","expires_in":3600}"#,
+        );
+
+        svc.do_sign_out().await;
+
+        let grants = pg
+            .requests()
+            .into_iter()
+            .filter(|r| r.path.starts_with("/auth/v1/token"))
+            .count();
+        assert_eq!(grants, 1, "one redeem for the shared token");
+        let logouts = pg
+            .requests()
+            .into_iter()
+            .filter(|r| r.path.starts_with("/auth/v1/logout"))
+            .count();
+        assert_eq!(logouts, 2, "the live session and the shared one");
+    }
+
+    /// A hung IdP keeps the SignOut call open for the revoke bound only, however many
+    /// workspaces persisted a session, and the local wipe is already done by then: the
+    /// app's own deadline is 5 s.
+    #[tokio::test]
+    async fn sign_out_returns_within_the_revoke_bound_when_the_idp_hangs() {
+        let worker = Arc::new(crate::auth::fake_worker::FakeWorker::start().await);
+        let (svc, _dir, _pg) = svc_for_worker(&worker, "").await;
+        browser_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
+        browser_sign_in(&svc, &worker, "tenant_beta").await.unwrap();
+        browser_sign_in(&svc, &worker, "tenant_demo").await.unwrap();
+        persist_other_session(&svc, "tenant_acme", "acme-refresh");
+        persist_other_session(&svc, "tenant_beta", "beta-refresh");
+        let hang = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = hang.local_addr().unwrap();
+        let _hold = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((sock, _)) = hang.accept().await {
+                held.push(sock);
+            }
+        });
+        let mut svc = svc;
+        svc.config.base_url = format!("http://{addr}");
+
+        let started = std::time::Instant::now();
+        svc.do_sign_out().await;
+        let took = started.elapsed();
+
+        assert!(
+            took < Duration::from_millis(4500),
+            "sign-out stayed open {took:?} against a hung IdP"
+        );
+        assert!(svc.token_store.current().await.is_none());
         assert_eq!(svc.status_rx.borrow().state, PbState::AuthRequired as i32);
     }
 
