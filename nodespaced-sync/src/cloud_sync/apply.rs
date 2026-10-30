@@ -2136,10 +2136,15 @@ pub async fn apply_change(
                 // Transient failure. The node replay runs to completion before this
                 // sweep, so on a full catch-up both endpoints are already present; a
                 // failure here means a live member_of edge beat its member (or its
-                // collection). Hold the cursor (Ok(false)) so the next reconnect
-                // re-pulls it once the endpoint has landed, exactly as has_child
-                // buffering does.
-                debug!(member = %member, collection = %collection, error = %e, "apply: member_of edge create failed (endpoint not landed yet) — deferring");
+                // collection). Buffer it for the landing of the missing endpoint, as
+                // has_child does (the live edge carries no sequence that would ask for
+                // a catch-up), and hold the cursor (Ok(false)) so the next reconnect
+                // re-pulls it should the buffer be lost first.
+                debug!(member = %member, collection = %collection, error = %e, "apply: member_of edge create failed (endpoint not landed yet) — buffering edge for retry");
+                buffer_edge(
+                    &mut *pending_edges.lock().await,
+                    PendingEdge::MemberOf { member, collection },
+                );
                 return Ok(Applied::no_node(false));
             }
             // Remember the cloud edge: a PK-only realtime DELETE of it can then be
@@ -8287,6 +8292,54 @@ mod tests {
             .clear_pending_member_removal(coll, member);
         apply_change(&ns, &pe, &oc, edge()).await.unwrap();
         assert_eq!(members().await, 1);
+    }
+
+    /// A live `member_of` edge that beats its member is buffered, not dropped: when
+    /// the member lands, draining the buffer files it into the collection.
+    #[tokio::test]
+    async fn a_live_member_of_edge_before_its_member_is_buffered_and_lands_later() {
+        let (ns, _dir) = test_ns().await;
+        let pe = Arc::new(Mutex::new(Vec::new()));
+        let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
+        let coll = "00000000-0000-4000-8000-000000b00001";
+        let member = "00000000-0000-4000-8000-000000b00011";
+        ns.create_node(Node::new_with_id(
+            coll.into(),
+            "collection".into(),
+            "Docs".into(),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+        let edge = RemoteApply::RelUpsert {
+            rel: Box::new(
+                serde_json::from_value(serde_json::json!({
+                    "id": nodespace_sync::push::postgrest::member_of_edge_id(coll, member),
+                    "in_node": coll,
+                    "out_node": member,
+                    "relationship_type": "member_of",
+                    "properties": {},
+                }))
+                .unwrap(),
+            ),
+        };
+
+        let applied = apply_change(&ns, &pe, &oc, edge).await.unwrap();
+        assert!(!applied.durable, "deferred: the cursor is held");
+        assert_eq!(pe.lock().await.len(), 1, "the early edge is buffered");
+
+        ns.create_node(Node::new_with_id(
+            member.into(),
+            "text".into(),
+            "arrived".into(),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+        drain_pending_edges(&ns, &pe, &oc, member).await;
+        let members = ns.get_related_nodes(coll, "member_of", "in").await.unwrap();
+        assert_eq!(members.len(), 1, "the member is in its collection");
+        assert!(pe.lock().await.is_empty());
     }
 
     /// A mixed page: some `member_of` edges have both endpoints present, one is
