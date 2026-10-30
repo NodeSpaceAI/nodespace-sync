@@ -7235,6 +7235,79 @@ mod tests {
         assert!(svc.sync_state.lock().await.bound_person_id().is_none());
     }
 
+    /// A bind of a database that carries the workspace's sync state, refused by the
+    /// cloud, leaves it unbound AND without that state, so a later workspace does not
+    /// skip notes marked as synced to this one.
+    #[tokio::test]
+    async fn a_refused_rebind_forgets_the_workspaces_sync_state() {
+        let (svc, _dir, pg) = rpc_svc(
+            &[entry_row("tenant_acme", "Acme", "person-a")],
+            MEMBER_BOUND,
+        )
+        .await;
+        CloudSyncServiceGrpc::bind_tenant(&svc, bind_request("tenant_acme", ""))
+            .await
+            .unwrap();
+        {
+            let mut st = svc.sync_state.lock().await;
+            st.mark_synced("note-1", 4);
+            st.mark_pending_delete("deleted-note");
+            st.set_sync_cursor(77);
+            st.save().unwrap();
+        }
+
+        pg.rpc("bind_identity", "200 OK", r#"{"outcome":"refused"}"#);
+        let resp = CloudSyncServiceGrpc::bind_tenant(&svc, bind_request("tenant_acme", ""))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(resp.outcome, BindOutcome::Refused as i32);
+
+        let ns = registry_ns(&svc, &svc.default_db_id).await;
+        assert!(crate::sync_settings::get_bound_tenant(&ns)
+            .await
+            .unwrap()
+            .is_none());
+        let st = svc.sync_state.lock().await;
+        assert!(
+            st.synced_node_ids().is_empty(),
+            "the workspace's synced map survived the rollback"
+        );
+        assert_eq!(st.last_sync_cursor(), None, "the cursor survived");
+        assert!(
+            st.pending_deletes().is_empty(),
+            "queued deletes of an unbound database go as an unbind drops them"
+        );
+    }
+
+    /// A suspended person keeps the synced map through a refused re-bind: a later removal
+    /// wipe is driven by it.
+    #[tokio::test]
+    async fn a_refused_rebind_keeps_the_synced_map_of_a_suspended_workspace() {
+        use nodespace_sync::state::WorkspaceTerminal;
+        let (svc, _dir, pg) = rpc_svc(
+            &[entry_row("tenant_acme", "Acme", "person-a")],
+            MEMBER_BOUND,
+        )
+        .await;
+        CloudSyncServiceGrpc::bind_tenant(&svc, bind_request("tenant_acme", ""))
+            .await
+            .unwrap();
+        {
+            let mut st = svc.sync_state.lock().await;
+            st.mark_synced("note-1", 4);
+            st.set_workspace_terminal(WorkspaceTerminal::Suspended);
+            st.save().unwrap();
+        }
+
+        pg.rpc("bind_identity", "200 OK", r#"{"outcome":"refused"}"#);
+        let _ = CloudSyncServiceGrpc::bind_tenant(&svc, bind_request("tenant_acme", "")).await;
+
+        let st = svc.sync_state.lock().await;
+        assert!(st.synced_node_ids().contains("note-1"));
+        assert_eq!(st.workspace_terminal(), Some(WorkspaceTerminal::Suspended));
+    }
+
     /// A database confirmed for one workspace and later bound to another is asked
     /// again: unbinding forgets the consent.
     #[tokio::test]
