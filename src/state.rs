@@ -1875,8 +1875,7 @@ impl SyncStateManager {
                 Some(entry) if entry.incoming_from_cloud => {
                     entry.incoming_from_cloud = false;
                     entry.incoming_content = None;
-                    entry.last_synced_cloud_version == 0
-                        && entry.confirmed_local_version == 0
+                    entry.last_synced_cloud_version == 0 && entry.confirmed_local_version == 0
                 }
                 _ => continue,
             };

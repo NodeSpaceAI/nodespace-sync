@@ -16,8 +16,7 @@ use tracing::{debug, info, warn};
 use crate::built_in_policy::Verdict as BuiltInVerdict;
 use crate::chat_policy::Subject;
 use crate::push::postgrest::{
-    CheckViolation, InsertNodeOutcome, ParentEdge, PostgrestWriter, WriteOutcome,
-    SQLSTATE_UNIQUE_VIOLATION,
+    InsertNodeOutcome, ParentEdge, PostgrestWriter, WriteOutcome, SQLSTATE_UNIQUE_VIOLATION,
 };
 use crate::push::supabase::{edge_id, local_parent_edge_wins, LocalParent};
 use crate::push::PUSH_CONCURRENCY;
