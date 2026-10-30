@@ -2145,7 +2145,7 @@ mod tests {
     use nodespace_core::NodeService;
     use nodespace_sync::state::{PersistedTenantLedger, SyncStateManager};
     use std::sync::Arc;
-    use tokio::sync::Mutex;
+    use tokio::sync::{mpsc, Mutex};
     use tokio_util::sync::CancellationToken;
 
     /// The proto is the daemon's whole RPC surface. Members never add people
