@@ -654,6 +654,29 @@ fn arm_shutdown_watchdog(
     defused
 }
 
+/// Awaits `work` with a watchdog armed around it: `on_timeout` runs if `work` has not
+/// finished after `timeout`, and the watchdog is defused once it has.
+async fn bounded_teardown<F: std::future::Future>(
+    timeout: Duration,
+    on_timeout: impl FnOnce() + Send + 'static,
+    work: F,
+) -> F::Output {
+    let defused = arm_shutdown_watchdog(timeout, on_timeout);
+    let out = work.await;
+    defused.store(true, Ordering::SeqCst);
+    out
+}
+
+/// `on_timeout` of the teardown that follows the serve drain: a stop that cannot finish
+/// releasing its resources ends the process with status 0, like the drain's watchdog.
+fn force_exit_on_teardown_timeout() {
+    error!(
+        timeout_secs = SHUTDOWN_WATCHDOG_TIMEOUT.as_secs(),
+        "shutting down the databases and releasing the GPU did not finish in time; forcing exit"
+    );
+    std::process::exit(0);
+}
+
 /// How long the tray loop gets to exit after the daemon task has finished. The drain is
 /// already complete by then; the loop only has to handle one event. A loop that never
 /// started (no window server) never handles it, so the process is ended after this.
@@ -1200,8 +1223,18 @@ async fn run(
     // Drain every open database's compute (drops each EmbeddingProcessor task),
     // then release the single shared NLP/GPU context once — mirroring the
     // community daemon's shutdown protocol.
-    manager.shutdown_all().await;
-    release_shared_gpu(&shared.context.model).await;
+    // Bounded like the drain before it: a stall here would keep the process alive
+    // holding the single-instance lock on the signal and headless paths, which have
+    // no outer watchdog.
+    bounded_teardown(
+        SHUTDOWN_WATCHDOG_TIMEOUT,
+        force_exit_on_teardown_timeout,
+        async {
+            manager.shutdown_all().await;
+            release_shared_gpu(&shared.context.model).await;
+        },
+    )
+    .await;
 
     // Don't unlink the socket on shutdown. The inode lingers but the
     // next startup's bind-time check (`is_unix_socket` → remove)
@@ -1310,6 +1343,36 @@ fn spawn_stop_listener(controller: Option<tray::TrayController>) -> Result<Cance
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_teardown_that_finishes_in_time_never_fires_its_watchdog() {
+        let fired = Arc::new(AtomicBool::new(false));
+        let flag = fired.clone();
+        let out = bounded_teardown(
+            Duration::from_millis(100),
+            move || flag.store(true, Ordering::SeqCst),
+            async { 7 },
+        )
+        .await;
+        assert_eq!(out, 7);
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert!(!fired.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn a_teardown_that_stalls_fires_its_watchdog() {
+        let fired = Arc::new(AtomicBool::new(false));
+        let flag = fired.clone();
+        bounded_teardown(
+            Duration::from_millis(50),
+            move || flag.store(true, Ordering::SeqCst),
+            async {
+                tokio::time::sleep(Duration::from_millis(400)).await;
+            },
+        )
+        .await;
+        assert!(fired.load(Ordering::SeqCst), "the stall was not bounded");
+    }
 
     /// A `MakeWriter` collecting everything the subscriber writes.
     #[derive(Clone, Default)]
