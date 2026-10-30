@@ -230,6 +230,59 @@ async fn restore_seed(
     Ok(outcome)
 }
 
+/// Give the member's seeded person back when the bound session ended (unbind, removal)
+/// before it was adopted. Session start archives the seed ahead of the workspace person;
+/// without the pass that merges or restores it, a database left local-only would keep
+/// its own person archived and invisible. Nothing happens when the seed was adopted,
+/// is not archived, or the workspace person is already local (restoring it would put
+/// two active people with one email in the database; the bind that comes next runs the
+/// adoption again). Best effort: an error is logged and the unbind or wipe goes on.
+pub(crate) async fn restore_unadopted_seed(
+    ns: &Arc<NodeService>,
+    sync_state: &Arc<Mutex<SyncStateManager>>,
+) {
+    let (bound, seed) = {
+        let st = sync_state.lock().await;
+        if st.local_seed_adopted() {
+            return;
+        }
+        (
+            // Survives a sign-out, which clears the bound id but keeps the person the
+            // database bound.
+            st.local_person_id().map(str::to_string),
+            st.local_seed_person_id().map(str::to_string),
+        )
+    };
+    let Some(seed) = seed else { return };
+    let result = async {
+        if let Some(bound) = bound.as_deref().filter(|b| *b != seed) {
+            let cloud_is_local = ns
+                .get_node(bound)
+                .await
+                .map_err(|e| anyhow!("read the bound person: {e}"))?
+                .is_some_and(|n| nodespace_sync::node_kinds::is_person(&n.node_type));
+            if cloud_is_local {
+                return Ok(());
+            }
+        }
+        let Some(seed_node) = ns
+            .get_node(&seed)
+            .await
+            .map_err(|e| anyhow!("read the local seeded person: {e}"))?
+            .filter(|n| nodespace_sync::node_kinds::is_person(&n.node_type))
+        else {
+            return Ok(());
+        };
+        restore_seed(ns, &seed_node, Adoption::NotApplicable)
+            .await
+            .map(|_| ())
+    }
+    .await;
+    if let Err(e) = result {
+        warn!(error = %e, "seed adoption: could not give the local seeded person back");
+    }
+}
+
 /// [`adopt_local_seed`] for call sites that must never fail the sync: an error is
 /// logged and the next pass retries.
 pub(crate) async fn adopt_local_seed_best_effort(
@@ -583,6 +636,121 @@ mod tests {
             let all = r.ns.list_conflicts(None, None, None).await.unwrap();
             assert!(all.is_empty(), "seed {seed_email:?}: {all:?}");
         }
+    }
+
+    /// The session ended after the seed was archived and before any pass restored it:
+    /// the database's own person is given back, but only while nothing else carries
+    /// its identity.
+    #[tokio::test]
+    async fn an_unadopted_archived_seed_is_given_back_when_the_session_ends() {
+        let r = rig(Some(EMAIL)).await;
+        adopt_local_seed(&r.ns, &r.state, Some(EMAIL), Phase::SessionStart)
+            .await
+            .unwrap();
+        assert_eq!(
+            r.ns.get_node(&r.seed)
+                .await
+                .unwrap()
+                .unwrap()
+                .lifecycle_status,
+            "archived"
+        );
+
+        restore_unadopted_seed(&r.ns, &r.state).await;
+
+        assert_eq!(
+            r.ns.get_node(&r.seed)
+                .await
+                .unwrap()
+                .unwrap()
+                .lifecycle_status,
+            "active"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_seed_stays_archived_when_it_was_adopted_or_the_workspace_person_is_local() {
+        // The workspace person is already local: restoring would duplicate the email.
+        let r = rig(Some(EMAIL)).await;
+        adopt_local_seed(&r.ns, &r.state, Some(EMAIL), Phase::SessionStart)
+            .await
+            .unwrap();
+        pull_cloud_person(&r.ns, EMAIL).await;
+        restore_unadopted_seed(&r.ns, &r.state).await;
+        assert_eq!(
+            r.ns.get_node(&r.seed)
+                .await
+                .unwrap()
+                .unwrap()
+                .lifecycle_status,
+            "archived"
+        );
+        assert_eq!(open_collisions(&r.ns).await, 0);
+
+        // Adopted: the merge already retired it.
+        let done = adopt_local_seed(&r.ns, &r.state, None, Phase::SessionStart)
+            .await
+            .unwrap();
+        assert!(matches!(done, Adoption::Adopted { .. }));
+        restore_unadopted_seed(&r.ns, &r.state).await;
+        assert_eq!(
+            r.ns.get_node(&r.seed)
+                .await
+                .unwrap()
+                .unwrap()
+                .lifecycle_status,
+            "archived"
+        );
+    }
+
+    /// After a sign-out the bound id is cleared but the database still holds the
+    /// workspace person it bound: the seed is not restored beside it.
+    #[tokio::test]
+    async fn a_signed_out_database_with_the_workspace_person_local_keeps_the_seed_archived() {
+        let r = rig(Some(EMAIL)).await;
+        adopt_local_seed(&r.ns, &r.state, Some(EMAIL), Phase::SessionStart)
+            .await
+            .unwrap();
+        pull_cloud_person(&r.ns, EMAIL).await;
+        {
+            let mut st = r.state.lock().await;
+            st.clear_bound_person_id();
+            st.save().unwrap();
+        }
+        restore_unadopted_seed(&r.ns, &r.state).await;
+        assert_eq!(
+            r.ns.get_node(&r.seed)
+                .await
+                .unwrap()
+                .unwrap()
+                .lifecycle_status,
+            "archived"
+        );
+        assert_eq!(open_collisions(&r.ns).await, 0);
+    }
+
+    /// Signed out before the workspace person ever arrived: nothing else carries the
+    /// identity, so the seed comes back.
+    #[tokio::test]
+    async fn a_signed_out_database_without_the_workspace_person_gets_the_seed_back() {
+        let r = rig(Some(EMAIL)).await;
+        adopt_local_seed(&r.ns, &r.state, Some(EMAIL), Phase::SessionStart)
+            .await
+            .unwrap();
+        {
+            let mut st = r.state.lock().await;
+            st.clear_bound_person_id();
+            st.save().unwrap();
+        }
+        restore_unadopted_seed(&r.ns, &r.state).await;
+        assert_eq!(
+            r.ns.get_node(&r.seed)
+                .await
+                .unwrap()
+                .unwrap()
+                .lifecycle_status,
+            "active"
+        );
     }
 
     /// The workspace person turns out to be someone else (the account's address was an

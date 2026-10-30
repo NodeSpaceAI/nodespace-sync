@@ -161,6 +161,11 @@ fn tenant_member_from_row(m: &serde_json::Value) -> TenantMember {
 /// bounds how long a sign-out call stays open, well under the app's own deadline.
 const IDP_LOGOUT_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Total time all IdP revokes of one sign-out (the live session and any other
+/// workspace's) may take together, run concurrently. Under the app's own SignOut
+/// deadline, so a slow IdP never makes a completed sign-out look timed out.
+const IDP_REVOKE_TOTAL: Duration = Duration::from_secs(3);
+
 /// How long ListMembers waits for the advisory stakeholder gate before answering
 /// without it: the roster must not stall behind a slow gate call.
 const STAKEHOLDER_GATE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -844,14 +849,7 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
         let db_id = req.into_inner().database_id;
         match self.activate(db_id).await {
             Ok((synced, schema)) => Ok(Response::new(ActivateDatabaseResponse { synced, schema })),
-            Err(e) => {
-                let msg = e.to_string();
-                if msg.contains("unknown database") {
-                    Err(Status::not_found(msg))
-                } else {
-                    Err(Status::internal(format!("activate database: {msg}")))
-                }
-            }
+            Err(e) => Err(activate_error_status(&e)),
         }
     }
 
@@ -1022,6 +1020,9 @@ impl CloudSyncSvc {
         }
         let ns = super::write_tenant_binding(&self.manager, db_id, "", "", false).await?;
         crate::sync_settings::set_auth_status(&ns, crate::sync_settings::AUTH_LOCAL).await?;
+        // A seeded person archived ahead of an adoption that never ran is the
+        // database's own person again once it is local-only.
+        super::seed_adoption::restore_unadopted_seed(&ns, &sync_state).await;
         {
             let mut st = sync_state.lock().await;
             st.clear_bind_record();
@@ -1108,6 +1109,28 @@ pub(crate) struct SigninTask {
     /// Fired by `CancelSignIn` (or a newer attempt): ends the browser step and
     /// drops the loopback listener.
     cancel: tokio_util::sync::CancellationToken,
+}
+
+/// The workspace schema a database is bound to ("" when unbound), from the result
+/// of reading the binding. A failed read is an error, never "unbound".
+fn current_bound_schema(
+    read: Result<Option<(String, String)>, nodespace_core::NodeServiceError>,
+) -> anyhow::Result<String> {
+    Ok(read?.map(|(schema, _)| schema).unwrap_or_default())
+}
+
+/// The gRPC status for a failed activation. The message carries the whole
+/// context chain (`{e:#}`), not just the outermost context, so the app shows the
+/// underlying reason instead of only "activate: open database X".
+fn activate_error_status(e: &anyhow::Error) -> Status {
+    // `unknown database` is looked for in the whole chain, not only the outermost
+    // context, so it still maps to NOT_FOUND when a later wrapper is added above it.
+    let msg = format!("{e:#}");
+    if msg.contains("unknown database") {
+        Status::not_found(msg)
+    } else {
+        Status::internal(format!("activate database: {msg}"))
+    }
 }
 
 /// Which local database a sign-in binds (ADR-096 section 7, ADR-053).
@@ -1389,11 +1412,19 @@ impl SigninTask {
                 ))
             }
         };
-        let (cur_schema, _) = crate::sync_settings::get_bound_tenant(&db_ns)
-            .await
-            .ok()
-            .flatten()
-            .unwrap_or_default();
+        // A failed read refuses the sign-in: treating it as "unbound" would let the
+        // sign-in bind a database that is bound to another workspace.
+        let cur_schema =
+            match current_bound_schema(crate::sync_settings::get_bound_tenant(&db_ns).await) {
+                Ok(schema) => schema,
+                Err(e) => {
+                    return Err(refuse(
+                        &self.status_tx,
+                        format!("Could not read the database's workspace binding: {e:#}"),
+                        PbReason::Unspecified,
+                    ))
+                }
+            };
 
         // Which database carries this workspace on this device. The active database
         // when it is unbound or already bound to the workspace; the database that
@@ -1701,7 +1732,12 @@ impl CloudSyncSvc {
         self.first_sync.clear().await;
         // The access token is captured before the wipe empties the store; the IdP
         // revoke below needs it and runs only after the local state is gone.
-        let access_token = self.token_store.current().await.map(|t| t.access_token);
+        let live = self.token_store.current().await;
+        let access_token = live.as_ref().map(|t| t.access_token.clone());
+        // Other workspaces' persisted sessions are separate IdP sessions (one per
+        // browser sign-in). Their refresh tokens are read now, before the wipe
+        // deletes them, so the revoke below can end those sessions as well.
+        let other_sessions = self.other_persisted_refresh_tokens(live.as_ref()).await;
 
         // Drop the in-memory token FIRST, then wipe the persisted copies. Order is
         // load-bearing: `persist_session` writes the keychain from whatever
@@ -1863,10 +1899,91 @@ impl CloudSyncSvc {
         // cost only this revoke, never the local wipe. Non-fatal by design. It is the
         // daemon's direct call with its own access token and the anon key: the Worker
         // has no logout route and no Workers KV record is touched.
-        if let Some(access_token) = access_token {
-            self.revoke_session_at_idp(&access_token).await;
-        }
+        self.revoke_sessions_at_idp(access_token, other_sessions)
+            .await;
         info!("SignOut: cleared in-memory + persisted session; awaiting re-sign-in");
+    }
+
+    /// The refresh tokens persisted for every workspace this daemon can name, except
+    /// the one the live session already holds (that session is revoked with its
+    /// access token). Read before the wipe; empty when nothing else is stored.
+    async fn other_persisted_refresh_tokens(
+        &self,
+        live: Option<&crate::auth::token::TokenEntry>,
+    ) -> Vec<String> {
+        let live_refresh = live.and_then(|t| t.refresh_token.as_deref());
+        let mut tokens: Vec<String> = Vec::new();
+        for schema in self.persisted_session_schemas().await {
+            let store = self.secrets.store_for(&schema);
+            let Some(saved) = crate::auth::session::load(&*store, &self.config.user_id) else {
+                continue;
+            };
+            if Some(saved.refresh_token.as_str()) == live_refresh
+                || tokens.contains(&saved.refresh_token)
+            {
+                continue;
+            }
+            tokens.push(saved.refresh_token);
+        }
+        tokens
+    }
+
+    /// Best-effort revoke of this device's live session (by its access token) and of the
+    /// sessions behind `refresh_tokens` (each redeemed once at the IdP for an access
+    /// token, which then ends that session, scope `local`; the redeemed token is never
+    /// stored). All run concurrently under ONE total bound, [`IDP_REVOKE_TOTAL`], so a
+    /// slow or hung IdP keeps the SignOut call open for that long at most (the app gives
+    /// it a longer deadline) and holds the transition lock no longer. Never an error:
+    /// the local wipe is already complete.
+    async fn revoke_sessions_at_idp(
+        &self,
+        access_token: Option<String>,
+        refresh_tokens: Vec<String>,
+    ) {
+        let live = async {
+            if let Some(access_token) = access_token {
+                self.revoke_session_at_idp(&access_token).await;
+            }
+        };
+        let others = futures::future::join_all(refresh_tokens.iter().map(|refresh_token| async {
+            match self.access_token_for_revoke(refresh_token).await {
+                Some(access) => self.revoke_session_at_idp(&access).await,
+                None => warn!(
+                    "SignOut: could not redeem another workspace's session for revoke; \
+                     it stays valid at the IdP until it expires"
+                ),
+            }
+        }));
+        if tokio::time::timeout(IDP_REVOKE_TOTAL, futures::future::join(live, others))
+            .await
+            .is_err()
+        {
+            warn!("SignOut: the IdP revoke did not finish in time; continuing");
+        }
+    }
+
+    /// An access token for the session `refresh_token` belongs to, from the IdP's
+    /// refresh grant; `None` when the grant fails (offline, already revoked, expired).
+    async fn access_token_for_revoke(&self, refresh_token: &str) -> Option<String> {
+        let base = self.config.base_url.trim_end_matches('/');
+        let http = reqwest::Client::builder()
+            .timeout(IDP_LOGOUT_TIMEOUT)
+            .build()
+            .ok()?;
+        let resp = http
+            .post(format!("{base}/auth/v1/token?grant_type=refresh_token"))
+            .header("apikey", &self.config.anon_key)
+            .json(&serde_json::json!({ "refresh_token": refresh_token }))
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let body: serde_json::Value = resp.json().await.ok()?;
+        body.get("access_token")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
     }
 
     /// Best-effort POST to the IdP's `/auth/v1/logout?scope=local` to revoke this
@@ -2138,6 +2255,39 @@ fn people_status(status: Status) -> Status {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_failed_binding_read_is_an_error_not_unbound() {
+        let failed = Err(nodespace_core::NodeServiceError::InitializationError(
+            "database is locked".to_string(),
+        ));
+        assert!(super::current_bound_schema(failed).is_err());
+        assert_eq!(super::current_bound_schema(Ok(None)).unwrap(), "");
+        assert_eq!(
+            super::current_bound_schema(Ok(Some(("ws_a".into(), "c".into())))).unwrap(),
+            "ws_a"
+        );
+    }
+
+    #[test]
+    fn activate_error_status_keeps_the_underlying_cause() {
+        use anyhow::Context;
+        let e = Err::<(), _>(anyhow::anyhow!("database file is from a newer version"))
+            .context("activate: open database 01J")
+            .unwrap_err();
+        let status = super::activate_error_status(&e);
+        assert_eq!(status.code(), tonic::Code::Internal);
+        assert!(
+            status.message().contains("newer version"),
+            "cause dropped: {}",
+            status.message()
+        );
+        let missing = anyhow::anyhow!("unknown database 01J");
+        assert_eq!(
+            super::activate_error_status(&missing).code(),
+            tonic::Code::NotFound
+        );
+    }
+
     use super::*;
     use crate::auth::TokenEntry;
     use crate::pb::BindOutcome;
@@ -5889,6 +6039,170 @@ mod tests {
         assert_eq!(svc.status_rx.borrow().state, PbState::AuthRequired as i32);
     }
 
+    /// An earlier workspace's sign-in is its own IdP session. Sign-out ends it too,
+    /// not only the session the daemon holds in memory: its refresh token is redeemed
+    /// once for an access token that then logs that session out.
+    #[tokio::test]
+    async fn sign_out_also_revokes_the_session_an_earlier_workspace_persisted() {
+        let worker = Arc::new(crate::auth::fake_worker::FakeWorker::start().await);
+        let (svc, _dir, pg) = svc_for_worker(&worker, "").await;
+        browser_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
+        browser_sign_in(&svc, &worker, "tenant_beta").await.unwrap();
+        // The first workspace's item holds its own session, distinct from the live one.
+        crate::auth::session::save(
+            &*svc.secrets.store_for("tenant_acme"),
+            &svc.config.user_id,
+            "acme-session-refresh",
+        )
+        .unwrap();
+        pg.route(
+            "/auth/v1/token?grant_type=refresh_token",
+            "200 OK",
+            r#"{"access_token":"acme-session-access","refresh_token":"rotated","expires_in":3600}"#,
+        );
+
+        svc.do_sign_out().await;
+
+        let grants: Vec<_> = pg
+            .requests()
+            .into_iter()
+            .filter(|r| r.path.starts_with("/auth/v1/token"))
+            .collect();
+        assert_eq!(grants.len(), 1, "{grants:?}");
+        assert_eq!(
+            grants[0].json(),
+            serde_json::json!({"refresh_token": "acme-session-refresh"})
+        );
+        let mut bearers: Vec<String> = pg
+            .requests()
+            .into_iter()
+            .filter(|r| r.path.starts_with("/auth/v1/logout"))
+            .filter_map(|r| r.header("authorization").map(String::from))
+            .collect();
+        // The live session and the earlier one are revoked concurrently: order is free.
+        bearers.sort();
+        let mut expected = vec![
+            format!("Bearer {}", crate::auth::fake_worker::access_token()),
+            "Bearer acme-session-access".to_string(),
+        ];
+        expected.sort();
+        assert_eq!(bearers, expected);
+        for schema in ["tenant_acme", "tenant_beta"] {
+            assert!(
+                crate::auth::session::load(&*svc.secrets.store_for(schema), &svc.config.user_id)
+                    .is_none(),
+                "item for {schema} cleared"
+            );
+        }
+    }
+
+    /// Persist `token` as `schema`'s session, as an earlier sign-in to that workspace did.
+    fn persist_other_session(svc: &CloudSyncSvc, schema: &str, token: &str) {
+        crate::auth::session::save(&*svc.secrets.store_for(schema), &svc.config.user_id, token)
+            .unwrap();
+    }
+
+    /// A refresh grant the IdP refuses (the session is already gone) costs nothing: no
+    /// logout for it, the sign-out completes and every item is cleared.
+    #[tokio::test]
+    async fn sign_out_survives_another_session_the_idp_will_not_redeem() {
+        let worker = Arc::new(crate::auth::fake_worker::FakeWorker::start().await);
+        let (svc, _dir, pg) = svc_for_worker(&worker, "").await;
+        browser_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
+        browser_sign_in(&svc, &worker, "tenant_beta").await.unwrap();
+        persist_other_session(&svc, "tenant_acme", "gone-refresh");
+        pg.route(
+            "/auth/v1/token?grant_type=refresh_token",
+            "400 Bad Request",
+            r#"{"error":"invalid_grant"}"#,
+        );
+
+        svc.do_sign_out().await;
+
+        let logouts = pg
+            .requests()
+            .into_iter()
+            .filter(|r| r.path.starts_with("/auth/v1/logout"))
+            .count();
+        assert_eq!(logouts, 1, "only the live session had anything to log out");
+        for schema in ["tenant_acme", "tenant_beta"] {
+            assert!(
+                crate::auth::session::load(&*svc.secrets.store_for(schema), &svc.config.user_id)
+                    .is_none(),
+                "item for {schema} cleared"
+            );
+        }
+        assert_eq!(svc.status_rx.borrow().state, PbState::AuthRequired as i32);
+    }
+
+    /// The same refresh token persisted under several workspaces, or equal to the live
+    /// session's, is redeemed once or not at all.
+    #[tokio::test]
+    async fn sign_out_redeems_a_shared_refresh_token_once() {
+        let worker = Arc::new(crate::auth::fake_worker::FakeWorker::start().await);
+        let (svc, _dir, pg) = svc_for_worker(&worker, "").await;
+        browser_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
+        browser_sign_in(&svc, &worker, "tenant_beta").await.unwrap();
+        browser_sign_in(&svc, &worker, "tenant_demo").await.unwrap();
+        persist_other_session(&svc, "tenant_acme", "dup-refresh");
+        persist_other_session(&svc, "tenant_beta", "dup-refresh");
+        pg.route(
+            "/auth/v1/token?grant_type=refresh_token",
+            "200 OK",
+            r#"{"access_token":"dup-access","refresh_token":"rotated","expires_in":3600}"#,
+        );
+
+        svc.do_sign_out().await;
+
+        let grants = pg
+            .requests()
+            .into_iter()
+            .filter(|r| r.path.starts_with("/auth/v1/token"))
+            .count();
+        assert_eq!(grants, 1, "one redeem for the shared token");
+        let logouts = pg
+            .requests()
+            .into_iter()
+            .filter(|r| r.path.starts_with("/auth/v1/logout"))
+            .count();
+        assert_eq!(logouts, 2, "the live session and the shared one");
+    }
+
+    /// A hung IdP keeps the SignOut call open for the revoke bound only, however many
+    /// workspaces persisted a session, and the local wipe is already done by then: the
+    /// app's own deadline is 5 s.
+    #[tokio::test]
+    async fn sign_out_returns_within_the_revoke_bound_when_the_idp_hangs() {
+        let worker = Arc::new(crate::auth::fake_worker::FakeWorker::start().await);
+        let (svc, _dir, _pg) = svc_for_worker(&worker, "").await;
+        browser_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
+        browser_sign_in(&svc, &worker, "tenant_beta").await.unwrap();
+        browser_sign_in(&svc, &worker, "tenant_demo").await.unwrap();
+        persist_other_session(&svc, "tenant_acme", "acme-refresh");
+        persist_other_session(&svc, "tenant_beta", "beta-refresh");
+        let hang = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = hang.local_addr().unwrap();
+        let _hold = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((sock, _)) = hang.accept().await {
+                held.push(sock);
+            }
+        });
+        let mut svc = svc;
+        svc.config.base_url = format!("http://{addr}");
+
+        let started = std::time::Instant::now();
+        svc.do_sign_out().await;
+        let took = started.elapsed();
+
+        assert!(
+            took < Duration::from_millis(4500),
+            "sign-out stayed open {took:?} against a hung IdP"
+        );
+        assert!(svc.token_store.current().await.is_none());
+        assert_eq!(svc.status_rx.borrow().state, PbState::AuthRequired as i32);
+    }
+
     /// A revoke that fails (the endpoint refuses, or the network is down) never keeps a
     /// credential on the device.
     #[tokio::test]
@@ -7227,6 +7541,119 @@ mod tests {
             .unwrap()
             .is_none());
         assert!(svc.sync_state.lock().await.bound_person_id().is_none());
+    }
+
+    /// A bind of a database that carries the workspace's sync state, refused by the
+    /// cloud, leaves it unbound AND without that state, so a later workspace does not
+    /// skip notes marked as synced to this one.
+    #[tokio::test]
+    async fn a_refused_rebind_forgets_the_workspaces_sync_state() {
+        let (svc, _dir, pg) = rpc_svc(
+            &[entry_row("tenant_acme", "Acme", "person-a")],
+            MEMBER_BOUND,
+        )
+        .await;
+        CloudSyncServiceGrpc::bind_tenant(&svc, bind_request("tenant_acme", ""))
+            .await
+            .unwrap();
+        {
+            let mut st = svc.sync_state.lock().await;
+            st.mark_synced("note-1", 4);
+            st.mark_pending_delete("deleted-note");
+            st.set_sync_cursor(77);
+            st.save().unwrap();
+        }
+
+        pg.rpc("bind_identity", "200 OK", r#"{"outcome":"refused"}"#);
+        let resp = CloudSyncServiceGrpc::bind_tenant(&svc, bind_request("tenant_acme", ""))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(resp.outcome, BindOutcome::Refused as i32);
+
+        let ns = registry_ns(&svc, &svc.default_db_id).await;
+        assert!(crate::sync_settings::get_bound_tenant(&ns)
+            .await
+            .unwrap()
+            .is_none());
+        let st = svc.sync_state.lock().await;
+        assert!(
+            st.synced_node_ids().is_empty(),
+            "the workspace's synced map survived the rollback"
+        );
+        assert_eq!(st.last_sync_cursor(), None, "the cursor survived");
+        assert!(
+            st.pending_deletes().is_empty(),
+            "queued deletes of an unbound database go as an unbind drops them"
+        );
+    }
+
+    /// A suspended person keeps the synced map through a refused re-bind: a later removal
+    /// wipe is driven by it.
+    #[tokio::test]
+    async fn a_refused_rebind_keeps_the_synced_map_of_a_suspended_workspace() {
+        use nodespace_sync::state::WorkspaceTerminal;
+        let (svc, _dir, pg) = rpc_svc(
+            &[entry_row("tenant_acme", "Acme", "person-a")],
+            MEMBER_BOUND,
+        )
+        .await;
+        CloudSyncServiceGrpc::bind_tenant(&svc, bind_request("tenant_acme", ""))
+            .await
+            .unwrap();
+        {
+            let mut st = svc.sync_state.lock().await;
+            st.mark_synced("note-1", 4);
+            st.set_workspace_terminal(WorkspaceTerminal::Suspended);
+            st.save().unwrap();
+        }
+
+        pg.rpc("bind_identity", "200 OK", r#"{"outcome":"refused"}"#);
+        let _ = CloudSyncServiceGrpc::bind_tenant(&svc, bind_request("tenant_acme", "")).await;
+
+        let st = svc.sync_state.lock().await;
+        assert!(st.synced_node_ids().contains("note-1"));
+        assert_eq!(st.workspace_terminal(), Some(WorkspaceTerminal::Suspended));
+    }
+
+    /// A member's seeded person archived at session start, with the session ended by an
+    /// unbind before any catch-up restored or merged it, is the local-only database's
+    /// own person again.
+    #[tokio::test]
+    async fn unbinding_gives_back_a_seed_archived_for_an_adoption_that_never_ran() {
+        let (svc, _dir, _pg) = rpc_svc(
+            &[entry_row("tenant_acme", "Acme", "person-a")],
+            MEMBER_BOUND,
+        )
+        .await;
+        CloudSyncServiceGrpc::bind_tenant(&svc, bind_request("tenant_acme", ""))
+            .await
+            .unwrap();
+        let ns = registry_ns(&svc, &svc.default_db_id).await;
+        let seed = svc
+            .sync_state
+            .lock()
+            .await
+            .local_seed_person_id()
+            .map(String::from)
+            .expect("the bind recorded the seeded person");
+        let node = ns.get_node(&seed).await.unwrap().unwrap();
+        ns.update_node(
+            &seed,
+            node.version,
+            nodespace_core::NodeUpdate::new().with_lifecycle_status("archived".to_string()),
+        )
+        .await
+        .unwrap();
+
+        CloudSyncServiceGrpc::bind_tenant(&svc, bind_request("", ""))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            ns.get_node(&seed).await.unwrap().unwrap().lifecycle_status,
+            "active"
+        );
     }
 
     /// A database confirmed for one workspace and later bound to another is asked

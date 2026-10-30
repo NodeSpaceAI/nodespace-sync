@@ -35,6 +35,8 @@ impl Recorded {
 struct Inner {
     /// `rpc name` -> (status line, body).
     rpcs: HashMap<String, (String, String)>,
+    /// `request target` (path and query) -> (status line, body), for non-rpc routes.
+    routes: HashMap<String, (String, String)>,
     requests: Vec<Recorded>,
 }
 
@@ -55,6 +57,7 @@ impl FakePostgrest {
     pub async fn start() -> Self {
         let inner = Arc::new(Mutex::new(Inner {
             rpcs: HashMap::new(),
+            routes: HashMap::new(),
             requests: Vec::new(),
         }));
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -84,6 +87,16 @@ impl FakePostgrest {
             .unwrap()
             .rpcs
             .insert(rpc.to_string(), (status.to_string(), body.to_string()));
+    }
+
+    /// Answer `POST <target>` (path and query, e.g. `/auth/v1/token?grant_type=refresh_token`)
+    /// with `status` and `body`.
+    pub fn route(&self, target: &str, status: &str, body: &str) {
+        self.inner
+            .lock()
+            .unwrap()
+            .routes
+            .insert(target.to_string(), (status.to_string(), body.to_string()));
     }
 
     /// Every request so far, in order.
@@ -151,10 +164,11 @@ async fn serve(mut sock: tokio::net::TcpStream, shared: Arc<Mutex<Inner>>) {
         .collect();
     let (status, resp_body) = {
         let mut g = shared.lock().unwrap();
-        let answer = path
-            .strip_prefix("/rest/v1/rpc/")
-            .and_then(|rpc| g.rpcs.get(rpc))
-            .cloned();
+        let answer = g.routes.get(&path).cloned().or_else(|| {
+            path.strip_prefix("/rest/v1/rpc/")
+                .and_then(|rpc| g.rpcs.get(rpc))
+                .cloned()
+        });
         g.requests.push(Recorded {
             method,
             path,

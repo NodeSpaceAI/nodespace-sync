@@ -283,6 +283,7 @@ where
     }
     let result = wipe_with(ns, sync_state, journal, delete).await;
     record_wipe_outcome(result, sync_state).await;
+    restore_seed_after_removal(ns, sync_state).await;
     if sync_state.lock().await.workspace_terminal() == Some(WorkspaceTerminal::RemovedPendingWipe) {
         anyhow::bail!("removal wipe incomplete, retry");
     }
@@ -297,6 +298,18 @@ async fn finish_removal(
 ) {
     let result = wipe_workspace_data(ns, sync_state, journal).await;
     record_wipe_outcome(result, sync_state).await;
+    restore_seed_after_removal(ns, sync_state).await;
+}
+
+/// Once the removal is complete the session that archived the member's seeded person
+/// is over: give it back if it was never adopted.
+async fn restore_seed_after_removal(
+    ns: &Arc<NodeService>,
+    sync_state: &Arc<Mutex<SyncStateManager>>,
+) {
+    if sync_state.lock().await.workspace_terminal() == Some(WorkspaceTerminal::Removed) {
+        super::seed_adoption::restore_unadopted_seed(ns, sync_state).await;
+    }
 }
 
 /// Mark the removal complete only if every deletion succeeded. A failed deletion
@@ -1465,6 +1478,67 @@ mod tests {
 
         assert!(db.has("person-me").await);
         assert!(!db.has("ws-note").await);
+    }
+
+    /// Archive the database's seeded person and record it as the seed the bound session
+    /// withheld (what session start does), returning its id.
+    async fn archive_recorded_seed(db: &Db) -> String {
+        let seed = super::super::bind::first_local_person(&db.ns)
+            .await
+            .unwrap()
+            .expect("seeded person");
+        db.ns
+            .update_node(
+                &seed.id,
+                seed.version,
+                nodespace_core::NodeUpdate::new().with_lifecycle_status("archived".to_string()),
+            )
+            .await
+            .unwrap();
+        let mut st = db.state.lock().await;
+        st.set_bind_record("W", Some(&seed.id));
+        st.save().unwrap();
+        seed.id
+    }
+
+    /// A removal that completes before the seeded person was adopted gives it back when
+    /// no workspace person is local.
+    #[tokio::test]
+    async fn a_completed_removal_gives_back_an_unadopted_seed() {
+        let db = Db::new().await;
+        db.bind().await;
+        let seed = archive_recorded_seed(&db).await;
+
+        finish_removal(&db.ns, &db.state, &db.journal).await;
+
+        assert_eq!(db.terminal().await, Some(WorkspaceTerminal::Removed));
+        let node = db.ns.get_node(&seed).await.unwrap().unwrap();
+        assert_eq!(node.lifecycle_status, "active");
+    }
+
+    /// With the workspace person kept locally (the wipe keeps the bound person), the
+    /// seed is not restored beside it: two active people would share an email.
+    #[tokio::test]
+    async fn a_removal_keeping_the_workspace_person_leaves_the_seed_archived() {
+        let db = Db::new().await;
+        db.ns
+            .create_node(Node::new_with_id(
+                uid("person-me"),
+                "person".to_string(),
+                String::new(),
+                serde_json::json!({ "person": { "email": "member@example.com" } }),
+            ))
+            .await
+            .unwrap();
+        db.bind().await;
+        let seed = archive_recorded_seed(&db).await;
+
+        finish_removal(&db.ns, &db.state, &db.journal).await;
+
+        assert_eq!(db.terminal().await, Some(WorkspaceTerminal::Removed));
+        assert!(db.has("person-me").await);
+        let node = db.ns.get_node(&seed).await.unwrap().unwrap();
+        assert_eq!(node.lifecycle_status, "archived");
     }
 
     /// A wipe retried after a partial failure never deletes what the person made
