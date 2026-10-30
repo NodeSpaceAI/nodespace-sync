@@ -90,6 +90,19 @@ impl<'a> ChunkedBatch<'a> {
     }
 }
 
+/// [`reconcile_mentions_sweep`] over `applies` in slices of `every` rows, each in its own
+/// event batch with a yield between, so the person's own edits made meanwhile are
+/// delivered at a slice boundary instead of when a sweep over the whole gained set ends.
+async fn reconcile_mentions_chunked(ns: &Arc<NodeService>, applies: &[RemoteApply], every: usize) {
+    for slice in applies.chunks(every.max(1)) {
+        {
+            let _batch = ns.begin_batch_emit();
+            reconcile_mentions_sweep(ns, slice).await;
+        }
+        tokio::task::yield_now().await;
+    }
+}
+
 /// Format a count with thousands separators for the sync-progress pill
 /// (`24191` → `24,191`), so a large catch-up count stays readable without
 /// pulling in a formatting crate.
@@ -820,7 +833,7 @@ pub async fn run_reconnect_replay(
                         let mut applied_through: Option<u64> = None;
                         let mut gap = false;
                         // Links this sweep buffered, and whether any edge was held back
-                        // WITHOUT a buffer entry (failed, or a member_of edge): the buffer
+                        // WITHOUT a buffer entry (a failed apply): the buffer
                         // cannot say when such an edge applies, so it keeps the cursor held.
                         let mut deferred_links: Vec<EdgeLink> = Vec::new();
                         let mut gap_unbuffered = false;
@@ -853,7 +866,7 @@ pub async fn run_reconnect_replay(
                                     match link {
                                         // buffered: its node has not landed
                                         Some(link) => deferred_links.push(link),
-                                        // deferred without a buffer entry (a member_of edge)
+                                        // deferred without a buffer entry (a failed apply)
                                         None => gap_unbuffered = true,
                                     }
                                 }
@@ -924,10 +937,7 @@ pub async fn run_reconnect_replay(
             // Now that every replayed endpoint is present, re-derive mentions for the
             // batch so those skipped edges land. Coalesced into one render burst;
             // idempotent, so an already-complete set is a cheap no-op.
-            {
-                let _mentions_batch = ns.begin_batch_emit();
-                reconcile_mentions_sweep(ns, &applies).await;
-            }
+            reconcile_mentions_chunked(ns, &applies, APPLY_PAGE_SIZE).await;
             if n > 0 {
                 info!(replayed = n, halted_on_failure = halted, cursor = ?applied_up_to, "reconnect replay: applied missed changes");
             }
@@ -1017,26 +1027,30 @@ async fn fetch_nodes_for_buffered_edges(
     };
     let mut landed = 0usize;
     {
-        let _batch = ns.begin_batch_emit();
+        let mut batch = ChunkedBatch::new(ns, APPLY_PAGE_SIZE);
         for change in &applies {
             // Deletes belong to the cursor path, as in the gained-collection replay.
             if is_node_delete(change) {
                 continue;
             }
-            let apply_gate = sync_state.lock().await.apply_gate();
-            let _apply_step = apply_gate.lock().await;
-            if apply_gained_row(
-                ns,
-                sync_state,
-                &live.pending_edges,
-                &live.order_cache,
-                change,
-            )
-            .await
             {
-                landed += 1;
+                let apply_gate = sync_state.lock().await.apply_gate();
+                let _apply_step = apply_gate.lock().await;
+                if apply_gained_row(
+                    ns,
+                    sync_state,
+                    &live.pending_edges,
+                    &live.order_cache,
+                    change,
+                )
+                .await
+                {
+                    landed += 1;
+                }
             }
+            batch.row_done().await;
         }
+        batch.finish();
     }
     // What did not land (not given, given as deleted, or failed to apply) is left alone
     // for a while, then asked for again.
@@ -1420,10 +1434,7 @@ pub async fn reconcile_membership(
                 // newly-accessible documents appear rather than staying empty until a
                 // later edit. Content-derived analogue of the edge sweep above; one
                 // render burst, idempotent.
-                {
-                    let _mentions_batch = ns.begin_batch_emit();
-                    reconcile_mentions_sweep(ns, &applies).await;
-                }
+                reconcile_mentions_chunked(ns, &applies, APPLY_PAGE_SIZE).await;
 
                 if all_applied {
                     for g in &delta.gained {
@@ -2141,6 +2152,54 @@ mod tests {
             "delivered at the chunk boundary while the loop is still running"
         );
         batch.finish();
+    }
+
+    /// The chunked mention sweep derives the same mentions as one pass over the whole
+    /// set, across several slices.
+    #[tokio::test]
+    async fn the_chunked_mention_sweep_covers_every_slice() {
+        let (ns, _dir) = drop_test_ns().await;
+        let target = "00000000-0000-4000-8000-000000d00040";
+        ns.create_node(drop_test_node(target, "target"))
+            .await
+            .unwrap();
+        let mut applies = Vec::new();
+        let mut sources = Vec::new();
+        for i in 0..5 {
+            let id = format!("00000000-0000-4000-8000-000000d0005{i}");
+            let content = format!("see [t](nodespace://{target})");
+            ns.create_node(drop_test_node(&id, &content)).await.unwrap();
+            applies.push(replayed_with_content(&id, &content));
+            sources.push(id);
+        }
+        // Mentions made at create time are removed so the sweep has work to do.
+        for id in &sources {
+            for m in ns.get_mentions(id).await.unwrap() {
+                ns.delete_mention(id, &m).await.unwrap();
+            }
+        }
+
+        reconcile_mentions_chunked(&ns, &applies, 2).await;
+
+        for id in &sources {
+            assert_eq!(
+                ns.get_mentions(id).await.unwrap(),
+                vec![target.to_string()],
+                "{id}"
+            );
+        }
+    }
+
+    fn replayed_with_content(id: &str, content: &str) -> RemoteApply {
+        RemoteApply::NodeUpsert {
+            node: Box::new(
+                serde_json::from_value(serde_json::json!({
+                    "id": id, "node_type": "text", "content": content,
+                    "properties": {}, "version": 1, "sync_seq": 1,
+                }))
+                .unwrap(),
+            ),
+        }
     }
 
     async fn drop_test_ns() -> (Arc<NodeService>, tempfile::TempDir) {
