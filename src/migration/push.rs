@@ -1,12 +1,7 @@
-//! Bulk-push primitives for the Core→Sync migration (T16, epic
-//! NodeSpaceAI).
-//!
-//! Replaces the old SurrealDB `access_tags` stamping: under ADR-036, Postgres RLS
-//! and `member_of` edges replace Stamped ACL, so migrating a community user to NodeSpace Sync
-//! is just **pushing every local node into the owner's collection** via the atomic
-//! `insert_node_with_member_of` RPC, then pushing the `has_child` tree. The
-//! orchestration and progress live in [`super::plan`]; this module holds the
-//! per-item write helpers so they stay small and reusable.
+//! Push primitives: the per-item write helpers behind the live push and the
+//! connect-heal sweep. Postgres RLS and `member_of` edges decide who sees a node, so a
+//! local node reaches the cloud through the atomic `insert_node_with_member_of` RPC
+//! and its `has_child` edges are pushed after it.
 
 use std::collections::HashSet;
 
@@ -51,7 +46,7 @@ pub fn is_migratable_id(id: &str) -> bool {
 pub fn node_row(node: &Node) -> Value {
     // Strip localOnly (machine-bound / content-risk) properties before the row
     // leaves this device (ADR-061 §6/§7). This is the single shared row builder
-    // for EVERY push path — live push, connect-heal sweep, and Core→Sync migration
+    // for EVERY push path — live push and connect-heal sweep
     // — so no path can leak them (e.g. a PTY capture's raw transcript / session id).
     let mut properties = node.properties.clone();
     crate::local_only::strip_for_push(&node.node_type, &mut properties);
@@ -164,24 +159,6 @@ pub fn is_ai_chat_type(node_type: &str) -> bool {
     AI_CHAT_TYPES.contains(&node_type)
 }
 
-/// Did [`push_node`] fail because the cloud refused to commit an `ai-chat` that
-/// is not classified into a restricted collection?
-///
-/// The tenant schema rejects, at commit, any `ai-chat` without a `member_of`
-/// edge into a live restricted collection, raising `check_violation` (`23514`).
-/// A migration can hit that transiently: a node pushed before the landing
-/// collection's own row seeds that collection as an open placeholder, and a chat
-/// pushed into the placeholder is refused until the collection's real
-/// (restricted) row replaces it. Only this exact pairing — an `ai-chat` node and
-/// the typed [`CheckViolation`] the writer raises for a parsed `23514` code — is
-/// recognized; a 23514 on any other node type, or any other error, is not. Any
-/// CHECK violation on an ai-chat insert counts, not only the classification
-/// trigger's; a different one is still reported as a refused (not migrated)
-/// chat, never silently dropped.
-pub fn is_unclassified_ai_chat_rejection(node: &Node, err: &anyhow::Error) -> bool {
-    is_ai_chat_type(&node.node_type) && err.downcast_ref::<CheckViolation>().is_some()
-}
-
 /// Push the `has_child` edges from `parent_id` to each of its local children,
 /// using the deterministic [`edge_id`] so re-runs are idempotent
 /// (`insert_relationship` treats a `23505` as success). Returns the number of
@@ -208,10 +185,8 @@ pub fn is_unclassified_ai_chat_rejection(node: &Node, err: &anyhow::Error) -> bo
 /// `created_at`, not `modified_at` — the `relationships` table has no
 /// `modified_at` column at all. Pass `true` for the connect-heal sweep, where
 /// stale cloud edges are the whole point of this function existing. Pass
-/// `false` for the Core→Sync migration (`crate::migration::plan`): a first-ever
-/// sync into a fresh tenant can never have a pre-existing edge to retire, so the
-/// extra per-child probe would only slow down a bulk one-time push for no
-/// benefit.
+/// `false` for a bulk push into a fresh tenant, which can never have a pre-existing
+/// edge to retire, so the extra per-child probe would only slow it down.
 ///
 /// Each of the child's OTHER stale cloud edges is judged independently
 /// ([`plan_edge_write`]): one being undecidable does not stop a DIFFERENT,
@@ -264,21 +239,6 @@ pub async fn push_children_edges_limited(
         &HashSet::new(),
     )
     .await
-}
-
-/// [`push_children_edges`] for the migration, leaving out every child in
-/// `absent_children`: nodes the migration knows never reached the cloud, whose
-/// `has_child` edge would only FK-fail on the missing endpoint and abort the
-/// whole edge pass. No stale-parent backstop (see `retire_stale_parents`).
-pub async fn push_children_edges_except(
-    ns: &NodeService,
-    writer: &PostgrestWriter,
-    jwt: &str,
-    parent_id: &str,
-    absent_children: &HashSet<String>,
-) -> Result<usize> {
-    let limiter = Semaphore::new(PUSH_CONCURRENCY);
-    push_children_edges_skipping(ns, writer, jwt, parent_id, false, &limiter, absent_children).await
 }
 
 /// [`push_children_edges_limited`] leaving out every child in `skip_children` (nodes the
@@ -335,8 +295,8 @@ pub async fn push_children_edges_skipping(
     //
     // A hard error from one child's edge insert still surfaces as THIS call's
     // `Err` — the same contract the pre-concurrency sequential loop had, which
-    // the Core→Sync migration path (`retire_stale_parents: false`) relies on to
-    // abort the whole migration via `.context(...)?`. The one difference
+    // callers that push with `retire_stale_parents: false` rely on to abort
+    // the whole pass via `.context(...)?`. The one difference
     // concurrency introduces: sequentially, an error stopped every LATER child
     // from ever being attempted; concurrently, up to `PUSH_CONCURRENCY`
     // children may already be in flight by the time one child's error is
@@ -823,40 +783,6 @@ mod tests {
             !is_migratable_id(crate::device_local::SETTINGS_NODE_ID),
             "the settings node stays on the device"
         );
-    }
-
-    /// The classification rejection is recognised on both concrete chat types
-    /// (`ai-chat` itself is abstract and never stored) and only on a typed
-    /// check violation.
-    #[test]
-    fn unclassified_rejection_matches_the_concrete_chat_types() {
-        use crate::push::postgrest::CheckViolation;
-        use serde_json::json;
-
-        let violation = || {
-            anyhow::Error::new(CheckViolation {
-                status: 400,
-                body: "ai-chat node must be a member_of a restricted collection".to_string(),
-            })
-        };
-        let node = |node_type: &str| Node::new(node_type.to_string(), String::new(), json!({}));
-
-        assert!(is_unclassified_ai_chat_rejection(
-            &node("ai-chat-native"),
-            &violation()
-        ));
-        assert!(is_unclassified_ai_chat_rejection(
-            &node("ai-chat-pty"),
-            &violation()
-        ));
-        assert!(!is_unclassified_ai_chat_rejection(
-            &node("text"),
-            &violation()
-        ));
-        assert!(!is_unclassified_ai_chat_rejection(
-            &node("ai-chat-native"),
-            &anyhow::anyhow!("a transport error")
-        ));
     }
 
     /// Scripted PostgREST stand-in that delays every response by `delay` —

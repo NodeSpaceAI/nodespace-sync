@@ -17,7 +17,6 @@ use std::time::Duration;
 
 use anyhow::anyhow;
 use nodespace_sync::echo::EchoGuard;
-use nodespace_sync::migration::{MigrationConfig, MigrationEvent, MigrationPhase, MigrationPlan};
 use nodespace_sync::push::postgrest::{PostgrestConfig, PostgrestWriter};
 use nodespace_sync::SyncStatus;
 use std::collections::BTreeSet;
@@ -27,14 +26,12 @@ use std::task::{Context, Poll};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::WatchStream;
 use tokio_stream::{Stream, StreamExt};
-use tokio_util::sync::DropGuard;
 use tonic::{Request, Response, Status};
 use tracing::{debug, error, info, warn};
 
 use crate::auth::pkce::{RefusalReason, SigninRefused};
 use crate::auth::{Pkce, RefreshOutcome, TokenEntry};
 use crate::pb::cloud_sync_service_server::CloudSyncService as CloudSyncServiceGrpc;
-use crate::pb::migration_progress_event::Phase as PbMigrationPhase;
 use crate::pb::sync_status_event::Reason as PbReason;
 use crate::pb::sync_status_event::State as PbState;
 use crate::pb::{
@@ -47,8 +44,7 @@ use crate::pb::{
     InitiateOAuthResponse, LeaveCollectionRequest, LeaveWorkspaceRequest, ListMembersRequest,
     ListMembersResponse, ListPeopleRequest, ListPeopleResponse, ListSavedCopiesRequest,
     ListSavedCopiesResponse, ListTenantMembersRequest, ListTenantMembersResponse,
-    ListWorkspacesRequest, ListWorkspacesResponse, Member, MembershipAck, MigrationProgressEvent,
-    MigrationRequest, OpenCollectionToEveryoneRequest, PersonEntry, RemoveFromWorkspaceRequest,
+    ListWorkspacesRequest, ListWorkspacesResponse, Member, MembershipAck, OpenCollectionToEveryoneRequest, PersonEntry, RemoveFromWorkspaceRequest,
     RemoveMemberRequest, RemovePersonRequest, RemovePersonResponse, SavedCopy, SetChatSyncRequest,
     SetMemberRequest, SetPersonRoleRequest, SignOutRequest, SignOutResponse, SyncStatusEvent,
     TenantMember, TriggerSyncRequest, TriggerSyncResponse, WatchConflictsRequest,
@@ -62,58 +58,6 @@ use nodespace_sync::pull::membership::{
 use super::bind::{bind_workspace, BindContext, BindResult};
 use super::first_sync::{ConfirmError, FirstSyncGate, Launch};
 use super::{CloudSyncSvc, SyncConfig};
-
-/// Map sync-crate migration phases onto the proto enum at the gRPC boundary.
-pub fn migration_event_to_pb(ev: &MigrationEvent) -> MigrationProgressEvent {
-    let phase = match ev.phase {
-        MigrationPhase::Scanning => PbMigrationPhase::Scanning,
-        // NOTE: under the Supabase rewrite (T16) `Stamping` means **pushing nodes
-        // to cloud** — the proto name is kept only to avoid a frontend break; there
-        // is no more access_tags stamping.
-        MigrationPhase::Stamping => PbMigrationPhase::Stamping,
-        // The proto enum has no separate VERIFYING phase — surface as UPLOADING
-        // (the post-push readiness step) so the UI shows a final phase before
-        // DONE without inventing a new variant.
-        MigrationPhase::Verifying => PbMigrationPhase::Uploading,
-        MigrationPhase::Done => PbMigrationPhase::Done,
-        MigrationPhase::Error => PbMigrationPhase::Error,
-    };
-    MigrationProgressEvent {
-        phase: phase as i32,
-        nodes_processed: ev.processed,
-        nodes_total: ev.total,
-        detail: ev.detail.clone(),
-    }
-}
-
-/// A server-streaming response wrapper that cancels a [`CancellationToken`] when
-/// the stream is dropped.
-///
-/// With tonic server streaming, a client disconnecting mid-stream drops the
-/// response stream (and, with it, the channel `Receiver` it owns). Wrapping the
-/// stream so it also owns a [`DropGuard`] over a per-RPC child token turns that
-/// drop into a cancellation: the moment the client goes away, the child token
-/// fires and the in-flight work observing it stops — without any task having to
-/// notice the disconnect first. Used by `InitiateMigration` so a disconnect
-/// halts the bulk cloud-write loop promptly instead of letting it run to
-/// completion against a gone client.
-struct CancelOnDrop<S> {
-    inner: S,
-    /// Cancels the RPC's child token in its own `Drop`; held only for that side
-    /// effect, so its lifetime is tied to the streamed response.
-    _guard: DropGuard,
-}
-
-impl<S> Stream for CancelOnDrop<S>
-where
-    S: Stream + Unpin,
-{
-    type Item = S::Item;
-
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        Pin::new(&mut self.inner).poll_next(cx)
-    }
-}
 
 /// What the daemon says when a Saved copy is still the only copy of an unfinished delete.
 /// The app shows it as is.
@@ -292,203 +236,6 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
         let was_in_progress = self.signin.cancel(&self.status_tx).await;
         info!(was_in_progress, "CancelSignIn");
         Ok(Response::new(CancelSignInResponse { was_in_progress }))
-    }
-
-    type InitiateMigrationStream = std::pin::Pin<
-        Box<
-            dyn tokio_stream::Stream<Item = Result<MigrationProgressEvent, Status>>
-                + Send
-                + 'static,
-        >,
-    >;
-
-    async fn initiate_migration(
-        &self,
-        req: Request<MigrationRequest>,
-    ) -> Result<Response<Self::InitiateMigrationStream>, Status> {
-        let collection = req.into_inner().collection;
-        if collection.is_empty() {
-            return Err(Status::invalid_argument(
-                "MigrationRequest.collection must be non-empty",
-            ));
-        }
-        info!(collection = %collection, "InitiateMigration: starting bulk push");
-
-        // The migration pushes as the signed-in user (RLS gates every write).
-        let Some(token) = self.token_store.current().await else {
-            return Err(Status::failed_precondition(
-                "not signed in — cannot migrate",
-            ));
-        };
-        // The migration is a whole-graph upload, so it runs only on the ACTIVE database
-        // once that database is bound to a workspace and its first sync is confirmed,
-        // against that database and that workspace, and never sends a member's
-        // seeded person.
-        let db_id = self.active_or_default_db_id().await;
-        let node_service = self
-            .manager
-            .resolve_database_id(Some(db_id.as_str()))
-            .await
-            .map_err(|e| Status::not_found(format!("unknown database {db_id}: {e:#}")))?;
-        let node_service = self
-            .manager
-            .get_or_open(&node_service)
-            .await
-            .map_err(|e| Status::internal(format!("open database {db_id}: {e:#}")))?
-            .node_service_grpc
-            .node_service();
-        let Some((schema, _)) = crate::sync_settings::get_bound_tenant(&node_service)
-            .await
-            .map_err(|e| Status::internal(format!("read binding: {e}")))?
-        else {
-            return Err(Status::failed_precondition(
-                "this database is not bound to a workspace — cannot migrate",
-            ));
-        };
-        if self.first_sync.is_pending().await
-            || !crate::sync_settings::get_sync_enabled(&node_service)
-                .await
-                .unwrap_or(false)
-        {
-            return Err(Status::failed_precondition(
-                "the first sync is not confirmed — confirm it before migrating",
-            ));
-        }
-        let exclude_node = self
-            .sync_state_for(&db_id)
-            .await
-            .map_err(|e| Status::internal(format!("sync state: {e:#}")))?
-            .lock()
-            .await
-            .local_seed_person_id()
-            .map(str::to_string);
-        let jwt = token.access_token;
-        // The migration reads the database's own chat setting, so a chat is left out
-        // of it unless the person switched chat sync on (ADR-085 §3).
-        let chat_gate = nodespace_sync::chat_policy::ChatGate::new(
-            self.sync_state_for(&db_id)
-                .await
-                .map_err(|e| Status::internal(format!("sync state: {e:#}")))?
-                .lock()
-                .await
-                .chat_sync_setting(),
-            node_service.clone(),
-        );
-        // The migration's writer asks the workspace for its type family like a session's
-        // writers do: left at level 0 it would hold an admitted chat back (and send
-        // plain type names) for the whole run. An unanswered probe leaves it closed.
-        let typed_wire = nodespace_sync::typed_wire::TypedWire::default();
-        typed_wire.record(
-            &nodespace_sync::typed_wire::probe(
-                &self.config.base_url,
-                &self.config.anon_key,
-                &schema,
-                &jwt,
-            )
-            .await,
-            &schema,
-        );
-        let writer = PostgrestWriter::new(
-            PostgrestConfig::new(
-                self.config.base_url.clone(),
-                self.config.anon_key.clone(),
-                schema,
-            )
-            .with_typed_wire(typed_wire),
-            Arc::new(EchoGuard::new()),
-        )
-        .with_chat_gate(chat_gate)
-        .with_built_in_gate(nodespace_sync::built_in_policy::BuiltInGate::new(
-            node_service.clone(),
-        ));
-        // Per-RPC child of the daemon-shutdown token, NOT the daemon token itself.
-        // A daemon shutdown still cancels it (parent → child), but it can also be
-        // cancelled on its own — which is what lets a client disconnect stop this
-        // one migration's cloud writes without touching any other work. The write
-        // loop in `MigrationPlan::run` checks this token between node/edge batches
-        // and bails when it fires. The clone below is observed by the plan task;
-        // the original is consumed by the drop-guard wired to the response stream.
-        let cancel = self.cancel.child_token();
-        let plan_cancel = cancel.clone();
-
-        let (tx, rx) = mpsc::channel::<MigrationEvent>(32);
-        let plan = MigrationPlan::new(
-            MigrationConfig {
-                collection,
-                exclude_node,
-            },
-            tx,
-        );
-        // Cloned so the spawned task below owns a handle independent of `self`'s
-        // borrow, which ends when this RPC method returns (the migration itself
-        // keeps running in the background).
-        let enable_sync_tx = self.enable_sync_tx.clone();
-
-        let plan_handle = tokio::spawn(async move {
-            match plan.run(&node_service, &writer, &jwt, &plan_cancel).await {
-                Ok(r) if r.ok() => {
-                    // `MigrationPlan::run` always pushes has_child edges with
-                    // `retire_stale_parents: false` — a first-ever migration into
-                    // a fresh tenant never has a pre-existing edge to retire. But
-                    // an INTERRUPTED-then-resumed migration can: if a local move
-                    // races the gap between the interrupted attempt (which may
-                    // already have pushed the old edge) and the retry, the retry
-                    // inserts the new edge without ever revisiting the old one,
-                    // leaving a permanent duplicate. Migration also never touches
-                    // `SyncStateManager`, so every migrated id reads as "never
-                    // synced" here — kicking the same connect-heal push sweep
-                    // the sweep kick uses (a no-op if no orchestrator session is
-                    // live) runs it with `retire_stale_parents: true` for the
-                    // migrated nodes' parents, closing that gap instead of
-                    // waiting for an unrelated future trigger.
-                    enable_sync_tx.send_modify(|g| *g = g.wrapping_add(1));
-                    Ok(())
-                }
-                Ok(r) => Err(anyhow!(
-                    "migration incomplete: {} of {} migrated nodes present in cloud \
-                     ({} RLS-rejected, {} ai-chats refused as unclassified, \
-                     {} non-UUID skipped)",
-                    r.verify.cloud_present,
-                    r.verify.local_total,
-                    r.rls_rejected,
-                    r.classification_refused.len(),
-                    r.non_migratable_skipped
-                )),
-                Err(e) => Err(e),
-            }
-        });
-
-        let (out_tx, out_rx) = mpsc::channel::<Result<MigrationProgressEvent, Status>>(32);
-        tokio::spawn(async move {
-            let mut rx = rx;
-            while let Some(ev) = rx.recv().await {
-                if out_tx.send(Ok(migration_event_to_pb(&ev))).await.is_err() {
-                    return;
-                }
-            }
-            if let Ok(Err(e)) = plan_handle.await {
-                warn!(error = %e, "migration: plan returned error after stream drained");
-                let _ = out_tx
-                    .send(Ok(MigrationProgressEvent {
-                        phase: PbMigrationPhase::Error as i32,
-                        nodes_processed: 0,
-                        nodes_total: 0,
-                        detail: format!("migration failed: {e}"),
-                    }))
-                    .await;
-            }
-        });
-
-        // Tie the child token's cancellation to the response stream's lifetime:
-        // when tonic drops this stream (client disconnect, or daemon shutdown
-        // tearing the RPC down), the guard's `Drop` cancels `cancel`, and the
-        // plan task stops at its next token check. Prompt and independent of the
-        // task reaching its next `send`.
-        let stream = CancelOnDrop {
-            inner: tokio_stream::wrappers::ReceiverStream::new(out_rx),
-            _guard: cancel.drop_guard(),
-        };
-        Ok(Response::new(Box::pin(stream)))
     }
 
     type WatchSyncStatusStream = std::pin::Pin<
@@ -2423,7 +2170,6 @@ mod tests {
         let mut expected = vec![
             "InitiateOAuth",
             "CancelSignIn",
-            "InitiateMigration",
             "WatchSyncStatus",
             "WatchConflicts",
             "TriggerSync",
@@ -4207,248 +3953,6 @@ mod tests {
             "local",
             "auth_status reverted → Sync UI returns to the sign-in variant"
         );
-    }
-
-    /// Stand-in cloud that accepts every write and reports every node already
-    /// present, generically enough for a real `MigrationPlan::run` pass over
-    /// `make_test_svc`'s default scaffolding graph to reach `Done` — so
-    /// `migration_success_kicks_the_push_sweep` below can drive the actual
-    /// `initiate_migration` RPC end-to-end instead of asserting against a stub.
-    /// Unlike `orchestrator::tests::spawn_scripted_cloud`, this doesn't need to
-    /// record or discriminate individual requests: the migration's specific
-    /// writes are already covered by `push_children_edges`'s own tests and by
-    /// `push_sweep_retires_a_migration_retry_duplicate_edge_after_a_racing_local_move`
-    /// in `orchestrator.rs`; this test only needs migration to succeed so it can
-    /// isolate the assertion to the bump `initiate_migration` fires on success.
-    async fn spawn_success_cloud() -> String {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        const DUPLICATE_PK: &str = r#"{"code":"23505","message":"duplicate key value violates unique constraint \"nodes_pkey\""}"#;
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            loop {
-                let Ok((mut sock, _)) = listener.accept().await else {
-                    return;
-                };
-                tokio::spawn(async move {
-                    let mut buf = Vec::new();
-                    let mut tmp = [0u8; 1024];
-                    let head_end = loop {
-                        match sock.read(&mut tmp).await {
-                            Ok(0) | Err(_) => return,
-                            Ok(n) => buf.extend_from_slice(&tmp[..n]),
-                        }
-                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                            break pos + 4;
-                        }
-                    };
-                    let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
-                    let content_length = head
-                        .lines()
-                        .find_map(|l| {
-                            let (k, v) = l.split_once(':')?;
-                            k.eq_ignore_ascii_case("content-length")
-                                .then(|| v.trim().parse::<usize>().ok())?
-                        })
-                        .unwrap_or(0);
-                    while buf.len() < head_end + content_length {
-                        match sock.read(&mut tmp).await {
-                            Ok(0) | Err(_) => break,
-                            Ok(n) => buf.extend_from_slice(&tmp[..n]),
-                        }
-                    }
-                    let mut request_line = head.lines().next().unwrap_or("").split_whitespace();
-                    let method = request_line.next().unwrap_or("").to_string();
-                    let path = request_line.next().unwrap_or("").to_string();
-                    // Every node insert reports AlreadyPresent (never RLS-rejected,
-                    // so the migration report stays `.ok()`); every relationship
-                    // write and the final `count_present` probe report success —
-                    // with a huge count so `cloud_present >= local_total` holds
-                    // regardless of how many scaffolding nodes this test's fresh
-                    // database happens to carry.
-                    let (status, body) = if method == "GET" && path.starts_with("/rest/v1/nodes") {
-                        (200, r#"[{"count":999999}]"#.to_string())
-                    } else if method == "POST"
-                        && path.starts_with("/rest/v1/rpc/insert_node_with_member_of")
-                    {
-                        (409, DUPLICATE_PK.to_string())
-                    } else {
-                        (201, String::new())
-                    };
-                    let resp = format!(
-                        "HTTP/1.1 {status} Scripted\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len(),
-                    );
-                    let _ = sock.write_all(resp.as_bytes()).await;
-                    let _ = sock.shutdown().await;
-                });
-            }
-        });
-        format!("http://{addr}")
-    }
-
-    /// A completed migration kicks the same connect-heal push sweep the sweep kick
-    /// uses (`enable_sync_tx`) — closing the gap an interrupted-then-resumed
-    /// migration can leave: `MigrationPlan::run` always pushes has_child edges
-    /// with `retire_stale_parents: false` (a first-ever migration into a fresh
-    /// tenant never has a pre-existing edge to retire) and never records
-    /// anything in `SyncStateManager`, so if a local move races the gap between
-    /// an interrupted attempt and its retry, nothing else ever revisits the
-    /// stale edge the interrupted attempt may have left behind.
-    /// `push_sweep_retires_a_migration_retry_duplicate_edge_after_a_racing_local_move`
-    /// in `orchestrator.rs` proves the sweep this bump kicks actually retires
-    /// the duplicate; this test proves the migration path fires the bump at all.
-    #[tokio::test]
-    async fn migration_success_kicks_the_push_sweep() {
-        let (mut svc, _dir) = make_test_svc().await;
-        svc.config.base_url = spawn_success_cloud().await;
-        bind_and_confirm_default(&svc, "tenant_demo").await;
-        svc.token_store
-            .set(TokenEntry {
-                access_token: "jwt".into(),
-                refresh_token: Some("rt".into()),
-                expires_at: Utc::now() + ChronoDuration::hours(1),
-            })
-            .await;
-
-        // Mirrors the live orchestrator loop's own subscription to this sender;
-        // `orchestrator::tests::enable_sync_bump_kicks_the_push_sweep` proves a
-        // bump on it wakes a live sweep immediately, so this test only needs to
-        // prove the migration path fires the bump.
-        let mut enable_sync_rx = svc.enable_sync_tx.subscribe();
-        enable_sync_rx.borrow_and_update();
-
-        let mut stream = svc
-            .initiate_migration(Request::new(MigrationRequest {
-                collection: "c0000000-0000-0000-0000-000000000001".into(),
-            }))
-            .await
-            .unwrap()
-            .into_inner();
-        // Drain to completion: the spawned plan task (which fires the bump on
-        // success) has finished by the time the stream ends.
-        let mut events = Vec::new();
-        while let Some(ev) = stream.next().await {
-            events.push(ev);
-        }
-
-        assert!(
-            events
-                .iter()
-                .any(|ev| matches!(ev, Ok(e) if e.phase == PbMigrationPhase::Done as i32)),
-            "precondition: the migration itself must complete cleanly against the \
-             stand-in cloud, or the bump this test asserts on is unreachable: {events:?}"
-        );
-        assert!(
-            enable_sync_rx.has_changed().unwrap(),
-            "a successful migration kicks the push sweep so a duplicate has_child \
-             edge left by a retried migration racing a local move gets the same \
-             retire_stale_parents backstop as the rest of the app"
-        );
-    }
-
-    /// The default database bound to `schema` with its first sync confirmed, without
-    /// any session: the state a migration is allowed to run in.
-    async fn bind_and_confirm_default(svc: &CloudSyncSvc, schema: &str) -> Arc<NodeService> {
-        let ns =
-            super::super::write_tenant_binding(&svc.manager, &svc.default_db_id, schema, "", false)
-                .await
-                .unwrap();
-        crate::sync_settings::set_sync_enabled(&ns, true)
-            .await
-            .unwrap();
-        ns
-    }
-
-    fn migration_request() -> Request<MigrationRequest> {
-        Request::new(MigrationRequest {
-            collection: "c0000000-0000-0000-0000-000000000001".into(),
-        })
-    }
-
-    /// A whole-graph upload needs a bound database whose first sync is confirmed.
-    #[tokio::test]
-    async fn migration_is_refused_until_the_database_is_bound_and_confirmed() {
-        let (svc, _dir, _pg) = rpc_svc(
-            &[entry_row("tenant_acme", "Acme", "person-a")],
-            MEMBER_BOUND,
-        )
-        .await;
-        // Unbound.
-        let err = svc
-            .initiate_migration(migration_request())
-            .await
-            .err()
-            .unwrap();
-        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
-        assert!(err.message().contains("not bound"), "{err}");
-
-        // Bound but never confirmed (and no prompt parked).
-        let ns = super::super::write_tenant_binding(
-            &svc.manager,
-            &svc.default_db_id,
-            "tenant_acme",
-            "",
-            false,
-        )
-        .await
-        .unwrap();
-        let err = svc
-            .initiate_migration(migration_request())
-            .await
-            .err()
-            .unwrap();
-        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
-        assert!(err.message().contains("not confirmed"), "{err}");
-        assert!(!crate::sync_settings::get_sync_enabled(&ns).await.unwrap());
-
-        // Bound through the RPC: the prompt is parked, the migration is refused.
-        CloudSyncServiceGrpc::bind_tenant(&svc, bind_request("tenant_acme", ""))
-            .await
-            .unwrap();
-        let err = svc
-            .initiate_migration(migration_request())
-            .await
-            .err()
-            .unwrap();
-        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
-        svc.deactivate_locked().await;
-    }
-
-    /// The migration uploads the BOUND database to the BOUND workspace and never the
-    /// member's seeded person.
-    #[tokio::test]
-    async fn migration_uploads_to_the_bound_workspace_and_never_the_seeded_person() {
-        let (svc, _dir, pg) = rpc_svc(&[], "{}").await;
-        pg.rpc("insert_node_with_member_of", "201 Created", "");
-        let ns = bind_and_confirm_default(&svc, "tenant_bound").await;
-        write_local_note(&ns, "ordinary").await;
-        let seed = super::super::bind::first_local_person(&ns)
-            .await
-            .unwrap()
-            .unwrap()
-            .id;
-        svc.sync_state
-            .lock()
-            .await
-            .set_bind_record("W", Some(&seed));
-
-        let mut stream = svc
-            .initiate_migration(migration_request())
-            .await
-            .unwrap()
-            .into_inner();
-        while stream.next().await.is_some() {}
-
-        let inserts = pg.rpc_calls("insert_node_with_member_of");
-        assert!(!inserts.is_empty(), "the migration pushed nodes");
-        for r in &inserts {
-            assert_eq!(r.header("content-profile"), Some("tenant_bound"));
-            assert!(!r.body.contains(&seed), "the seeded person is not uploaded");
-        }
-        assert!(inserts.iter().any(|r| r.body.contains("ordinary")));
     }
 
     /// ActivateDatabase with an empty id deactivates: no session started, no
@@ -9365,62 +8869,6 @@ mod tests {
             .unwrap()
             .into_inner();
         assert_eq!(identity.email, "");
-    }
-
-    /// Structural proof of the disconnect→cancel wiring: dropping the
-    /// `CancelOnDrop` response wrapper — which is exactly what tonic does when a
-    /// client disconnects mid-stream — cancels the token its `DropGuard` owns.
-    /// `InitiateMigration` hands this wrapper the per-RPC child token, so this
-    /// drop is what stops the in-flight cloud writes without waiting for the task
-    /// to reach its next send.
-    #[tokio::test]
-    async fn cancel_on_drop_cancels_token_when_stream_dropped() {
-        let token = CancellationToken::new();
-        let (_tx, rx) = mpsc::channel::<Result<MigrationProgressEvent, Status>>(1);
-        let stream = CancelOnDrop {
-            inner: tokio_stream::wrappers::ReceiverStream::new(rx),
-            _guard: token.clone().drop_guard(),
-        };
-        assert!(
-            !token.is_cancelled(),
-            "token stays live while the response stream is held"
-        );
-        drop(stream);
-        assert!(
-            token.is_cancelled(),
-            "dropping the response stream (client disconnect) must cancel the child token"
-        );
-    }
-
-    /// The migration derives its cancel token via `self.cancel.child_token()`, so
-    /// a daemon shutdown (cancelling the daemon token) still cancels an in-flight
-    /// migration — the child inherits the parent's cancellation.
-    #[test]
-    fn migration_child_token_is_cancelled_by_daemon_shutdown() {
-        let daemon = CancellationToken::new();
-        let child = daemon.child_token();
-        assert!(!child.is_cancelled());
-        daemon.cancel();
-        assert!(
-            child.is_cancelled(),
-            "cancelling the daemon token must cancel the per-RPC child"
-        );
-    }
-
-    /// Per-RPC scoping: cancelling the child (a client disconnect) must NOT
-    /// cancel the daemon token — only this one migration stops; the daemon and
-    /// every other session keep running. This is the whole point of scoping to a
-    /// child instead of reusing the global token.
-    #[test]
-    fn migration_child_cancel_does_not_cancel_daemon() {
-        let daemon = CancellationToken::new();
-        let child = daemon.child_token();
-        child.cancel();
-        assert!(child.is_cancelled());
-        assert!(
-            !daemon.is_cancelled(),
-            "a per-RPC cancel must not tear down the daemon token"
-        );
     }
 
     /// The per-database gate factory must mint a SEPARATE gate for each database.

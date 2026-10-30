@@ -1853,13 +1853,12 @@ impl PostgrestWriter {
         Ok(found)
     }
 
-    /// Count how many of `ids` exist in the cloud `nodes` table (RLS-gated). Used
-    /// by the Core→Sync migration (T16) to verify the **migrated set** specifically
-    /// landed — scoped to the pushed ids so unrelated pre-existing rows can't mask
-    /// a dropped node (a plain `count(*)` would). Queries in batches (PostgREST
+    /// Count how many of `ids` exist in the cloud `nodes` table (RLS-gated). Scoped
+    /// to the given ids so unrelated pre-existing rows can't mask a dropped node (a
+    /// plain `count(*)` would). Queries in batches (PostgREST
     /// `id=in.(…)` + `select=count`) to bound URL length.
     pub async fn count_present(&self, jwt: &str, ids: &[String]) -> Result<usize> {
-        // The caller passes the ids it migrated, so a chat is not in the list; a
+        // The caller passes the ids it pushed, so a chat is not in the list; a
         // list that does name one is refused whole rather than partly asked about.
         for id in ids {
             self.permit_id(id).await?;

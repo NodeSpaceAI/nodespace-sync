@@ -30,10 +30,6 @@ service CloudSyncService {
   // progress it changes nothing and sends no status event.
   rpc CancelSignIn (CancelSignInRequest) returns (CancelSignInResponse);
 
-  // One-shot bulk-stamp migration of pre-existing local nodes into
-  // a Sync collection. Progress events stream until done or error.
-  rpc InitiateMigration (MigrationRequest) returns (stream MigrationProgressEvent);
-
   // Long-lived subscription to sync orchestrator state. Replaces the
   // in-process Tauri event bus from the archived scaffold.
   rpc WatchSyncStatus (WatchSyncStatusRequest) returns (stream SyncStatusEvent);
@@ -198,26 +194,6 @@ message CancelSignInRequest {}
 message CancelSignInResponse {
   // Whether a sign-in was in progress and was cancelled.
   bool was_in_progress = 1;
-}
-
-message MigrationRequest {
-  // Access-tag collection key to stamp every migrated node with.
-  string collection = 1;
-}
-
-message MigrationProgressEvent {
-  enum Phase {
-    PHASE_UNSPECIFIED = 0;
-    SCANNING          = 1;
-    STAMPING          = 2;
-    UPLOADING         = 3;
-    DONE              = 4;
-    ERROR             = 5;
-  }
-  Phase phase = 1;
-  int64 nodes_processed = 2;
-  int64 nodes_total = 3;
-  string detail = 4;
 }
 
 message WatchSyncStatusRequest {}

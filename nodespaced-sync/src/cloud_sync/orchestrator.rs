@@ -2366,7 +2366,7 @@ impl PushSweepContext {
         }
 
         // Snapshot local nodes. Symbolic/system scaffolding the UUID-keyed cloud can't
-        // hold is skipped (same gate the migration push uses).
+        // hold is skipped (same gate the bulk push uses).
         let mut all = self
             .node_service
             .query_nodes(nodespace_sync::built_in_policy::every_local_node())
@@ -4506,8 +4506,8 @@ fn build_fetch(
             // properties / version / lifecycle_status (trash-archive, S7) /
             // modified_at (the LWW tie-break; without it cloud degrades to
             // local-wins). It strips localOnly properties inside (ADR-061 §6/§7),
-            // so the live push, the connect-heal sweep, and the Core→Sync migration
-            // all route through one point — none can leak them (e.g. a PTY
+            // so the live push and the connect-heal sweep
+            // both route through one point — none can leak them (e.g. a PTY
             // capture's raw transcript / agent session id). `title` stays local.
             let row = nodespace_sync::migration::push::node_row(&node);
             // OCC base = local.version - 1, valid only for the single-writer-per-
@@ -7998,33 +7998,26 @@ mod tests {
         );
     }
 
-    /// Core→Sync migration retry, not a live push: `MigrationPlan::run` calls
-    /// `push_children_edges` with `retire_stale_parents: false` for every
-    /// migratable node (a fresh tenant has nothing to retire, so a first-ever
-    /// migration never needs the backstop) and never touches
-    /// `SyncStateManager` — it writes straight through `PostgrestWriter`. So an
-    /// interrupted-then-resumed migration leaves every migrated id reading as
-    /// "never synced" to this device, and if a local move races the gap between
-    /// the interrupted attempt and the retry, the retry's `false` flag means it
-    /// inserts the new `has_child` edge but never revisits the old one — the
-    /// exact gap the migration now closes by kicking a connect-heal sweep pass
-    /// right after it completes.
+    /// A bulk edge push that is interrupted and resumed, not a live push: the bulk path
+    /// calls `push_children_edges` with `retire_stale_parents: false` for every node
+    /// (a fresh tenant has nothing to retire) and never touches `SyncStateManager`, so
+    /// every pushed id reads as "never synced" to this device. If a local move races
+    /// the gap between the interrupted attempt and the retry, the retry's `false` flag
+    /// inserts the new `has_child` edge but never revisits the old one; the connect-heal
+    /// sweep is what closes that gap.
     ///
     /// Unlike the sibling repro above (`..._unedited_offline_move`), where only
     /// the independently-edited P2 needs to be unsynced to drag the untouched X
-    /// in as one of its current children, NOTHING here is ever marked synced —
-    /// modeling the migration path's own bookkeeping directly — so P1, P2 and X
-    /// all land as `AlreadyPresent` on their own and P2 (X's current local
+    /// in as one of its current children, NOTHING here is ever marked synced, so P1,
+    /// P2 and X all land as `AlreadyPresent` on their own and P2 (X's current local
     /// parent) is swept without needing any node to be edited.
     ///
-    /// The has_child pushes themselves go through the real
-    /// `push_children_edges` primitive `MigrationPlan::run` calls (imported
-    /// above), exercised twice — once for the interrupted first attempt, once
-    /// for the resumed one — so this proves the sweep this migration now
-    /// triggers is a real backstop for the race, not just that the backstop
-    /// exists somewhere.
+    /// The has_child pushes themselves go through the real `push_children_edges`
+    /// primitive (imported above), exercised twice, once for the interrupted first
+    /// attempt and once for the resumed one, so this proves the sweep is a real
+    /// backstop for the race, not just that the backstop exists somewhere.
     #[tokio::test]
-    async fn push_sweep_retires_a_migration_retry_duplicate_edge_after_a_racing_local_move() {
+    async fn push_sweep_retires_a_resumed_bulk_push_duplicate_edge_after_a_racing_local_move() {
         use nodespace_core::{InsertPosition, Node, SqliteStore};
         use nodespace_sync::push::supabase::edge_id;
 
@@ -8090,32 +8083,30 @@ mod tests {
         let (ctx, _sync_state) =
             scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
 
-        // Migration's first, interrupted attempt: pushes has_child(P1, X) —
-        // `retire_stale_parents: false`, same as `MigrationPlan::run`.
+        // The bulk push's first, interrupted attempt: pushes has_child(P1, X) with
+        // `retire_stale_parents: false`.
         push_children_edges(&ns, &ctx.writer, "jwt", &p1, false)
             .await
             .unwrap();
 
-        // Before the migration retries, a local move races it: X moves to P2.
+        // Before the push retries, a local move races it: X moves to P2.
         // A pure move never bumps X's `node.version` — the exact reason
         // `push_children_edges`'s stale-parent backstop exists at all.
         ns.move_node_unchecked(&x, Some(&p2), InsertPosition::End)
             .await
             .unwrap();
 
-        // The migration resumes and walks every node as a parent again, still
-        // with `retire_stale_parents: false`. It inserts has_child(P2, X) but
-        // never looks at X's other cloud edges, so the stale has_child(P1, X)
-        // survives — the gap this migration's post-completion sweep exists to
-        // close.
+        // The push resumes and walks every node as a parent again, still with
+        // `retire_stale_parents: false`. It inserts has_child(P2, X) but never looks
+        // at X's other cloud edges, so the stale has_child(P1, X) survives — the gap
+        // the sweep exists to close.
         push_children_edges(&ns, &ctx.writer, "jwt", &p2, false)
             .await
             .unwrap();
 
-        // Nothing above ever touched `SyncStateManager` — matching
-        // `MigrationPlan::run` exactly — so every id here reads as "never
-        // synced" to this first post-migration sweep pass, same as a freshly
-        // migrated device's.
+        // Nothing above ever touched `SyncStateManager`, so every id here reads as
+        // "never synced" to this first sweep pass, same as a freshly bulk-pushed
+        // device's.
         ctx.push_unsynced_once("jwt", &CancellationToken::new())
             .await
             .unwrap();
@@ -8133,8 +8124,8 @@ mod tests {
             requests.iter().any(|(method, path, _)| method == "DELETE"
                 && path.contains(&format!("id=eq.{p1_edge}"))
                 && path.contains("sync_seq=eq.5")),
-            "the post-migration sweep retires the stale has_child(P1 -> X) edge the \
-             interrupted-then-resumed migration left behind: {requests:?}"
+            "the sweep retires the stale has_child(P1 -> X) edge the \
+             interrupted-then-resumed bulk push left behind: {requests:?}"
         );
     }
 
@@ -8290,7 +8281,7 @@ mod tests {
         );
     }
 
-    /// The edge-delete backstop of `push_children_edges` (the migration and the connect
+    /// The edge-delete backstop of `push_children_edges` (the bulk push and the connect
     /// heal) compares this device's move with a peer's: X moved here under P2, a peer moved
     /// it to P3 afterwards (the cloud's edge is newer than the move), then X was only
     /// REORDERED among P2's children, which core stamps on the same edge. The reorder is
