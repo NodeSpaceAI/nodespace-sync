@@ -907,6 +907,25 @@ fn local_row_unchanged_since_cloud(node: &nodespace_core::Node) -> bool {
     })
 }
 
+/// A version tie that the local row wins on time but that only carries the cloud's
+/// archive of a row this device still holds as the cloud's own insert.
+///
+/// An archived root is inserted by the atomic RPC (which writes no lifecycle state) and
+/// then updated to archived at the SAME version (the pushing device keeps one version
+/// number for it), so the update reaches a device that already holds the insert as a
+/// version tie that this device's row wins. When only the lifecycle state differs and
+/// the row is exactly what was last pulled from the cloud there is nothing local to
+/// defend: the state applies. Only the direction that exact sequence makes: a row the
+/// insert left active becomes archived. A late copy of the insert (active) over an
+/// archived row is a stale re-delivery and keeps the gate's answer.
+fn lifecycle_only_tie(existing: &nodespace_core::Node, incoming: &nodespace_core::Node) -> bool {
+    existing.version == incoming.version
+        && existing.lifecycle_status == "active"
+        && incoming.lifecycle_status != "active"
+        && existing.content == incoming.content
+        && local_row_unchanged_since_cloud(existing)
+}
+
 fn current_journal() -> Option<Arc<ConflictJournal>> {
     TASK_JOURNAL.try_with(Arc::clone).ok().or_else(|| {
         PROCESS_JOURNAL
@@ -2117,10 +2136,15 @@ pub async fn apply_change(
                 // Transient failure. The node replay runs to completion before this
                 // sweep, so on a full catch-up both endpoints are already present; a
                 // failure here means a live member_of edge beat its member (or its
-                // collection). Hold the cursor (Ok(false)) so the next reconnect
-                // re-pulls it once the endpoint has landed, exactly as has_child
-                // buffering does.
-                debug!(member = %member, collection = %collection, error = %e, "apply: member_of edge create failed (endpoint not landed yet) — deferring");
+                // collection). Buffer it for the landing of the missing endpoint, as
+                // has_child does (the live edge carries no sequence that would ask for
+                // a catch-up), and hold the cursor (Ok(false)) so the next reconnect
+                // re-pulls it should the buffer be lost first.
+                debug!(member = %member, collection = %collection, error = %e, "apply: member_of edge create failed (endpoint not landed yet) — buffering edge for retry");
+                buffer_edge(
+                    &mut *pending_edges.lock().await,
+                    PendingEdge::MemberOf { member, collection },
+                );
                 return Ok(Applied::no_node(false));
             }
             // Remember the cloud edge: a PK-only realtime DELETE of it can then be
@@ -2139,6 +2163,9 @@ pub async fn apply_change(
             {
                 debug!(member = %rel.out_node, collection = %rel.in_node, error = %e, "apply: member_of edge delete — local edge absent, skipping");
             }
+            // Keep the durable table bounded to edges that currently exist, as the
+            // has_child and by-id deletes do.
+            forget_edge_endpoint(order_cache, &rel.id).await;
         }
         // mentions/custom edges aren't routed through the sync apply path.
         RemoteApply::RelUpsert { .. } | RemoteApply::RelDelete { .. } => {}
@@ -3355,16 +3382,8 @@ async fn apply_node_upsert_inner(
             // already holds the insert as a version tie that this device's row wins.
             // When only the lifecycle state differs and the row is exactly what was last
             // pulled from the cloud there is nothing local to defend: the state applies.
-            let lifecycle_only = !force
-                && gate == UpsertGate::LocalRetained
-                && existing.version == cloud_version
-                // Only the direction #756 makes: a row the insert left active becomes
-                // archived. A late copy of the insert (active) over an archived row is a
-                // stale re-delivery and keeps the gate's answer.
-                && existing.lifecycle_status == "active"
-                && core.lifecycle_status != "active"
-                && existing.content == core.content
-                && local_row_unchanged_since_cloud(&existing);
+            let lifecycle_only =
+                !force && gate == UpsertGate::LocalRetained && lifecycle_only_tie(&existing, core);
             match gate {
                 UpsertGate::Apply => {
                     if !force && base.is_some_and(|b| b.local_edit_survives(&existing, core)) {
@@ -4023,8 +4042,11 @@ pub async fn apply_node_upserts_batched(
                     // purposes, but the caller must NOT mark it synced at a cloud
                     // version it declined to apply.
                     UpsertGate::LocalRetained => {
-                        // Newer only by a move's bump (see `SyncedBase`): applies.
-                        if !bases.get(&id).is_some_and(|b| b.yields_to(ex, &core)) {
+                        // Newer only by a move's bump (see `SyncedBase`): applies. So
+                        // does the archive of a row at the version it was inserted.
+                        if !bases.get(&id).is_some_and(|b| b.yields_to(ex, &core))
+                            && !lifecycle_only_tie(ex, &core)
+                        {
                             gate_declined.insert(id);
                             continue;
                         }
@@ -5128,6 +5150,51 @@ mod tests {
         .await;
         let row = apply.ns.get_node(PEER).await.unwrap().unwrap();
         assert_eq!(row.lifecycle_status, "archived");
+    }
+
+    /// The catch-up (batched) apply reads the archive-at-the-inserted-version tie like
+    /// the per-row path: it applies for a row the cloud last held, and does not for
+    /// text typed here or for a row that is not confirmed.
+    #[tokio::test]
+    async fn the_batched_apply_lands_the_archived_state_set_at_the_inserted_version() {
+        for (confirmed, local_text, cloud_text, archived) in [
+            (true, "archived doc", "archived doc", true),
+            (true, "typed here", "the cloud text", false),
+            (false, "archived doc", "archived doc", false),
+        ] {
+            let (apply, _dir) = daemon_apply(0).await;
+            bind_now(&apply).await;
+            seed_local(&apply.ns, PEER, local_text, 1).await;
+            if confirmed {
+                let mut st = apply.sync_state.lock().await;
+                st.mark_synced(PEER, 1);
+                st.confirm_local(PEER, 1);
+            }
+            let state = apply.sync_state.clone();
+            let page = vec![upsert_archived(
+                PEER,
+                1,
+                cloud_text,
+                "2000-01-01T00:00:00Z",
+                10,
+            )];
+            let pe = Arc::new(Mutex::new(Vec::new()));
+            let out = with_task_sync_state(state, async {
+                apply_node_upserts_batched(&apply.ns, &pe, &apply.order_cache, &page).await
+            })
+            .await;
+            assert!(!out.halted);
+            let row = apply.ns.get_node(PEER).await.unwrap().unwrap();
+            assert_eq!(
+                row.lifecycle_status == "archived",
+                archived,
+                "confirmed={confirmed} local={local_text:?}: {}",
+                row.lifecycle_status
+            );
+            if !archived {
+                assert_eq!(row.content, local_text);
+            }
+        }
     }
 
     /// The same tie with text typed here since the last sync is not overwritten.
@@ -8210,6 +8277,110 @@ mod tests {
             .clear_pending_member_removal(coll, member);
         apply_change(&ns, &pe, &oc, edge()).await.unwrap();
         assert_eq!(members().await, 1);
+    }
+
+    /// A live `member_of` edge that beats its member is buffered, not dropped: when
+    /// the member lands, draining the buffer files it into the collection.
+    #[tokio::test]
+    async fn a_live_member_of_edge_before_its_member_is_buffered_and_lands_later() {
+        let (ns, _dir) = test_ns().await;
+        let pe = Arc::new(Mutex::new(Vec::new()));
+        let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
+        let coll = "00000000-0000-4000-8000-000000b00001";
+        let member = "00000000-0000-4000-8000-000000b00011";
+        ns.create_node(Node::new_with_id(
+            coll.into(),
+            "collection".into(),
+            "Docs".into(),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+        let edge = RemoteApply::RelUpsert {
+            rel: Box::new(
+                serde_json::from_value(serde_json::json!({
+                    "id": nodespace_sync::push::postgrest::member_of_edge_id(coll, member),
+                    "in_node": coll,
+                    "out_node": member,
+                    "relationship_type": "member_of",
+                    "properties": {},
+                }))
+                .unwrap(),
+            ),
+        };
+
+        let applied = apply_change(&ns, &pe, &oc, edge).await.unwrap();
+        assert!(!applied.durable, "deferred: the cursor is held");
+        assert_eq!(pe.lock().await.len(), 1, "the early edge is buffered");
+
+        ns.create_node(Node::new_with_id(
+            member.into(),
+            "text".into(),
+            "arrived".into(),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+        drain_pending_edges(&ns, &pe, &oc, member).await;
+        let members = ns.get_related_nodes(coll, "member_of", "in").await.unwrap();
+        assert_eq!(members.len(), 1, "the member is in its collection");
+        assert!(pe.lock().await.is_empty());
+    }
+
+    /// A `member_of` delete that carries the full old record removes the edge and
+    /// forgets its recorded endpoints, in memory and in the durable table.
+    #[tokio::test]
+    async fn a_member_of_delete_with_the_full_record_forgets_the_recorded_endpoints() {
+        let (ns, dir) = test_ns().await;
+        let pe = Arc::new(Mutex::new(Vec::new()));
+        let state = Arc::new(Mutex::new(
+            SyncStateManager::load(dir.path().join("state.json")).unwrap(),
+        ));
+        let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::persistent(&state).await));
+        let coll = "00000000-0000-4000-8000-000000b00001";
+        let member = "00000000-0000-4000-8000-000000b00010";
+        for (id, ty) in [(coll, "collection"), (member, "text")] {
+            ns.create_node(Node::new_with_id(
+                id.into(),
+                ty.into(),
+                "x".into(),
+                serde_json::json!({}),
+            ))
+            .await
+            .unwrap();
+        }
+        let id = nodespace_sync::push::postgrest::member_of_edge_id(coll, member);
+        let rel = || {
+            Box::new(
+                serde_json::from_value::<nodespace_sync::pull::supabase::SupabaseRelationship>(
+                    serde_json::json!({
+                        "id": id,
+                        "in_node": coll,
+                        "out_node": member,
+                        "relationship_type": "member_of",
+                        "properties": {},
+                    }),
+                )
+                .unwrap(),
+            )
+        };
+
+        apply_change(&ns, &pe, &oc, RemoteApply::RelUpsert { rel: rel() })
+            .await
+            .unwrap();
+        assert!(state.lock().await.edge_endpoints(&id).is_some());
+        assert!(oc.lock().await.endpoints.contains_key(&id));
+
+        apply_change(&ns, &pe, &oc, RemoteApply::RelDelete { rel: rel() })
+            .await
+            .unwrap();
+        assert!(ns
+            .get_related_nodes(coll, "member_of", "in")
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(!oc.lock().await.endpoints.contains_key(&id), "memory");
+        assert!(state.lock().await.edge_endpoints(&id).is_none(), "durable");
     }
 
     /// A mixed page: some `member_of` edges have both endpoints present, one is

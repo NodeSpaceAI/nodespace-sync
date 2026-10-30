@@ -1165,7 +1165,11 @@ impl PostgrestWriter {
             LocalParent::Unknown => anyhow::bail!(
                 "cannot tell whether node {id} is a root (local parent lookup failed); not guessing"
             ),
-            _ if is_person => self.insert_plain_node(jwt, node, version).await,
+            _ if is_person => {
+                // The last check applies to a contact as to any other node.
+                self.permit_node_row(node).await?;
+                self.insert_plain_node(jwt, node, version).await
+            }
             LocalParent::Root => {
                 self.insert_node_with_member_of(jwt, node, collection_id, version)
                     .await
@@ -4581,6 +4585,35 @@ mod tests {
         assert_eq!(requests.lock().unwrap().len(), 1);
     }
 
+    /// A contact goes through the same last check as any node: one the built-in gate
+    /// withholds is refused before any request, while an ordinary contact is sent.
+    #[tokio::test]
+    async fn a_contact_is_judged_by_the_built_in_backstop_before_it_is_sent() {
+        use crate::built_in_policy::test_support::{put, seed};
+        use crate::chat_policy::test_support::local_store;
+        use crate::push::supabase::LocalParent;
+        let (_dir, ns) = local_store().await;
+        let seeded = put(&ns, "person", "", None, seed()).await;
+        let own = put(&ns, "person", "", None, json!({})).await;
+        let (writer, requests) = recording_writer(ChatGate::by_type_only()).await;
+        let writer = writer.with_built_in_gate(BuiltInGate::new(ns));
+
+        let row = json!({"id": seeded, "node_type": "person", "content": "x", "version": 1});
+        let e = writer
+            .insert_new_node("jwt", &row, "c-1", 1, &LocalParent::Root)
+            .await
+            .unwrap_err();
+        assert!(e.downcast_ref::<BuiltInWithheld>().is_some(), "{e:#}");
+        assert!(requests.lock().unwrap().is_empty(), "nothing was sent");
+
+        let row = json!({"id": own, "node_type": "person", "content": "x", "version": 1});
+        writer
+            .insert_new_node("jwt", &row, "c-1", 1, &LocalParent::Root)
+            .await
+            .expect("an ordinary contact is sent");
+        assert_eq!(requests.lock().unwrap().len(), 1);
+    }
+
     #[tokio::test]
     async fn the_writer_refuses_what_the_store_cannot_classify_as_not_final() {
         let (writer, requests) = recording_writer(ChatGate::by_type_only()).await;
@@ -4620,6 +4653,16 @@ mod tests {
         assert!(
             methods >= 11,
             "the guard saw {methods} methods; the parse is off"
+        );
+        // The first-insert method has three arms; the person arm is judged on its own.
+        let person_arm = impl_src
+            .split("_ if is_person => {")
+            .nth(1)
+            .and_then(|rest| rest.split("LocalParent::Root =>").next())
+            .expect("the person arm of insert_new_node");
+        assert!(
+            person_arm.contains("self.permit"),
+            "insert_new_node's person arm sends a row without consulting the gate"
         );
     }
 }

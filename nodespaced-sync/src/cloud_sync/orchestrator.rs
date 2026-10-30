@@ -12,7 +12,7 @@ use anyhow::anyhow;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use futures::StreamExt;
 use nodespace_core::{DomainEvent, EventEnvelope, NodeService};
-use nodespace_sync::chat_policy::{ChatGate, Subject};
+use nodespace_sync::chat_policy::{ChatGate, Judgement, Subject};
 use nodespace_sync::conflict::{
     CloudTimeCache, ConflictResolver, NodeVersionInfo, ResolutionOutcome,
 };
@@ -1038,11 +1038,12 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
                             }
                         }
                     }
-                    let jwt = task_token_rx.borrow().clone();
                     info!(
                         "realtime gap catch-up: replaying the window the live cursor is held below"
                     );
                     let cycle = catch_up_lock.lock().await;
+                    // Read after the lock: a long wait on it spans token refreshes.
+                    let jwt = task_token_rx.borrow().clone();
                     let completed = run_catch_up_cycle(
                         &config,
                         &jwt,
@@ -3820,6 +3821,27 @@ impl PushSweepContext {
 /// or rebuilt looks like, and deleting it would take the cloud's edges away from everyone.
 const MAX_INFERRED_CLOUD_REMOVALS: usize = 20;
 
+/// What to do with one owed membership removal, given the chat gate's judgement of its
+/// edge (`None` when the note is gone or is a person, which are never sent).
+#[derive(Debug, PartialEq, Eq)]
+enum OwedRemoval {
+    /// Send the delete.
+    Send,
+    /// Nothing to send and nothing more owed: the removal is final (a chat is withheld
+    /// for good, a missing note or a person has no cloud edge to delete).
+    Settle,
+    /// The local store could not classify an endpoint: ask again on the next connect.
+    KeepOwed,
+}
+
+fn owed_removal_disposition(judgement: Option<Judgement>) -> OwedRemoval {
+    match judgement {
+        Some(Judgement::Permitted) => OwedRemoval::Send,
+        Some(Judgement::CouldNotClassify) => OwedRemoval::KeepOwed,
+        Some(Judgement::Chat) | None => OwedRemoval::Settle,
+    }
+}
+
 /// What the removal reconcile did, for the log and the tests.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct MemberOfReconcile {
@@ -3888,15 +3910,26 @@ impl PushSweepContext {
                     continue;
                 }
             };
-            let sendable = local
-                .is_some_and(|n| !nodespace_sync::node_kinds::is_person(&n.node_type))
-                && self
-                    .chat_gate
-                    .permits(Subject::Edge {
-                        from: &member,
-                        to: &collection,
-                    })
-                    .await;
+            let judgement = match local.as_ref() {
+                Some(n) if !nodespace_sync::node_kinds::is_person(&n.node_type) => Some(
+                    self.chat_gate
+                        .judge(Subject::Edge {
+                            from: &member,
+                            to: &collection,
+                        })
+                        .await,
+                ),
+                _ => None,
+            };
+            let sendable = match owed_removal_disposition(judgement) {
+                OwedRemoval::Send => true,
+                OwedRemoval::Settle => false,
+                OwedRemoval::KeepOwed => {
+                    warn!(member = %member, collection = %collection, "membership removal reconcile: owed removal's endpoints could not be classified — kept owed");
+                    still_owed.insert((collection, member));
+                    continue;
+                }
+            };
             // Filed in the collection again since (while the live push was not running to
             // withdraw the debt): the removal no longer applies, and the cloud edge it
             // would delete is the membership the person put back.
@@ -13541,6 +13574,26 @@ mod tests {
                 assert_eq!(kept, n, "and they stay in the base for the next connect");
             }
         }
+    }
+
+    /// An owed removal is settled without a send only when it is final (a chat, a gone
+    /// note, a person); an endpoint the gate could not classify stays owed.
+    #[test]
+    fn an_owed_removal_the_gate_cannot_classify_stays_owed() {
+        assert_eq!(
+            owed_removal_disposition(Some(Judgement::Permitted)),
+            OwedRemoval::Send
+        );
+        assert_eq!(
+            owed_removal_disposition(Some(Judgement::Chat)),
+            OwedRemoval::Settle,
+            "a chat edge is withheld for good"
+        );
+        assert_eq!(owed_removal_disposition(None), OwedRemoval::Settle);
+        assert_eq!(
+            owed_removal_disposition(Some(Judgement::CouldNotClassify)),
+            OwedRemoval::KeepOwed
+        );
     }
 
     /// The database refusing a removal made here (a restricted collection) is reported:
