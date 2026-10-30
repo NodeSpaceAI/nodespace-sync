@@ -213,7 +213,12 @@ export async function startBridge(opts: BridgeOptions): Promise<Bridge> {
   }
 
   function events(): Response {
-    if (clients.size >= MAX_STREAMS) return refuse(429, 'too many event streams');
+    if (clients.size >= MAX_STREAMS) {
+      // Not a token problem: the page keeps its token and retries.
+      const full = refuse(503, 'too many event streams; close another tab');
+      full.headers.set('Retry-After', '2');
+      return full;
+    }
     ensureRelays();
     let client: Client;
     let beat: ReturnType<typeof setInterval>;
