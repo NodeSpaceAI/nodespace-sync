@@ -9568,6 +9568,8 @@ mod tests {
         assert!(ns.get_node(&n1).await.unwrap().is_none());
         // The delete reaching the cloud is the cue for the person to create the id again.
         let (sent_tx, mut sent_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let done_rx = std::sync::Mutex::new(done_rx);
         let (ns2, id2) = (ns.clone(), n1.clone());
         tokio::spawn(async move {
             sent_rx.recv().await;
@@ -9582,11 +9584,18 @@ mod tests {
             })
             .await
             .expect("re-create the note");
+            let _ = done_tx.send(());
         });
         let script: Arc<crate::push::test_server::Script> = Arc::new(move |_nth, path| {
             if path.contains("select=") {
-                // The probe answers late, after the note has been created again.
-                std::thread::sleep(std::time::Duration::from_millis(500));
+                // The probe answers late, after the note has been created again: wait for
+                // that write itself (bounded), not for a fixed time.
+                tokio::task::block_in_place(|| {
+                    let _ = done_rx
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(std::time::Duration::from_secs(10));
+                });
                 (503, "still down".to_string())
             } else {
                 let _ = sent_tx.send(());
@@ -9623,17 +9632,25 @@ mod tests {
         let (_ldir, ns) = local_store().await;
         let back = put(&ns, "text", "re-created note", None, json!({})).await;
         let (go_tx, mut go_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let done_rx = std::sync::Mutex::new(done_rx);
         let (ns2, id2) = (ns.clone(), back.clone());
         tokio::spawn(async move {
             go_rx.recv().await;
             let version = ns2.get_node(&id2).await.unwrap().unwrap().version;
             ns2.delete_node(&id2, version).await.unwrap();
+            let _ = done_tx.send(());
         });
         let script: Arc<crate::push::test_server::Script> = Arc::new(move |_nth, path| {
             if path.starts_with("/rest/v1/nodes?id=eq.gone-1") {
                 // The person deletes the note again during this request.
                 let _ = go_tx.send(());
-                std::thread::sleep(std::time::Duration::from_millis(500));
+                tokio::task::block_in_place(|| {
+                    let _ = done_rx
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(std::time::Duration::from_secs(10));
+                });
                 (200, r#"[{"id":"gone-1","version":4}]"#.to_string())
             } else {
                 (500, format!("unexpected request: {path}"))
