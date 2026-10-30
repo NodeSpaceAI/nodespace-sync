@@ -1,7 +1,7 @@
-//! Sync state persistence — cursors, version maps, pending confirmations.
+//! Sync state persistence — cursors, version maps, the pending-delete outbox.
 //!
 //! Tracks which nodes have been synced, the last cloud change-stream cursor
-//! position, and any nodes pending write confirmation after a partial failure.
+//! position, and the deletes the cloud still owes.
 //! State survives app restarts and drives the reconciliation sweep on reconnect.
 //!
 //! ## Storage split

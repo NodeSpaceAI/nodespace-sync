@@ -60,7 +60,7 @@ pub fn node_row(node: &Node) -> Value {
     })
 }
 
-/// What happened when migrating one node — distinguished so the report can tell a
+/// What happened when pushing one node — distinguished so the caller can tell a
 /// benign re-run skip apart from a real RLS drop (a lost node).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NodePushOutcome {
@@ -92,7 +92,7 @@ pub fn first_refusal_report(id: &str) -> bool {
 /// node under a parent as a plain row.
 ///
 /// A `23505` duplicate-PK means a row with this id is already in cloud — reported
-/// as `AlreadyPresent` (never as a push), so a re-run after a partial migration is
+/// as `AlreadyPresent` (never as a push), so a re-run after a partial push is
 /// safe and a caller holding diverged local content can reconcile it.
 pub async fn push_node(
     ns: &NodeService,
@@ -108,7 +108,7 @@ pub async fn push_node(
     if crate::node_kinds::is_person(&node.node_type)
         && matches!(writer.probe_node(jwt, &node.id).await, Ok(Some(_)))
     {
-        debug!(node_id = %node.id, "migration: person already present in the workspace — cloud row untouched");
+        debug!(node_id = %node.id, "push: person already present in the workspace — cloud row untouched");
         return Ok(NodePushOutcome::AlreadyPresent);
     }
     // Only a root is filed into `collection` (ADR-059 section 2); a node under a
@@ -121,7 +121,7 @@ pub async fn push_node(
     {
         Ok(InsertNodeOutcome::Inserted { .. }) => Ok(NodePushOutcome::Pushed),
         Ok(InsertNodeOutcome::AlreadyPresent) => {
-            debug!(node_id = %node.id, "migration: node already present (23505) — cloud row untouched");
+            debug!(node_id = %node.id, "push: node already present (23505) — cloud row untouched");
             Ok(NodePushOutcome::AlreadyPresent)
         }
         Ok(InsertNodeOutcome::RlsRejected) => {
@@ -130,7 +130,7 @@ pub async fn push_node(
             if first_refusal_report(&node.id) {
                 warn!(node_id = %node.id, node_type = %node.node_type, "the cloud refused this node — not uploaded; it is offered again on later sweeps without further reports until the daemon restarts");
             } else {
-                debug!(node_id = %node.id, "migration: node insert RLS-rejected again — NOT migrated");
+                debug!(node_id = %node.id, "push: node insert RLS-rejected again — not uploaded");
             }
             Ok(NodePushOutcome::RlsRejected)
         }
@@ -142,7 +142,7 @@ pub async fn push_node(
         // writer classifies (an unexpected status carrying the SQLSTATE) — same
         // meaning: the row is present and unwritten.
         Err(e) if e.to_string().contains(SQLSTATE_UNIQUE_VIOLATION) => {
-            debug!(node_id = %node.id, "migration: node already present (23505)");
+            debug!(node_id = %node.id, "push: node already present (23505)");
             Ok(NodePushOutcome::AlreadyPresent)
         }
         Err(e) => Err(e),
@@ -479,7 +479,7 @@ async fn push_one_child_edge(
         match writer.insert_relationship(jwt, &edge).await? {
             WriteOutcome::Applied { .. } => pushed += 1,
             WriteOutcome::NotApplied => {
-                warn!(parent = %parent_id, child = %child_id, "migration: edge insert RLS-rejected");
+                warn!(parent = %parent_id, child = %child_id, "push: edge insert RLS-rejected");
                 // Nothing landed under this parent — retiring the child's
                 // OTHER cloud edge(s) now would leave it parentless in the
                 // cloud, so skip the backstop for this child entirely.
