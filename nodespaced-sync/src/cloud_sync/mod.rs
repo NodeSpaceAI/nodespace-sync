@@ -2017,6 +2017,84 @@ mod tests {
         );
     }
 
+    /// Switching between databases hands each its own live state, the same one on every
+    /// lookup, and a switch back finds what the other database left unsaved untouched.
+    #[tokio::test]
+    async fn switching_databases_keeps_one_independent_live_state_per_database() {
+        let root_dir = tempfile::tempdir().unwrap();
+        let state_root = root_dir.path().join("state-root");
+        let db_dir = tempfile::tempdir().unwrap();
+        let (file_a, file_b) = (db_dir.path().join("a.db"), db_dir.path().join("b.db"));
+        std::fs::write(&file_a, b"a").unwrap();
+        std::fs::write(&file_b, b"b").unwrap();
+        let boot =
+            load_sync_state_for_db(&state_root, "alice", "boot", &db_dir.path().join("boot.db"))
+                .await
+                .unwrap();
+        let states = SyncStates::new(
+            state_root.clone(),
+            "alice".into(),
+            "boot".into(),
+            boot.clone(),
+        );
+
+        let a1 = states.get("db-a", &file_a).await.unwrap();
+        let b1 = states.get("db-b", &file_b).await.unwrap();
+        assert!(!Arc::ptr_eq(&a1, &b1), "two databases never share a state");
+        assert!(
+            !Arc::ptr_eq(&a1, &boot),
+            "a switched database is not the boot state"
+        );
+        assert!(Arc::ptr_eq(
+            &states.get("boot", &file_a).await.unwrap(),
+            &boot
+        ));
+
+        a1.lock().await.set_bound_person_id("person-a", "uid-a");
+        assert_eq!(
+            b1.lock().await.bound_person_id(),
+            None,
+            "B does not see A's bind"
+        );
+
+        // Back to A: the same live instance, with the unsaved bind still in it.
+        let a2 = states.get("db-a", &file_a).await.unwrap();
+        assert!(Arc::ptr_eq(&a1, &a2));
+        assert_eq!(a2.lock().await.bound_person_id(), Some("person-a".to_string()));
+    }
+
+    /// An evicted database is loaded afresh from its file on the next lookup: what was
+    /// saved is there, what was never saved is not.
+    #[tokio::test]
+    async fn an_evicted_database_state_is_reloaded_from_its_file() {
+        let root_dir = tempfile::tempdir().unwrap();
+        let state_root = root_dir.path().join("state-root");
+        let db_dir = tempfile::tempdir().unwrap();
+        let file = db_dir.path().join("a.db");
+        std::fs::write(&file, b"a").unwrap();
+        let boot =
+            load_sync_state_for_db(&state_root, "alice", "boot", &db_dir.path().join("boot.db"))
+                .await
+                .unwrap();
+        let states = SyncStates::new(state_root, "alice".into(), "boot".into(), boot);
+
+        let live = states.get("db-a", &file).await.unwrap();
+        {
+            let mut st = live.lock().await;
+            st.set_bound_person_id("person-a", "uid-a");
+            st.save().unwrap();
+            st.set_bound_person_id("person-unsaved", "uid-unsaved");
+        }
+        states.evict("db-a").await;
+
+        let fresh = states.get("db-a", &file).await.unwrap();
+        assert!(
+            !Arc::ptr_eq(&live, &fresh),
+            "eviction drops the cached instance"
+        );
+        assert_eq!(fresh.lock().await.bound_person_id(), Some("person-a"));
+    }
+
     /// A database restored from a backup (or rebuilt) as a new file under the same sync
     /// state: the membership base the state kept is for the old one and must go.
     #[tokio::test]
