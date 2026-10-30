@@ -27,7 +27,7 @@ const need = (k: string) => {
 };
 const WORK = process.env.UI_BROWSER_DIR ?? join(tmpdir(), 'nodespace-sync-web-harness');
 process.env.PLAYWRIGHT_BROWSERS_PATH ??= join(WORK, 'pw-browsers');
-const DIR = process.env.WEB_HARNESS_DIR ?? '/private/tmp/nswh-test';
+const DIR = process.env.WEB_HARNESS_DIR ?? `/private/tmp/nswh-test-${process.getuid!()}`;
 const DAEMON = process.env.WEB_HARNESS_DAEMON ?? join(ROOT, 'target/debug/nodespaced');
 const SCHEMA = 'tenant_wsweb';
 const WS_NAME = 'Web Workspace';
