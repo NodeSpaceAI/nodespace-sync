@@ -32,4 +32,13 @@ describe('the web bridge and the plugin agree on the commands', () => {
     }
     expect(checked).toBe(registered.length);
   });
+  test('the browser simulation expects the same argument keys as the bridge declares', () => {
+    const mock = readFileSync(join(ROOT, 'scripts/ui-browser/tauri-mock.ts'), 'utf8');
+    const block = /const ARG_KEYS[^{]*\{([^}]*)\}/.exec(mock)![1];
+    const mockKeys: Record<string, string> = {};
+    for (const m of block.matchAll(/(\w+):\s*'([^']*)'/g)) mockKeys[m[1]] = m[2];
+    const declared: Record<string, string> = {};
+    for (const [name, c] of Object.entries(COMMANDS)) if (Object.keys(c.args).length) declared[name] = Object.keys(c.args).sort().join(',');
+    expect(mockKeys).toEqual(declared);
+  });
 });
