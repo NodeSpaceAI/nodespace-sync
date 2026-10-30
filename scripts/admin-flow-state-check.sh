@@ -31,14 +31,20 @@ BIN="${1:-$SYNC/target/debug/nodespaced}"
 [ -x "$BIN" ] || { echo "✗ daemon binary not found/executable: $BIN (build it first: cargo build -p nodespaced-sync)"; exit 1; }
 command -v sqlite3 >/dev/null || { echo "✗ sqlite3 not found on PATH"; exit 1; }
 
-TMP="$(mktemp -d)"
+TMP="$(mktemp -d)" || exit 1
 trap 'rm -rf "$TMP"' EXIT
+# The daemon derives its registry (databases-<user>.toml), sync-state file and lock from
+# HOME / NODESPACE_HOME, and this check must never write into the developer's real home.
+mkdir -p "$TMP/home/.nodespace"
+export HOME="$TMP/home"
+export NODESPACE_HOME="$TMP/home/.nodespace"
 DB="$TMP/db"
 COLL="c0000000-0000-0000-0000-000000000001"   # the retired default id: no collection row exists any more; as a binding it means "unfiled", so new nodes are pushed with no collection
-# Read a database-settings field from the daemon's local SQLite store.
+# Read a field of the sync settings node (the `sync-database-settings` bucket, ADR-083) from the
+# daemon's local SQLite store.
 settings_field() { # $1 = field name
   sqlite3 "$DB" \
-    "SELECT json_extract(properties,'\$.\"database-settings\".$1') FROM node WHERE id='database-settings-singleton';" \
+    "SELECT COALESCE(json_extract(properties,'\$.\"sync-database-settings\".$1'), json_extract(properties,'\$.$1')) FROM node WHERE id='database-settings-singleton';" \
     2>/dev/null
 }
 

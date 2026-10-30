@@ -18,7 +18,7 @@ SYNC="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BIN="${1:-$SYNC/target/debug/nodespaced}"
 [ -x "$BIN" ] || { echo "✗ daemon binary not found/executable: $BIN (build it first: cargo build -p nodespaced-sync)"; exit 1; }
 
-TMP="$(mktemp -d)"
+TMP="$(mktemp -d)" || exit 1
 trap 'rm -rf "$TMP"' EXIT
 # Isolate the daemon from the real home: it resolves ~/.nodespace (the database registry, the
 # sync-state file, the lock) from HOME / NODESPACE_HOME, and this check must never write there.
