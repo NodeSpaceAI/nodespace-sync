@@ -1020,6 +1020,9 @@ impl CloudSyncSvc {
         }
         let ns = super::write_tenant_binding(&self.manager, db_id, "", "", false).await?;
         crate::sync_settings::set_auth_status(&ns, crate::sync_settings::AUTH_LOCAL).await?;
+        // A seeded person archived ahead of an adoption that never ran is the
+        // database's own person again once it is local-only.
+        super::seed_adoption::restore_unadopted_seed(&ns, &sync_state).await;
         {
             let mut st = sync_state.lock().await;
             st.clear_bind_record();
@@ -7561,6 +7564,46 @@ mod tests {
         let st = svc.sync_state.lock().await;
         assert!(st.synced_node_ids().contains("note-1"));
         assert_eq!(st.workspace_terminal(), Some(WorkspaceTerminal::Suspended));
+    }
+
+    /// A member's seeded person archived at session start, with the session ended by an
+    /// unbind before any catch-up restored or merged it, is the local-only database's
+    /// own person again.
+    #[tokio::test]
+    async fn unbinding_gives_back_a_seed_archived_for_an_adoption_that_never_ran() {
+        let (svc, _dir, _pg) = rpc_svc(
+            &[entry_row("tenant_acme", "Acme", "person-a")],
+            MEMBER_BOUND,
+        )
+        .await;
+        CloudSyncServiceGrpc::bind_tenant(&svc, bind_request("tenant_acme", ""))
+            .await
+            .unwrap();
+        let ns = registry_ns(&svc, &svc.default_db_id).await;
+        let seed = svc
+            .sync_state
+            .lock()
+            .await
+            .local_seed_person_id()
+            .map(String::from)
+            .expect("the bind recorded the seeded person");
+        let node = ns.get_node(&seed).await.unwrap().unwrap();
+        ns.update_node(
+            &seed,
+            node.version,
+            nodespace_core::NodeUpdate::new().with_lifecycle_status("archived".to_string()),
+        )
+        .await
+        .unwrap();
+
+        CloudSyncServiceGrpc::bind_tenant(&svc, bind_request("", ""))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            ns.get_node(&seed).await.unwrap().unwrap().lifecycle_status,
+            "active"
+        );
     }
 
     /// A database confirmed for one workspace and later bound to another is asked
