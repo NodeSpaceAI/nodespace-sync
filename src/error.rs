@@ -46,10 +46,6 @@ pub struct NodeSyncState {
     /// therefore record nothing here: neither leaves the local row holding the cloud
     /// content.
     pub last_synced_cloud_version: u64,
-    /// Version awaiting cloud confirmation (partial write recovery)
-    pub pending_confirmation: Option<u64>,
-    /// For non-idempotent operations (RELATE), derived from operation semantics
-    pub idempotency_key: Option<String>,
     /// The LOCAL row version at which this device's row held exactly the cloud's
     /// content: set when a pull landed the cloud row (the version it landed at, which
     /// after a version tie the cloud won is ONE ABOVE `last_synced_cloud_version`) and
@@ -133,8 +129,6 @@ impl NodeSyncState {
         Self {
             node_id: node_id.into(),
             last_synced_cloud_version: 0,
-            pending_confirmation: None,
-            idempotency_key: None,
             confirmed_local_version: 0,
             incoming_from_cloud: false,
             incoming_content: None,

@@ -5922,8 +5922,8 @@ mod tests {
         // No sync-state entry at all: never synced (create-race).
         assert!(!node_has_prior_sync(None));
 
-        // A fresh entry (e.g. from `mark_pending_confirmation` before the ack
-        // ever landed) still reads as never-synced — `last_synced_cloud_version`
+        // A fresh entry (e.g. one created by `note_incoming` before the row
+        // landed) still reads as never-synced — `last_synced_cloud_version`
         // stays at its `0` default until a push is actually confirmed.
         let fresh = NodeSyncState::new("n1");
         assert!(!node_has_prior_sync(Some(&fresh)));
