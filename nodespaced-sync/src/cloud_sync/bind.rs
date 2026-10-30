@@ -514,8 +514,24 @@ pub(crate) async fn bind_workspace(
 
     // Success: record the sync-person and the connected state. The person id lives
     // in the daemon's sync state (the `sync-person` subtype does not exist yet).
+    // The recorded seed outlives an unbind, but one whose row is gone withholds nothing
+    // and would keep the freshly planned seed from being recorded. A read that fails
+    // leaves it alone.
+    let recorded_seed = ctx
+        .sync_state
+        .lock()
+        .await
+        .local_seed_person_id()
+        .map(str::to_string);
+    let recorded_seed_gone = match &recorded_seed {
+        Some(id) => matches!(ctx.ns.get_node(id).await, Ok(None)),
+        None => false,
+    };
     let saved = {
         let mut st = ctx.sync_state.lock().await;
+        if recorded_seed_gone && st.local_seed_person_id() == recorded_seed.as_deref() {
+            st.clear_local_seed();
+        }
         st.set_bound_person_id(&plan.person, &uid);
         let prior_removal_at = st.removal_at();
         // Only the account the removal was applied to can be re-admitted from it,

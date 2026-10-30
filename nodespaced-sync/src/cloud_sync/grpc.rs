@@ -6732,6 +6732,62 @@ mod tests {
         svc.deactivate_locked().await;
     }
 
+    /// A recorded seed whose row is gone withholds nothing: the next member bind records
+    /// the person it plans as the seed in its place, and the adoption flag starts over.
+    #[tokio::test]
+    async fn a_rebind_replaces_a_recorded_seed_whose_row_is_gone() {
+        let worker = Arc::new(crate::auth::fake_worker::FakeWorker::start().await);
+        let pg = postgrest_with(
+            &[entry_row("tenant_acme", "Acme Inc", "person-ws-1")],
+            MEMBER_BOUND,
+        )
+        .await;
+        let (svc, _dir, _pg) = svc_for_worker_with(&worker, "", pg).await;
+        let default_ns = registry_ns(&svc, &svc.default_db_id).await;
+        let seed = super::super::bind::first_local_person(&default_ns)
+            .await
+            .unwrap()
+            .unwrap();
+
+        browser_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
+        assert_eq!(
+            svc.sync_state.lock().await.local_seed_person_id(),
+            Some(seed.id.as_str())
+        );
+        svc.sync_state.lock().await.set_local_seed_adopted(true);
+
+        default_ns
+            .delete_node(&seed.id, seed.version)
+            .await
+            .unwrap();
+        let replacement = "00000000-0000-4000-8000-0000000000b3";
+        default_ns
+            .create_node(nodespace_core::Node::new_with_id(
+                replacement.into(),
+                "person".into(),
+                String::new(),
+                serde_json::json!({ "person": { "email": "local@example.test" } }),
+            ))
+            .await
+            .unwrap();
+
+        CloudSyncServiceGrpc::bind_tenant(&svc, bind_request("", ""))
+            .await
+            .unwrap();
+        svc.do_sign_out().await;
+        browser_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
+
+        let st = svc.sync_state.lock().await;
+        assert_eq!(
+            st.local_seed_person_id(),
+            Some(replacement),
+            "the surviving local person is the one withheld"
+        );
+        assert!(!st.local_seed_adopted());
+        drop(st);
+        svc.deactivate_locked().await;
+    }
+
     #[tokio::test]
     async fn the_owners_first_bind_passes_its_local_person_with_the_fields() {
         let worker = Arc::new(crate::auth::fake_worker::FakeWorker::start().await);
