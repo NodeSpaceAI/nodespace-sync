@@ -1720,12 +1720,18 @@ where
                 biased;
                 _ = self.cancel.cancelled() => {
                     info!("supabase push consumer: cancelled");
+                    // Deletes still queued for this consumer were never handled.
+                    let mut queued = Vec::new();
+                    while let Ok(ev) = self.rx.try_recv() {
+                        queued.push(ev);
+                    }
+                    self.park_unhandled_deletes(&queued).await;
                     return;
                 }
                 event = self.rx.recv() => match event {
                     Ok(ev) => ev,
                     Err(broadcast::error::RecvError::Lagged(n)) => {
-                        warn!(missed = n, "supabase push: lagged behind broadcast — relying on reconciliation sweep");
+                        warn!(missed = n, "supabase push: lagged behind broadcast — the reconciliation sweep recovers missed upserts, but a missed delete is not recovered (the sweep walks the local snapshot)");
                         continue;
                     }
                     Err(broadcast::error::RecvError::Closed) => {
@@ -1747,7 +1753,7 @@ where
                     Ok(ev) => batch.push(ev),
                     Err(broadcast::error::TryRecvError::Empty) => break,
                     Err(broadcast::error::TryRecvError::Lagged(n)) => {
-                        warn!(missed = n, "supabase push: lagged behind broadcast — relying on reconciliation sweep");
+                        warn!(missed = n, "supabase push: lagged behind broadcast — the reconciliation sweep recovers missed upserts, but a missed delete is not recovered (the sweep walks the local snapshot)");
                     }
                     Err(broadcast::error::TryRecvError::Closed) => break,
                 }
@@ -1783,17 +1789,62 @@ where
             // through a transient 5xx this is what actually re-sends the delete.
             self.drain_pending_deletes().await;
 
-            for env in coalesce_push_batch(batch) {
-                // Stay responsive to shutdown mid-burst; anything not yet pushed is
-                // recovered by the connect-heal reconciliation sweep.
+            let mut pending = coalesce_push_batch(batch).into_iter();
+            while let Some(env) = pending.next() {
+                // Stay responsive to shutdown mid-burst. An unpushed create or edit is
+                // recovered by the connect-heal reconciliation sweep, but a delete is
+                // not (the node is gone from the local snapshot the sweep walks), so
+                // the deletes of the rest of the burst are parked in the outbox first.
                 if self.cancel.is_cancelled() {
                     info!("supabase push consumer: cancelled mid-burst");
+                    let mut unhandled = vec![env];
+                    unhandled.extend(pending);
+                    while let Ok(ev) = self.rx.try_recv() {
+                        unhandled.push(ev);
+                    }
+                    self.park_unhandled_deletes(&unhandled).await;
                     return;
                 }
                 if let Err(e) = self.handle_event(env).await {
                     self.note_push_failed();
                     error!(error = %e, "supabase push: event handler errored");
                 }
+            }
+        }
+    }
+
+    /// Park the cloud delete of every local `NodeDeleted` in `events`, which this
+    /// consumer is stopping without having handled. Walked in order so a later create
+    /// of the same id (a new note) cancels the owed delete, as in the live path. A
+    /// delete that stays on the device (settings node, chat policy) or came from the
+    /// cloud is not parked. Persisted once.
+    async fn park_unhandled_deletes(&self, events: &[EventEnvelope]) {
+        let Some(state) = &self.sync_state else {
+            return;
+        };
+        if !*self.sync_enabled_rx.borrow() {
+            return;
+        }
+        let mut parked = false;
+        for env in events {
+            match &env.event {
+                DomainEvent::NodeCreated { .. } => self.forget_owed_delete_of_created(env).await,
+                DomainEvent::NodeDeleted { id, .. } => {
+                    if touches_device_local_state(&env.event)
+                        || EchoGuard::is_own_event(env.metadata.source_client_id.as_deref())
+                        || self.withheld_by_chat_policy(&env.event).await
+                    {
+                        continue;
+                    }
+                    state.lock().await.mark_pending_delete(strip_thing(id));
+                    parked = true;
+                }
+                _ => {}
+            }
+        }
+        if parked {
+            if let Err(e) = state.lock().await.save() {
+                warn!(error = %e, "supabase push: could not persist the pending-delete outbox on shutdown");
             }
         }
     }
@@ -5410,6 +5461,108 @@ mod tests {
 
     fn no_fetch(_id: String) -> GateFut {
         Box::pin(async move { Ok(None) })
+    }
+
+    type QueueConsumer = SupabasePushConsumer<fn(String) -> GateFut, GateFut>;
+
+    fn consumer_with_queue(
+        base: &str,
+        state: Arc<Mutex<SyncStateManager>>,
+        cancel: CancellationToken,
+    ) -> (broadcast::Sender<EventEnvelope>, QueueConsumer) {
+        let (event_tx, event_rx) = broadcast::channel::<EventEnvelope>(16);
+        let (_token_tx, token_rx) = watch::channel("jwt".to_string());
+        let (_gate_tx, gate_rx) = watch::channel(true);
+        let writer = PostgrestWriter::new(
+            crate::push::postgrest::PostgrestConfig::new(base, "anon", "tenant_test"),
+            Arc::new(EchoGuard::new()),
+        );
+        let consumer = SupabasePushConsumer::new(SupabasePushConsumerParams {
+            rx: event_rx,
+            echo: Arc::new(EchoGuard::new()),
+            cloud_time: Arc::new(CloudTimeCache::new()),
+            writer,
+            token_rx,
+            sync_enabled_rx: gate_rx,
+            fetch: no_fetch as fn(String) -> GateFut,
+            cancel,
+            sync_state: Some(state),
+            conflicts: None,
+            rls_rejection: None,
+            push_failed: None,
+            built_in_gate: BuiltInGate::default(),
+        });
+        (event_tx, consumer)
+    }
+
+    /// A consumer cancelled while deletes are still queued for it parks them: the
+    /// reconciliation sweep cannot see a node that is gone locally.
+    #[tokio::test]
+    async fn deletes_queued_when_the_consumer_is_cancelled_are_parked() {
+        let dir = tempfile::tempdir().unwrap();
+        let script: Arc<crate::push::test_server::Script> =
+            Arc::new(|_, _| (200, "[]".to_string()));
+        let (base, seen, state, _path) = delete_harness(script, dir.path()).await;
+        let cancel = CancellationToken::new();
+        let (tx, consumer) = consumer_with_queue(&base, state.clone(), cancel.clone());
+        tx.send(env_delete("gone-1")).unwrap();
+        tx.send(env_delete("gone-2")).unwrap();
+        cancel.cancel();
+        consumer.run().await;
+
+        let mut owed = state.lock().await.pending_deletes().to_vec();
+        owed.sort();
+        assert_eq!(owed, vec!["gone-1".to_string(), "gone-2".to_string()]);
+        assert!(seen.lock().unwrap().is_empty(), "nothing was sent");
+    }
+
+    /// Cancelled between two events of one burst: the delete not yet handled is parked.
+    #[tokio::test]
+    async fn deletes_left_in_a_burst_when_the_consumer_is_cancelled_are_parked() {
+        let dir = tempfile::tempdir().unwrap();
+        let cancel = CancellationToken::new();
+        let trip = cancel.clone();
+        let script: Arc<crate::push::test_server::Script> = Arc::new(move |_, _| {
+            trip.cancel();
+            (200, r#"[{"id":"gone-1","version":1}]"#.to_string())
+        });
+        let (base, _seen, state, _path) = delete_harness(script, dir.path()).await;
+        let (tx, consumer) = consumer_with_queue(&base, state.clone(), cancel.clone());
+        tx.send(env_delete("gone-1")).unwrap();
+        tx.send(env_delete("gone-2")).unwrap();
+        tx.send(env_delete("gone-3")).unwrap();
+        consumer.run().await;
+
+        let owed = state.lock().await.pending_deletes().to_vec();
+        assert!(
+            owed.contains(&"gone-3".to_string()) && owed.contains(&"gone-2".to_string()),
+            "the unhandled deletes are owed: {owed:?}"
+        );
+        assert!(
+            !owed.contains(&"gone-1".to_string()),
+            "the delete that went through is not owed: {owed:?}"
+        );
+    }
+
+    /// A node created again under the id of a queued delete is a new note: that delete
+    /// is not parked on shutdown.
+    #[tokio::test]
+    async fn a_delete_followed_by_a_create_of_the_id_is_not_parked_on_cancel() {
+        let dir = tempfile::tempdir().unwrap();
+        let script: Arc<crate::push::test_server::Script> =
+            Arc::new(|_, _| (200, "[]".to_string()));
+        let (base, _seen, state, _path) = delete_harness(script, dir.path()).await;
+        let cancel = CancellationToken::new();
+        let (tx, consumer) = consumer_with_queue(&base, state.clone(), cancel.clone());
+        tx.send(env_delete("again")).unwrap();
+        tx.send(env_of(DomainEvent::NodeCreated {
+            node_id: "again".into(),
+            node_type: "text".into(),
+        }))
+        .unwrap();
+        cancel.cancel();
+        consumer.run().await;
+        assert!(state.lock().await.pending_deletes().is_empty());
     }
 
     /// The delete of an admitted chat while the workspace has not reported the type family
