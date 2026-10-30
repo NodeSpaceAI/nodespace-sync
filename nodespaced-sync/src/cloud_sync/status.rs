@@ -258,7 +258,10 @@ pub(super) async fn complete_pending_wipe(
     sync_state: &Arc<Mutex<SyncStateManager>>,
     journal: &Arc<ConflictJournal>,
 ) -> anyhow::Result<()> {
-    complete_pending_wipe_with(ns, sync_state, journal, |id, version| {
+    // Always the sync service's own handle, as in `wipe_workspace_data`: the deletes
+    // must carry the origin the push channel excludes.
+    let ns = Arc::new(nodespace_sync::echo::replicated_apply_service(ns));
+    complete_pending_wipe_with(&ns, sync_state, journal, |id, version| {
         let ns = ns.clone();
         async move { delete_at_version(&ns, &id, version).await }
     })
@@ -1515,6 +1518,37 @@ mod tests {
             deleted,
             vec![uid("user-note")],
             "only the user's delete is pushed"
+        );
+    }
+
+    /// Finishing a pending removal wipe deletes as the sync service too, so none of its
+    /// deletes reach the push channel even when handed an ordinary handle.
+    #[tokio::test]
+    async fn a_completed_pending_wipes_deletes_never_reach_the_push_channel() {
+        let db = Db::new().await;
+        let mut origin = (*db.ns).clone();
+        origin.set_excluded_event_origin(nodespace_sync::echo::SYNC_SERVICE_CLIENT_ID);
+        let mut push_rx = db.ns.subscribe_to_events_excluding_origin();
+        db.bind().await;
+        db.add("ws-note", "text").await;
+        db.synced("ws-note").await;
+        set_terminal(&db.state, WorkspaceTerminal::RemovedPendingWipe).await;
+
+        let plain = Arc::new(db.ns.with_client("user"));
+        complete_pending_wipe(&plain, &db.state, &db.journal)
+            .await
+            .unwrap();
+        assert!(!db.has("ws-note").await);
+
+        let mut deleted = Vec::new();
+        while let Ok(env) = push_rx.try_recv() {
+            if let nodespace_core::DomainEvent::NodeDeleted { id, .. } = env.event {
+                deleted.push(id);
+            }
+        }
+        assert!(
+            deleted.is_empty(),
+            "the wipe's deletes are never pushed: {deleted:?}"
         );
     }
 
