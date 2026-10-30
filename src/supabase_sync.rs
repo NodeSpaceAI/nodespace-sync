@@ -1,24 +1,22 @@
 //! [`SupabaseSyncService`] — the Supabase-backend orchestrator
 //! (ADR-036).
 //!
-//! The Supabase analogue of [`crate::sync_service::CloudSyncService`]. It wires
-//! the three validated halves of the bridge into one supervised task:
+//! It wires the three validated halves of the bridge into one supervised task:
 //!
-//! - **Pull** — [`RealtimeClient`] (T3) holds the Phoenix subscription and feeds
+//! - **Pull** — [`RealtimeClient`] holds the Phoenix subscription and feeds
 //!   decoded `postgres_changes` rows — plus the subscription-coverage markers that
 //!   bracket each reconnect / token-rotation rejoin — into an `mpsc` channel;
-//!   [`SupabaseApplyLoop`] (T5) drains it, applies the L2 cloud-echo gate, and
+//!   [`SupabaseApplyLoop`] drains it, applies the L2 cloud-echo gate, and
 //!   writes survivors to the local DB via the orchestrator-supplied `apply` closure.
 //! - **Push** — [`SupabasePushConsumer`] subscribes to the local domain-event
 //!   broadcast, applies the L1/L2 echo gates, and writes through a
-//!   [`PostgrestWriter`] (T4).
+//!   [`PostgrestWriter`].
 //! - **Shared state** — one [`EchoGuard`] backs both directions so a write can't
 //!   loop between them.
 //!
-//! This is the **validation-slice** orchestrator (M1). It deliberately does NOT
-//! own reconnect/replay/sweep (T9/T10) or Supabase Auth (T13) — the JWT is
-//! handed in pre-acquired. The SurrealDB [`crate::sync_service::CloudSyncService`]
-//! is left in place during the migration window; its removal is T19.
+//! It does not own sign-in, the first-sync gate, or the reconnect catch-up and
+//! push sweeps: the daemon's orchestrator (`nodespaced-sync`) runs those around it
+//! and hands it a pre-acquired JWT.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -72,7 +70,7 @@ where
     /// Push transport config (URL, anon key, schema). The per-write JWT comes from
     /// the shared token bus, not stored separately.
     pub postgrest: PostgrestConfig,
-    /// Initial auth session (T9). When it carries a `refresh_token`, the
+    /// Initial auth session. When it carries a `refresh_token`, the
     /// orchestrator spawns the JWT-refresh loop ([`crate::auth::refresh`]) and
     /// publishes rotations onto the token bus — keeping the identity alive past
     /// the ~60-min access-token lifetime (realtime leaves+re-joins on each

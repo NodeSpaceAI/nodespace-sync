@@ -2,9 +2,11 @@
 //! plus the small status/proto mapping helpers it uses.
 //!
 //! Owns the `watch::Sender<SyncStatusEvent>` driving the `WatchSyncStatus`
-//! stream. `InitiateOAuth` runs the PKCE flow (token brokered by the cloud
-//! Worker — T13 wires it to Supabase Auth), stores the resulting JWT, and hands
-//! off to [`spawn_orchestrator`], which builds a
+//! stream. `InitiateOAuth` starts a sign-in task: it runs the PKCE flow in the
+//! browser (the token is brokered by the cloud Worker), stores the resulting JWT
+//! and binds the workspace, then waits in the first-sync gate until
+//! `ConfirmFirstSync`; nothing syncs before that. Once the first sync is
+//! confirmed, the gate hands off to [`spawn_orchestrator`], which builds a
 //! [`nodespace_sync::SupabaseSyncService`] on that JWT and bridges its status
 //! into the gRPC-facing watch channel.
 //!
@@ -381,8 +383,8 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
         }))
     }
 
-    /// Session-liveness check: refresh the token if due, else a
-    /// no-op success. The reconciliation force-sync surface is T10.
+    /// Session-liveness check: refresh the token if due, else a no-op success.
+    /// It never forces a sync.
     async fn trigger_sync(
         &self,
         _req: Request<TriggerSyncRequest>,
