@@ -628,13 +628,16 @@ impl PendingEdge {
 /// A buffered link: `(is has_child, parent or collection, child or member)`.
 pub(super) type EdgeLink = (bool, String, String);
 
-/// The link a pulled `has_child` edge row would be buffered as, matching
-/// [`PendingEdge::link_key`]. A per-row `member_of` edge that cannot apply is deferred
-/// without a buffer entry, so it has no link.
+/// The link a pulled `has_child` or `member_of` edge row would be buffered as, matching
+/// [`PendingEdge::link_key`] (the cloud stores both as `in_node` = parent or collection,
+/// `out_node` = child or member).
 pub(super) fn link_of(change: &RemoteApply) -> Option<EdgeLink> {
     match change {
         RemoteApply::RelUpsert { rel } if rel.relationship_type == "has_child" => {
             Some((true, rel.in_node.clone(), rel.out_node.clone()))
+        }
+        RemoteApply::RelUpsert { rel } if rel.relationship_type == "member_of" => {
+            Some((false, rel.in_node.clone(), rel.out_node.clone()))
         }
         _ => None,
     }
@@ -676,6 +679,33 @@ pub(super) async fn buffered_edge_endpoints(
         }
     }
     ids
+}
+
+/// Drop the buffered edge for `link`, if any: the cloud has since deleted that edge, so
+/// the landing of its missing endpoint must not create it. Reports whether one was held.
+async fn purge_buffered_link(
+    pending_edges: &Arc<Mutex<Vec<PendingEdge>>>,
+    link: (bool, &str, &str),
+) -> bool {
+    let mut buf = pending_edges.lock().await;
+    let before = buf.len();
+    buf.retain(|held| held.link_key() != link);
+    buf.len() != before
+}
+
+/// Drop every buffered `member_of` edge whose deterministic cloud id is `edge_id`: a
+/// delete that carries only the edge id names a buffered edge by this id, which no cache
+/// of applied edges holds because the edge never applied.
+async fn purge_buffered_member_of_by_id(
+    pending_edges: &Arc<Mutex<Vec<PendingEdge>>>,
+    edge_id: &str,
+) {
+    pending_edges.lock().await.retain(|held| match held {
+        PendingEdge::MemberOf { member, collection } => {
+            nodespace_sync::push::postgrest::member_of_edge_id(collection, member) != edge_id
+        }
+        PendingEdge::HasChild { .. } => true,
+    });
 }
 
 /// Put `edge` into the buffer. The same link is held once: a catch-up that pulls an
@@ -2051,6 +2081,7 @@ pub async fn apply_change(
         // no-op. Endpoints are raw TEXT ids, matching the local ids.
         RemoteApply::RelDelete { rel } if rel.relationship_type == "has_child" => {
             detach_has_child(ns, &rel.in_node, &rel.out_node).await;
+            purge_buffered_link(pending_edges, (true, &rel.in_node, &rel.out_node)).await;
             forget_local_move(order_cache, &rel.out_node).await;
             // Keep the durable table bounded to edges that currently exist —
             // this one just stopped existing.
@@ -2063,31 +2094,36 @@ pub async fn apply_change(
         // restarting — an id truly never recorded by any session (or not a
         // has_child edge) is a no-op; the relationship sweep reconciles it on
         // the next reconnect.
-        RemoteApply::RelDeleteById { id } => match resolve_edge_endpoint(order_cache, &id).await {
-            // A recorded member_of edge (collection, member): the note left the
-            // collection on another device. The id tells the two kinds apart, as
-            // both are derived from their endpoints.
-            Some((collection, member))
-                if nodespace_sync::push::postgrest::member_of_edge_id(&collection, &member)
-                    == id =>
-            {
-                if let Err(e) = ns
-                    .delete_relationship(&member, "member_of", &collection)
-                    .await
+        RemoteApply::RelDeleteById { id } => {
+            // A member_of edge still waiting in the buffer is named by its derived id.
+            purge_buffered_member_of_by_id(pending_edges, &id).await;
+            match resolve_edge_endpoint(order_cache, &id).await {
+                // A recorded member_of edge (collection, member): the note left the
+                // collection on another device. The id tells the two kinds apart, as
+                // both are derived from their endpoints.
+                Some((collection, member))
+                    if nodespace_sync::push::postgrest::member_of_edge_id(&collection, &member)
+                        == id =>
                 {
-                    debug!(member = %member, collection = %collection, error = %e, "apply: member_of edge delete (by id) — local edge absent, skipping");
+                    if let Err(e) = ns
+                        .delete_relationship(&member, "member_of", &collection)
+                        .await
+                    {
+                        debug!(member = %member, collection = %collection, error = %e, "apply: member_of edge delete (by id) — local edge absent, skipping");
+                    }
+                    forget_edge_endpoint(order_cache, &id).await;
                 }
-                forget_edge_endpoint(order_cache, &id).await;
+                Some((parent, child)) => {
+                    detach_has_child(ns, &parent, &child).await;
+                    purge_buffered_link(pending_edges, (true, &parent, &child)).await;
+                    forget_local_move(order_cache, &child).await;
+                    forget_edge_endpoint(order_cache, &id).await;
+                }
+                None => {
+                    debug!(edge_id = %id, "apply: has_child edge delete (by id) — endpoints not cached, skipping")
+                }
             }
-            Some((parent, child)) => {
-                detach_has_child(ns, &parent, &child).await;
-                forget_local_move(order_cache, &child).await;
-                forget_edge_endpoint(order_cache, &id).await;
-            }
-            None => {
-                debug!(edge_id = %id, "apply: has_child edge delete (by id) — endpoints not cached, skipping")
-            }
-        },
+        }
         // member_of (collection membership). The desktop app resolves a
         // collection's contents from its members' `member_of` edges, so a
         // recipient that only got node CONTENT (NodeUpsert never carries the edge)
@@ -2163,6 +2199,9 @@ pub async fn apply_change(
             {
                 debug!(member = %rel.out_node, collection = %rel.in_node, error = %e, "apply: member_of edge delete — local edge absent, skipping");
             }
+            // The edge may still be waiting in the buffer for an endpoint: the cloud
+            // deleted it, so the endpoint landing must not create it.
+            purge_buffered_link(pending_edges, (false, &rel.in_node, &rel.out_node)).await;
             // Keep the durable table bounded to edges that currently exist, as the
             // has_child and by-id deletes do.
             forget_edge_endpoint(order_cache, &rel.id).await;
@@ -2919,6 +2958,8 @@ async fn drain_pending_edges_for(
     order_cache: &OrderCache,
     landed: &HashSet<String>,
 ) {
+    // Known narrow residual: a delete arriving mid-drain can race a failed re-buffer of the
+    // same link, which then stays buffered until the next landing or reconnect.
     let ready: Vec<PendingEdge> = {
         let mut buf = pending_edges.lock().await;
         if buf.is_empty() || landed.is_empty() {
@@ -8325,6 +8366,199 @@ mod tests {
         let members = ns.get_related_nodes(coll, "member_of", "in").await.unwrap();
         assert_eq!(members.len(), 1, "the member is in its collection");
         assert!(pe.lock().await.is_empty());
+    }
+
+    /// The cloud deletes an edge that is still waiting in the buffer for its member: the
+    /// member landing afterwards must not file it into the collection. Both delete shapes
+    /// (the full record, and the primary key alone), for `member_of` and `has_child`.
+    #[tokio::test]
+    async fn a_delete_purges_the_buffered_edge_so_the_late_node_does_not_recreate_it() {
+        let coll = "00000000-0000-4000-8000-000000b00001";
+        let member = "00000000-0000-4000-8000-000000b00012";
+        let parent = "00000000-0000-4000-8000-000000b00002";
+        let child = "00000000-0000-4000-8000-000000b00013";
+        let mk = |id: &str, a: &str, b: &str, ty: &str| -> Box<_> {
+            Box::new(
+                serde_json::from_value::<nodespace_sync::pull::supabase::SupabaseRelationship>(
+                    serde_json::json!({
+                        "id": id, "in_node": a, "out_node": b,
+                        "relationship_type": ty, "properties": {},
+                    }),
+                )
+                .unwrap(),
+            )
+        };
+        let member_id = nodespace_sync::push::postgrest::member_of_edge_id(coll, member);
+        for shape in 0..3 {
+            let (ns, _dir) = test_ns().await;
+            let pe = Arc::new(Mutex::new(Vec::new()));
+            let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
+            for (id, ty) in [(coll, "collection"), (parent, "text")] {
+                ns.create_node(Node::new_with_id(
+                    id.into(),
+                    ty.into(),
+                    "x".into(),
+                    serde_json::json!({}),
+                ))
+                .await
+                .unwrap();
+            }
+            // Both endpoints' partners are missing, so both edges are buffered.
+            apply_change(
+                &ns,
+                &pe,
+                &oc,
+                RemoteApply::RelUpsert {
+                    rel: mk(&member_id, coll, member, "member_of"),
+                },
+            )
+            .await
+            .unwrap();
+            apply_change(
+                &ns,
+                &pe,
+                &oc,
+                RemoteApply::RelUpsert {
+                    rel: mk("hc-1", parent, child, "has_child"),
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(pe.lock().await.len(), 2, "both early edges are buffered");
+
+            match shape {
+                0 => {
+                    apply_change(
+                        &ns,
+                        &pe,
+                        &oc,
+                        RemoteApply::RelDelete {
+                            rel: mk(&member_id, coll, member, "member_of"),
+                        },
+                    )
+                    .await
+                    .unwrap();
+                    assert_eq!(pe.lock().await.len(), 1, "the member_of edge is purged");
+                    apply_change(
+                        &ns,
+                        &pe,
+                        &oc,
+                        RemoteApply::RelDelete {
+                            rel: mk("hc-1", parent, child, "has_child"),
+                        },
+                    )
+                    .await
+                    .unwrap();
+                }
+                1 => {
+                    apply_change(
+                        &ns,
+                        &pe,
+                        &oc,
+                        RemoteApply::RelDeleteById {
+                            id: member_id.clone(),
+                        },
+                    )
+                    .await
+                    .unwrap();
+                    assert_eq!(pe.lock().await.len(), 1, "the member_of edge is purged");
+                    // A has_child edge that never applied is not named by an id the buffer
+                    // holds; its full-record delete is the one that purges it.
+                    apply_change(
+                        &ns,
+                        &pe,
+                        &oc,
+                        RemoteApply::RelDelete {
+                            rel: mk("hc-1", parent, child, "has_child"),
+                        },
+                    )
+                    .await
+                    .unwrap();
+                }
+                _ => {
+                    // The by-id delete of a has_child edge that was recorded as applied.
+                    cache_edge_endpoint(&oc, "hc-1", parent, child).await;
+                    apply_change(
+                        &ns,
+                        &pe,
+                        &oc,
+                        RemoteApply::RelDeleteById { id: "hc-1".into() },
+                    )
+                    .await
+                    .unwrap();
+                    assert_eq!(pe.lock().await.len(), 1, "the has_child edge is purged");
+                    apply_change(
+                        &ns,
+                        &pe,
+                        &oc,
+                        RemoteApply::RelDeleteById {
+                            id: member_id.clone(),
+                        },
+                    )
+                    .await
+                    .unwrap();
+                }
+            }
+            assert!(pe.lock().await.is_empty(), "shape {shape}: nothing is left");
+
+            for (id, ty) in [(member, "text"), (child, "text")] {
+                ns.create_node(Node::new_with_id(
+                    id.into(),
+                    ty.into(),
+                    "arrived".into(),
+                    serde_json::json!({}),
+                ))
+                .await
+                .unwrap();
+                drain_pending_edges(&ns, &pe, &oc, id).await;
+            }
+            assert!(
+                ns.get_related_nodes(coll, "member_of", "in")
+                    .await
+                    .unwrap()
+                    .is_empty(),
+                "shape {shape}: the deleted membership is not recreated"
+            );
+            assert!(
+                ns.get_parent(child).await.unwrap().is_none(),
+                "shape {shape}: the deleted parent edge is not recreated"
+            );
+        }
+    }
+
+    /// The reconnect sweep tracks a deferred `member_of` edge by its link, so the relationship
+    /// cursor can advance once the buffer no longer holds it.
+    #[test]
+    fn a_member_of_edge_has_a_link_like_a_has_child_edge() {
+        let rel = |ty: &str| -> Box<_> {
+            Box::new(
+                serde_json::from_value::<nodespace_sync::pull::supabase::SupabaseRelationship>(
+                    serde_json::json!({
+                        "id": "e", "in_node": "coll", "out_node": "member",
+                        "relationship_type": ty, "properties": {},
+                    }),
+                )
+                .unwrap(),
+            )
+        };
+        assert_eq!(
+            link_of(&RemoteApply::RelUpsert {
+                rel: rel("member_of")
+            }),
+            Some((false, "coll".to_string(), "member".to_string()))
+        );
+        assert_eq!(
+            link_of(&RemoteApply::RelUpsert {
+                rel: rel("has_child")
+            }),
+            Some((true, "coll".to_string(), "member".to_string()))
+        );
+        assert_eq!(
+            link_of(&RemoteApply::RelUpsert {
+                rel: rel("mentions")
+            }),
+            None
+        );
     }
 
     /// A `member_of` delete that carries the full old record removes the edge and

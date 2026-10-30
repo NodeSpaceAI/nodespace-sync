@@ -1166,8 +1166,12 @@ impl PostgrestWriter {
                 "cannot tell whether node {id} is a root (local parent lookup failed); not guessing"
             ),
             _ if is_person => {
-                // The last check applies to a contact as to any other node.
-                self.permit_node_row(node).await?;
+                // The last check applies to a contact as to any other node. An admitted
+                // chat is to be filed into the private collection, which the membership
+                // RPC refuses for a person: it is never sent unfiled, so it stays here.
+                if self.permit_node_row(node).await?.is_some() {
+                    return Err(anyhow::Error::new(ChatWithheld { id: id.to_string() }));
+                }
                 self.insert_plain_node(jwt, node, version).await
             }
             LocalParent::Root => {
@@ -4612,6 +4616,36 @@ mod tests {
             .await
             .expect("an ordinary contact is sent");
         assert_eq!(requests.lock().unwrap().len(), 1);
+    }
+
+    /// A person classified as part of an admitted chat would have to be filed into the
+    /// private collection, which a plain contact insert cannot do: it is refused as a
+    /// chat rather than sent unfiled.
+    #[tokio::test]
+    async fn a_person_that_is_part_of_an_admitted_chat_is_not_sent_unfiled() {
+        use crate::push::supabase::LocalParent;
+        let setting = crate::chat_policy::ChatSyncSetting::unknown();
+        setting.set_read(Some(true));
+        setting.set_private_collection(Some("coll-1"));
+        let gate = ChatGate::by_type_only().with_setting(setting);
+        gate.record_created_here("p-1", Some("ai-chat-pty")).await;
+        let script: Arc<crate::push::test_server::Script> =
+            Arc::new(|_, _| (200, "[]".to_string()));
+        let (base, _seen, requests) = crate::push::test_server::spawn_recording(script).await;
+        let writer = PostgrestWriter::new(
+            PostgrestConfig::new(base, "anon", "tenant_test").with_typed_wire(
+                crate::typed_wire::TypedWire::with_level(crate::typed_wire::REQUIRED_LEVEL),
+            ),
+            Arc::new(EchoGuard::new()),
+        )
+        .with_chat_gate(gate);
+        let row = json!({"id": "p-1", "node_type": "person", "content": "x", "version": 1});
+        let e = writer
+            .insert_new_node("jwt", &row, "c-1", 1, &LocalParent::Root)
+            .await
+            .unwrap_err();
+        assert!(is_withheld(&e), "{e:#}");
+        assert!(requests.lock().unwrap().is_empty(), "nothing was sent");
     }
 
     #[tokio::test]

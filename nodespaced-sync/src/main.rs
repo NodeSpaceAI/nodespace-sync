@@ -1021,7 +1021,6 @@ async fn run(
     )
     // The status and conflict streams end with the rest at a stop, or they hold the drain.
     .with_serving_ended(shared.context.serving_ended.clone());
-    let status_tx_for_auto = cloud_sync.status_tx_handle();
 
     // ADR-041: teach core's cascade delete to refuse a subtree the actor cannot read
     // in full. Community keeps core's always-allow default; a Sync daemon answers from
@@ -1070,7 +1069,7 @@ async fn run(
             let auto = AutoSignin {
                 config: sync_config,
                 node_service: node_service.clone(),
-                status_tx: status_tx_for_auto,
+                status_tx: cloud_sync.status_tx_handle(),
                 registrar: cloud_sync.session_registrar(),
                 db_id: default_id.to_string(),
                 handles: cloud_sync.handles(),

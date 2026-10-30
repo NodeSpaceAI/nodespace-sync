@@ -105,7 +105,7 @@ fn every_production_writer_is_built_with_the_chat_gate() {
     }
     assert!(
         seen >= 3,
-        "expected the live, sweep and migration writers; saw {seen}"
+        "expected the live push and the sweep writers; saw {seen}"
     );
 }
 
@@ -415,8 +415,5 @@ fn every_production_writer_config_is_given_a_typed_wire() {
             from = at + 1;
         }
     }
-    assert!(
-        seen >= 2,
-        "expected the session and migration configs; saw {seen}"
-    );
+    assert!(seen >= 2, "expected the session configs; saw {seen}");
 }

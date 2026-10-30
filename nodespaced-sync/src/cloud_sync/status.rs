@@ -1492,6 +1492,8 @@ mod tests {
     #[tokio::test]
     async fn the_wipes_deletes_never_reach_the_push_channel() {
         let db = Db::new().await;
+        // The clone shares the service's origin-exclusion setting: setting it here is what
+        // makes the subscription below skip the sync service's own events.
         let mut origin = (*db.ns).clone();
         origin.set_excluded_event_origin(nodespace_sync::echo::SYNC_SERVICE_CLIENT_ID);
         let mut push_rx = db.ns.subscribe_to_events_excluding_origin();
@@ -1526,6 +1528,8 @@ mod tests {
     #[tokio::test]
     async fn a_completed_pending_wipes_deletes_never_reach_the_push_channel() {
         let db = Db::new().await;
+        // The clone shares the service's origin-exclusion setting: setting it here is what
+        // makes the subscription below skip the sync service's own events.
         let mut origin = (*db.ns).clone();
         origin.set_excluded_event_origin(nodespace_sync::echo::SYNC_SERVICE_CLIENT_ID);
         let mut push_rx = db.ns.subscribe_to_events_excluding_origin();

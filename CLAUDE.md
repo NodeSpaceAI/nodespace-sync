@@ -619,7 +619,7 @@ nodespace-sync/
 │   ├── echo/                     # Echo prevention (origin tagging + version cache)
 │   ├── conflict/                 # Conflict detection and LWW resolution
 │   ├── reconnect/                # 5-phase reconnect flow
-│   ├── migration/                # Core→Sync migration (membership stamping)
+│   ├── migration/                # Per-item push primitives shared by the live push and the sweep
 │   └── state/                    # Sync state persistence (cursors, version maps)
 ├── tests/                        # Integration tests
 ├── scripts/                      # Bun/TypeScript tooling (test gate, core-rev bump, hooks)

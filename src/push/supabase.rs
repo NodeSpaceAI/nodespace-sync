@@ -1721,10 +1721,7 @@ where
                 _ = self.cancel.cancelled() => {
                     info!("supabase push consumer: cancelled");
                     // Deletes still queued for this consumer were never handled.
-                    let mut queued = Vec::new();
-                    while let Ok(ev) = self.rx.try_recv() {
-                        queued.push(ev);
-                    }
+                    let queued = self.drain_queued();
                     self.park_unhandled_deletes(&queued).await;
                     return;
                 }
@@ -1799,15 +1796,33 @@ where
                     info!("supabase push consumer: cancelled mid-burst");
                     let mut unhandled = vec![env];
                     unhandled.extend(pending);
-                    while let Ok(ev) = self.rx.try_recv() {
-                        unhandled.push(ev);
-                    }
+                    unhandled.extend(self.drain_queued());
                     self.park_unhandled_deletes(&unhandled).await;
                     return;
                 }
                 if let Err(e) = self.handle_event(env).await {
                     self.note_push_failed();
                     error!(error = %e, "supabase push: event handler errored");
+                }
+            }
+        }
+    }
+
+    /// Every event still queued for this consumer. A lag (the buffer overran) skips the
+    /// missed events and goes on with the ones after them; only an empty or closed
+    /// channel ends the drain.
+    fn drain_queued(&mut self) -> Vec<EventEnvelope> {
+        let mut queued = Vec::new();
+        loop {
+            match self.rx.try_recv() {
+                Ok(ev) => queued.push(ev),
+                Err(broadcast::error::TryRecvError::Lagged(n)) => {
+                    warn!(missed = n, "supabase push: lagged while draining on shutdown — a missed delete is not recovered");
+                }
+                Err(
+                    broadcast::error::TryRecvError::Empty | broadcast::error::TryRecvError::Closed,
+                ) => {
+                    return queued;
                 }
             }
         }
@@ -1833,10 +1848,20 @@ where
                     if touches_device_local_state(&env.event)
                         || EchoGuard::is_own_event(env.metadata.source_client_id.as_deref())
                         || self.withheld_by_chat_policy(&env.event).await
+                        // A built-in item's delete is a no-op in the cloud; a node the store
+                        // could not classify is owed, as in the live path.
+                        || self.built_in_gate.judge_node(id).await == BuiltInVerdict::BuiltIn
                     {
                         continue;
                     }
-                    state.lock().await.mark_pending_delete(strip_thing(id));
+                    let mut st = state.lock().await;
+                    if st
+                        .local_seed_person_id()
+                        .is_some_and(|seed| event_mentions_node(&env.event, seed))
+                    {
+                        continue;
+                    }
+                    st.mark_pending_delete(strip_thing(id));
                     parked = true;
                 }
                 _ => {}
@@ -5541,6 +5566,67 @@ mod tests {
         assert!(
             !owed.contains(&"gone-1".to_string()),
             "the delete that went through is not owed: {owed:?}"
+        );
+    }
+
+    /// A lag in the queue (the buffer overran) skips the events that were missed and goes
+    /// on: the deletes queued after it are still parked.
+    #[tokio::test]
+    async fn a_lagged_queue_still_parks_the_deletes_after_the_gap() {
+        let dir = tempfile::tempdir().unwrap();
+        let script: Arc<crate::push::test_server::Script> =
+            Arc::new(|_, _| (200, "[]".to_string()));
+        let (base, _seen, state, _path) = delete_harness(script, dir.path()).await;
+        let cancel = CancellationToken::new();
+        let (tx, consumer) = consumer_with_queue(&base, state.clone(), cancel.clone());
+        // The channel holds 16: the first four are overrun before the consumer reads.
+        for i in 0..20 {
+            tx.send(env_delete(&format!("gone-{i}"))).unwrap();
+        }
+        cancel.cancel();
+        consumer.run().await;
+
+        let owed = state.lock().await.pending_deletes().to_vec();
+        assert!(
+            owed.contains(&"gone-19".to_string()) && owed.contains(&"gone-4".to_string()),
+            "the deletes after the gap are owed: {owed:?}"
+        );
+    }
+
+    /// A delete of a built-in item or of the member's local seeded person is not parked
+    /// on shutdown, as the live path would not send it; an ordinary delete beside them is.
+    #[tokio::test]
+    async fn built_in_and_seed_person_deletes_are_not_parked_on_cancel() {
+        use crate::built_in_policy::test_support::{put, seed};
+        use crate::chat_policy::test_support::local_store;
+        let (_ldir, ns) = local_store().await;
+        let built_in = put(&ns, "text", "a seeded item", None, seed()).await;
+        let gate = BuiltInGate::new(ns.clone());
+        // Classified while it exists, then deleted locally.
+        assert!(gate.withholds_node(&built_in).await);
+        let version = ns.get_node(&built_in).await.unwrap().unwrap().version;
+        ns.delete_node(&built_in, version).await.unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let script: Arc<crate::push::test_server::Script> =
+            Arc::new(|_, _| (200, "[]".to_string()));
+        let (base, _seen, state, _path) = delete_harness(script, dir.path()).await;
+        state
+            .lock()
+            .await
+            .set_bind_record("Workspace", Some("seed-person"));
+        let cancel = CancellationToken::new();
+        let (tx, mut consumer) = consumer_with_queue(&base, state.clone(), cancel.clone());
+        consumer.built_in_gate = gate;
+        tx.send(env_delete(&built_in)).unwrap();
+        tx.send(env_delete("seed-person")).unwrap();
+        tx.send(env_delete("ordinary")).unwrap();
+        cancel.cancel();
+        consumer.run().await;
+
+        assert_eq!(
+            state.lock().await.pending_deletes().to_vec(),
+            vec!["ordinary".to_string()]
         );
     }
 
@@ -9568,6 +9654,8 @@ mod tests {
         assert!(ns.get_node(&n1).await.unwrap().is_none());
         // The delete reaching the cloud is the cue for the person to create the id again.
         let (sent_tx, mut sent_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let done_rx = std::sync::Mutex::new(done_rx);
         let (ns2, id2) = (ns.clone(), n1.clone());
         tokio::spawn(async move {
             sent_rx.recv().await;
@@ -9582,11 +9670,18 @@ mod tests {
             })
             .await
             .expect("re-create the note");
+            let _ = done_tx.send(());
         });
         let script: Arc<crate::push::test_server::Script> = Arc::new(move |_nth, path| {
             if path.contains("select=") {
-                // The probe answers late, after the note has been created again.
-                std::thread::sleep(std::time::Duration::from_millis(500));
+                // The probe answers late, after the note has been created again: wait for
+                // that write itself (bounded), not for a fixed time.
+                tokio::task::block_in_place(|| {
+                    let _ = done_rx
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(std::time::Duration::from_secs(10));
+                });
                 (503, "still down".to_string())
             } else {
                 let _ = sent_tx.send(());
@@ -9623,17 +9718,25 @@ mod tests {
         let (_ldir, ns) = local_store().await;
         let back = put(&ns, "text", "re-created note", None, json!({})).await;
         let (go_tx, mut go_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let done_rx = std::sync::Mutex::new(done_rx);
         let (ns2, id2) = (ns.clone(), back.clone());
         tokio::spawn(async move {
             go_rx.recv().await;
             let version = ns2.get_node(&id2).await.unwrap().unwrap().version;
             ns2.delete_node(&id2, version).await.unwrap();
+            let _ = done_tx.send(());
         });
         let script: Arc<crate::push::test_server::Script> = Arc::new(move |_nth, path| {
             if path.starts_with("/rest/v1/nodes?id=eq.gone-1") {
                 // The person deletes the note again during this request.
                 let _ = go_tx.send(());
-                std::thread::sleep(std::time::Duration::from_millis(500));
+                tokio::task::block_in_place(|| {
+                    let _ = done_rx
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(std::time::Duration::from_secs(10));
+                });
                 (200, r#"[{"id":"gone-1","version":4}]"#.to_string())
             } else {
                 (500, format!("unexpected request: {path}"))
