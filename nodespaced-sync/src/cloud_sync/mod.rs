@@ -2060,7 +2060,7 @@ mod tests {
         // Back to A: the same live instance, with the unsaved bind still in it.
         let a2 = states.get("db-a", &file_a).await.unwrap();
         assert!(Arc::ptr_eq(&a1, &a2));
-        assert_eq!(a2.lock().await.bound_person_id(), Some("person-a".to_string()));
+        assert_eq!(a2.lock().await.bound_person_id(), Some("person-a"));
     }
 
     /// An evicted database is loaded afresh from its file on the next lookup: what was
