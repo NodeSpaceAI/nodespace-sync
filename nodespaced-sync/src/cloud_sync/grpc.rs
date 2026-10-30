@@ -1103,6 +1103,14 @@ pub(crate) struct SigninTask {
     cancel: tokio_util::sync::CancellationToken,
 }
 
+/// The workspace schema a database is bound to ("" when unbound), from the result
+/// of reading the binding. A failed read is an error, never "unbound".
+fn current_bound_schema(
+    read: Result<Option<(String, String)>, nodespace_core::NodeServiceError>,
+) -> anyhow::Result<String> {
+    Ok(read?.map(|(schema, _)| schema).unwrap_or_default())
+}
+
 /// The gRPC status for a failed activation. The message carries the whole
 /// context chain (`{e:#}`), not just the outermost context, so the app shows the
 /// underlying reason instead of only "activate: open database X".
@@ -1396,11 +1404,19 @@ impl SigninTask {
                 ))
             }
         };
-        let (cur_schema, _) = crate::sync_settings::get_bound_tenant(&db_ns)
-            .await
-            .ok()
-            .flatten()
-            .unwrap_or_default();
+        // A failed read refuses the sign-in: treating it as "unbound" would let the
+        // sign-in bind a database that is bound to another workspace.
+        let cur_schema =
+            match current_bound_schema(crate::sync_settings::get_bound_tenant(&db_ns).await) {
+                Ok(schema) => schema,
+                Err(e) => {
+                    return Err(refuse(
+                        &self.status_tx,
+                        format!("Could not read the database's workspace binding: {e:#}"),
+                        PbReason::Unspecified,
+                    ))
+                }
+            };
 
         // Which database carries this workspace on this device. The active database
         // when it is unbound or already bound to the workspace; the database that
@@ -2145,6 +2161,19 @@ fn people_status(status: Status) -> Status {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_failed_binding_read_is_an_error_not_unbound() {
+        let failed = Err(nodespace_core::NodeServiceError::InitializationError(
+            "database is locked".to_string(),
+        ));
+        assert!(super::current_bound_schema(failed).is_err());
+        assert_eq!(super::current_bound_schema(Ok(None)).unwrap(), "");
+        assert_eq!(
+            super::current_bound_schema(Ok(Some(("ws_a".into(), "c".into())))).unwrap(),
+            "ws_a"
+        );
+    }
+
     #[test]
     fn activate_error_status_keeps_the_underlying_cause() {
         use anyhow::Context;
