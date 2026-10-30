@@ -907,6 +907,25 @@ fn local_row_unchanged_since_cloud(node: &nodespace_core::Node) -> bool {
     })
 }
 
+/// A version tie that the local row wins on time but that only carries the cloud's
+/// archive of a row this device still holds as the cloud's own insert.
+///
+/// An archived root is inserted by the atomic RPC (which writes no lifecycle state) and
+/// then updated to archived at the SAME version (the pushing device keeps one version
+/// number for it), so the update reaches a device that already holds the insert as a
+/// version tie that this device's row wins. When only the lifecycle state differs and
+/// the row is exactly what was last pulled from the cloud there is nothing local to
+/// defend: the state applies. Only the direction that exact sequence makes: a row the
+/// insert left active becomes archived. A late copy of the insert (active) over an
+/// archived row is a stale re-delivery and keeps the gate's answer.
+fn lifecycle_only_tie(existing: &nodespace_core::Node, incoming: &nodespace_core::Node) -> bool {
+    existing.version == incoming.version
+        && existing.lifecycle_status == "active"
+        && incoming.lifecycle_status != "active"
+        && existing.content == incoming.content
+        && local_row_unchanged_since_cloud(existing)
+}
+
 fn current_journal() -> Option<Arc<ConflictJournal>> {
     TASK_JOURNAL.try_with(Arc::clone).ok().or_else(|| {
         PROCESS_JOURNAL
@@ -3355,16 +3374,8 @@ async fn apply_node_upsert_inner(
             // already holds the insert as a version tie that this device's row wins.
             // When only the lifecycle state differs and the row is exactly what was last
             // pulled from the cloud there is nothing local to defend: the state applies.
-            let lifecycle_only = !force
-                && gate == UpsertGate::LocalRetained
-                && existing.version == cloud_version
-                // Only the direction #756 makes: a row the insert left active becomes
-                // archived. A late copy of the insert (active) over an archived row is a
-                // stale re-delivery and keeps the gate's answer.
-                && existing.lifecycle_status == "active"
-                && core.lifecycle_status != "active"
-                && existing.content == core.content
-                && local_row_unchanged_since_cloud(&existing);
+            let lifecycle_only =
+                !force && gate == UpsertGate::LocalRetained && lifecycle_only_tie(&existing, core);
             match gate {
                 UpsertGate::Apply => {
                     if !force && base.is_some_and(|b| b.local_edit_survives(&existing, core)) {
@@ -4041,8 +4052,11 @@ pub async fn apply_node_upserts_batched(
                     // purposes, but the caller must NOT mark it synced at a cloud
                     // version it declined to apply.
                     UpsertGate::LocalRetained => {
-                        // Newer only by a move's bump (see `SyncedBase`): applies.
-                        if !bases.get(&id).is_some_and(|b| b.yields_to(ex, &core)) {
+                        // Newer only by a move's bump (see `SyncedBase`): applies. So
+                        // does the archive of a row at the version it was inserted.
+                        if !bases.get(&id).is_some_and(|b| b.yields_to(ex, &core))
+                            && !lifecycle_only_tie(ex, &core)
+                        {
                             gate_declined.insert(id);
                             continue;
                         }
@@ -5146,6 +5160,51 @@ mod tests {
         .await;
         let row = apply.ns.get_node(PEER).await.unwrap().unwrap();
         assert_eq!(row.lifecycle_status, "archived");
+    }
+
+    /// The catch-up (batched) apply reads the archive-at-the-inserted-version tie like
+    /// the per-row path: it applies for a row the cloud last held, and does not for
+    /// text typed here or for a row that is not confirmed.
+    #[tokio::test]
+    async fn the_batched_apply_lands_the_archived_state_set_at_the_inserted_version() {
+        for (confirmed, local_text, cloud_text, archived) in [
+            (true, "archived doc", "archived doc", true),
+            (true, "typed here", "the cloud text", false),
+            (false, "archived doc", "archived doc", false),
+        ] {
+            let (apply, _dir) = daemon_apply(0).await;
+            bind_now(&apply).await;
+            seed_local(&apply.ns, PEER, local_text, 1).await;
+            if confirmed {
+                let mut st = apply.sync_state.lock().await;
+                st.mark_synced(PEER, 1);
+                st.confirm_local(PEER, 1);
+            }
+            let state = apply.sync_state.clone();
+            let page = vec![upsert_archived(
+                PEER,
+                1,
+                cloud_text,
+                "2000-01-01T00:00:00Z",
+                10,
+            )];
+            let pe = Arc::new(Mutex::new(Vec::new()));
+            let out = with_task_sync_state(state, async {
+                apply_node_upserts_batched(&apply.ns, &pe, &apply.order_cache, &page).await
+            })
+            .await;
+            assert!(!out.halted);
+            let row = apply.ns.get_node(PEER).await.unwrap().unwrap();
+            assert_eq!(
+                row.lifecycle_status == "archived",
+                archived,
+                "confirmed={confirmed} local={local_text:?}: {}",
+                row.lifecycle_status
+            );
+            if !archived {
+                assert_eq!(row.content, local_text);
+            }
+        }
     }
 
     /// The same tie with text typed here since the last sync is not overwritten.
