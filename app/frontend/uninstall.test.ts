@@ -12,6 +12,7 @@ import {
   initialUninstallState,
   requestUninstall,
   stateOfReport,
+  uninstallCancelledText,
   type UninstallReport
 } from './uninstall';
 
@@ -75,7 +76,18 @@ describe('the uninstall flow', () => {
   });
 
   it('a declined password prompt is not a failure', () => {
-    expect(stateOfReport(report('cancelled'))).toEqual({ kind: 'cancelled' });
+    expect(stateOfReport(report('cancelled'))).toEqual({ kind: 'cancelled', signedOut: true, signOutError: null });
+    expect(uninstallCancelledText({ signedOut: true, signOutError: null })).toContain('You were signed out');
+  });
+
+  it('a declined prompt after a failed sign-out does not claim the person was signed out', () => {
+    const state = stateOfReport({ ...report('cancelled'), signed_out: false, sign_out_error: 'daemon timeout' });
+    expect(state).toEqual({ kind: 'cancelled', signedOut: false, signOutError: 'daemon timeout' });
+    if (state.kind !== 'cancelled') throw new Error('expected cancelled');
+    const text = uninstallCancelledText(state);
+    expect(text).not.toContain('You were signed out');
+    expect(text).toContain('sign-in is unchanged');
+    expect(text).toContain('daemon timeout');
   });
 
   it('a run that found nothing to remove is neither removed nor a failure', () => {

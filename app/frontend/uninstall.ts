@@ -27,6 +27,16 @@ export const UNINSTALL_DONE_TEXT =
   'NodeSpace Sync was removed. To go back to the free NodeSpace, download it from github.com/NodeSpaceAI/nodespace-core/releases/latest. NodeSpace is quitting.';
 export const UNINSTALL_CANCELLED_TEXT =
   'The administrator password was not entered, so nothing was removed. You were signed out; sign in again from this page.';
+export const UNINSTALL_CANCELLED_NOT_SIGNED_OUT_TEXT =
+  'The administrator password was not entered, so nothing was removed. Signing out did not complete, so your sign-in is unchanged.';
+
+/** The text for a cancelled run: "signed out" is said only when the sign-out actually happened. */
+export function uninstallCancelledText(state: { signedOut: boolean; signOutError: string | null }): string {
+  if (state.signedOut) return UNINSTALL_CANCELLED_TEXT;
+  return state.signOutError
+    ? `${UNINSTALL_CANCELLED_NOT_SIGNED_OUT_TEXT} Sign-out error: ${state.signOutError}`
+    : UNINSTALL_CANCELLED_NOT_SIGNED_OUT_TEXT;
+}
 
 export const UNINSTALL_NOTHING_TEXT =
   'There is no NodeSpace Sync on this Mac, so nothing was removed.';
@@ -44,7 +54,7 @@ export type UninstallState =
   | { kind: 'confirming' }
   | { kind: 'running' }
   | { kind: 'removed' }
-  | { kind: 'cancelled' }
+  | { kind: 'cancelled'; signedOut: boolean; signOutError: string | null }
   | { kind: 'nothing' }
   | { kind: 'failed'; message: string };
 
@@ -63,7 +73,9 @@ export function declineUninstall(state: UninstallState): UninstallState {
 /** How a finished run reads. */
 export function stateOfReport(report: UninstallReport): UninstallState {
   if (report.outcome === 'removed') return { kind: 'removed' };
-  if (report.outcome === 'cancelled') return { kind: 'cancelled' };
+  if (report.outcome === 'cancelled') {
+    return { kind: 'cancelled', signedOut: report.signed_out, signOutError: report.sign_out_error };
+  }
   if (report.outcome === 'nothing_to_remove') return { kind: 'nothing' };
   return {
     kind: 'failed',
