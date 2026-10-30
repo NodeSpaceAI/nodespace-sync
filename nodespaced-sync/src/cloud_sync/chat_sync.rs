@@ -56,6 +56,10 @@ const VERIFY_WARN_EVERY: Duration = Duration::from_secs(1800);
 /// makes up to three cloud calls of 30 s each at worst, so the wait is longer.
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(100);
 
+/// The longest the setter's cloud write can take (one request with a 30 s timeout), with
+/// margin: the write may start only this long before the caller's wait ends.
+const WRITE_BUDGET: Duration = Duration::from_secs(35);
+
 /// What the getter and setter report.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatSyncSnapshot {
@@ -73,8 +77,9 @@ pub struct ChatSyncSnapshot {
 pub enum ChatSyncError {
     /// No live, confirmed session to act through.
     NotConnected,
-    /// The session did not answer in time; nothing was started that can still complete
-    /// (a command whose caller gave up is dropped, not run later).
+    /// The session did not answer in time. A switch whose cloud write could no longer
+    /// finish inside the wait is not written at all, and a command whose caller gave up
+    /// is dropped, not run later; the setting is as it was.
     TimedOut,
     /// Switching on needs the person to confirm the number of chats to upload; `count`
     /// is the number now.
@@ -92,6 +97,9 @@ enum Command {
     Set {
         enabled: bool,
         confirmed_upload_count: u64,
+        /// The last instant the cloud write may start: after it the caller's own wait
+        /// ([`COMMAND_TIMEOUT`]) could end before the write does.
+        write_by: tokio::time::Instant,
         reply: oneshot::Sender<Result<ChatSyncSnapshot, ChatSyncError>>,
     },
 }
@@ -173,9 +181,11 @@ impl ChatPolicyHub {
         enabled: bool,
         confirmed_upload_count: u64,
     ) -> Result<ChatSyncSnapshot, ChatSyncError> {
+        let write_by = tokio::time::Instant::now() + COMMAND_TIMEOUT - WRITE_BUDGET;
         self.ask(|reply| Command::Set {
             enabled,
             confirmed_upload_count,
+            write_by,
             reply,
         })
         .await?
@@ -424,9 +434,11 @@ impl ChatPolicyTask {
             .unwrap_or(false)
     }
 
-    /// A failed row write: the setting is as it was before the call (a switch-off had
-    /// blocked the gates for the write and is put back to the state it had, so an off or
-    /// unreadable setting never becomes on).
+    /// A failed row write. A switch-off had blocked the gates for the write; an off or
+    /// unreadable setting is put back as it was, so it never becomes on. A prior on is NOT
+    /// put back on trust: an error does not say whether the write landed (a timeout or a
+    /// dropped connection after the commit), so the gates stay blocked and the row is read
+    /// at once; they reopen only if it still reads on.
     async fn restore_after_failed_write(
         &self,
         enabled: bool,
@@ -434,11 +446,15 @@ impl ChatPolicyTask {
         e: PreferenceError,
     ) -> ChatSyncError {
         if !enabled {
-            let mut st = self.sync_state.lock().await;
             match before {
-                SettingState::On => st.set_sync_ai_chats(true),
-                SettingState::Off => st.set_sync_ai_chats(false),
-                SettingState::Unknown => st.set_sync_ai_chats_unreadable(),
+                SettingState::Off => self.sync_state.lock().await.set_sync_ai_chats(false),
+                SettingState::Unknown => {
+                    self.sync_state.lock().await.set_sync_ai_chats_unreadable()
+                }
+                SettingState::On => {
+                    self.sync_state.lock().await.set_sync_ai_chats_unreadable();
+                    self.refresh().await;
+                }
             }
         }
         ChatSyncError::Cloud {
@@ -450,10 +466,15 @@ impl ChatPolicyTask {
     /// Switch the setting (ADR-085 §4). The cloud row is written only after everything
     /// that can fail locally has passed and, for ON, the person confirmed the upload;
     /// when the write fails the setting stays as it was.
+    ///
+    /// `still_wanted` is asked right before the cloud write: when the caller has given up
+    /// or the wait would end before the write could, nothing is written and the setting
+    /// stays as it was, so a caller told `TimedOut` never finds the change made anyway.
     async fn set(
         &self,
         enabled: bool,
         confirmed_upload_count: u64,
+        still_wanted: impl Fn() -> bool,
     ) -> Result<ChatSyncSnapshot, ChatSyncError> {
         let jwt = self.jwt();
         let uid = jwt_subject(&jwt).ok_or(ChatSyncError::NotConnected)?;
@@ -502,6 +523,14 @@ impl ChatPolicyTask {
             Ok(c) => c,
             Err(e) => return Err(self.restore_after_failed_write(enabled, before, e).await),
         };
+        if !still_wanted() {
+            // Nothing was written: put the gates back as they were (a prior on is read
+            // again, as after a write that failed).
+            let gave_up = PreferenceError::Transport("the caller stopped waiting".into());
+            self.restore_after_failed_write(enabled, before, gave_up)
+                .await;
+            return Err(ChatSyncError::TimedOut);
+        }
         if let Err(e) = client.write(&jwt, &uid, enabled).await {
             return Err(self.restore_after_failed_write(enabled, before, e).await);
         }
@@ -667,10 +696,15 @@ impl ChatPolicyTask {
                             let _ = reply.send(self.snapshot().await);
                         }
                     }
-                    Some(Command::Set { enabled, confirmed_upload_count, reply }) => {
+                    Some(Command::Set { enabled, confirmed_upload_count, write_by, reply }) => {
                         // A caller that gave up is not answered late with a change.
                         if !reply.is_closed() {
-                            let _ = reply.send(self.set(enabled, confirmed_upload_count).await);
+                            let result = self
+                                .set(enabled, confirmed_upload_count, || {
+                                    !reply.is_closed() && tokio::time::Instant::now() < write_by
+                                })
+                                .await;
+                            let _ = reply.send(result);
                         }
                     }
                     None => return,
@@ -1201,7 +1235,7 @@ mod tests {
     async fn turning_on_needs_the_confirmed_count_and_writes_the_row_last() {
         let f = fixture(cloud_with_pref("[]")).await;
         // Wrong number: refused, with the true number, and nothing at all was sent.
-        let err = f.task.set(true, 0).await.unwrap_err();
+        let err = f.task.set(true, 0, || true).await.unwrap_err();
         assert_eq!(err, ChatSyncError::ConfirmationRequired { count: 1 });
         assert!(
             f.seen.lock().unwrap().is_empty(),
@@ -1209,7 +1243,7 @@ mod tests {
         );
         assert!(!f.task.gate.allows_chats());
 
-        let snapshot = f.task.set(true, 1).await.unwrap();
+        let snapshot = f.task.set(true, 1, || true).await.unwrap();
         assert_eq!(snapshot.value, SettingState::On);
         assert!(snapshot.collection_ready);
         assert!(f.task.gate.allows_chats());
@@ -1252,7 +1286,7 @@ mod tests {
             }
         });
         let f = fixture(script).await;
-        let err = f.task.set(true, 1).await.unwrap_err();
+        let err = f.task.set(true, 1, || true).await.unwrap_err();
         assert!(
             matches!(
                 err,
@@ -1286,7 +1320,7 @@ mod tests {
             "no request before consent"
         );
         assert_eq!(
-            f.task.set(true, 1).await.unwrap_err(),
+            f.task.set(true, 1, || true).await.unwrap_err(),
             ChatSyncError::NotConnected,
             "the setter does not run before consent either"
         );
@@ -1319,10 +1353,10 @@ mod tests {
         );
     }
 
-    /// Turning off blocks the gates while the row is written, and a failed write puts the
-    /// setting back on.
+    /// Turning off blocks the gates while the row is written. A write that failed without
+    /// landing leaves the row on, which the follow-up read reports, so the gates reopen.
     #[tokio::test]
-    async fn turning_off_blocks_during_the_write_and_a_failed_write_puts_it_back() {
+    async fn turning_off_blocks_during_the_write_and_a_refused_write_reopens_after_the_read() {
         let gate_cell: Arc<StdMutex<Option<ChatGate>>> = Arc::new(StdMutex::new(None));
         let during: Arc<StdMutex<Option<bool>>> = Arc::new(StdMutex::new(None));
         let (cell, seen_during) = (gate_cell.clone(), during.clone());
@@ -1332,6 +1366,8 @@ mod tests {
                     *seen_during.lock().unwrap() = Some(g.allows_chats());
                 }
                 (500, "{}".to_string())
+            } else if path.starts_with("/rest/v1/member_sync_preferences") {
+                (200, r#"[{"sync_ai_chats":true}]"#.to_string())
             } else {
                 (200, "[]".to_string())
             }
@@ -1339,13 +1375,74 @@ mod tests {
         let f = fixture(script).await;
         *gate_cell.lock().unwrap() = Some(f.task.gate.clone());
         f.task.sync_state.lock().await.set_sync_ai_chats(true);
-        assert!(f.task.set(false, 0).await.is_err());
+        let reads_before = requests_to(&f.seen, "member_sync_preferences").len();
+        assert!(f.task.set(false, 0, || true).await.is_err());
+        let after = requests_to(&f.seen, "member_sync_preferences");
+        assert_eq!(
+            after.len() - reads_before,
+            2,
+            "one write, then one read of the row before the gates reopen: {after:?}"
+        );
+        assert_eq!(after.last().unwrap().0, "GET");
         assert_eq!(
             *during.lock().unwrap(),
             Some(false),
             "blocked while the row was written"
         );
-        assert!(f.task.gate.allows_chats(), "and back on after the refusal");
+        assert!(
+            f.task.gate.allows_chats(),
+            "the row still reads on, so the gates reopen"
+        );
+    }
+
+    /// An error does not say the write failed to land: when the row turned out off, a
+    /// prior on is not put back, so chats do not keep flowing while the person believes
+    /// the setting is on.
+    #[tokio::test]
+    async fn a_failed_turn_off_write_that_landed_keeps_the_gates_blocked() {
+        let landed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = landed.clone();
+        let script: Script = Arc::new(move |method, path| {
+            if path.starts_with("/rest/v1/member_sync_preferences") && method == "POST" {
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                (500, "{}".to_string())
+            } else if path.starts_with("/rest/v1/member_sync_preferences") {
+                let on = !flag.load(std::sync::atomic::Ordering::SeqCst);
+                (200, format!(r#"[{{"sync_ai_chats":{on}}}]"#))
+            } else {
+                (200, "[]".to_string())
+            }
+        });
+        let f = fixture(script).await;
+        f.task.sync_state.lock().await.set_sync_ai_chats(true);
+        assert!(f.task.set(false, 0, || true).await.is_err());
+        assert!(!f.task.gate.allows_chats(), "the row is off: stays blocked");
+        assert_eq!(f.task.gate.setting().state(), SettingState::Off);
+    }
+
+    /// A caller that is gone (or whose wait would end before the write could) by the time
+    /// the write is due causes no write, and the setting is as it was.
+    #[tokio::test]
+    async fn a_switch_whose_caller_is_gone_before_the_write_writes_nothing() {
+        let posts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = posts.clone();
+        let script: Script = Arc::new(move |method, path| {
+            if path.starts_with("/rest/v1/member_sync_preferences") && method == "POST" {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                (201, String::new())
+            } else if path.starts_with("/rest/v1/member_sync_preferences") {
+                (200, r#"[{"sync_ai_chats":true}]"#.to_string())
+            } else {
+                (200, "[]".to_string())
+            }
+        });
+        let f = fixture(script).await;
+        f.task.sync_state.lock().await.set_sync_ai_chats(true);
+        let err = f.task.set(false, 0, || false).await.unwrap_err();
+        assert_eq!(err, ChatSyncError::TimedOut);
+        assert_eq!(posts.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(f.task.gate.setting().state(), SettingState::On);
+        assert!(f.task.gate.allows_chats());
     }
 
     /// A failed turn-off write puts back the state the setting had, so a setting that
@@ -1368,7 +1465,7 @@ mod tests {
                     _ => st.set_sync_ai_chats_unreadable(),
                 }
             }
-            assert!(f.task.set(false, 0).await.is_err());
+            assert!(f.task.set(false, 0, || true).await.is_err());
             assert!(!f.task.gate.allows_chats(), "{start:?} stays blocked");
             assert_eq!(f.task.gate.setting().state(), start);
         }
@@ -1390,6 +1487,7 @@ mod tests {
         tx.send(Command::Set {
             enabled: true,
             confirmed_upload_count: 1,
+            write_by: tokio::time::Instant::now() + Duration::from_secs(60),
             reply,
         })
         .await
@@ -1404,6 +1502,43 @@ mod tests {
             .all(|r| r.0 == "GET"));
     }
 
+    /// The task's own check before the write: a switch whose deadline for starting the
+    /// write has passed is answered `TimedOut` and writes nothing, though its caller is
+    /// still waiting.
+    #[tokio::test]
+    async fn a_switch_past_its_write_deadline_is_not_written_and_says_timed_out() {
+        let mut f = fixture(cloud_with_pref(r#"[{"sync_ai_chats":true}]"#)).await;
+        let hub = f.task.hub.clone();
+        f.task.hub = hub.clone();
+        f.task.sync_state.lock().await.set_sync_ai_chats(true);
+        let cancel = f.task.cancel.clone();
+        let seen = f.seen.clone();
+        let handle = tokio::spawn(f.task.run());
+        registered(&hub).await;
+        let (reply, rx) = oneshot::channel();
+        let write_by = tokio::time::Instant::now();
+        hub.sender()
+            .unwrap()
+            .send(Command::Set {
+                enabled: false,
+                confirmed_upload_count: 0,
+                write_by,
+                reply,
+            })
+            .await
+            .unwrap();
+        let answer = rx.await.expect("the task answers a waiting caller");
+        assert_eq!(answer.unwrap_err(), ChatSyncError::TimedOut);
+        cancel.cancel();
+        let _ = handle.await;
+        assert!(
+            requests_to(&seen, "member_sync_preferences")
+                .iter()
+                .all(|r| r.0 == "GET"),
+            "no write was sent"
+        );
+    }
+
     /// Turning off writes the row; a failed write keeps it on and says so.
     #[tokio::test]
     async fn turning_off_writes_the_row_and_a_failed_write_keeps_it_on() {
@@ -1416,6 +1551,8 @@ mod tests {
                 } else {
                     (201, String::new())
                 }
+            } else if method == "GET" && path.starts_with("/rest/v1/member_sync_preferences") {
+                (200, r#"[{"sync_ai_chats":true}]"#.to_string())
             } else if method == "GET" {
                 (200, "[]".to_string())
             } else {
@@ -1425,11 +1562,11 @@ mod tests {
         let f = fixture(script).await;
         f.task.sync_state.lock().await.set_sync_ai_chats(true);
         *fail.lock().unwrap() = true;
-        let err = f.task.set(false, 0).await.unwrap_err();
+        let err = f.task.set(false, 0, || true).await.unwrap_err();
         assert!(matches!(err, ChatSyncError::Cloud { .. }), "{err:?}");
-        assert!(f.task.gate.allows_chats(), "stays on");
+        assert!(f.task.gate.allows_chats(), "the row still reads on");
         *fail.lock().unwrap() = false;
-        let snapshot = f.task.set(false, 0).await.unwrap();
+        let snapshot = f.task.set(false, 0, || true).await.unwrap();
         assert_eq!(snapshot.value, SettingState::Off);
         assert!(!f.task.gate.allows_chats());
         let writes = requests_to(&f.seen, "member_sync_preferences");
@@ -1489,7 +1626,7 @@ mod tests {
         let snapshot = f.task.snapshot().await;
         assert!(!snapshot.collection_ready, "recorded but untyped");
 
-        let err = f.task.set(true, 1).await.unwrap_err();
+        let err = f.task.set(true, 1, || true).await.unwrap_err();
         assert!(
             matches!(&err, ChatSyncError::Local(m) if m.contains("restricts private collections")),
             "{err:?}"
