@@ -18,16 +18,11 @@
 use std::time::Duration;
 
 use anyhow::anyhow;
-use nodespace_sync::echo::EchoGuard;
-use nodespace_sync::push::postgrest::{PostgrestConfig, PostgrestWriter};
 use nodespace_sync::SyncStatus;
 use std::collections::BTreeSet;
-use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll};
-use tokio::sync::mpsc;
 use tokio_stream::wrappers::WatchStream;
-use tokio_stream::{Stream, StreamExt};
+use tokio_stream::StreamExt;
 use tonic::{Request, Response, Status};
 use tracing::{debug, error, info, warn};
 
