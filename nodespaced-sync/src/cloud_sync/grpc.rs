@@ -6287,6 +6287,56 @@ mod tests {
         svc.deactivate_locked().await;
     }
 
+    /// A recorded seed that is only archived (its row still exists) stays recorded across
+    /// the next member bind, with its adoption flag: only a row that is gone is replaced.
+    #[tokio::test]
+    async fn a_rebind_keeps_a_recorded_seed_that_is_only_archived() {
+        let worker = Arc::new(crate::auth::fake_worker::FakeWorker::start().await);
+        let pg = postgrest_with(
+            &[entry_row("tenant_acme", "Acme Inc", "person-ws-1")],
+            MEMBER_BOUND,
+        )
+        .await;
+        let (svc, _dir, _pg) = svc_for_worker_with(&worker, "", pg).await;
+        let default_ns = registry_ns(&svc, &svc.default_db_id).await;
+        let seed = super::super::bind::first_local_person(&default_ns)
+            .await
+            .unwrap()
+            .unwrap();
+
+        browser_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
+        assert_eq!(
+            svc.sync_state.lock().await.local_seed_person_id(),
+            Some(seed.id.as_str())
+        );
+        svc.sync_state.lock().await.set_local_seed_adopted(true);
+
+        default_ns
+            .update_node(
+                &seed.id,
+                seed.version,
+                nodespace_core::NodeUpdate::new().with_lifecycle_status("archived".to_string()),
+            )
+            .await
+            .unwrap();
+
+        CloudSyncServiceGrpc::bind_tenant(&svc, bind_request("", ""))
+            .await
+            .unwrap();
+        svc.do_sign_out().await;
+        browser_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
+
+        let st = svc.sync_state.lock().await;
+        assert_eq!(
+            st.local_seed_person_id(),
+            Some(seed.id.as_str()),
+            "an archived seed is still the one withheld"
+        );
+        assert!(st.local_seed_adopted());
+        drop(st);
+        svc.deactivate_locked().await;
+    }
+
     #[tokio::test]
     async fn the_owners_first_bind_passes_its_local_person_with_the_fields() {
         let worker = Arc::new(crate::auth::fake_worker::FakeWorker::start().await);
