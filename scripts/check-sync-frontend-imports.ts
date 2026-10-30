@@ -9,14 +9,15 @@
  *   bun scripts/check-sync-frontend-imports.ts
  */
 import { readdirSync, readFileSync, statSync } from 'fs';
-import { dirname, join } from 'path';
+import { dirname, join, relative, resolve, isAbsolute, sep } from 'path';
 
 export const ALLOWED = [
   /^@nodespace\/extension-api(\/ui|\/testing)?$/,
   /^@tauri-apps\/api(\/.*)?$/,
   /^svelte(\/.*)?$/,
-  /^\.{1,2}\//,
 ];
+/** Relative specifiers are allowed only while they resolve inside the frontend root. */
+const RELATIVE = /^\.{1,2}\//;
 export const TEST_ONLY = [/^vitest$/];
 
 function walk(dir: string): string[] {
@@ -39,6 +40,11 @@ export function violations(root: string): string[] {
   for (const file of walk(root)) {
     const isTest = /\.test\.ts$/.test(file);
     for (const spec of importSpecifiers(readFileSync(file, 'utf8'))) {
+      if (RELATIVE.test(spec)) {
+        const rel = relative(resolve(root), resolve(dirname(file), spec));
+        if (rel === '..' || rel.startsWith('..' + sep) || isAbsolute(rel)) bad.push(`${file}: import of '${spec}' resolves outside the frontend root`);
+        continue;
+      }
       if (ALLOWED.some((r) => r.test(spec)) || (isTest && TEST_ONLY.some((r) => r.test(spec)))) continue;
       bad.push(`${file}: import of '${spec}' is outside the allowed set`);
     }

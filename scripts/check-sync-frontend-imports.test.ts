@@ -41,10 +41,20 @@ describe('violations', () => {
       'bad.ts': "import a from '$lib/stores/x';\nimport b from '../../../.core/packages/desktop-app/src/lib/x';\nimport c from 'lodash';\nimport d from '@nodespace/extension-api/internal';",
     });
     const bad = violations(root);
-    expect(bad).toHaveLength(3);
+    expect(bad).toHaveLength(4);
+    expect(bad.join('\n')).toContain("'../../../.core/packages/desktop-app/src/lib/x'");
     expect(bad.join('\n')).toContain("'$lib/stores/x'");
     expect(bad.join('\n')).toContain("'lodash'");
     expect(bad.join('\n')).toContain("'@nodespace/extension-api/internal'");
+  });
+  test('a relative path climbing out of the frontend root is refused, one staying inside is accepted', () => {
+    const root = tree({
+      'sub/deep/a.ts': "import x from '../../../.core/y';\nimport z from '../up';\nimport w from './sibling';\nimport v from '../../top';",
+      'top.ts': '',
+    });
+    const bad = violations(root);
+    expect(bad).toHaveLength(1);
+    expect(bad[0]).toContain("'../../../.core/y'");
   });
   test('vitest is allowed in test files only', () => {
     const root = tree({ 'not-a-test.ts': "import { vi } from 'vitest';" });
