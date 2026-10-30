@@ -2163,6 +2163,9 @@ pub async fn apply_change(
             {
                 debug!(member = %rel.out_node, collection = %rel.in_node, error = %e, "apply: member_of edge delete — local edge absent, skipping");
             }
+            // Keep the durable table bounded to edges that currently exist, as the
+            // has_child and by-id deletes do.
+            forget_edge_endpoint(order_cache, &rel.id).await;
         }
         // mentions/custom edges aren't routed through the sync apply path.
         RemoteApply::RelUpsert { .. } | RemoteApply::RelDelete { .. } => {}
@@ -8340,6 +8343,62 @@ mod tests {
         let members = ns.get_related_nodes(coll, "member_of", "in").await.unwrap();
         assert_eq!(members.len(), 1, "the member is in its collection");
         assert!(pe.lock().await.is_empty());
+    }
+
+    /// A `member_of` delete that carries the full old record removes the edge and
+    /// forgets its recorded endpoints, in memory and in the durable table.
+    #[tokio::test]
+    async fn a_member_of_delete_with_the_full_record_forgets_the_recorded_endpoints() {
+        let (ns, dir) = test_ns().await;
+        let pe = Arc::new(Mutex::new(Vec::new()));
+        let state = Arc::new(Mutex::new(
+            SyncStateManager::load(dir.path().join("state.json")).unwrap(),
+        ));
+        let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::persistent(&state).await));
+        let coll = "00000000-0000-4000-8000-000000b00001";
+        let member = "00000000-0000-4000-8000-000000b00010";
+        for (id, ty) in [(coll, "collection"), (member, "text")] {
+            ns.create_node(Node::new_with_id(
+                id.into(),
+                ty.into(),
+                "x".into(),
+                serde_json::json!({}),
+            ))
+            .await
+            .unwrap();
+        }
+        let id = nodespace_sync::push::postgrest::member_of_edge_id(coll, member);
+        let rel = || {
+            Box::new(
+                serde_json::from_value::<nodespace_sync::pull::supabase::SupabaseRelationship>(
+                    serde_json::json!({
+                        "id": id,
+                        "in_node": coll,
+                        "out_node": member,
+                        "relationship_type": "member_of",
+                        "properties": {},
+                    }),
+                )
+                .unwrap(),
+            )
+        };
+
+        apply_change(&ns, &pe, &oc, RemoteApply::RelUpsert { rel: rel() })
+            .await
+            .unwrap();
+        assert!(state.lock().await.edge_endpoints(&id).is_some());
+        assert!(oc.lock().await.endpoints.contains_key(&id));
+
+        apply_change(&ns, &pe, &oc, RemoteApply::RelDelete { rel: rel() })
+            .await
+            .unwrap();
+        assert!(ns
+            .get_related_nodes(coll, "member_of", "in")
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(!oc.lock().await.endpoints.contains_key(&id), "memory");
+        assert!(state.lock().await.edge_endpoints(&id).is_none(), "durable");
     }
 
     /// A mixed page: some `member_of` edges have both endpoints present, one is
