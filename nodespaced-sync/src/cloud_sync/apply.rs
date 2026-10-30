@@ -4051,6 +4051,7 @@ pub async fn apply_node_upserts_batched(
                 if !bases.get(&id).is_some_and(|b| b.is_held_by(ex))
                     && ex.version == core.version
                     && ex.content != core.content
+                    && !local_row_unchanged_since_cloud(ex)
                 {
                     recovered_upserts.push(superseded_local_edit(
                         ex,
@@ -5069,6 +5070,48 @@ mod tests {
         assert!(
             journal.read_all().is_empty(),
             "the local text was the cloud's own, so there is nothing to set aside: {:?}",
+            journal.read_all()
+        );
+    }
+
+    /// The batched catch-up apply reads the same tie as the per-row path: the local row
+    /// is the cloud's own previous text (confirmed at its version) although the synced
+    /// base is missing, so nothing is set aside.
+    #[tokio::test]
+    async fn the_batched_apply_after_a_tie_won_pull_does_not_journal_the_cloud_text() {
+        let (mut apply, dir) = daemon_apply(0).await;
+        apply.order_cache = Arc::new(Mutex::new(EdgeCache::persistent(&apply.sync_state).await));
+        bind_now(&apply).await;
+        let journal = fresh_journal(&dir);
+        // Confirmed at the local version, no synced content recorded (base missing).
+        seed_local(&apply.ns, PEER, "the cloud text", 2).await;
+        {
+            let mut st = apply.sync_state.lock().await;
+            st.mark_synced(PEER, 1);
+            st.confirm_local(PEER, 2);
+        }
+        let state = apply.sync_state.clone();
+        let page = vec![upsert_active(
+            PEER,
+            2,
+            "the cloud edited",
+            "2099-01-02T00:00:00Z",
+            10,
+        )];
+        let pe = Arc::new(Mutex::new(Vec::new()));
+        let out = with_task_journal(journal.clone(), async {
+            with_task_sync_state(state, async {
+                apply_node_upserts_batched(&apply.ns, &pe, &apply.order_cache, &page).await
+            })
+            .await
+        })
+        .await;
+        assert!(!out.halted);
+        let row = apply.ns.get_node(PEER).await.unwrap().unwrap();
+        assert_eq!(row.content, "the cloud edited");
+        assert!(
+            journal.read_all().is_empty(),
+            "the local text was the cloud's own: {:?}",
             journal.read_all()
         );
     }
