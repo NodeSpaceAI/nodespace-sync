@@ -43,9 +43,10 @@ const CLOUD_TIME_MAX_CAPACITY: u64 = 10_000;
 /// UPDATE, DELETE). The push-side conflict path
 /// ([`crate::push::supabase::SupabasePushConsumer`]) looks the id up when an
 /// OCC `UPDATE` misses, and uses the cached time in place of `cloud.modified_at`
-/// when present.
+/// when the cached entry is for the probed row's version.
 ///
-/// A miss (no Realtime event observed yet for this node, or an expired entry)
+/// A miss (no Realtime event observed yet for the probed version of this node, or
+/// an expired entry)
 /// falls back to the replicated `modified_at` — see `resolve_update_conflict`.
 /// This residual reliance on the client clock is bounded to nodes that have
 /// never round-tripped through Realtime since this cache was warmed; the
@@ -53,7 +54,7 @@ const CLOUD_TIME_MAX_CAPACITY: u64 = 10_000;
 /// commit-timestamped event.
 #[derive(Clone)]
 pub struct CloudTimeCache {
-    inner: Cache<String, DateTime<Utc>>,
+    inner: Cache<String, (Option<i64>, DateTime<Utc>)>,
 }
 
 impl CloudTimeCache {
@@ -66,25 +67,32 @@ impl CloudTimeCache {
         }
     }
 
-    /// Record the server commit timestamp observed for `node_id`. A no-op if a
-    /// newer timestamp is already cached: Realtime delivers `postgres_changes`
-    /// for a given row in commit order (Postgres's WAL is a single ordered
-    /// stream per logical-replication slot), so an out-of-order call here would
-    /// mean a redelivery or reordering upstream — guard against regressing the
-    /// cache rather than trusting that invariant silently.
-    pub fn record(&self, node_id: &str, commit_timestamp: DateTime<Utc>) {
+    /// Record the server commit timestamp observed for `node_id` at row `version`
+    /// (`None` when the event carried no usable version, such as a hard delete).
+    /// A no-op if a newer timestamp is already cached: Realtime delivers
+    /// `postgres_changes` for a given row in commit order (Postgres's WAL is a
+    /// single ordered stream per logical-replication slot), so an out-of-order
+    /// call here would mean a redelivery or reordering upstream — guard against
+    /// regressing the cache rather than trusting that invariant silently.
+    pub fn record(&self, node_id: &str, version: Option<i64>, commit_timestamp: DateTime<Utc>) {
         if self
             .inner
             .get(node_id)
-            .is_none_or(|existing| commit_timestamp > existing)
+            .is_none_or(|(_, existing)| commit_timestamp > existing)
         {
-            self.inner.insert(node_id.to_string(), commit_timestamp);
+            self.inner
+                .insert(node_id.to_string(), (version, commit_timestamp));
         }
     }
 
-    /// The most recently observed commit timestamp for `node_id`, if any.
-    pub fn get(&self, node_id: &str) -> Option<DateTime<Utc>> {
-        self.inner.get(node_id)
+    /// The commit timestamp observed for `node_id` AT `version`. An entry for any
+    /// other version is the commit time of a different write (usually an older
+    /// one, such as this device's own earlier push echoing back) and is not the
+    /// commit time of the row the caller is comparing against, so it is a miss.
+    pub fn get_for_version(&self, node_id: &str, version: i64) -> Option<DateTime<Utc>> {
+        self.inner
+            .get(node_id)
+            .and_then(|(v, ts)| (v == Some(version)).then_some(ts))
     }
 }
 
@@ -262,16 +270,16 @@ mod tests {
         let earlier = DateTime::from_timestamp(1000, 0).unwrap();
         let later = DateTime::from_timestamp(2000, 0).unwrap();
 
-        cache.record("n1", later);
+        cache.record("n1", Some(1), later);
         // An out-of-order/redelivered older commit_timestamp must not regress
         // the cache — the resolver always sees the most recent one observed.
-        cache.record("n1", earlier);
-        assert_eq!(cache.get("n1"), Some(later));
+        cache.record("n1", Some(1), earlier);
+        assert_eq!(cache.get_for_version("n1", 1), Some(later));
 
         // A genuinely newer timestamp still overwrites.
         let newest = DateTime::from_timestamp(3000, 0).unwrap();
-        cache.record("n1", newest);
-        assert_eq!(cache.get("n1"), Some(newest));
+        cache.record("n1", Some(1), newest);
+        assert_eq!(cache.get_for_version("n1", 1), Some(newest));
     }
 
     fn node(id: &str, version: u64, parent: Option<&str>, deleted: bool) -> NodeVersionInfo {
@@ -475,5 +483,17 @@ mod tests {
             ConflictResolver::detect(&local, &cloud, 5),
             Some(ConflictType::ContentOnly)
         );
+    }
+
+    #[test]
+    fn cloud_time_cache_is_a_miss_for_another_version() {
+        let cache = CloudTimeCache::new();
+        let t5 = DateTime::from_timestamp(1000, 0).unwrap();
+        cache.record("n1", Some(5), t5);
+        assert_eq!(cache.get_for_version("n1", 5), Some(t5));
+        assert_eq!(cache.get_for_version("n1", 6), None);
+        // An entry with no version never answers for a version.
+        cache.record("n2", None, t5);
+        assert_eq!(cache.get_for_version("n2", 5), None);
     }
 }

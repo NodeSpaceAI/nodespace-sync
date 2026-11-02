@@ -575,7 +575,7 @@ impl<A: ApplySupabase> SupabaseApplyLoop<A> {
             }) => {
                 // Still a genuine server commit for this node, recorded as below.
                 if let (Some(id), Some(ts)) = (&id, commit_time(&change)) {
-                    self.cloud_time.record(id, ts);
+                    self.cloud_time.record(id, version, ts);
                 }
                 // The echo gate below, for a cut row: a cut copy of a content write this
                 // device just pushed is that write coming back, and is skipped, so
@@ -621,7 +621,7 @@ impl<A: ApplySupabase> SupabaseApplyLoop<A> {
         // Do not hoist this after the `return` on the echo-skip path.
         if change.table == TABLE_NODES {
             if let Some(ts) = commit_time(&change) {
-                self.cloud_time.record(apply.id(), ts);
+                self.cloud_time.record(apply.id(), apply.version(), ts);
             }
         }
 
@@ -1228,7 +1228,7 @@ mod tests {
             "nothing was written for the cut row, so no echo is armed for it"
         );
         assert_eq!(
-            cloud_time.get("n1"),
+            cloud_time.get_for_version("n1", 2),
             Some(
                 DateTime::parse_from_rfc3339("2026-10-24T10:05:00Z")
                     .unwrap()
@@ -1450,7 +1450,7 @@ mod tests {
         handle.await.unwrap();
 
         assert_eq!(
-            cloud_time.get("n1"),
+            cloud_time.get_for_version("n1", 3),
             Some(
                 DateTime::parse_from_rfc3339("2026-06-03T10:05:00Z")
                     .unwrap()
@@ -1458,7 +1458,7 @@ mod tests {
             )
         );
         // A node with no commit_timestamp observed yet has no cache entry.
-        assert_eq!(cloud_time.get("n2"), None);
+        assert_eq!(cloud_time.get_for_version("n2", 2), None);
     }
 
     #[tokio::test]

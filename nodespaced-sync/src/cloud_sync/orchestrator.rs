@@ -3159,7 +3159,10 @@ impl PushSweepContext {
             }
         };
         let cloud_v = cloud_version_for_echo(cloud.version, id);
-        let cloud_modified_at = self.cloud_time.get(id).unwrap_or(cloud.modified_at);
+        let cloud_modified_at = self
+            .cloud_time
+            .get_for_version(id, cloud.version)
+            .unwrap_or(cloud.modified_at);
         let base = self
             .sync_state
             .lock()

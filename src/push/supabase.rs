@@ -92,9 +92,12 @@ fn conflict_info(
 fn authoritative_cloud_time(
     cache: &CloudTimeCache,
     node_id: &str,
+    cloud_version: i64,
     fallback_modified_at: DateTime<Utc>,
 ) -> DateTime<Utc> {
-    cache.get(node_id).unwrap_or(fallback_modified_at)
+    cache
+        .get_for_version(node_id, cloud_version)
+        .unwrap_or(fallback_modified_at)
 }
 
 /// The losing local edit as the conflict journal records it, read from the row the
@@ -748,7 +751,12 @@ async fn restore_after_refused_delete(
             );
             let edit = SupersededEdit::new(id, ConflictCause::Rls).winning(
                 Some(cloud.version),
-                Some(authoritative_cloud_time(cloud_time, id, cloud.modified_at)),
+                Some(authoritative_cloud_time(
+                    cloud_time,
+                    id,
+                    cloud.version,
+                    cloud.modified_at,
+                )),
             );
             // `Some(0)`: the node was ABSENT locally when the delete was pushed, so
             // a row that exists now (the person re-created or restored the id in
@@ -2311,7 +2319,8 @@ where
             false, // a local push is never a delete
             push.local_parent_id.for_comparison(),
         );
-        let cloud_modified_at = authoritative_cloud_time(&self.cloud_time, id, cloud.modified_at);
+        let cloud_modified_at =
+            authoritative_cloud_time(&self.cloud_time, id, cloud.version, cloud.modified_at);
         let cloud_info = conflict_info(
             id,
             cloud.version,
@@ -2519,7 +2528,7 @@ where
                                     push,
                                     base,
                                     p.version,
-                                    authoritative_cloud_time(&self.cloud_time, id, p.modified_at),
+                                    authoritative_cloud_time(&self.cloud_time, id, p.version, p.modified_at),
                                 )
                                 .await;
                             }
@@ -6097,16 +6106,19 @@ mod tests {
         let probed = ts(1000);
 
         // No Realtime event observed yet for this node → fall back to probed.
-        assert_eq!(authoritative_cloud_time(&cache, "n1", probed), probed);
+        assert_eq!(authoritative_cloud_time(&cache, "n1", 7, probed), probed);
 
         // A commit timestamp has been observed → it wins, even though it differs
         // from (and in this case predates) the probed replicated value.
         let commit_ts = ts(2000);
-        cache.record("n1", commit_ts);
-        assert_eq!(authoritative_cloud_time(&cache, "n1", probed), commit_ts);
+        cache.record("n1", Some(7), commit_ts);
+        assert_eq!(authoritative_cloud_time(&cache, "n1", 7, probed), commit_ts);
+
+        // An entry for another version is the commit time of a different write.
+        assert_eq!(authoritative_cloud_time(&cache, "n1", 8, probed), probed);
 
         // A different node id is unaffected by n1's cache entry.
-        assert_eq!(authoritative_cloud_time(&cache, "n2", probed), probed);
+        assert_eq!(authoritative_cloud_time(&cache, "n2", 7, probed), probed);
     }
 
     /// Acceptance criterion: two writers with skewed wall clocks edit the
@@ -6135,8 +6147,8 @@ mod tests {
         // and, unlike the clients' clocks, is not skewed — it shows A's write
         // actually landed BEFORE B's (t=3000), so B's edit should win.
         let cache = CloudTimeCache::new();
-        cache.record("n1", ts(2000));
-        let cloud_time = authoritative_cloud_time(&cache, "n1", cloud_probed_modified_at);
+        cache.record("n1", Some(4), ts(2000));
+        let cloud_time = authoritative_cloud_time(&cache, "n1", 4, cloud_probed_modified_at);
         let cloud_corrected = conflict_info("n1", 4, cloud_time, false, None);
         assert_eq!(
             ConflictResolver::detect_and_resolve(&local, &cloud_corrected, 2),
@@ -7258,7 +7270,7 @@ mod tests {
             Some(h.clone()),
             None,
         );
-        c.cloud_time.record("n1", ts(CLOUD_T - 100)); // server commit: earlier than local
+        c.cloud_time.record("n1", Some(5), ts(CLOUD_T - 100)); // server commit: earlier than local
 
         c.handle_node_upsert("n1".into(), None).await.unwrap();
 
@@ -7266,6 +7278,31 @@ mod tests {
             journaled(&h).is_empty() && local.calls().is_empty(),
             "the authoritative commit time says local is later: local wins"
         );
+    }
+
+    /// A cached commit time for an OLDER version of the node (this device's own
+    /// earlier push echoing back) is not the conflicting write's commit time, so it
+    /// must not stand in for it: the replicated clock of the probed row decides, and
+    /// the later cloud write wins.
+    #[tokio::test]
+    async fn occ_commit_time_of_an_older_version_is_not_used() {
+        let (base, _seen) =
+            crate::push::test_server::spawn(scripted("[]", PROBE_V5, (201, ""))).await;
+        let (h, _local, _dir) = handling(true);
+        let c = consumer_with(
+            &base,
+            pushnode("n1", Some(1), 5, CLOUD_T - 5),
+            Some(h.clone()),
+            None,
+        );
+        c.cloud_time.record("n1", Some(4), ts(CLOUD_T - 100));
+
+        c.handle_node_upsert("n1".into(), None).await.unwrap();
+
+        let rows = journaled(&h);
+        assert_eq!(rows.len(), 1, "the older cached time must not make local win");
+        assert_eq!(rows[0].cause, ConflictCause::Occ);
+        assert_eq!(rows[0].winning_modified_at, Some(ts(CLOUD_T)));
     }
 
     /// Clock fallback, miss: with no cached commit time the resolver uses the
