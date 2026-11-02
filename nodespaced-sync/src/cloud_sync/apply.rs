@@ -1477,6 +1477,9 @@ impl ApplySupabase for DaemonApply {
             // Steady-state apply: log-and-continue on failure rather than tearing
             // down the long-running subscription.
             let seq = change.sync_seq();
+            // The id for the follow-up warnings, taken before `change` is moved into
+            // `apply_change` (which reports its own error).
+            let change_id = change.id().to_string();
             // Capture the pulled node's identity before `change` is moved — a
             // successful upsert must be recorded synced so the push sweep doesn't
             // re-upload it (#332 non-convergence). `None` for edges/deletes.
@@ -1544,7 +1547,7 @@ impl ApplySupabase for DaemonApply {
                         warn!(node_id = %id, error = %e, "pull: could not persist the held hard delete");
                     }
                     drop(st);
-                    warn!(node_id = %id, "pull: hard delete held back — retried by the next catch-up");
+                    warn!(node_id = %id, "pull: hard delete held back — retried by the next catch-up (see the preceding apply error)");
                     gap_catch_up.notify_one();
                 }
                 // Skipping the advance is NOT enough on its own: the next live change
@@ -1559,9 +1562,10 @@ impl ApplySupabase for DaemonApply {
                     match sync_state.lock().await.record_failed_live_apply(s) {
                         Some(generation) => {
                             warn!(
+                                node_id = %change_id,
                                 sync_seq = s,
                                 generation,
-                                "pull: live apply failed — holding the node cursor below it until a catch-up replays it"
+                                "pull: live apply failed (see the preceding apply error) — holding the node cursor below it until a catch-up replays it"
                             );
                             // And ask for that catch-up. Without this the hold has no
                             // release: nothing else here raises the signal, so on a
@@ -1578,8 +1582,9 @@ impl ApplySupabase for DaemonApply {
                         // pre-existing property of the cursor, not something a floor
                         // here can repair.
                         None => warn!(
+                            node_id = %change_id,
                             sync_seq = s,
-                            "pull: live apply failed at or below the node cursor — no replay window covers it"
+                            "pull: live apply failed (see the preceding apply error) at or below the node cursor — no replay window covers it"
                         ),
                     }
                 }
