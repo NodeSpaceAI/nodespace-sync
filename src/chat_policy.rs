@@ -325,18 +325,6 @@ impl ChatSyncSetting {
             .unwrap_or(false)
     }
 
-    /// Every id recorded as created here, sorted.
-    pub fn created_here_ids(&self) -> Vec<String> {
-        let mut v: Vec<String> = self
-            .0
-            .ids
-            .lock()
-            .map(|s| s.created_here.iter().cloned().collect())
-            .unwrap_or_default();
-        v.sort();
-        v
-    }
-
     /// The member's private collection, when known.
     pub fn private_collection(&self) -> Option<String> {
         self.0
