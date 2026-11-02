@@ -4714,9 +4714,10 @@ mod tests {
     use super::*;
     use crate::auth::{ReauthReason, RefreshGate, TokenStore};
     use nodespace_core::NodeFilter;
-    use nodespace_sync::migration::push::push_children_edges;
+    use nodespace_sync::migration::push::push_children_edges_limited;
     use nodespace_sync::state::SyncStateManager;
     use std::time::Instant;
+    use tokio::sync::Semaphore;
 
     fn ts(s: &str) -> DateTime<Utc> {
         DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
@@ -8124,9 +8125,16 @@ mod tests {
 
         // The bulk push's first, interrupted attempt: pushes has_child(P1, X) with
         // `retire_stale_parents: false`.
-        push_children_edges(&ns, &ctx.writer, "jwt", &p1, false)
-            .await
-            .unwrap();
+        push_children_edges_limited(
+            &ns,
+            &ctx.writer,
+            "jwt",
+            &p1,
+            false,
+            &Semaphore::new(PUSH_CONCURRENCY),
+        )
+        .await
+        .unwrap();
 
         // Before the push retries, a local move races it: X moves to P2.
         // A pure move never bumps X's `node.version` — the exact reason
@@ -8139,9 +8147,16 @@ mod tests {
         // `retire_stale_parents: false`. It inserts has_child(P2, X) but never looks
         // at X's other cloud edges, so the stale has_child(P1, X) survives — the gap
         // the sweep exists to close.
-        push_children_edges(&ns, &ctx.writer, "jwt", &p2, false)
-            .await
-            .unwrap();
+        push_children_edges_limited(
+            &ns,
+            &ctx.writer,
+            "jwt",
+            &p2,
+            false,
+            &Semaphore::new(PUSH_CONCURRENCY),
+        )
+        .await
+        .unwrap();
 
         // Nothing above ever touched `SyncStateManager`, so every id here reads as
         // "never synced" to this first sweep pass, same as a freshly bulk-pushed
@@ -8394,9 +8409,16 @@ mod tests {
             st.note_local_parent_edge(&x, &p2, false, Utc::now());
         }
 
-        push_children_edges(&ns, &ctx.writer, "jwt", &p2, true)
-            .await
-            .unwrap();
+        push_children_edges_limited(
+            &ns,
+            &ctx.writer,
+            "jwt",
+            &p2,
+            true,
+            &Semaphore::new(PUSH_CONCURRENCY),
+        )
+        .await
+        .unwrap();
 
         let requests = seen.lock().unwrap().clone();
         let p3_edge = edge_id(&p3, &x, "has_child");
@@ -8495,9 +8517,16 @@ mod tests {
         let (base, seen) = spawn_scripted_cloud(script).await;
         let (ctx, _state) = scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
 
-        let written = push_children_edges(&ns, &ctx.writer, "jwt", &parent, true)
-            .await
-            .unwrap();
+        let written = push_children_edges_limited(
+            &ns,
+            &ctx.writer,
+            "jwt",
+            &parent,
+            true,
+            &Semaphore::new(PUSH_CONCURRENCY),
+        )
+        .await
+        .unwrap();
         let requests = seen.lock().unwrap().clone();
         (requests, written)
     }
