@@ -3211,7 +3211,6 @@ impl PushSweepContext {
         let local = NodeVersionInfo {
             node_id: id.to_string(),
             version: node.version.max(0) as u64,
-            content: node.content.clone(),
             modified_at: node.modified_at,
             is_deleted: false, // a swept local node is live; trashing rides lifecycle_status
             parent_id: match &local_parent {
@@ -3222,7 +3221,6 @@ impl PushSweepContext {
         let cloud_info = NodeVersionInfo {
             node_id: id.to_string(),
             version: cloud_v,
-            content: String::new(), // probe reads metadata only; LWW never compares content
             modified_at: cloud_modified_at,
             is_deleted: false,
             parent_id: cloud.parent_id.clone(),
