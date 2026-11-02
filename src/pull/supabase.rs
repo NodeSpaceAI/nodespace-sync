@@ -1319,7 +1319,7 @@ mod tests {
         assert_eq!(*applied.lock().unwrap(), vec!["n1".to_string()]);
         // local write recorded ⇒ the domain event this local apply triggers is
         // recognised as our own echo and won't be re-pushed to cloud.
-        assert!(echo.should_skip_domain_event("n1", 3, None));
+        assert!(echo.is_local_echo("n1", 3));
     }
 
     /// Regression: the local-echo cache must be keyed on the version the LOCAL row

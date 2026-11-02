@@ -35,8 +35,8 @@ use tracing::warn;
 /// warning and fall back to 0 so the cache write doesn't wrap into
 /// `u64::MAX`.
 ///
-/// Shared between the push (CloudWriter) and pull (EventProcessor)
-/// paths so the boundary translation is single-sourced.
+/// Shared between the push and pull paths so the boundary translation is
+/// single-sourced.
 pub fn cloud_version_for_echo(version: i64, node_id: &str) -> u64 {
     match u64::try_from(version) {
         Ok(v) => v,
@@ -113,9 +113,10 @@ const ECHO_CACHE_MAX_CAPACITY: u64 = 10_000;
 ///
 /// **Push path** (local → cloud):
 /// ```text
-/// 1. Domain event arrives — call should_skip_domain_event(); skip if true
+/// 1. Domain event arrives — skip it if is_own_event(source_client_id) (Layer 1
+///    origin tag), else if is_local_echo(node_id, version) (Layer 2)
 /// 2. Push to cloud succeeds — call record_cloud_write(node_id, version)
-/// 3. LIVE SELECT echoes back — call should_skip_live_select(); skip if true
+/// 3. The realtime stream echoes back — call should_skip_live_select(); skip if true
 /// ```
 ///
 /// **Push path — soft delete** (local → cloud), which carries no version of its
@@ -123,12 +124,12 @@ const ECHO_CACHE_MAX_CAPACITY: u64 = 10_000;
 /// ```text
 /// 1. Domain event arrives — Layer 1 origin tag; skip if it is ours
 /// 2. Soft delete lands in cloud — call record_cloud_delete(node_id)
-/// 3. LIVE SELECT echoes the tombstone back — call is_cloud_delete_echo(); skip if true
+/// 3. The realtime stream echoes the tombstone back — call is_cloud_delete_echo(); skip if true
 /// ```
 ///
 /// **Pull path** (cloud → local):
 /// ```text
-/// 1. LIVE SELECT delivers event — call should_skip_live_select() for a content
+/// 1. The realtime stream delivers an event — call should_skip_live_select() for a content
 ///    change, is_cloud_delete_echo() for a tombstone; skip if true
 /// 2. Write to local DB with source_client_id = SYNC_SERVICE_CLIENT_ID
 /// 3. call record_local_write(node_id, version)
@@ -320,29 +321,6 @@ impl EchoGuard {
     }
 
     // ── Combined checks ──────────────────────────────────────────────────────
-
-    /// Full echo check for incoming domain events (push-path entry point).
-    ///
-    /// Returns `true` if the event **should be skipped**.
-    ///
-    /// Checks Layer 1 first (O(1), no allocation). Falls through to Layer 2
-    /// only when the origin tag is absent or belongs to another client.
-    pub fn should_skip_domain_event(
-        &self,
-        node_id: &str,
-        version: u64,
-        source_client_id: Option<&str>,
-    ) -> bool {
-        if Self::is_own_event(source_client_id) {
-            tracing::trace!(
-                node_id,
-                version,
-                "domain event suppressed (Layer 1 origin tag)"
-            );
-            return true;
-        }
-        self.is_local_echo(node_id, version)
-    }
 
     /// Echo check for an incoming LIVE SELECT **content** change (pull-path entry
     /// point).
@@ -604,30 +582,6 @@ mod tests {
         let guard = EchoGuard::new();
         guard.record_local_write("node-1", 7);
         assert!(!guard.is_local_echo("node-1", 8));
-    }
-
-    // ── Combined: should_skip_domain_event ───────────────────────────────────
-
-    #[test]
-    fn skip_domain_event_when_origin_tag_matches() {
-        let guard = EchoGuard::new();
-        // Layer 1 alone is sufficient — no record_local_write needed
-        assert!(guard.should_skip_domain_event("node-1", 99, Some(SYNC_SERVICE_CLIENT_ID)));
-    }
-
-    #[test]
-    fn skip_domain_event_when_version_matches_layer2() {
-        let guard = EchoGuard::new();
-        guard.record_local_write("node-1", 5);
-        // Source is a different client — only Layer 2 triggers
-        assert!(guard.should_skip_domain_event("node-1", 5, Some("tauri-main")));
-    }
-
-    #[test]
-    fn pass_domain_event_when_neither_layer_matches() {
-        let guard = EchoGuard::new();
-        assert!(!guard.should_skip_domain_event("node-1", 5, Some("tauri-main")));
-        assert!(!guard.should_skip_domain_event("node-1", 5, None));
     }
 
     // ── Combined: should_skip_live_select ────────────────────────────────────
