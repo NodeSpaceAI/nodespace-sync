@@ -3370,7 +3370,9 @@ impl PushSweepContext {
                     {
                         let mut st = self.sync_state.lock().await;
                         st.confirm_local(id, node.version.max(0) as u64);
-                        let _ = st.flush_node_marks();
+                        if let Err(e) = st.flush_node_marks() {
+                            warn!(node = %id, error = %e, "unsynced push sweep: could not persist the confirmed local version");
+                        }
                     }
                     debug!(node = %id, "unsynced push sweep: has_child edge move did not fully converge (stale edge may remain) — deferring so the push_children_edges backstop keeps a chance to retire the duplicate");
                     ReconcileOutcome::Deferred

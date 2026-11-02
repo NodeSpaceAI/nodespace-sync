@@ -1530,7 +1530,9 @@ impl ApplySupabase for DaemonApply {
                 if let Some((id, _)) = &synced_node {
                     let mut st = sync_state.lock().await;
                     st.settle_incoming(std::slice::from_ref(id));
-                    let _ = st.flush_node_marks();
+                    if let Err(e) = st.flush_node_marks() {
+                        warn!(node = %id, error = %e, "live apply failed: could not persist the cleared incoming-row flag");
+                    }
                 }
                 if let Some(id) = &hard_delete_id {
                     // A hard DELETE has no `sync_seq`, so no cursor hold can bring it
