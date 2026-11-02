@@ -2449,8 +2449,14 @@ pub async fn apply_cold_rel_sweep_batched(
     // counterpart of the live per-row RelUpsert path. (Every child was parentless
     // here, so there is no move made here for these edges to be checked against; a
     // stale record of one, as a restored database keeps, is forgotten below.)
-    for (id, parent, child, _) in &has_child {
+    for (id, parent, child, order) in &has_child {
         cache_edge_endpoint(order_cache, id, parent, child).await;
+        // Seed the sibling order the live placement reads, as `apply_has_child` does.
+        order_cache
+            .lock()
+            .await
+            .order
+            .insert((parent.clone(), child.clone()), *order);
         // The cloud's parent is the note's place now: a record of a move made here
         // (kept by a restored database) no longer describes it.
         forget_local_move(order_cache, child).await;
@@ -8165,6 +8171,21 @@ mod tests {
             ],
             "children sorted by the cloud order"
         );
+        {
+            let mut cache = oc.lock().await;
+            let parent = "00000000-0000-4000-8000-000000b0000b".to_string();
+            for (child, order) in [
+                ("00000000-0000-4000-8000-000000b00008", 2.0),
+                ("00000000-0000-4000-8000-000000b00009", 1.0),
+                ("00000000-0000-4000-8000-000000b0000a", 3.0),
+            ] {
+                assert_eq!(
+                    cache.order.get(&(parent.clone(), child.to_string())),
+                    Some(order),
+                    "the sweep seeds the sibling order cache"
+                );
+            }
+        }
     }
 
     /// A has_child edge with no explicit `order` can't be safely batch-placed, so the
