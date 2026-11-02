@@ -1392,6 +1392,28 @@ mod tests {
         assert_eq!(j.dropped_on_rotation(), 2);
     }
 
+    #[test]
+    fn rotation_with_an_unreadable_old_generation_reports_the_error_and_leaves_it_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let j = journal(&dir, 1);
+        j.record(&edit("a", ConflictCause::Occ)).unwrap();
+        j.record(&edit("b", ConflictCause::Occ)).unwrap();
+        // The old generation cannot be read (a directory, not a file): the error is not
+        // NotFound, so the rotation stops instead of replacing it.
+        let old = j.rotated_path();
+        std::fs::remove_file(&old).unwrap();
+        std::fs::create_dir(&old).unwrap();
+        let before = std::fs::read_to_string(j.path()).unwrap();
+        let err = j.record(&edit("c", ConflictCause::Occ)).unwrap_err();
+        assert_ne!(err.kind(), std::io::ErrorKind::NotFound);
+        assert!(old.is_dir(), "the old generation was not replaced");
+        assert_eq!(
+            std::fs::read_to_string(j.path()).unwrap(),
+            before,
+            "the live file was not rotated or appended to"
+        );
+    }
+
     #[tokio::test]
     async fn an_identical_repeat_for_the_same_node_is_not_appended_or_announced() {
         let dir = tempfile::tempdir().unwrap();

@@ -464,8 +464,9 @@ impl ChatPolicyTask {
     }
 
     /// Switch the setting (ADR-085 §4). The cloud row is written only after everything
-    /// that can fail locally has passed and, for ON, the person confirmed the upload;
-    /// when the write fails the setting stays as it was.
+    /// that can fail locally has passed and, for ON, the person confirmed the upload.
+    /// When the write fails the local gate is put back to the state it had before; a
+    /// write whose response failed may still have landed, and the next refresh settles it.
     ///
     /// `still_wanted` is asked right before the cloud write: when the caller has given up
     /// or the wait would end before the write could, nothing is written and the setting
@@ -516,7 +517,7 @@ impl ChatPolicyTask {
             chats_to_lift = chats;
         } else {
             // Stop at once: the gates block while the row is being written, and go back
-            // to on if the write fails (the setting stays as it was).
+            // to the state they had (on, off or unreadable) if the write fails.
             self.sync_state.lock().await.set_sync_ai_chats_unreadable();
         }
         let client = match self.client() {

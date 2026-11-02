@@ -50,19 +50,24 @@ try {
 }
 
 const me = `${userInfo().username}@${hostname()}`;
-const remote = values.host === '127.0.0.1' || values.host === 'localhost';
+const loopback = values.host === '127.0.0.1' || values.host === 'localhost';
+const shownHost = values.host!.includes(':') ? `[${values.host}]` : values.host;
+const tunnel = loopback
+  ? `1. Tunnel from YOUR computer (a new terminal there; keep it open). The second port carries the browser's sign-in redirect to the daemon:
+
+   ssh -L ${port}:127.0.0.1:${port} -L ${signin}:127.0.0.1:${signin} ${me}`
+  : `1. The bridge listens on ${values.host}:${port} only, so browse to it directly (for example over the tailnet). Tunnel just the sign-in port from YOUR computer (a new terminal there; keep it open); it carries the browser's sign-in redirect to the daemon:
+
+   ssh -L ${signin}:127.0.0.1:${signin} ${me}`;
+const pageUrl = loopback ? `http://127.0.0.1:${port}/` : `http://${shownHost}:${port}/`;
 console.log(`
 Web mode is up. Token-protected: anyone without the token cannot drive the daemon.
 
-1. Tunnel from YOUR computer (a new terminal there; keep it open). The second port carries the browser's sign-in redirect to the daemon:
+${tunnel}
 
-   ssh -L ${port}:127.0.0.1:${port} -L ${signin}:127.0.0.1:${signin} ${me}
-${remote ? '' : `
-   (the bridge listens on ${values.host}:${port}; over the tailnet you can also browse straight to http://${values.host}:${port}/ and only need the ${signin} tunnel)
-`}
 2. Open this in YOUR browser (the part after # is the token and is never sent anywhere):
 
-   http://127.0.0.1:${port}/#token=${bridge.token}
+   ${pageUrl}#token=${bridge.token}
 
 3. On this machine, start the daemon (a debug build of nodespaced; see the README for the build command):
 

@@ -28,7 +28,8 @@ const ARG_KEYS: Record<string, string> = {
   set_member: 'collectionId,permission,personId',
   remove_member: 'collectionId,personId',
   open_collection_to_everyone: 'collectionId',
-  collection_admin_state: 'collectionId'
+  collection_admin_state: 'collectionId',
+  delete_saved_copy: 'entryId'
 };
 
 const PREFIX = 'plugin:nodespace-sync|';

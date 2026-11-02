@@ -32,6 +32,24 @@ done
 REAL=$(realpath "$BIN")
 case "$REAL" in */debug/*) ;; *) echo "start-daemon: $REAL is not under a debug/ build directory (cargo build -p nodespaced-sync)" >&2; exit 2;; esac
 case "$REAL" in */release/*|*.app/*) echo "start-daemon: use a debug build from cargo build, not a release or bundled daemon" >&2; exit 2;; esac
+# Examine the final component as written (a trailing slash would resolve a link), and refuse a parent that another user
+# controls: root-owned parents (the system temp directory, /tmp and /var links) are fine, anything else must be ours.
+case "$DIR" in /*) ;; *) DIR=$PWD/$DIR;; esac
+while [ "$DIR" != / ] && [ "${DIR%/}" != "$DIR" ]; do DIR=${DIR%/}; done
+owner_of() { ls -ldn "$1" | awk '{print $3}'; }
+ME=$(id -u)
+p=$DIR
+while [ "$p" != / ]; do
+  p=$(dirname "$p")
+  if [ -L "$p" ]; then
+    o=$(owner_of "$p")
+    { [ "$o" = 0 ] || [ "$o" = "$ME" ]; } || { echo "start-daemon: $p, a parent of $DIR, is a symbolic link owned by another user; pick another WEB_HARNESS_DIR" >&2; exit 2; }
+  fi
+  if [ -e "$p" ]; then
+    o=$(owner_of "$p/.")
+    { [ "$o" = 0 ] || [ "$o" = "$ME" ]; } || { echo "start-daemon: $p, a parent of $DIR, is owned by another user; pick another WEB_HARNESS_DIR" >&2; exit 2; }
+  fi
+done
 umask 077
 mkdir -p "$DIR"
 [ ! -L "$DIR" ] && [ -d "$DIR" ] && [ -O "$DIR" ] || { echo "start-daemon: $DIR is not a plain directory owned by you (symbolic link or another user's); pick another WEB_HARNESS_DIR" >&2; exit 2; }

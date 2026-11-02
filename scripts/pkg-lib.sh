@@ -294,7 +294,7 @@ ns_plist_value() {
 }
 
 # The embedding model a release ships, and the smallest size it can be (the placeholder a debug
-# build stages is a few bytes; release.yml asserts the same floor on the built bundle).
+# build stages is a few bytes; release.yml checks the built bundle with ns_check_bundled_model).
 NS_MODEL_FILE="nomic-embed-text-v1.5.Q8_0.gguf"
 NS_MODEL_MIN_BYTES=100000000
 

@@ -396,7 +396,9 @@ describe('the event stream', () => {
   test('the number of event streams is capped', async () => {
     const opened = [];
     for (let i = 0; i < 8; i++) opened.push(await open());
-    expect((await fetch(`${bridge.url}/events`, { headers: auth() })).status).toBe(429);
+    const full = await fetch(`${bridge.url}/events`, { headers: auth() });
+    expect(full.status).toBe(503);
+    expect(full.headers.get('retry-after')).toBe('2');
     for (const o of opened) await o.close();
   });
 });

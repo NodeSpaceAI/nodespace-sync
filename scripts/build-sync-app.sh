@@ -39,7 +39,8 @@ if [ "$PROFILE" = release ]; then
   source "$REPO/scripts/pkg-lib.sh"
   ns_resolve_release_config || exit 1
   export NODESPACED_SYNC_SUPABASE_URL="$NS_SUPABASE_URL" NODESPACED_SYNC_ANON_KEY="$NS_ANON_KEY" NODESPACED_SYNC_HOST="$NS_HOST"
-  # A release bundle ships the embedding model: fail before the long compile if it is not staged.
+  # A release bundle ships the embedding model: fail before the long compile if it is not staged
+  # (ns_stage_model_dir checks it again when staging; this is the early fail-fast).
   ns_require_model_in "$REPO/app/resources/models" "the staged models directory" || exit 1
 fi
 TRIPLE="$(rustc -vV | sed -n 's/^host: //p')"

@@ -60,6 +60,18 @@ describe('start-daemon.sh', () => {
     expect(statSync(target).mode & 0o777).toBe(0o755);
     expect(existsSync(join(target, 'shim'))).toBe(false);
   });
+  test('a symbolic link written with a trailing slash is refused and its target is not touched', () => {
+    const target = join(root, 'w9-target');
+    mkdirSync(target);
+    chmodSync(target, 0o755);
+    const link = join(root, 'w9');
+    symlinkSync(target, link);
+    const r = run(fakeBinary(join(root, 'd9')), { ...GOOD, WEB_HARNESS_DIR: `${link}/` });
+    expect(r.exitCode).toBe(2);
+    expect(r.stderr.toString()).toContain('not a plain directory');
+    expect(statSync(target).mode & 0o777).toBe(0o755);
+    expect(existsSync(join(target, 'shim'))).toBe(false);
+  });
   test('the three variables can come from an env file; only those keys are read', () => {
     const file = join(root, 'daemon-env.txt');
     writeFileSync(file, '# comment\nNODESPACED_SYNC_HOST=f.example\nNODESPACED_SYNC_SUPABASE_URL=https://f.supabase.co\nNODESPACED_SYNC_ANON_KEY=k\nPATH=/evil\n');
