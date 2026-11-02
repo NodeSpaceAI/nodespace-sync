@@ -6488,6 +6488,50 @@ mod tests {
         svc.deactivate_locked().await;
     }
 
+    /// A sign-in response reporting an absurd `expires_in` must not panic the daemon:
+    /// the recorded expiry is clamped to the longest lifetime a token can be given.
+    #[tokio::test]
+    async fn a_sign_in_with_a_huge_expires_in_is_clamped_not_a_panic() {
+        use crate::auth::fake_worker::{browser_redirect, parse_authorize};
+        let worker = Arc::new(crate::auth::fake_worker::FakeWorker::start().await);
+        let pg = postgrest_with(
+            &[entry_row("tenant_acme", "Acme Inc", "person-ws-1")],
+            MEMBER_BOUND,
+        )
+        .await;
+        let (svc, _dir, _pg) = svc_for_worker_with(&worker, "", pg).await;
+        let task = svc.begin_signin().await.unwrap();
+        let w = worker.clone();
+        let mut outcome = Pkce {
+            worker_url: task.worker_url.clone(),
+            user_hint: String::new(),
+            timeout: Duration::from_secs(10),
+        }
+        .run_with(move |url| {
+            let a = parse_authorize(url);
+            let code = w.issue_code(&a.challenge, "tenant_acme");
+            tokio::spawn(async move {
+                browser_redirect(&a.redirect_uri, &format!("code={code}&state={}", a.state)).await;
+            });
+            Ok(())
+        })
+        .await
+        .unwrap();
+        outcome.expires_in = Some(i64::MAX);
+        let before = Utc::now();
+        task.complete(outcome).await.unwrap();
+        let expires_at = svc.token_store.current().await.unwrap().expires_at;
+        let ceiling = before
+            + ChronoDuration::seconds(crate::auth::refresh::MAX_EXPIRES_IN_SECS)
+            + ChronoDuration::seconds(60);
+        assert!(
+            expires_at <= ceiling,
+            "expiry {expires_at} is past the clamp"
+        );
+        assert!(expires_at > before + ChronoDuration::days(300));
+        svc.deactivate_locked().await;
+    }
+
     /// The recorded seed is a fact about the database: after the seed was archived
     /// (adopted) and the member unbinds and signs in again, the seed stays the one
     /// withheld, and an active person that is not the seed is not recorded in its place.

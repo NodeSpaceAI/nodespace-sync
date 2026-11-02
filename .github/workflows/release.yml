@@ -179,9 +179,8 @@ jobs:
 
       - name: Assert the embedding model is inside the bundle
         run: |
-          model="$(find target/release/bundle/macos/NodeSpace.app -name 'nomic-embed-text-v1.5.Q8_0.gguf' -print -quit)"
-          [ -n "$model" ] || { echo "::error::the bundle has no embedding model"; exit 1; }
-          [ "$(stat -f %z "$model")" -gt 100000000 ] || { echo "::error::the bundled model is too small to be the model"; exit 1; }
+          source scripts/pkg-lib.sh
+          ns_check_bundled_model target/release/bundle/macos/NodeSpace.app
 
       - name: Dry-run the package (every step except signing and notarization)
         env:
