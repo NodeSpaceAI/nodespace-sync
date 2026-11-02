@@ -160,6 +160,12 @@ pub struct SyncStateData {
     #[serde(default)]
     pub held_hard_deletes: Vec<String>,
 
+    /// Node ids whose live row arrived cut (over the record size limit) and could not
+    /// be covered by holding the live cursor, because it was already at or past the
+    /// row's `sync_seq`. The next catch-up fetches these by id. Durable.
+    #[serde(default)]
+    pub held_node_refetches: Vec<String>,
+
     /// Ids seen to be an AI chat or something under one (ADR-085 §3), kept so a chat
     /// deleted locally, or an edge or descendant of one, is still recognised after a
     /// restart: the node can no longer be looked up, and its deletes must not be sent
@@ -1009,6 +1015,7 @@ impl SyncStateManager {
             || !membership.is_empty()
             || !self.state.pending_member_removals.is_empty()
             || !self.state.held_hard_deletes.is_empty()
+            || !self.state.held_node_refetches.is_empty()
             || !self.state.pending_deletes.is_empty();
         self.state.last_sync_cursor = None;
         self.state.last_rel_cursor = None;
@@ -1016,6 +1023,7 @@ impl SyncStateManager {
         // A removal held for the old database would delete a note the restored one
         // holds again.
         self.state.held_hard_deletes.clear();
+        self.state.held_node_refetches.clear();
         // A delete queued for the old database would tombstone, for everyone, a note the
         // restored database holds again.
         self.state.pending_deletes.clear();
@@ -1252,6 +1260,7 @@ impl SyncStateManager {
         self.state.pending_deletes.clear();
         self.state.pending_member_removals.clear();
         self.state.held_hard_deletes.clear();
+        self.state.held_node_refetches.clear();
         self.pull_gap_open = false;
         self.subscription_covering = false;
         self.failed_live_apply_floor = None;
@@ -1350,6 +1359,29 @@ impl SyncStateManager {
     /// Node ids whose cloud hard delete is still to be applied here, oldest first.
     pub fn held_hard_deletes(&self) -> &[String] {
         &self.state.held_hard_deletes
+    }
+
+    /// Park a node whose cut live row must be fetched by id. Idempotent. Caller
+    /// persists via `save`.
+    pub fn hold_node_refetch(&mut self, node_id: &str) {
+        if !self
+            .state
+            .held_node_refetches
+            .iter()
+            .any(|id| id == node_id)
+        {
+            self.state.held_node_refetches.push(node_id.to_owned());
+        }
+    }
+
+    /// The held node was fetched whole (or the cloud no longer has it).
+    pub fn release_node_refetch(&mut self, node_id: &str) {
+        self.state.held_node_refetches.retain(|id| id != node_id);
+    }
+
+    /// Node ids still to be fetched by id, oldest first.
+    pub fn held_node_refetches(&self) -> &[String] {
+        &self.state.held_node_refetches
     }
 
     /// Park a collection removal made here: `member` left `collection`, and the cloud

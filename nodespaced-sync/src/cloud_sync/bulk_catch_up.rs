@@ -70,9 +70,13 @@ impl<A: ApplySupabase> ApplySupabase for CountingApply<A> {
         self.inner.apply(change)
     }
 
-    fn refetch_node(&self, sync_seq: u64) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+    fn refetch_node(
+        &self,
+        sync_seq: u64,
+        node_id: Option<String>,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
         self.applied.fetch_add(1, Ordering::Relaxed);
-        self.inner.refetch_node(sync_seq)
+        self.inner.refetch_node(sync_seq, node_id)
     }
 
     fn subscription_lost(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
@@ -156,7 +160,11 @@ mod tests {
             Box::pin(async { Ok(None) })
         }
 
-        fn refetch_node(&self, _sync_seq: u64) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        fn refetch_node(
+            &self,
+            _sync_seq: u64,
+            _node_id: Option<String>,
+        ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
             self.0.fetch_add(1, Ordering::Relaxed);
             Box::pin(async {})
         }
@@ -175,7 +183,7 @@ mod tests {
         }
         // A row to fetch again is a live change too, and must reach the inner sink:
         // the daemon's is what holds the cursor for it.
-        apply.refetch_node(9).await;
+        apply.refetch_node(9, None).await;
         assert_eq!(counted.load(Ordering::Relaxed), 8);
         assert_eq!(seen.load(Ordering::Relaxed), 8);
     }

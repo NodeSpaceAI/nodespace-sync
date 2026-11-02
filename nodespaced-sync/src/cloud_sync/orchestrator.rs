@@ -3159,7 +3159,10 @@ impl PushSweepContext {
             }
         };
         let cloud_v = cloud_version_for_echo(cloud.version, id);
-        let cloud_modified_at = self.cloud_time.get(id).unwrap_or(cloud.modified_at);
+        let cloud_modified_at = self
+            .cloud_time
+            .get_for_version(id, cloud.version)
+            .unwrap_or(cloud.modified_at);
         let base = self
             .sync_state
             .lock()
@@ -4341,7 +4344,7 @@ fn in_session_error_retry_delay(retry_at: Option<DateTime<Utc>>, now: DateTime<U
 /// Why [`run_in_session_token_refresh`] stopped.
 #[derive(Debug, PartialEq, Eq)]
 enum InSessionRefreshEnd {
-    /// Cancelled, signed out, the sync service gone, or nothing to refresh against.
+    /// Cancelled, the sync service gone, or nothing to refresh against.
     Stopped,
     /// Supabase Auth rejected the refresh token, or the session holds none, or the token
     /// store was emptied while the session ran: the live service was stopped, for the loop
@@ -4355,6 +4358,7 @@ enum InSessionRefreshEnd {
 /// emptied first. `None` when the time came; otherwise how the in-session refresh ends.
 async fn wait_for_the_refresh(
     handles: &OrchestratorHandles,
+    token_tx: &watch::Sender<String>,
     cancel: &CancellationToken,
     stop_session: &CancellationToken,
     dur: Duration,
@@ -4370,7 +4374,24 @@ async fn wait_for_the_refresh(
         tokio::select! {
             _ = cancel.cancelled() => return Some(InSessionRefreshEnd::Stopped),
             _ = tokio::time::sleep_until(due) => return None,
-            _ = store_changed => {}
+            _ = store_changed => {
+                // A token rotated outside this task (a `TriggerSync` refresh) must
+                // reach the live bus now: the refresh below would find it not due and
+                // never publish it, leaving the session on the old JWT past its expiry.
+                publish_if_new(handles, token_tx).await;
+            }
+        }
+    }
+}
+
+/// Publish the store's current access token on the live bus when it is not the one
+/// already there. A closed bus (the sync service is gone) is noticed by the next
+/// publish after a refresh, as before.
+async fn publish_if_new(handles: &OrchestratorHandles, token_tx: &watch::Sender<String>) {
+    if let Some(entry) = handles.current_token().await {
+        if !entry.access_token.is_empty() && entry.access_token != *token_tx.borrow() {
+            token_tx.send_replace(entry.access_token);
+            info!("in-session refresh: token rotated elsewhere published to live sync");
         }
     }
 }
@@ -4423,7 +4444,9 @@ async fn run_in_session_token_refresh(
             None => return stop_signed_out_session(&stop_session),
         };
         retry_now = false;
-        if let Some(end) = wait_for_the_refresh(&handles, &cancel, &stop_session, sleep_dur).await {
+        if let Some(end) =
+            wait_for_the_refresh(&handles, &token_tx, &cancel, &stop_session, sleep_dur).await
+        {
             return end;
         }
 
@@ -4450,11 +4473,14 @@ async fn run_in_session_token_refresh(
                         }
                         info!("in-session refresh: rotated token published to live sync");
                     }
-                    None => return InSessionRefreshEnd::Stopped,
+                    // Emptied by a sign-out or a rejected refresh meanwhile: no sign-in
+                    // is left to renew the session's token, as when the wait sees it.
+                    None => return stop_signed_out_session(&stop_session),
                 }
             }
-            // Not due yet (clock skew); the next loop recomputes the sleep.
-            Ok(RefreshOutcome::Skipped) => {}
+            // Not due yet (clock skew, or a rotation elsewhere); the next loop
+            // recomputes the sleep. A rotated token still has to reach the bus.
+            Ok(RefreshOutcome::Skipped) => publish_if_new(&handles, &token_tx).await,
             // Refresh token is dead / absent (a rotated-out token, a server-side
             // revoke, or an injected access-token session with no refresh token).
             // The store has been cleared and AuthState is ReauthRequired. The live
@@ -4477,7 +4503,7 @@ async fn run_in_session_token_refresh(
                 let retry_at = handles.refresh_lock.lock().await.retry_at();
                 let wait = in_session_error_retry_delay(retry_at, Utc::now());
                 if let Some(end) =
-                    wait_for_the_refresh(&handles, &cancel, &stop_session, wait).await
+                    wait_for_the_refresh(&handles, &token_tx, &cancel, &stop_session, wait).await
                 {
                     return end;
                 }
@@ -11454,6 +11480,55 @@ mod tests {
             !stop_session.is_cancelled(),
             "the live service keeps running"
         );
+        cancel.cancel();
+        assert_eq!(task.await.unwrap(), InSessionRefreshEnd::Stopped);
+    }
+
+    /// A token rotated outside the session while its refresh waits (a `TriggerSync`
+    /// refresh) is published on the live bus at once, instead of the session riding
+    /// the old JWT until it expires.
+    #[tokio::test]
+    async fn a_token_rotated_elsewhere_while_the_in_session_refresh_waits_reaches_the_live_bus() {
+        let (handles, _dir) = test_handles();
+        handles
+            .token_store
+            .set(TokenEntry {
+                access_token: "jwt".into(),
+                refresh_token: Some("rt".into()),
+                expires_at: Utc::now() + ChronoDuration::hours(1),
+            })
+            .await;
+        let (token_tx, token_rx) = watch::channel("jwt".to_string());
+        let (cancel, stop_session) = (CancellationToken::new(), CancellationToken::new());
+        let task = tokio::spawn(run_in_session_token_refresh(
+            handles.clone(),
+            "u".into(),
+            token_tx,
+            cancel.clone(),
+            stop_session.clone(),
+        ));
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+
+        handles
+            .token_store
+            .set(TokenEntry {
+                access_token: "jwt-rotated".into(),
+                refresh_token: Some("rt-rotated".into()),
+                expires_at: Utc::now() + ChronoDuration::hours(1),
+            })
+            .await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while *token_rx.borrow() != "jwt-rotated" {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the rotated token reaches the live bus");
+
+        assert_eq!(*token_rx.borrow(), "jwt-rotated");
+        assert!(!task.is_finished());
         cancel.cancel();
         assert_eq!(task.await.unwrap(), InSessionRefreshEnd::Stopped);
     }

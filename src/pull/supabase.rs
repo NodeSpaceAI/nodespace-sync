@@ -460,8 +460,16 @@ pub trait ApplySupabase: Send + Sync + 'static {
     /// from PostgREST, as for a row whose apply failed: a later row moving the cursor
     /// past it would leave this device without the change for good.
     ///
+    /// `node_id` is the row's id when the cut copy carried it. A sink that cannot hold
+    /// the cursor below the row (a concurrent write already moved it past) keeps the
+    /// id, so the next catch-up can fetch the row by id instead.
+    ///
     /// No default, so a sink that wraps another cannot drop it.
-    fn refetch_node(&self, sync_seq: u64) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
+    fn refetch_node(
+        &self,
+        sync_seq: u64,
+        node_id: Option<String>,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
 
     /// The realtime subscription stopped covering every replicated table. Rows
     /// committed on cloud from now until [`Self::subscribed`] are never broadcast,
@@ -575,7 +583,7 @@ impl<A: ApplySupabase> SupabaseApplyLoop<A> {
             }) => {
                 // Still a genuine server commit for this node, recorded as below.
                 if let (Some(id), Some(ts)) = (&id, commit_time(&change)) {
-                    self.cloud_time.record(id, ts);
+                    self.cloud_time.record(id, version, ts);
                 }
                 // The echo gate below, for a cut row: a cut copy of a content write this
                 // device just pushed is that write coming back, and is skipped, so
@@ -599,7 +607,7 @@ impl<A: ApplySupabase> SupabaseApplyLoop<A> {
                     %reason,
                     "supabase pull: node row arrived incomplete, not applied; a catch-up fetches it whole"
                 );
-                self.apply.refetch_node(sync_seq).await;
+                self.apply.refetch_node(sync_seq, id).await;
                 return;
             }
             Err(MapError::Invalid(e)) => {
@@ -621,7 +629,7 @@ impl<A: ApplySupabase> SupabaseApplyLoop<A> {
         // Do not hoist this after the `return` on the echo-skip path.
         if change.table == TABLE_NODES {
             if let Some(ts) = commit_time(&change) {
-                self.cloud_time.record(apply.id(), ts);
+                self.cloud_time.record(apply.id(), apply.version(), ts);
             }
         }
 
@@ -1138,7 +1146,11 @@ mod tests {
         }
 
         /// Recorded in the same list, so a test sees the order of both.
-        fn refetch_node(&self, sync_seq: u64) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        fn refetch_node(
+            &self,
+            sync_seq: u64,
+            _node_id: Option<String>,
+        ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
             self.applied
                 .lock()
                 .unwrap()
@@ -1228,7 +1240,7 @@ mod tests {
             "nothing was written for the cut row, so no echo is armed for it"
         );
         assert_eq!(
-            cloud_time.get("n1"),
+            cloud_time.get_for_version("n1", 2),
             Some(
                 DateTime::parse_from_rfc3339("2026-10-24T10:05:00Z")
                     .unwrap()
@@ -1450,7 +1462,7 @@ mod tests {
         handle.await.unwrap();
 
         assert_eq!(
-            cloud_time.get("n1"),
+            cloud_time.get_for_version("n1", 3),
             Some(
                 DateTime::parse_from_rfc3339("2026-06-03T10:05:00Z")
                     .unwrap()
@@ -1458,7 +1470,7 @@ mod tests {
             )
         );
         // A node with no commit_timestamp observed yet has no cache entry.
-        assert_eq!(cloud_time.get("n2"), None);
+        assert_eq!(cloud_time.get_for_version("n2", 2), None);
     }
 
     #[tokio::test]

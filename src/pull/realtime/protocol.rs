@@ -150,7 +150,10 @@ pub enum Inbound {
     Change(PostgresChange),
     /// `system` event, e.g. `{"message":"Subscribed to PostgreSQL","status":"ok"}`.
     System(Value),
-    /// Anything we don't act on (presence, phx_close, unknown event).
+    /// The server closed (`phx_close`) or errored (`phx_error`) a channel after
+    /// the join. The subscription is gone, whatever the client thinks.
+    ChannelEnded { topic: String, event: String },
+    /// Anything we don't act on (presence, unknown event).
     Other { event: String },
 }
 
@@ -176,6 +179,10 @@ pub fn classify(msg: &PhxMessage) -> Inbound {
             },
         },
         "system" => Inbound::System(msg.payload.clone()),
+        "phx_close" | "phx_error" => Inbound::ChannelEnded {
+            topic: msg.topic.clone(),
+            event: msg.event.clone(),
+        },
         other => Inbound::Other {
             event: other.to_string(),
         },
@@ -372,6 +379,19 @@ mod tests {
             classify(&PhxMessage::decode(other).unwrap()),
             Inbound::Other { .. }
         ));
+    }
+
+    #[test]
+    fn classify_channel_close_and_error() {
+        for event in ["phx_close", "phx_error"] {
+            let raw = format!(
+                r#"{{"topic":"realtime:s:t","event":"{event}","ref":null,"payload":{{}}}}"#
+            );
+            assert!(matches!(
+                classify(&PhxMessage::decode(&raw).unwrap()),
+                Inbound::ChannelEnded { .. }
+            ));
+        }
     }
 
     /// The `errors` Realtime attaches to a change it could not carry whole are kept;
