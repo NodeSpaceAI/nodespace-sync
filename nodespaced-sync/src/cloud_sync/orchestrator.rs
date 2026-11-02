@@ -13122,6 +13122,60 @@ mod tests {
         assert!(!st.lock().await.has_pending_member_removal(COLL, MEMBER));
     }
 
+    /// An owed removal whose note the gate cannot classify (an ancestry deeper than the
+    /// gate's bound) stays owed through the whole reconcile: nothing is sent, and the debt
+    /// is still recorded for the next connect.
+    #[tokio::test]
+    async fn an_owed_removal_the_gate_cannot_classify_is_kept_by_the_reconcile() {
+        use nodespace_core::{CreateNodeParams, InsertPositionOwned, Node};
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, _own) = local_node_with_edits(dir.path(), &[]).await;
+        ns.create_node(Node::new_with_id(
+            COLL.into(),
+            "collection".into(),
+            "Docs".into(),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+        let id = |i: u128| uuid::Uuid::from_u128(i + 1).to_string();
+        // Deeper than the gate's ancestry bound.
+        let depth = 140u128;
+        for i in 0..=depth {
+            ns.create_node_with_parent(CreateNodeParams {
+                id: Some(id(i)),
+                node_type: "text".into(),
+                content: "deep".into(),
+                parent_id: (i > 0).then(|| id(i - 1)),
+                position: InsertPositionOwned::End,
+                properties: serde_json::json!({}),
+                lifecycle_status: None,
+            })
+            .await
+            .unwrap();
+        }
+        let member = id(depth);
+        let (base, seen) = spawn_scripted_cloud(membership_cloud(true, 2, r#"[{"id":"e"}]"#)).await;
+        let (mut ctx, st) = scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        ctx.chat_gate = ChatGate::new(
+            nodespace_sync::chat_policy::ChatSyncSetting::unknown(),
+            ns.clone(),
+        );
+        st.lock().await.mark_pending_member_removal(COLL, &member);
+
+        let done = ctx
+            .reconcile_member_of_removals("jwt", &CancellationToken::new())
+            .await
+            .unwrap();
+
+        assert_eq!(done.removed_in_cloud, 0);
+        assert!(deletes(&seen.lock().unwrap()).is_empty());
+        assert!(
+            st.lock().await.has_pending_member_removal(COLL, &member),
+            "an unclassifiable removal stays owed"
+        );
+    }
+
     /// Removed elsewhere while this device was away (the cloud edge is gone, both
     /// nodes still visible): the local membership is dropped, nothing is sent.
     #[tokio::test]
