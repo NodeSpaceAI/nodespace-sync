@@ -2264,6 +2264,16 @@ fn people_status(status: Status) -> Status {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::auth::TokenEntry;
+    use crate::pb::BindOutcome;
+    use chrono::Duration as ChronoDuration;
+    use nodespace_core::NodeService;
+    use nodespace_sync::state::{PersistedTenantLedger, SyncStateManager};
+    use std::sync::Arc;
+    use tokio::sync::{mpsc, Mutex};
+    use tokio_util::sync::CancellationToken;
+
     #[test]
     fn a_failed_binding_read_is_an_error_not_unbound() {
         let failed = Err(nodespace_core::NodeServiceError::InitializationError(
@@ -2296,16 +2306,6 @@ mod tests {
             tonic::Code::NotFound
         );
     }
-
-    use super::*;
-    use crate::auth::TokenEntry;
-    use crate::pb::BindOutcome;
-    use chrono::Duration as ChronoDuration;
-    use nodespace_core::NodeService;
-    use nodespace_sync::state::{PersistedTenantLedger, SyncStateManager};
-    use std::sync::Arc;
-    use tokio::sync::{mpsc, Mutex};
-    use tokio_util::sync::CancellationToken;
 
     /// The proto is the daemon's whole RPC surface. Members never add people
     /// (ADR-096 section 5): the admission, invite, invite-code and join-request
@@ -7702,7 +7702,15 @@ mod tests {
         }
 
         pg.rpc("bind_identity", "200 OK", r#"{"outcome":"refused"}"#);
-        let _ = CloudSyncServiceGrpc::bind_tenant(&svc, bind_request("tenant_acme", "")).await;
+        let refused = CloudSyncServiceGrpc::bind_tenant(&svc, bind_request("tenant_acme", ""))
+            .await
+            .expect("a refused bind is a reply, not a transport error")
+            .into_inner();
+        assert_eq!(
+            refused.outcome,
+            BindOutcome::Refused as i32,
+            "the test must reach the rollback"
+        );
 
         let st = svc.sync_state.lock().await;
         assert!(st.synced_node_ids().contains("note-1"));

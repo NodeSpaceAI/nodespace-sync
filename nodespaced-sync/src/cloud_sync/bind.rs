@@ -395,15 +395,20 @@ async fn plan(
 /// rules need them; only an explicit unbind ends those. With such a marker set the map
 /// and cursors stay too, because a later removal wipe is driven by the map.
 async fn roll_back(ctx: &BindContext<'_>) {
-    if let Err(e) = super::write_tenant_binding(ctx.manager, ctx.db_id, "", "", false).await {
-        warn!(error = %e, "bind: could not unbind the database after a failed bind");
-    }
+    let unbound = match super::write_tenant_binding(ctx.manager, ctx.db_id, "", "", false).await {
+        Ok(_) => true,
+        Err(e) => {
+            warn!(error = %e, "bind: could not unbind the database after a failed bind");
+            false
+        }
+    };
     let mut st = ctx.sync_state.lock().await;
     st.clear_bind_record();
-    // The reset is exactly what an unbind does, and the database is unbound at this
-    // point either way, so queued cloud deletes could not be sent anymore. A suspended
-    // or removed marker keeps the map: a removal wipe is driven by it.
-    if st.workspace_terminal().is_none() {
+    // The reset is exactly what an unbind does, so it only runs once the unbind write
+    // succeeded: if that write failed the database is still bound to the new workspace,
+    // and wiping its map and queued deletes would let locally deleted notes come back.
+    // A suspended or removed marker keeps the map: a removal wipe is driven by it.
+    if unbound && st.workspace_terminal().is_none() {
         st.reset_workspace_data();
     }
     if let Err(e) = st.save() {

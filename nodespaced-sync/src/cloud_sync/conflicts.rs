@@ -214,7 +214,9 @@ impl LocalResolver for DaemonLocalResolver {
                 // the attempt.
                 let mut st = self.sync_state.lock().await;
                 st.settle_incoming(std::slice::from_ref(&core.id));
-                let _ = st.flush_node_marks();
+                if let Err(e) = st.flush_node_marks() {
+                    warn!(node_id = %core.id, error = %e, "conflict resolved: could not persist the cleared incoming-row flag");
+                }
             }
             let outcome = outcome.context("replace the local node with the cloud version")?;
             if outcome == UpsertApplied::LocalRetained {
