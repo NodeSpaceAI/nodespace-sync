@@ -49,3 +49,33 @@ describe('invoke rejects with the plugin\'s value', () => {
     expect(await reject('sign_in')).toBe('The web bridge refused the request (422).');
   });
 });
+
+describe('the event stream', () => {
+  test('a 503 keeps the token and retries instead of stopping', async () => {
+    const realTimeout = globalThis.setTimeout;
+    const storage = globalThis.sessionStorage as unknown as Record<string, unknown>;
+    let forgotten = 0;
+    storage.removeItem = () => { forgotten += 1; };
+    // The 2 s pause between attempts is skipped; the second attempt never ends, which stops the loop here.
+    (globalThis as Record<string, unknown>).setTimeout = (fn: () => void) => realTimeout(fn, 0);
+    let calls = 0;
+    const second = Promise.withResolvers<void>();
+    Object.assign(globalThis, {
+      fetch: async () => {
+        calls += 1;
+        if (calls === 1) return new Response('unavailable', { status: 503 });
+        second.resolve();
+        return new Promise<Response>(() => {});
+      }
+    });
+    try {
+      const { listen } = await import('./http-bridge');
+      await listen('sync:status', () => {});
+      await second.promise;
+      expect(calls).toBe(2);
+      expect(forgotten).toBe(0);
+    } finally {
+      globalThis.setTimeout = realTimeout;
+    }
+  });
+});

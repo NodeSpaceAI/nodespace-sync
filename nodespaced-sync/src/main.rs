@@ -1373,6 +1373,20 @@ mod tests {
         assert!(fired.load(Ordering::SeqCst), "the stall was not bounded");
     }
 
+    /// The orderly shutdown releases the databases and the GPU context inside
+    /// `bounded_teardown`; a bare await there would let a stall keep the process alive
+    /// holding the single-instance lock.
+    #[test]
+    fn shutdown_releases_the_databases_inside_the_bounded_teardown() {
+        let src = include_str!("main.rs");
+        let call = src
+            .find("bounded_teardown(\n        SHUTDOWN_WATCHDOG_TIMEOUT")
+            .expect("run() bounds its teardown");
+        let window = &src[call..call + 400];
+        assert!(window.contains("manager.shutdown_all().await"));
+        assert!(window.contains("release_shared_gpu("));
+    }
+
     /// A `MakeWriter` collecting everything the subscriber writes.
     #[derive(Clone, Default)]
     struct Captured(Arc<std::sync::Mutex<Vec<u8>>>);

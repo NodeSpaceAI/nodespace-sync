@@ -236,7 +236,8 @@ async fn restore_seed(
 /// its own person archived and invisible. Nothing happens when the seed was adopted,
 /// is not archived, or the workspace person is already local (restoring it would put
 /// two active people with one email in the database; the bind that comes next runs the
-/// adoption again). Best effort: an error is logged and the unbind or wipe goes on.
+/// adoption again). A seed the person archived deliberately during the session cannot be
+/// told from the session-start archive, so it is restored too. Best effort: an error is logged and the unbind or wipe goes on.
 pub(crate) async fn restore_unadopted_seed(
     ns: &Arc<NodeService>,
     sync_state: &Arc<Mutex<SyncStateManager>>,

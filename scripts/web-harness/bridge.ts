@@ -55,7 +55,7 @@ export interface Bridge {
   stop(): Promise<void>;
 }
 
-const isLoopback = (h: string) => h === '127.0.0.1' || h === 'localhost' || h === '::1' || h === '[::1]';
+export const isLoopback = (h: string) => h === '127.0.0.1' || h === 'localhost' || h === '::1' || h === '[::1]';
 const sha = (s: string) => createHash('sha256').update(s).digest();
 const tokenOk = (given: string, token: string) => timingSafeEqual(sha(given), sha(token));
 

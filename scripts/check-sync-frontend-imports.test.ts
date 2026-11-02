@@ -56,6 +56,18 @@ describe('violations', () => {
     expect(bad).toHaveLength(1);
     expect(bad[0]).toContain("'../../../.core/y'");
   });
+  test('a bare . or .. that stays inside the root is accepted, one that climbs out is refused', () => {
+    const root = tree({
+      'sub/a.ts': "import a from '..';\nimport b from '.';",
+      'index.ts': '',
+      'sub/index.ts': '',
+    });
+    expect(violations(root)).toEqual([]);
+    const out = tree({ 'a.ts': "import a from '..';" });
+    const bad = violations(out);
+    expect(bad).toHaveLength(1);
+    expect(bad[0]).toContain("'..'");
+  });
   test('vitest is allowed in test files only', () => {
     const root = tree({ 'not-a-test.ts': "import { vi } from 'vitest';" });
     expect(violations(root)).toHaveLength(1);

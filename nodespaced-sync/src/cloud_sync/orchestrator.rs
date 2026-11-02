@@ -3353,7 +3353,7 @@ impl PushSweepContext {
                 // fully converged. `StaleEdgeMayRemain` means the new edge landed but
                 // the stale one's delete did not, and `Deferred` is what keeps this node
                 // in `find_unsynced_nodes` so the has_child-edges backstop
-                // (`push_children_edges`, below in this same sweep function and again on
+                // (`push_children_edges_limited`, below in this same sweep function and again on
                 // every later pass) keeps getting a chance to retire the duplicate.
                 let fresh_parent = self.local_parent(id).await;
                 let fresh_edge_modified_at = self.local_parent_edge_modified_at(id).await;
@@ -3372,7 +3372,7 @@ impl PushSweepContext {
                             warn!(node = %id, error = %e, "unsynced push sweep: could not persist the confirmed local version");
                         }
                     }
-                    debug!(node = %id, "unsynced push sweep: has_child edge move did not fully converge (stale edge may remain) — deferring so the push_children_edges backstop keeps a chance to retire the duplicate");
+                    debug!(node = %id, "unsynced push sweep: has_child edge move did not fully converge (stale edge may remain) — deferring so the push_children_edges_limited backstop keeps a chance to retire the duplicate");
                     ReconcileOutcome::Deferred
                 }
             }
@@ -7353,7 +7353,7 @@ mod tests {
     /// `find_unsynced_nodes` — no later sweep would ever revisit it, so the
     /// duplicate edge would linger forever. The fix must report `Deferred`
     /// instead, leaving the OLD sync mark in place so the node stays eligible
-    /// for the `push_children_edges` backstop to retire the duplicate on a
+    /// for the `push_children_edges_limited` backstop to retire the duplicate on a
     /// later pass — proved by
     /// `stale_edge_may_remain_is_retired_by_push_children_edges_on_a_reconnect`
     /// below, which actually runs that later pass. (Not by `repush_parent_move`
@@ -7513,7 +7513,7 @@ mod tests {
     /// sees `old_parent == new_parent` and short-circuits to `Converged` with
     /// ZERO network calls — it never re-attempts the failed delete. What
     /// actually retires the duplicate is the separate, pre-existing
-    /// `push_children_edges` backstop (`crate::migration::push`, from
+    /// `push_children_edges_limited` backstop (`crate::migration::push`, from
     /// #481/#484), which probes ALL of the child's live cloud parent edges —
     /// not just the newest one `probe_node` embeds — and retires whichever it
     /// has evidence for. This test proves that mechanism directly, on a
@@ -7663,7 +7663,7 @@ mod tests {
         );
 
         // ── Pass 2 (fresh context — a simulated reconnect): the duplicate is
-        // retired via push_children_edges, using real evidence ─────────────────
+        // retired via push_children_edges_limited, using real evidence ─────────────────
         let cloud_v_after_pass1 = synced_at + 1;
         let stale_parent = cloud_parent.clone();
         let new_parent = local_parent.clone();
@@ -7674,7 +7674,7 @@ mod tests {
             {
                 (409, DUPLICATE_PK.to_string())
             }
-            // push_children_edges re-affirming this device's own (already-live)
+            // push_children_edges_limited re-affirming this device's own (already-live)
             // edge — a harmless idempotent UPSERT via the same deterministic id.
             "POST" if path.starts_with("/rest/v1/relationships") => (201, String::new()),
             // The stale edge's guarded retire.
@@ -7718,14 +7718,14 @@ mod tests {
         let requests2 = seen2.lock().unwrap().clone();
         // The load-bearing assertion: the stale edge is actually gone now,
         // guarded on the exact sync_seq the backstop's OWN `parent_edges` probe
-        // read — proving `push_children_edges`, not `repush_parent_move`
+        // read — proving `push_children_edges_limited`, not `repush_parent_move`
         // re-attempting the delete (which never ran this pass at all: see the
         // `GET /rest/v1/nodes` script arm above).
         assert!(
             requests2.iter().any(|(method, path, _)| method == "DELETE"
                 && path.contains(&format!("id=eq.{stale_edge}"))
                 && path.contains("sync_seq=eq.8")),
-            "pass 2: push_children_edges retires the stale edge using its own \
+            "pass 2: push_children_edges_limited retires the stale edge using its own \
              parent_edges evidence: {requests2:?}"
         );
         // Exactly one DELETE of the stale edge this pass — there is no SECOND,
@@ -7742,7 +7742,7 @@ mod tests {
             .count();
         assert_eq!(
             delete_count, 1,
-            "pass 2: the retire comes from push_children_edges alone: {requests2:?}"
+            "pass 2: the retire comes from push_children_edges_limited alone: {requests2:?}"
         );
         // Bonus confirmation that the system as a whole now genuinely
         // converges (not just "doesn't prematurely settle"): the duplicate
@@ -7894,7 +7894,7 @@ mod tests {
     /// `connect_heal_sweep_repairs_the_uncontested_offline_move_repro` test above,
     /// whose node IS edited). The only reason `has_child(P2 -> X)` gets pushed at
     /// all is that P2 separately gets edited and lands this sweep, dragging X in as
-    /// one of its CURRENT local children via the `push_children_edges` pass. That
+    /// one of its CURRENT local children via the `push_children_edges_limited` pass. That
     /// pass used to be insert-only: it would write the new edge and leave the
     /// stale `has_child(P1 -> X)` in the cloud forever, with no path that ever
     /// revisits X specifically. X must end this sweep with exactly one live cloud
@@ -8039,7 +8039,7 @@ mod tests {
     }
 
     /// A bulk edge push that is interrupted and resumed, not a live push: the bulk path
-    /// calls `push_children_edges` with `retire_stale_parents: false` for every node
+    /// calls `push_children_edges_limited` with `retire_stale_parents: false` for every node
     /// (a fresh tenant has nothing to retire) and never touches `SyncStateManager`, so
     /// every pushed id reads as "never synced" to this device. If a local move races
     /// the gap between the interrupted attempt and the retry, the retry's `false` flag
@@ -8052,7 +8052,7 @@ mod tests {
     /// P2 and X all land as `AlreadyPresent` on their own and P2 (X's current local
     /// parent) is swept without needing any node to be edited.
     ///
-    /// The has_child pushes themselves go through the real `push_children_edges`
+    /// The has_child pushes themselves go through the real `push_children_edges_limited`
     /// primitive (imported above), exercised twice, once for the interrupted first
     /// attempt and once for the resumed one, so this proves the sweep is a real
     /// backstop for the race, not just that the backstop exists somewhere.
@@ -8138,7 +8138,7 @@ mod tests {
 
         // Before the push retries, a local move races it: X moves to P2.
         // A pure move never bumps X's `node.version` — the exact reason
-        // `push_children_edges`'s stale-parent backstop exists at all.
+        // `push_children_edges_limited`'s stale-parent backstop exists at all.
         ns.move_node_unchecked(&x, Some(&p2), InsertPosition::End)
             .await
             .unwrap();
@@ -8335,7 +8335,7 @@ mod tests {
         );
     }
 
-    /// The edge-delete backstop of `push_children_edges` (the bulk push and the connect
+    /// The edge-delete backstop of `push_children_edges_limited` (the bulk push and the connect
     /// heal) compares this device's move with a peer's: X moved here under P2, a peer moved
     /// it to P3 afterwards (the cloud's edge is newer than the move), then X was only
     /// REORDERED among P2's children, which core stamps on the same edge. The reorder is
@@ -8801,7 +8801,7 @@ mod tests {
     /// win. `detect` classifies it `StructuralAndContent` (the parents differ) and
     /// the live push path follows that with `repush_parent_move` — insert the new
     /// `has_child` edge, then delete the stale one. The sweep used to write only the
-    /// node row, and the `push_children_edges` pass that follows it is purely
+    /// node row, and the `push_children_edges_limited` pass that follows it is purely
     /// additive, so the cloud kept BOTH incoming edges and peers pulling the tree saw
     /// the node under whichever parent their edge apply happened to resolve.
     ///
