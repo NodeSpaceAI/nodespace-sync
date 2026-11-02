@@ -2294,7 +2294,9 @@ mod tests {
     #[test]
     fn complete_refuses_the_sign_in_when_the_binding_cannot_be_read() {
         let src = include_str!("grpc.rs");
-        let from = src.find("async fn complete(").expect("SigninTask::complete");
+        let from = src
+            .find("async fn complete(")
+            .expect("SigninTask::complete");
         let body = &src[from..];
         let read = body
             .find("current_bound_schema(crate::sync_settings::get_bound_tenant(")
