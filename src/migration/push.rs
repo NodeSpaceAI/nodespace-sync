@@ -200,18 +200,8 @@ pub fn is_ai_chat_type(node_type: &str) -> bool {
 /// Children are processed with bounded concurrency (`PUSH_CONCURRENCY`),
 /// not sequentially — see the comment inside this function for why each
 /// child's decide-then-write sequence is safe to run alongside its siblings'.
-pub async fn push_children_edges(
-    ns: &NodeService,
-    writer: &PostgrestWriter,
-    jwt: &str,
-    parent_id: &str,
-    retire_stale_parents: bool,
-) -> Result<usize> {
-    let limiter = Semaphore::new(PUSH_CONCURRENCY);
-    push_children_edges_limited(ns, writer, jwt, parent_id, retire_stale_parents, &limiter).await
-}
-
-/// [`push_children_edges`] with the per-child in-flight bound supplied by the
+///
+/// The per-child in-flight bound is supplied by the
 /// caller. Each child's decide-then-write sequence holds one `limiter` permit for
 /// its whole duration, so sharing ONE semaphore across concurrent calls (the
 /// orchestrator's per-parent fan-out) bounds the TOTAL in-flight edge work — a
@@ -576,7 +566,7 @@ async fn cloud_sibling_order_matches(
     true
 }
 
-/// What `push_children_edges` should do for one child, decided by
+/// What `push_children_edges_limited` should do for one child, decided by
 /// [`plan_edge_write`] before anything is written.
 enum EdgeWritePlan {
     /// No divergence found (or the backstop is disabled) — write this device's
@@ -615,7 +605,7 @@ enum EdgeWritePlan {
 }
 
 /// The edge-delete backstop's decision step for one child of `parent_id`. See
-/// [`push_children_edges`]'s doc comment for why this check exists at all.
+/// [`push_children_edges_limited`]'s doc comment for why this check exists at all.
 ///
 /// Best-effort by design (matches the rest of this module's ADR-052 posture): a
 /// failed probe or a failed local read degrades to [`EdgeWritePlan::Write`] —
@@ -939,9 +929,16 @@ mod tests {
         let start = Instant::now();
         // `true`: exercise the connect-heal backstop's full probe-then-insert
         // sequence per child — the path this issue is about.
-        let pushed = push_children_edges(&ns, &writer, "jwt", &parent, true)
-            .await
-            .unwrap();
+        let pushed = push_children_edges_limited(
+            &ns,
+            &writer,
+            "jwt",
+            &parent,
+            true,
+            &Semaphore::new(PUSH_CONCURRENCY),
+        )
+        .await
+        .unwrap();
         let elapsed = start.elapsed();
 
         assert_eq!(pushed, CHILDREN, "every child's edge landed");
@@ -1089,9 +1086,16 @@ mod tests {
             Arc::new(crate::echo::EchoGuard::new()),
         );
 
-        let pushed = push_children_edges(&ns, &writer, "jwt", &parent, true)
-            .await
-            .unwrap();
+        let pushed = push_children_edges_limited(
+            &ns,
+            &writer,
+            "jwt",
+            &parent,
+            true,
+            &Semaphore::new(PUSH_CONCURRENCY),
+        )
+        .await
+        .unwrap();
 
         assert_eq!(pushed, 1);
         let sent = requests.lock().unwrap();
@@ -1192,9 +1196,16 @@ mod tests {
         )
         .with_known_edges(state.clone());
 
-        push_children_edges(&ns, &writer, "jwt", &parent, true)
-            .await
-            .unwrap();
+        push_children_edges_limited(
+            &ns,
+            &writer,
+            "jwt",
+            &parent,
+            true,
+            &Semaphore::new(PUSH_CONCURRENCY),
+        )
+        .await
+        .unwrap();
 
         assert!(state.lock().await.edge_endpoints(&stale_edge).is_none());
     }
@@ -1274,9 +1285,16 @@ mod tests {
         )
         .with_known_edges(state.clone());
 
-        push_children_edges(&ns, &writer, "jwt", &parent, true)
-            .await
-            .unwrap();
+        push_children_edges_limited(
+            &ns,
+            &writer,
+            "jwt",
+            &parent,
+            true,
+            &Semaphore::new(PUSH_CONCURRENCY),
+        )
+        .await
+        .unwrap();
         let sent = requests.lock().unwrap().clone();
         sent
     }
@@ -1361,15 +1379,29 @@ mod tests {
         .with_chat_gate(ChatGate::new(ChatSyncSetting::unknown(), ns.clone()));
 
         // The page's pass: the chat child is left out, the ordinary child is sent.
-        let n = push_children_edges(&ns, &writer, "jwt", PAGE, false)
-            .await
-            .unwrap();
+        let n = push_children_edges_limited(
+            &ns,
+            &writer,
+            "jwt",
+            PAGE,
+            false,
+            &Semaphore::new(PUSH_CONCURRENCY),
+        )
+        .await
+        .unwrap();
         assert_eq!(n, 1, "only the ordinary child's edge");
         // The chat's own pass sends nothing at all.
         assert_eq!(
-            push_children_edges(&ns, &writer, "jwt", CHAT, true)
-                .await
-                .unwrap(),
+            push_children_edges_limited(
+                &ns,
+                &writer,
+                "jwt",
+                CHAT,
+                true,
+                &Semaphore::new(PUSH_CONCURRENCY)
+            )
+            .await
+            .unwrap(),
             0
         );
 
@@ -1412,9 +1444,16 @@ mod tests {
             Arc::new(crate::echo::EchoGuard::new()),
         )
         .with_chat_gate(ChatGate::new(setting, ns.clone()));
-        let n = push_children_edges(&ns, &writer, "jwt", PAGE, false)
-            .await
-            .unwrap();
+        let n = push_children_edges_limited(
+            &ns,
+            &writer,
+            "jwt",
+            PAGE,
+            false,
+            &Semaphore::new(PUSH_CONCURRENCY),
+        )
+        .await
+        .unwrap();
         assert_eq!(n, 0);
         assert!(requests
             .lock()
@@ -1447,23 +1486,44 @@ mod tests {
         )
         .with_built_in_gate(BuiltInGate::new(ns.clone()));
 
-        let n = push_children_edges(&ns, &writer, "jwt", &page, true)
-            .await
-            .unwrap();
+        let n = push_children_edges_limited(
+            &ns,
+            &writer,
+            "jwt",
+            &page,
+            true,
+            &Semaphore::new(PUSH_CONCURRENCY),
+        )
+        .await
+        .unwrap();
         assert_eq!(n, 1, "only the person's own child's edge");
         assert_eq!(
-            push_children_edges(&ns, &writer, "jwt", &built_in, true)
-                .await
-                .unwrap(),
+            push_children_edges_limited(
+                &ns,
+                &writer,
+                "jwt",
+                &built_in,
+                true,
+                &Semaphore::new(PUSH_CONCURRENCY)
+            )
+            .await
+            .unwrap(),
             0
         );
         let blind = writer
             .clone()
             .with_built_in_gate(BuiltInGate::with_unreadable_store());
         assert!(
-            push_children_edges(&ns, &blind, "jwt", &page, true)
-                .await
-                .is_err(),
+            push_children_edges_limited(
+                &ns,
+                &blind,
+                "jwt",
+                &page,
+                true,
+                &Semaphore::new(PUSH_CONCURRENCY)
+            )
+            .await
+            .is_err(),
             "an unreadable store is an error to retry, not a quiet skip"
         );
 

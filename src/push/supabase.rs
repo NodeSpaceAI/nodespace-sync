@@ -63,9 +63,8 @@ use crate::push::postgrest::{
 /// callers should prefer a [`CloudTimeCache`] hit (the Postgres commit timestamp,
 /// immune to the writer's own clock skew) and only fall back to the
 /// replicated `modified_at` column when no Realtime event has been observed for
-/// the node yet. `content` is unused by `detect`/`resolve` so it stays empty;
-/// `is_deleted` is always `false` here — a cloud hard-delete surfaces as a
-/// `probe_node` `None`, handled before this is called.
+/// the node yet. `is_deleted` is the caller's flag; a cloud hard-delete surfaces
+/// as a `probe_node` `None`, handled before this is called.
 fn conflict_info(
     id: &str,
     version: i64,
@@ -76,7 +75,6 @@ fn conflict_info(
     NodeVersionInfo {
         node_id: id.to_string(),
         version: cloud_version_for_echo(version, id),
-        content: String::new(),
         modified_at,
         is_deleted,
         parent_id,

@@ -3211,7 +3211,6 @@ impl PushSweepContext {
         let local = NodeVersionInfo {
             node_id: id.to_string(),
             version: node.version.max(0) as u64,
-            content: node.content.clone(),
             modified_at: node.modified_at,
             is_deleted: false, // a swept local node is live; trashing rides lifecycle_status
             parent_id: match &local_parent {
@@ -3222,7 +3221,6 @@ impl PushSweepContext {
         let cloud_info = NodeVersionInfo {
             node_id: id.to_string(),
             version: cloud_v,
-            content: String::new(), // probe reads metadata only; LWW never compares content
             modified_at: cloud_modified_at,
             is_deleted: false,
             parent_id: cloud.parent_id.clone(),
@@ -4716,9 +4714,10 @@ mod tests {
     use super::*;
     use crate::auth::{ReauthReason, RefreshGate, TokenStore};
     use nodespace_core::NodeFilter;
-    use nodespace_sync::migration::push::push_children_edges;
+    use nodespace_sync::migration::push::push_children_edges_limited;
     use nodespace_sync::state::SyncStateManager;
     use std::time::Instant;
+    use tokio::sync::Semaphore;
 
     fn ts(s: &str) -> DateTime<Utc> {
         DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
@@ -8126,9 +8125,16 @@ mod tests {
 
         // The bulk push's first, interrupted attempt: pushes has_child(P1, X) with
         // `retire_stale_parents: false`.
-        push_children_edges(&ns, &ctx.writer, "jwt", &p1, false)
-            .await
-            .unwrap();
+        push_children_edges_limited(
+            &ns,
+            &ctx.writer,
+            "jwt",
+            &p1,
+            false,
+            &Semaphore::new(PUSH_CONCURRENCY),
+        )
+        .await
+        .unwrap();
 
         // Before the push retries, a local move races it: X moves to P2.
         // A pure move never bumps X's `node.version` — the exact reason
@@ -8141,9 +8147,16 @@ mod tests {
         // `retire_stale_parents: false`. It inserts has_child(P2, X) but never looks
         // at X's other cloud edges, so the stale has_child(P1, X) survives — the gap
         // the sweep exists to close.
-        push_children_edges(&ns, &ctx.writer, "jwt", &p2, false)
-            .await
-            .unwrap();
+        push_children_edges_limited(
+            &ns,
+            &ctx.writer,
+            "jwt",
+            &p2,
+            false,
+            &Semaphore::new(PUSH_CONCURRENCY),
+        )
+        .await
+        .unwrap();
 
         // Nothing above ever touched `SyncStateManager`, so every id here reads as
         // "never synced" to this first sweep pass, same as a freshly bulk-pushed
@@ -8396,9 +8409,16 @@ mod tests {
             st.note_local_parent_edge(&x, &p2, false, Utc::now());
         }
 
-        push_children_edges(&ns, &ctx.writer, "jwt", &p2, true)
-            .await
-            .unwrap();
+        push_children_edges_limited(
+            &ns,
+            &ctx.writer,
+            "jwt",
+            &p2,
+            true,
+            &Semaphore::new(PUSH_CONCURRENCY),
+        )
+        .await
+        .unwrap();
 
         let requests = seen.lock().unwrap().clone();
         let p3_edge = edge_id(&p3, &x, "has_child");
@@ -8497,9 +8517,16 @@ mod tests {
         let (base, seen) = spawn_scripted_cloud(script).await;
         let (ctx, _state) = scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
 
-        let written = push_children_edges(&ns, &ctx.writer, "jwt", &parent, true)
-            .await
-            .unwrap();
+        let written = push_children_edges_limited(
+            &ns,
+            &ctx.writer,
+            "jwt",
+            &parent,
+            true,
+            &Semaphore::new(PUSH_CONCURRENCY),
+        )
+        .await
+        .unwrap();
         let requests = seen.lock().unwrap().clone();
         (requests, written)
     }
@@ -13093,6 +13120,60 @@ mod tests {
         assert_eq!(done.removed_in_cloud, 0);
         assert!(deletes(&seen.lock().unwrap()).is_empty());
         assert!(!st.lock().await.has_pending_member_removal(COLL, MEMBER));
+    }
+
+    /// An owed removal whose note the gate cannot classify (an ancestry deeper than the
+    /// gate's bound) stays owed through the whole reconcile: nothing is sent, and the debt
+    /// is still recorded for the next connect.
+    #[tokio::test]
+    async fn an_owed_removal_the_gate_cannot_classify_is_kept_by_the_reconcile() {
+        use nodespace_core::{CreateNodeParams, InsertPositionOwned, Node};
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, _own) = local_node_with_edits(dir.path(), &[]).await;
+        ns.create_node(Node::new_with_id(
+            COLL.into(),
+            "collection".into(),
+            "Docs".into(),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+        let id = |i: u128| uuid::Uuid::from_u128(i + 1).to_string();
+        // Deeper than the gate's ancestry bound.
+        let depth = 140u128;
+        for i in 0..=depth {
+            ns.create_node_with_parent(CreateNodeParams {
+                id: Some(id(i)),
+                node_type: "text".into(),
+                content: "deep".into(),
+                parent_id: (i > 0).then(|| id(i - 1)),
+                position: InsertPositionOwned::End,
+                properties: serde_json::json!({}),
+                lifecycle_status: None,
+            })
+            .await
+            .unwrap();
+        }
+        let member = id(depth);
+        let (base, seen) = spawn_scripted_cloud(membership_cloud(true, 2, r#"[{"id":"e"}]"#)).await;
+        let (mut ctx, st) = scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        ctx.chat_gate = ChatGate::new(
+            nodespace_sync::chat_policy::ChatSyncSetting::unknown(),
+            ns.clone(),
+        );
+        st.lock().await.mark_pending_member_removal(COLL, &member);
+
+        let done = ctx
+            .reconcile_member_of_removals("jwt", &CancellationToken::new())
+            .await
+            .unwrap();
+
+        assert_eq!(done.removed_in_cloud, 0);
+        assert!(deletes(&seen.lock().unwrap()).is_empty());
+        assert!(
+            st.lock().await.has_pending_member_removal(COLL, &member),
+            "an unclassifiable removal stays owed"
+        );
     }
 
     /// Removed elsewhere while this device was away (the cloud edge is gone, both

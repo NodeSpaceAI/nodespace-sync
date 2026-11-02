@@ -5,4 +5,4 @@
 
 pub mod push;
 
-pub use push::{node_row, push_children_edges, push_node};
+pub use push::{node_row, push_children_edges_limited, push_node};

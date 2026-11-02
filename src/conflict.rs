@@ -103,7 +103,6 @@ pub struct NodeVersionInfo {
     pub node_id: String,
     /// Monotonic version counter, incremented on every write.
     pub version: u64,
-    pub content: String,
     pub modified_at: DateTime<Utc>,
     /// `true` when the node has been soft-deleted (`lifecycle_status != "active"`).
     pub is_deleted: bool,
@@ -279,7 +278,6 @@ mod tests {
         NodeVersionInfo {
             node_id: id.to_owned(),
             version,
-            content: format!("content-v{version}"),
             modified_at: Utc::now(),
             is_deleted: deleted,
             parent_id: parent.map(str::to_owned),
