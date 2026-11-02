@@ -343,7 +343,90 @@ pub async fn run_catch_up_cycle(
         })
         .await;
     }
+    // Rows the live path received cut, whose cursor hold could not be armed: no
+    // `sync_seq > cursor` window reaches them, so fetch them by id.
+    if !sync_state.lock().await.held_node_refetches().is_empty() {
+        match super::bounded_http_client() {
+            Ok(http) => {
+                fetch_held_node_refetches(ns, sync_state, live, |ids| async move {
+                    replay_nodes_by_ids(
+                        &http,
+                        &config.base_url,
+                        &config.anon_key,
+                        &config.schema,
+                        jwt,
+                        &ids,
+                    )
+                    .await
+                })
+                .await;
+            }
+            Err(e) => {
+                warn!(error = %e, "held node refetches: no bounded HTTP client — retried next cycle");
+            }
+        }
+    }
     true
+}
+
+/// Fetch whole, by id, the nodes whose cut live row could not be covered by the
+/// cursor, and apply them. `fetch` reads the given ids from the cloud. A node the
+/// cloud no longer returns (deleted, or hidden from this person) is released with
+/// nothing applied; one that fails to apply, or a failed fetch, stays held for the
+/// next cycle. Returns `true` when nothing is left held.
+pub(super) async fn fetch_held_node_refetches<F, Fut>(
+    ns: &Arc<NodeService>,
+    sync_state: &Arc<Mutex<SyncStateManager>>,
+    live: &LiveEdges,
+    fetch: F,
+) -> bool
+where
+    F: FnOnce(Vec<String>) -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<Vec<RemoteApply>>>,
+{
+    let held: Vec<String> = sync_state.lock().await.held_node_refetches().to_vec();
+    if held.is_empty() {
+        return true;
+    }
+    let rows = match fetch(held.clone()).await {
+        Ok(rows) => rows,
+        Err(e) => {
+            warn!(error = %e, held = held.len(), "reconnect catch-up: cannot fetch the held node rows — kept for the next cycle");
+            return false;
+        }
+    };
+    let mut all_done = true;
+    for id in held {
+        let mut settled = true;
+        for change in rows.iter().filter(|r| r.id() == id) {
+            if is_node_delete(change) {
+                continue;
+            }
+            let apply_gate = sync_state.lock().await.apply_gate();
+            let _apply_step = apply_gate.lock().await;
+            if !apply_gained_row(
+                ns,
+                sync_state,
+                &live.pending_edges,
+                &live.order_cache,
+                change,
+            )
+            .await
+            {
+                settled = false;
+            }
+        }
+        if settled {
+            let mut st = sync_state.lock().await;
+            st.release_node_refetch(&id);
+            if let Err(e) = st.save() {
+                warn!(node_id = %id, error = %e, "reconnect catch-up: could not persist the released node refetch");
+            }
+        } else {
+            all_done = false;
+        }
+    }
+    all_done
 }
 
 /// The ids among `rows` the cloud still holds as a live row. A tombstone is not one: the

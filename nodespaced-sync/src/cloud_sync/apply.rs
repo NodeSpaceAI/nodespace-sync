@@ -1646,11 +1646,16 @@ impl ApplySupabase for DaemonApply {
     /// inside the next catch-up's `sync_seq > cursor` window, the signal starts that
     /// catch-up, and its replay applies the whole row read from PostgREST. Until then
     /// the local note keeps the text it has.
-    fn refetch_node(&self, sync_seq: u64) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+    fn refetch_node(
+        &self,
+        sync_seq: u64,
+        node_id: Option<String>,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
         let sync_state = self.sync_state.clone();
         let gap_catch_up = self.gap_catch_up.clone();
         Box::pin(async move {
-            match sync_state.lock().await.record_failed_live_apply(sync_seq) {
+            let mut st = sync_state.lock().await;
+            match st.record_failed_live_apply(sync_seq) {
                 Some(generation) => {
                     warn!(
                         sync_seq,
@@ -1659,12 +1664,26 @@ impl ApplySupabase for DaemonApply {
                     );
                     gap_catch_up.notify_one();
                 }
-                // As for a failed apply at or below the cursor: most likely a catch-up
-                // already fetched the row; no replay window covers it otherwise.
-                None => warn!(
-                    sync_seq,
-                    "pull: live row arrived incomplete at or below the node cursor — no replay window covers it"
-                ),
+                // At or below the cursor: a concurrent write with a higher `sync_seq`
+                // moved it past this row, or a catch-up already fetched the row. No
+                // `sync_seq > cursor` replay covers it, so keep the id and have the
+                // catch-up fetch the row by id.
+                None => {
+                    if let Some(id) = &node_id {
+                        st.hold_node_refetch(id);
+                        if let Err(e) = st.save() {
+                            warn!(node_id = %id, error = %e, "pull: could not persist the held node refetch");
+                        }
+                    }
+                    drop(st);
+                    warn!(
+                        sync_seq,
+                        "pull: live row arrived incomplete at or below the node cursor — fetching it by id in the next catch-up"
+                    );
+                    if node_id.is_some() {
+                        gap_catch_up.notify_one();
+                    }
+                }
             }
         })
     }
@@ -11237,6 +11256,75 @@ mod tests {
         )
         .await
         .expect("a catch-up was requested");
+    }
+
+    /// A cut live row whose `sync_seq` the cursor has already passed (a concurrent write
+    /// with a higher seq was applied first) cannot be covered by a cursor hold, so its
+    /// id is parked, durably, for a by-id fetch; the catch-up then fetches it whole,
+    /// applies it, and releases it.
+    #[tokio::test]
+    async fn a_cut_row_below_the_cursor_is_parked_and_fetched_by_id() {
+        let (apply, dir) = daemon_apply(500).await;
+        apply.refetch_node(400, Some(JID.to_string())).await;
+        assert_eq!(apply.sync_state.lock().await.held_node_refetches(), [JID]);
+        let reloaded = SyncStateManager::load(dir.path().join("sync_state.json")).unwrap();
+        assert_eq!(reloaded.held_node_refetches(), [JID], "survives a restart");
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            apply.gap_catch_up.notified(),
+        )
+        .await
+        .expect("a catch-up was requested");
+
+        let live = live_edges_of(&apply);
+        // A failed fetch leaves it held.
+        assert!(
+            !super::super::reconnect::fetch_held_node_refetches(
+                &apply.ns,
+                &apply.sync_state,
+                &live,
+                |_| async { Err(anyhow::anyhow!("offline")) },
+            )
+            .await
+        );
+        assert_eq!(apply.sync_state.lock().await.held_node_refetches(), [JID]);
+
+        let done = super::super::reconnect::fetch_held_node_refetches(
+            &apply.ns,
+            &apply.sync_state,
+            &live,
+            |ids| async move {
+                assert_eq!(ids, [JID]);
+                Ok(vec![node_upsert_with_content(JID, "the whole row")])
+            },
+        )
+        .await;
+        assert!(done);
+        let node = apply.ns.get_node(JID).await.unwrap().expect("applied");
+        assert_eq!(node.content, "the whole row");
+        assert!(apply
+            .sync_state
+            .lock()
+            .await
+            .held_node_refetches()
+            .is_empty());
+    }
+
+    /// A cut row ABOVE the cursor is covered by the cursor hold and is not parked.
+    #[tokio::test]
+    async fn a_cut_row_above_the_cursor_is_covered_by_the_hold() {
+        let (apply, _dir) = daemon_apply(100).await;
+        apply.refetch_node(400, Some(JID.to_string())).await;
+        assert!(apply
+            .sync_state
+            .lock()
+            .await
+            .held_node_refetches()
+            .is_empty());
+        assert_eq!(
+            apply.sync_state.lock().await.failed_live_apply_floor(),
+            Some(400)
+        );
     }
 
     /// A tombstone row is not a live one: a held delete whose cloud row is only a

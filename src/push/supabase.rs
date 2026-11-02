@@ -7300,7 +7300,11 @@ mod tests {
         c.handle_node_upsert("n1".into(), None).await.unwrap();
 
         let rows = journaled(&h);
-        assert_eq!(rows.len(), 1, "the older cached time must not make local win");
+        assert_eq!(
+            rows.len(),
+            1,
+            "the older cached time must not make local win"
+        );
         assert_eq!(rows[0].cause, ConflictCause::Occ);
         assert_eq!(rows[0].winning_modified_at, Some(ts(CLOUD_T)));
     }

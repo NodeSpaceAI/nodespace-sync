@@ -391,7 +391,11 @@ mod tests {
             Box::pin(async { Ok(None) })
         }
 
-        fn refetch_node(&self, _sync_seq: u64) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        fn refetch_node(
+            &self,
+            _sync_seq: u64,
+            _node_id: Option<String>,
+        ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
             Box::pin(async {})
         }
     }
