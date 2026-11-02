@@ -833,7 +833,16 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
         // Wipe the persisted refresh token from EVERY tenant-scoped OS keychain this
         // daemon could have written one to, so neither a restart nor a database
         // switch can silently resume this session (S6).
-        self.do_sign_out().await;
+        //
+        // The wipe runs in its own task: the app abandons the call at its deadline,
+        // which drops this handler future, and a long wait on the transition lock
+        // (a sign-in finishing) must not take the local wipe down with it.
+        let svc = self.clone();
+        let wipe = tokio::spawn(async move { svc.do_sign_out().await });
+        if let Err(e) = wipe.await {
+            error!(error = %e, "SignOut: the sign-out task failed");
+            return Err(Status::internal("sign-out did not complete"));
+        }
         Ok(Response::new(SignOutResponse {}))
     }
 
@@ -3097,6 +3106,46 @@ mod tests {
         );
 
         svc.deactivate_locked().await;
+    }
+
+    /// A SignOut call the caller abandons while it waits on the transition lock
+    /// (a sign-in finishing) must still clear the credentials once the lock frees.
+    #[tokio::test]
+    async fn cancelled_sign_out_rpc_still_clears_the_credentials() {
+        let (svc, _dir) = make_test_svc().await;
+        svc.token_store
+            .set(TokenEntry {
+                access_token: "jwt".into(),
+                refresh_token: Some("rt".into()),
+                expires_at: Utc::now() + ChronoDuration::hours(1),
+            })
+            .await;
+
+        let held = svc.transition_lock.clone().lock_owned().await;
+        let abandoned = tokio::time::timeout(
+            Duration::from_millis(100),
+            CloudSyncServiceGrpc::sign_out(&svc, Request::new(SignOutRequest {})),
+        )
+        .await;
+        assert!(
+            abandoned.is_err(),
+            "the call must still be waiting on the lock"
+        );
+        assert!(svc.token_store.current().await.is_some());
+
+        drop(held);
+        let mut cleared = false;
+        for _ in 0..100 {
+            if svc.token_store.current().await.is_none() {
+                cleared = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            cleared,
+            "the abandoned sign-out must still run its local wipe"
+        );
     }
 
     /// S-06 (user-initiated revoke): sign-out must POST the IdP's

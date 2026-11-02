@@ -301,6 +301,7 @@ pub fn refuse_production_target(supabase_url: &str, worker_host: &str) -> anyhow
 }
 
 /// gRPC service state.
+#[derive(Clone)]
 pub struct CloudSyncSvc {
     pub config: SyncConfig,
     /// Local NodeService — drives both push (subscribe to domain events) and the
