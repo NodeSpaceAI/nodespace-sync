@@ -2287,6 +2287,25 @@ mod tests {
         );
     }
 
+    /// `SigninTask::complete` reads the binding through `current_bound_schema` and
+    /// refuses on an error; a read treated as "unbound" would bind a database that is
+    /// bound to another workspace. Pinned at the call site, because a failing read
+    /// cannot be forced through the real database here.
+    #[test]
+    fn complete_refuses_the_sign_in_when_the_binding_cannot_be_read() {
+        let src = include_str!("grpc.rs");
+        let from = src.find("async fn complete(").expect("SigninTask::complete");
+        let body = &src[from..];
+        let read = body
+            .find("current_bound_schema(crate::sync_settings::get_bound_tenant(")
+            .expect("complete reads the binding through current_bound_schema");
+        let arm = &body[read..];
+        let refused = arm
+            .find("Could not read the database's workspace binding")
+            .expect("a failed read refuses the sign-in");
+        assert!(refused < 400, "the refusal is the failed read's own arm");
+    }
+
     #[test]
     fn activate_error_status_keeps_the_underlying_cause() {
         use anyhow::Context;
