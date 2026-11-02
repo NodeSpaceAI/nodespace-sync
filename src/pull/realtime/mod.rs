@@ -408,7 +408,13 @@ impl RealtimeClient {
         covered: &mut bool,
     ) -> (SessionEnd, bool) {
         let url = build_ws_url(&self.config.supabase_url, &self.config.anon_key);
-        let (ws, _resp) = match connect_async(url.as_str()).await {
+        // Raced against cancel: during an outage the OS connect timeout is about 75 s,
+        // and a sign-out must not wait that long.
+        let connected = tokio::select! {
+            _ = cancel.cancelled() => return (SessionEnd::Stop, false),
+            r = connect_async(url.as_str()) => r,
+        };
+        let (ws, _resp) = match connected {
             Ok(ok) => ok,
             Err(e) => {
                 return (
@@ -650,6 +656,30 @@ impl RealtimeClient {
                         }
                     }
                 }
+            }
+            Inbound::ChannelEnded { topic, event } => {
+                // Only a channel that is up (or being joined) with no leave of ours
+                // in flight has lost its subscription. The server also closes a
+                // channel after a leave we sent (rotation, shutdown), which is not a
+                // loss.
+                let Some(ch) = state.channels.iter_mut().find(|c| c.topic == topic) else {
+                    return Step::Continue;
+                };
+                if ch.leave_ref.is_some() || ch.state == JoinState::Left {
+                    return Step::Continue;
+                }
+                ch.join_attempts += 1;
+                if ch.join_attempts >= MAX_JOIN_ATTEMPTS {
+                    return Step::Reconnect(anyhow::anyhow!(
+                        "channel {topic} ended by the server {} times ({event})",
+                        ch.join_attempts
+                    ));
+                }
+                // Back to `Left` so coverage reads as lost and the join drive
+                // re-joins it on the live socket.
+                warn!(%topic, %event, attempt = ch.join_attempts, "realtime: channel ended by the server — re-joining");
+                ch.state = JoinState::Left;
+                ch.join_ref = None;
             }
             Inbound::System(payload) => debug!(%payload, "realtime: system event"),
             Inbound::Other { event } => trace!(%event, "realtime: ignoring event"),
@@ -1043,6 +1073,124 @@ mod tests {
             .await
             .expect("re-join ch1");
         assert_eq!(state_of(&state, 1), JoinState::Joining);
+    }
+
+    /// A cancel arriving while the connection is still being made ends the session at
+    /// once, instead of waiting out a stalled handshake. The peer here accepts the TCP
+    /// connection and never answers the websocket upgrade.
+    #[tokio::test]
+    async fn cancel_ends_a_session_stuck_connecting() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let _held = tokio::spawn(async move {
+            let mut conns = Vec::new();
+            while let Ok((sock, _)) = listener.accept().await {
+                conns.push(sock);
+            }
+        });
+        let cfg = RealtimeConfig::new(
+            format!("http://127.0.0.1:{port}"),
+            "anon",
+            "seed",
+            "tenant_demo",
+            tables(),
+        );
+        let cli = RealtimeClient::new(cfg);
+        let (tx, _rx) = mpsc::channel(4);
+        let cancel = CancellationToken::new();
+        let canceller = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            canceller.cancel();
+        });
+        let mut covered = false;
+        let (end, established) = tokio::time::timeout(
+            Duration::from_secs(5),
+            cli.run_session(&cancel, &tx, &mut covered),
+        )
+        .await
+        .expect("a cancel must not wait for the connect");
+        assert!(matches!(end, SessionEnd::Stop));
+        assert!(!established);
+    }
+
+    fn server_event(topic: &str, event: &str) -> PhxMessage {
+        PhxMessage {
+            topic: topic.into(),
+            event: event.into(),
+            payload: json!({}),
+            msg_ref: None,
+        }
+    }
+
+    /// A channel the server closes or errors after the join no longer receives
+    /// changes: it leaves `Joined` (so coverage reads as lost) and is re-joined on
+    /// the live socket; a close that answers our own leave changes nothing.
+    #[tokio::test]
+    async fn a_channel_ended_by_the_server_is_no_longer_joined_and_rejoins() {
+        let mut sink = RecordingSink::default();
+        let mut state = SessionState::new("tenant_demo", &tables());
+        let cli = client(None);
+        let (tx, _rx) = mpsc::channel(16);
+        drive_joins(&mut sink, "tenant_demo", "TOK", &mut state)
+            .await
+            .unwrap();
+        for i in 0..2 {
+            let r = join_ref_of(&state, i).unwrap();
+            cli.on_message(&mut state, reply(&r, true), &tx).await;
+        }
+        assert!(state.fully_subscribed());
+
+        let step = cli
+            .on_message(
+                &mut state,
+                server_event("realtime:tenant_demo:nodes", "phx_close"),
+                &tx,
+            )
+            .await;
+        assert!(matches!(step, Step::Continue));
+        assert!(!state.fully_subscribed(), "coverage is lost");
+        assert_eq!(state_of(&state, 0), JoinState::Left);
+        drive_joins(&mut sink, "tenant_demo", "TOK", &mut state)
+            .await
+            .unwrap();
+        assert_eq!(state_of(&state, 0), JoinState::Joining, "re-joined");
+
+        // A close for a channel whose leave we sent is not a loss.
+        let r = join_ref_of(&state, 0).unwrap();
+        cli.on_message(&mut state, reply(&r, true), &tx).await;
+        leave_for_rotation(&mut sink, &mut state).await;
+        cli.on_message(
+            &mut state,
+            server_event("realtime:tenant_demo:relationships", "phx_close"),
+            &tx,
+        )
+        .await;
+        assert_eq!(state_of(&state, 1), JoinState::Joined);
+        assert!(leave_ref_of(&state, 1).is_some());
+    }
+
+    /// A channel the server keeps ending escalates to a full reconnect.
+    #[tokio::test]
+    async fn a_channel_the_server_keeps_ending_reconnects() {
+        let mut sink = RecordingSink::default();
+        let mut state = SessionState::new("tenant_demo", &tables());
+        let cli = client(None);
+        let (tx, _rx) = mpsc::channel(16);
+        let mut last = Step::Continue;
+        for _ in 0..MAX_JOIN_ATTEMPTS {
+            drive_joins(&mut sink, "tenant_demo", "TOK", &mut state)
+                .await
+                .unwrap();
+            last = cli
+                .on_message(
+                    &mut state,
+                    server_event("realtime:tenant_demo:nodes", "phx_error"),
+                    &tx,
+                )
+                .await;
+        }
+        assert!(matches!(last, Step::Reconnect(_)));
     }
 
     /// A rejected `phx_join` re-joins the channel on the LIVE socket (Step::Continue)
