@@ -80,6 +80,14 @@ const MAX_MISSED_HEARTBEATS: u32 = 2;
 /// not a busy loop; after it, a full reconnect is the backstop.
 const MAX_JOIN_ATTEMPTS: u32 = 5;
 
+/// A channel the server ends this many times in a row (each within [`ENDED_WINDOW`]
+/// of the last) escalates to a full reconnect.
+const MAX_CHANNEL_ENDS: u32 = 5;
+/// Ends further apart than this are unrelated and start the count again.
+const ENDED_WINDOW: Duration = Duration::from_secs(60);
+/// Wait before the first rejoin of an ended channel; doubles with each repeat.
+const REJOIN_BACKOFF: Duration = Duration::from_millis(100);
+
 /// One item on the transport → apply hand-off channel.
 ///
 /// Rows and subscription-coverage transitions share one ordered channel on
@@ -201,6 +209,12 @@ struct Channel {
     /// join. Reset to 0 on a successful join; drives the bounded retry-with-grace
     /// before a rejection escalates to a full reconnect (see [`MAX_JOIN_ATTEMPTS`]).
     join_attempts: u32,
+    /// Times the server ended this channel after a join, within
+    /// [`ENDED_WINDOW`] of the previous one. Unlike `join_attempts` a confirmed join
+    /// does not reset it: a server that accepts every join and then closes the
+    /// channel would otherwise rejoin at round-trip speed forever.
+    ended_count: u32,
+    last_ended: Option<std::time::Instant>,
 }
 
 impl Channel {
@@ -213,6 +227,8 @@ impl Channel {
             leave_ref: None,
             wants_join: true,
             join_attempts: 0,
+            ended_count: 0,
+            last_ended: None,
         }
     }
 }
@@ -668,18 +684,28 @@ impl RealtimeClient {
                 if ch.leave_ref.is_some() || ch.state == JoinState::Left {
                     return Step::Continue;
                 }
-                ch.join_attempts += 1;
-                if ch.join_attempts >= MAX_JOIN_ATTEMPTS {
+                let now = std::time::Instant::now();
+                if ch
+                    .last_ended
+                    .is_none_or(|t| now.duration_since(t) > ENDED_WINDOW)
+                {
+                    ch.ended_count = 0;
+                }
+                ch.last_ended = Some(now);
+                ch.ended_count += 1;
+                if ch.ended_count >= MAX_CHANNEL_ENDS {
                     return Step::Reconnect(anyhow::anyhow!(
                         "channel {topic} ended by the server {} times ({event})",
-                        ch.join_attempts
+                        ch.ended_count
                     ));
                 }
                 // Back to `Left` so coverage reads as lost and the join drive
                 // re-joins it on the live socket.
-                warn!(%topic, %event, attempt = ch.join_attempts, "realtime: channel ended by the server — re-joining");
+                warn!(%topic, %event, count = ch.ended_count, "realtime: channel ended by the server — re-joining");
                 ch.state = JoinState::Left;
                 ch.join_ref = None;
+                let wait = REJOIN_BACKOFF * 2u32.pow(ch.ended_count - 1);
+                tokio::time::sleep(wait).await;
             }
             Inbound::System(payload) => debug!(%payload, "realtime: system event"),
             Inbound::Other { event } => trace!(%event, "realtime: ignoring event"),
@@ -1178,10 +1204,13 @@ mod tests {
         let cli = client(None);
         let (tx, _rx) = mpsc::channel(16);
         let mut last = Step::Continue;
-        for _ in 0..MAX_JOIN_ATTEMPTS {
+        for _ in 0..MAX_CHANNEL_ENDS {
             drive_joins(&mut sink, "tenant_demo", "TOK", &mut state)
                 .await
                 .unwrap();
+            // The server accepts every join, then ends the channel.
+            let r = join_ref_of(&state, 0).unwrap();
+            cli.on_message(&mut state, reply(&r, true), &tx).await;
             last = cli
                 .on_message(
                     &mut state,

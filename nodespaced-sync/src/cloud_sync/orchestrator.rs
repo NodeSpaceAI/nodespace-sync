@@ -11519,7 +11519,13 @@ mod tests {
                 expires_at: Utc::now() + ChronoDuration::hours(1),
             })
             .await;
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while *token_rx.borrow() != "jwt-rotated" {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the rotated token reaches the live bus");
 
         assert_eq!(*token_rx.borrow(), "jwt-rotated");
         assert!(!task.is_finished());

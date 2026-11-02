@@ -362,7 +362,7 @@ pub async fn run_catch_up_cycle(
                 .await;
             }
             Err(e) => {
-                warn!(error = %e, "held node refetches: no bounded HTTP client — retried next cycle");
+                warn!(error = %e, "held node refetches: no bounded HTTP client — kept until the next catch-up cycle (a reconnect, resubscription or gap signal)");
             }
         }
     }
@@ -391,7 +391,7 @@ where
     let rows = match fetch(held.clone()).await {
         Ok(rows) => rows,
         Err(e) => {
-            warn!(error = %e, held = held.len(), "reconnect catch-up: cannot fetch the held node rows — kept for the next cycle");
+            warn!(error = %e, held = held.len(), "reconnect catch-up: cannot fetch the held node rows — kept until the next catch-up cycle");
             return false;
         }
     };
