@@ -17,7 +17,7 @@ export const ALLOWED = [
   /^svelte(\/.*)?$/,
 ];
 /** Relative specifiers are allowed only while they resolve inside the frontend root. */
-const RELATIVE = /^\.{1,2}\//;
+const RELATIVE = /^\.{1,2}(\/|$)/;
 export const TEST_ONLY = [/^vitest$/];
 
 function walk(dir: string): string[] {

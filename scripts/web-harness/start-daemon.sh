@@ -36,7 +36,8 @@ case "$REAL" in */release/*|*.app/*) echo "start-daemon: use a debug build from 
 # controls: root-owned parents (the system temp directory, /tmp and /var links) are fine, anything else must be ours.
 case "$DIR" in /*) ;; *) DIR=$PWD/$DIR;; esac
 while [ "$DIR" != / ] && [ "${DIR%/}" != "$DIR" ]; do DIR=${DIR%/}; done
-owner_of() { ls -ldn "$1" | awk '{print $3}'; }
+# Empty when the entry cannot be examined (an ancestor without search permission): the check below then refuses with its message.
+owner_of() { ls -ldn "$1" 2>/dev/null | awk '{print $3}' || true; }
 ME=$(id -u)
 p=$DIR
 while [ "$p" != / ]; do

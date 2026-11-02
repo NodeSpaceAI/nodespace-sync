@@ -8,7 +8,7 @@ import { hostname, userInfo } from 'os';
 import { join } from 'path';
 import { parseArgs } from 'util';
 import { buildHarness, pluginSurface } from '../ui-browser/harness';
-import { startBridge } from './bridge';
+import { isLoopback, startBridge } from './bridge';
 import { connectDaemon } from './daemon';
 import { ensureStateDir } from './state-dir';
 
@@ -50,13 +50,13 @@ try {
 }
 
 const me = `${userInfo().username}@${hostname()}`;
-const loopback = values.host === '127.0.0.1' || values.host === 'localhost';
+const loopback = isLoopback(values.host!);
 const shownHost = values.host!.includes(':') ? `[${values.host}]` : values.host;
 const tunnel = loopback
   ? `1. Tunnel from YOUR computer (a new terminal there; keep it open). The second port carries the browser's sign-in redirect to the daemon:
 
    ssh -L ${port}:127.0.0.1:${port} -L ${signin}:127.0.0.1:${signin} ${me}`
-  : `1. The bridge listens on ${values.host}:${port} only, so browse to it directly (for example over the tailnet). Tunnel just the sign-in port from YOUR computer (a new terminal there; keep it open); it carries the browser's sign-in redirect to the daemon:
+  : `1. The bridge listens on ${values.host}:${port} only, so browse to it directly (for example over the tailnet; a name other than that address needs --allow-host). Tunnel just the sign-in port from YOUR computer (a new terminal there; keep it open); it carries the browser's sign-in redirect to the daemon:
 
    ssh -L ${signin}:127.0.0.1:${signin} ${me}`;
 const pageUrl = loopback ? `http://127.0.0.1:${port}/` : `http://${shownHost}:${port}/`;

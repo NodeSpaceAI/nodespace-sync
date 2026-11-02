@@ -95,4 +95,16 @@ describe('start-daemon.sh', () => {
     expect(run(join(bundled, 'nodespaced'), { ...GOOD, WEB_HARNESS_DIR: join(root, 'w5') }).exitCode).toBe(2);
     expect(run(join(root, 'nope'), { ...GOOD, WEB_HARNESS_DIR: join(root, 'w6') }).exitCode).toBe(2);
   });
+  test.skipIf(process.getuid?.() === 0)('an ancestor that cannot be examined is refused with a message and exit code 2', () => {
+    const closed = join(root, 'w9-closed');
+    mkdirSync(join(closed, 'inner'), { recursive: true });
+    chmodSync(closed, 0o600);
+    try {
+      const r = run(fakeBinary(join(root, 'd9')), { ...GOOD, WEB_HARNESS_DIR: join(closed, 'inner', 'dir') });
+      expect(r.exitCode).toBe(2);
+      expect(r.stderr.toString()).toContain('a parent of');
+    } finally {
+      chmodSync(closed, 0o700);
+    }
+  });
 });
