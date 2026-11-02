@@ -1205,7 +1205,7 @@ pub async fn repush_parent_move(
 /// two live `has_child` edges in the cloud. A caller that marks the node
 /// "settled"/"synced" anyway hides that duplicate from every later sweep: nothing
 /// else in this codebase does a periodic full-tree scan for it (the edge-delete
-/// backstop in `crate::migration::push::push_children_edges` only fires as a side
+/// backstop in `crate::migration::push::push_children_edges_limited` only fires as a side
 /// effect of sweeping some OTHER child's parent), so a node marked settled with a
 /// duplicate edge can carry it forever.
 ///
@@ -1216,7 +1216,7 @@ pub async fn repush_parent_move(
 /// NEW edge as the only one it sees, so `old_parent == new_parent` on the next
 /// attempt and this function short-circuits straight to `Converged` with zero
 /// network calls — it never re-attempts the failed delete. What actually retires
-/// the duplicate is `push_children_edges`'s separate, un-capped `parent_edges`
+/// the duplicate is `push_children_edges_limited`'s separate, un-capped `parent_edges`
 /// probe, which sees every live edge (not just the newest) and retires whichever
 /// ones it has evidence for.
 ///
@@ -1236,7 +1236,7 @@ pub enum ParentMoveOutcome {
     /// guard, or was declined outright for lack of a snapshot to guard it with.
     /// The child may now have TWO live `has_child` edges in the cloud. The
     /// caller MUST NOT treat this pass as fully settled — leave the node
-    /// eligible for `push_children_edges` (not a repeated call to this
+    /// eligible for `push_children_edges_limited` (not a repeated call to this
     /// function — see this type's own doc comment) to retire the duplicate on
     /// a later pass.
     StaleEdgeMayRemain,
@@ -2493,7 +2493,7 @@ where
                         // duplicate `has_child` edge may be live in the cloud. Marking
                         // synced anyway would drop the node from `find_unsynced_nodes`,
                         // and the node staying unsynced is the only thing that gives a
-                        // later sweep's `push_children_edges` backstop a chance to
+                        // later sweep's `push_children_edges_limited` backstop a chance to
                         // retire the duplicate.
                         let move_converged = self.settle_structure(id, push, &cloud).await;
                         if move_converged {
@@ -2503,7 +2503,7 @@ where
                             warn!(
                                 node_id = id,
                                 cloud_version,
-                                "supabase push: has_child edge move did not fully converge (stale edge may remain) — not marking this node synced, so it stays eligible for a later connect-heal sweep's push_children_edges backstop to retire the duplicate"
+                                "supabase push: has_child edge move did not fully converge (stale edge may remain) — not marking this node synced, so it stays eligible for a later connect-heal sweep's push_children_edges_limited backstop to retire the duplicate"
                             );
                         }
                     }
@@ -7002,7 +7002,7 @@ mod tests {
         // The load-bearing assertion: the node must NOT be recorded as synced
         // at the new cloud version (6) — a `find_unsynced_nodes` check keyed on
         // a local version of 6 must still report it unsynced, so it stays
-        // eligible for a later connect-heal sweep's `push_children_edges`
+        // eligible for a later connect-heal sweep's `push_children_edges_limited`
         // backstop to retire the duplicate instead of it going permanently
         // unrepaired (this live-push path has no such backstop of its own —
         // see `ParentMoveOutcome`'s doc comment for why a later call here would
@@ -7012,7 +7012,7 @@ mod tests {
             state.lock().await.find_unsynced_nodes(&local),
             vec!["moved"],
             "the sync mark must be withheld when the stale-edge delete failed, \
-             so the node stays eligible for the push_children_edges backstop"
+             so the node stays eligible for the push_children_edges_limited backstop"
         );
     }
 

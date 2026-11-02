@@ -379,7 +379,7 @@ enum StaleParentBackstop {
 }
 
 /// One child's full decide-then-write sequence for the has_child edge-delete
-/// backstop — the per-child body `push_children_edges` fans out concurrently.
+/// backstop — the per-child body `push_children_edges_limited` fans out concurrently.
 /// Returns `Ok(1)` when this device's own `has_child` edge was newly written
 /// this call, `Ok(0)` when it was skipped (non-migratable id), declined
 /// (`EdgeWritePlan::RetireOnly`), or RLS-rejected, and `Err` only when the edge
@@ -593,7 +593,7 @@ enum EdgeWritePlan {
     /// alongside it would leave the child under two live cloud parents at once
     /// with no guarantee this backstop — which only ever runs opportunistically,
     /// never on a periodic full-tree sweep — revisits the child again to clean
-    /// that up. Still carries (and `push_children_edges` still retires) every
+    /// that up. Still carries (and `push_children_edges_limited` still retires) every
     /// OTHER stale edge that DOES have clear evidence: declining on one
     /// undecidable edge is no reason to also leave a genuinely-stale, unrelated
     /// edge in place. May be empty when every stale edge found was undecidable.
@@ -874,7 +874,7 @@ mod tests {
     }
 
     /// Regression for the sequential intra-parent probe this issue is about:
-    /// before this change, `push_children_edges` walked one child at a time,
+    /// before this change, `push_children_edges_limited` walked one child at a time,
     /// so a parent with many children paid up to 2 sequential network
     /// round-trips PER CHILD (the `parent_edges` probe, then the edge insert)
     /// under the connect-heal backstop (`retire_stale_parents: true`).

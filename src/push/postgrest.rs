@@ -1653,7 +1653,7 @@ impl PostgrestWriter {
     ///
     /// `relationships.order=created_at.desc` makes the `limit=1` deterministic:
     /// if the row is ever mid-repair or already holds two live `has_child` edges
-    /// (the unsynced push sweep's edge-delete backstop, `push_children_edges`, is
+    /// (the unsynced push sweep's edge-delete backstop, `push_children_edges_limited`, is
     /// best-effort and does not guarantee same-sweep convergence), this always
     /// reads the newer edge rather than an arbitrary one — the caller sees the
     /// edge most likely to still be correct, not a coin flip between the two.
@@ -1723,7 +1723,7 @@ impl PostgrestWriter {
     /// second (stale, duplicate) one, so a caller diffing the set against a known
     /// local parent can find ALL of them, not just whichever one PostgREST happens
     /// to return first. Used by the unsynced push sweep's edge-delete backstop
-    /// (`push_children_edges` in `crate::migration::push`) to retire an offline
+    /// (`push_children_edges_limited` in `crate::migration::push`) to retire an offline
     /// move's stale cloud edge for a child that was never itself edited — the case
     /// no version-based reconcile ever selects.
     ///
