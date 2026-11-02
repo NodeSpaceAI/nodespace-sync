@@ -2293,7 +2293,9 @@ mod tests {
     /// cannot be forced through the real database here.
     #[test]
     fn complete_refuses_the_sign_in_when_the_binding_cannot_be_read() {
-        let src = include_str!("grpc.rs");
+        let all = include_str!("grpc.rs");
+        // Production code only: the needles below must not be satisfied by this test itself.
+        let src = &all[..all.find("#[cfg(test)]").unwrap_or(all.len())];
         let from = src
             .find("async fn complete(")
             .expect("SigninTask::complete");
