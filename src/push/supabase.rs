@@ -220,7 +220,7 @@ pub fn edge_id(in_node: &str, out_node: &str, relationship_type: &str) -> String
 }
 
 /// Relationship types the tenant schema's `relationship_type` CHECK accepts AND
-/// that the push path is responsible for. `member_of` is excluded on purpose:
+/// that the push path is responsible for (`has_child` and `mentions`). `member_of` is excluded on purpose:
 /// it is created atomically with the node (see module docs).
 fn pushable_edge_row(rel: &RelationshipEvent) -> Option<Value> {
     match rel.relationship_type.as_str() {
@@ -253,10 +253,24 @@ fn pushable_edge_row(rel: &RelationshipEvent) -> Option<Value> {
                 "properties": props,
             }))
         }
+        // mentions: in_node = the note whose text holds the marker (core's `from_id`),
+        // out_node = the node it names (`to_id`), no properties. The deterministic id
+        // makes a repeated push an idempotent upsert and lets a delete name the row.
+        "mentions" => {
+            let in_node = strip_thing(&rel.from_id).to_string();
+            let out_node = strip_thing(&rel.to_id).to_string();
+            Some(json!({
+                "id": edge_id(&in_node, &out_node, "mentions"),
+                "in_node": in_node,
+                "out_node": out_node,
+                "relationship_type": "mentions",
+                "properties": json!({}),
+            }))
+        }
         // member_of never reaches here — it is intercepted in `handle_rel_upsert`
         // and routed through `ensure_member_of` (secondary memberships need their
-        // own edge; the primary rides the atomic node insert). mentions/custom
-        // violate the schema CHECK, so neither becomes a generic edge row.
+        // own edge; the primary rides the atomic node insert). A custom type
+        // violates the schema CHECK, so it does not become a generic edge row.
         _ => None,
     }
 }
@@ -399,6 +413,30 @@ async fn record_member_of(
             collection,
             member,
         );
+    }
+}
+
+/// Remember that the `mentions` edge `source -> target` is in the cloud: the base the
+/// mention sweep judges a local removal against, and what resolves a delete that
+/// carries only the edge id. Held in memory and written with the next state save.
+pub async fn record_mention_edge(
+    state: &Option<Arc<Mutex<SyncStateManager>>>,
+    source: &str,
+    target: &str,
+) {
+    if let Some(state) = state {
+        state.lock().await.record_edge_endpoints(
+            &edge_id(source, target, "mentions"),
+            source,
+            target,
+        );
+    }
+}
+
+/// The mention edge `id` is no longer in the cloud: stop recording it.
+pub async fn forget_mention_edge(state: &Option<Arc<Mutex<SyncStateManager>>>, id: &str) {
+    if let Some(state) = state {
+        state.lock().await.forget_edge_endpoints(id);
     }
 }
 
@@ -3041,8 +3079,11 @@ where
             };
         }
 
+        if rel.relationship_type == "mentions" {
+            return self.push_mention_edge(&rel).await;
+        }
         let Some(edge) = pushable_edge_row(&rel) else {
-            debug!(rel_id = %rel.id, relationship_type = %rel.relationship_type, "supabase push: edge type not pushed (member_of handled above; mentions/custom unsupported)");
+            debug!(rel_id = %rel.id, relationship_type = %rel.relationship_type, "supabase push: edge type not pushed (member_of and mentions handled above; custom unsupported)");
             return Ok(());
         };
         // No client `id`: the schema default `gen_random_uuid()` assigns it. No
@@ -3077,6 +3118,57 @@ where
         // The membership a root held is taken out by the member_of delete that nesting
         // raises; an unfiled root holds none.
         sent
+    }
+
+    /// Push one mention edge: an upsert of the deterministic row. An endpoint that is
+    /// not in the cloud yet (`23503`) holds the edge, which is neither an error nor a
+    /// parent link owed: the mention sweep sends it once both nodes exist, so the node
+    /// is always written before the edge that names it. A refusal (RLS, the chat gate)
+    /// sends nothing and records nothing.
+    async fn push_mention_edge(&self, rel: &RelationshipEvent) -> Result<()> {
+        let Some(edge) = pushable_edge_row(rel) else {
+            return Ok(());
+        };
+        let in_node = strip_thing(&rel.from_id);
+        let out_node = strip_thing(&rel.to_id);
+        match self.writer.insert_relationship(&self.token(), &edge).await {
+            Ok(WriteOutcome::Applied { .. }) => {
+                debug!(rel_id = %rel.id, "supabase push: mention edge applied");
+                record_mention_edge(&self.sync_state, in_node, out_node).await;
+                Ok(())
+            }
+            Ok(WriteOutcome::NotApplied) => {
+                warn!(rel_id = %rel.id, "supabase push: mention edge RLS-rejected");
+                Ok(())
+            }
+            Err(e) if e.downcast_ref::<FkViolation>().is_some() => {
+                debug!(rel_id = %rel.id, "supabase push: a mention endpoint is not in the cloud yet — held for the mention sweep");
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Delete a mention edge in the cloud by its deterministic id. The row is gone
+    /// afterwards whether or not this call removed it, so the recorded endpoints are
+    /// forgotten either way. A failure is returned; the mention sweep compares the
+    /// recorded edges with the local ones and sends the delete again.
+    async fn delete_mention_edge(&self, from_id: &str, to_id: &str) -> Result<()> {
+        let in_node = strip_thing(from_id);
+        let out_node = strip_thing(to_id);
+        let id = edge_id(in_node, out_node, "mentions");
+        let outcome = self
+            .writer
+            .delete_relationship(&self.token(), &id, in_node, out_node)
+            .await?;
+        debug!(
+            source = in_node,
+            target = out_node,
+            removed = matches!(outcome, WriteOutcome::Applied { .. }),
+            "supabase push: mention edge delete"
+        );
+        forget_mention_edge(&self.sync_state, &id).await;
+        Ok(())
     }
 
     /// Heal a has_child edge whose INSERT hit a foreign-key violation (`23503`):
@@ -3189,7 +3281,7 @@ where
     /// endpoints, so we can correlate it from the event's from_id/to_id without a
     /// server-assigned id — which is why this can now be wired (the old "can't
     /// correlate" blocker doesn't apply to has_child). Only has_child is pushed
-    /// (member_of is owned by the membership RPC; mentions/custom aren't pushed). A
+    /// (member_of is owned by the membership RPC; mentions go through `delete_mention_edge`). A
     /// zero-row delete (already gone / never landed) is idempotent success.
     /// A note was taken out of a collection here: delete its `member_of` edge in the
     /// cloud, so the other devices drop it too.
@@ -3323,10 +3415,13 @@ where
         if relationship_type == "member_of" {
             return self.handle_member_of_delete(from_id, to_id).await;
         }
+        if relationship_type == "mentions" {
+            return self.delete_mention_edge(from_id, to_id).await;
+        }
         if relationship_type != "has_child" {
             debug!(
                 relationship_type,
-                "supabase push: rel delete type not pushed (only has_child and member_of)"
+                "supabase push: rel delete type not pushed (only has_child, member_of and mentions)"
             );
             return Ok(());
         }
@@ -4396,6 +4491,179 @@ mod tests {
             vec!["/rest/v1/relationships".to_string()],
             "a member_of event now pushes its edge (previously it was dropped)",
         );
+    }
+
+    // ── Mention edges ─────────────────────────────────────────────────────────────
+
+    /// An edge the mention sync adds is pushed as an upsert of the deterministic row,
+    /// and recorded as held by the cloud so a delete by id can be resolved later.
+    #[tokio::test]
+    async fn a_mention_event_pushes_the_edge_and_records_it() {
+        use crate::push::test_server;
+
+        let script: Arc<test_server::Script> = Arc::new(|_, path| match path {
+            "/rest/v1/relationships" => (201, String::new()),
+            _ => (500, format!("unexpected request: {path}")),
+        });
+        let (base, seen, requests) = test_server::spawn_recording(script).await;
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(Mutex::new(
+            SyncStateManager::load(dir.path().join("state.json")).unwrap(),
+        ));
+        let consumer = test_consumer_with_state(
+            &base,
+            no_fetch as fn(String) -> GateFut,
+            Some(state.clone()),
+        );
+
+        consumer
+            .handle_rel_upsert(rel("m1", "node:note-a", "node:note-b", "mentions"), None)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec!["/rest/v1/relationships".to_string()]
+        );
+        let sent: Value = serde_json::from_str(&requests.lock().unwrap()[0].body).unwrap();
+        assert_eq!(sent["id"], edge_id("note-a", "note-b", "mentions"));
+        assert_eq!(sent["in_node"], "note-a");
+        assert_eq!(sent["out_node"], "note-b");
+        assert_eq!(sent["relationship_type"], "mentions");
+        assert_eq!(
+            state
+                .lock()
+                .await
+                .edge_endpoints(&edge_id("note-a", "note-b", "mentions")),
+            Some(("note-a", "note-b")),
+            "a pushed mention is recorded under its id"
+        );
+    }
+
+    /// An endpoint that is not in the cloud yet holds the edge: nothing is healed
+    /// through the parent-edge path, nothing is owed as a parent link, and the edge
+    /// is not recorded as held. The mention sweep sends it once both ends exist.
+    #[tokio::test]
+    async fn a_mention_whose_endpoint_is_missing_is_held_for_the_sweep() {
+        use crate::push::test_server;
+
+        let fk = r#"{"code":"23503","details":"Key (out_node)=(note-b) is not present in table \"nodes\".","message":"insert or update on table \"relationships\" violates foreign key constraint \"relationships_out_node_fkey\""}"#;
+        let script: Arc<test_server::Script> = Arc::new(move |_, path| match path {
+            "/rest/v1/relationships" => (409, fk.to_string()),
+            _ => (500, format!("unexpected request: {path}")),
+        });
+        let (base, seen) = test_server::spawn(script).await;
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(Mutex::new(
+            SyncStateManager::load(dir.path().join("state.json")).unwrap(),
+        ));
+        let consumer = test_consumer_with_state(
+            &base,
+            no_fetch as fn(String) -> GateFut,
+            Some(state.clone()),
+        );
+
+        consumer
+            .handle_rel_upsert(rel("m1", "node:note-a", "node:note-b", "mentions"), None)
+            .await
+            .expect("a held edge is not an error");
+
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec!["/rest/v1/relationships".to_string()],
+            "one attempt, no endpoint insert"
+        );
+        let st = state.lock().await;
+        assert!(
+            !st.has_pending_move("note-b"),
+            "a mention is not a parent link"
+        );
+        assert!(st
+            .edge_endpoints(&edge_id("note-a", "note-b", "mentions"))
+            .is_none());
+    }
+
+    /// A removed mention is deleted by the edge id, and the id stops resolving.
+    #[tokio::test]
+    async fn a_mention_removal_deletes_the_edge_by_id_and_forgets_it() {
+        use crate::push::test_server;
+
+        let id = edge_id("note-a", "note-b", "mentions");
+        let body = format!(r#"[{{"id":"{id}"}}]"#);
+        let script: Arc<test_server::Script> = Arc::new(move |_, path| {
+            if path.starts_with("/rest/v1/relationships") {
+                (200, body.clone())
+            } else {
+                (500, format!("unexpected request: {path}"))
+            }
+        });
+        let (base, _seen, requests) = test_server::spawn_recording(script).await;
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(Mutex::new(
+            SyncStateManager::load(dir.path().join("state.json")).unwrap(),
+        ));
+        state
+            .lock()
+            .await
+            .record_edge_endpoints(&id, "note-a", "note-b");
+        let consumer = test_consumer_with_state(
+            &base,
+            no_fetch as fn(String) -> GateFut,
+            Some(state.clone()),
+        );
+
+        consumer
+            .handle_rel_delete("node:note-a", "node:note-b", "mentions", None)
+            .await
+            .unwrap();
+
+        {
+            let reqs = requests.lock().unwrap();
+            assert_eq!(reqs.len(), 1);
+            assert!(
+                reqs[0].head.starts_with("DELETE /rest/v1/relationships?"),
+                "{}",
+                reqs[0].head
+            );
+            assert!(
+                reqs[0].head.contains(&format!("id=eq.{id}")),
+                "{}",
+                reqs[0].head
+            );
+        }
+        assert!(state.lock().await.edge_endpoints(&id).is_none());
+    }
+
+    /// A mention that reaches the push consumer with the Sync client's tag came from
+    /// the cloud: it is never sent back.
+    #[tokio::test]
+    async fn an_applied_mention_is_not_echoed_back() {
+        let (base, seen) =
+            crate::push::test_server::spawn(Arc::new(|_, _| (201, String::new()))).await;
+        let consumer = test_consumer(&base, no_fetch as fn(String) -> GateFut);
+        let from_cloud = |event: DomainEvent| EventEnvelope {
+            event,
+            metadata: nodespace_core::EventMetadata {
+                source_client_id: Some(crate::echo::SYNC_SERVICE_CLIENT_ID.to_string()),
+                playbook_context: None,
+            },
+        };
+        consumer
+            .handle_event(from_cloud(DomainEvent::RelationshipCreated {
+                relationship: rel("m1", "node:a", "node:b", "mentions"),
+            }))
+            .await
+            .unwrap();
+        consumer
+            .handle_event(from_cloud(DomainEvent::RelationshipDeleted {
+                id: "m1".into(),
+                from_id: "node:a".into(),
+                to_id: "node:b".into(),
+                relationship_type: "mentions".into(),
+            }))
+            .await
+            .unwrap();
+        assert!(seen.lock().unwrap().is_empty());
     }
 
     // ── Collection removals (#737) ────────────────────────────────────────────────
@@ -6232,15 +6500,37 @@ mod tests {
     }
 
     #[test]
-    fn pushable_edge_row_emits_only_has_child() {
-        // `pushable_edge_row` builds only generic has_child rows. member_of is NOT
-        // built here — it is routed through `ensure_member_of` in
+    fn pushable_edge_row_builds_has_child_and_mentions_only() {
+        // `pushable_edge_row` builds the generic edge rows: has_child and mentions.
+        // member_of is NOT built here — it is routed through `ensure_member_of` in
         // `handle_rel_upsert` (see `member_of_event_pushes_the_edge`) so its
-        // deterministic id converges with the atomic insert. mentions/custom
-        // violate the tenant schema CHECK. So all three yield None here.
+        // deterministic id converges with the atomic insert. A custom type violates
+        // the tenant schema CHECK.
         assert!(pushable_edge_row(&rel("r", "node:a", "node:b", "member_of")).is_none());
-        assert!(pushable_edge_row(&rel("r", "node:a", "node:b", "mentions")).is_none());
         assert!(pushable_edge_row(&rel("r", "node:a", "node:b", "custom_type")).is_none());
+        assert!(pushable_edge_row(&rel("r", "node:a", "node:b", "mentions")).is_some());
+    }
+
+    #[test]
+    fn a_mention_row_is_source_in_target_out_with_the_deterministic_id() {
+        let src = "11111111-1111-4111-8111-111111111111";
+        let tgt = "22222222-2222-4222-8222-222222222222";
+        let mut event = rel(
+            "r1",
+            &format!("node:{src}"),
+            &format!("node:{tgt}"),
+            "mentions",
+        );
+        // Whatever the local edge carries, a mention travels with empty properties.
+        event.properties = json!({ "order": 3.0, "note": "x" });
+        let edge = pushable_edge_row(&event).expect("mentions is pushable");
+        assert_eq!(edge["in_node"], src);
+        assert_eq!(edge["out_node"], tgt);
+        assert_eq!(edge["relationship_type"], "mentions");
+        assert_eq!(edge["id"], edge_id(src, tgt, "mentions"));
+        assert!(edge["properties"].as_object().unwrap().is_empty());
+        // The reverse edge is a different edge.
+        assert_ne!(edge_id(src, tgt, "mentions"), edge_id(tgt, src, "mentions"));
     }
 
     /// The L1/L2 gate semantics the consumer relies on — kept here so a

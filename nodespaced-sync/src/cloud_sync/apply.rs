@@ -2206,6 +2206,16 @@ pub async fn apply_change(
                     }
                     forget_edge_endpoint(order_cache, &id).await;
                 }
+                // A recorded mention edge (source, target): the other device took the
+                // mention out. The id tells it from a parent edge, as both are derived
+                // from their endpoints.
+                Some((source, target))
+                    if nodespace_sync::push::supabase::edge_id(&source, &target, "mentions")
+                        == id =>
+                {
+                    drop_pulled_mention(ns, &source, &target).await;
+                    forget_edge_endpoint(order_cache, &id).await;
+                }
                 Some((parent, child)) => {
                     detach_has_child(ns, &parent, &child).await;
                     purge_buffered_link(pending_edges, (true, &parent, &child)).await;
@@ -2299,7 +2309,16 @@ pub async fn apply_change(
             // has_child and by-id deletes do.
             forget_edge_endpoint(order_cache, &rel.id).await;
         }
-        // mentions/custom edges aren't routed through the sync apply path.
+        // A mention edge: the source's content stays the authority for which edges
+        // exist, so the edge applies only where the source holds the marker.
+        RemoteApply::RelUpsert { rel } if rel.relationship_type == "mentions" => {
+            apply_pulled_mention(ns, order_cache, &rel.id, &rel.in_node, &rel.out_node).await;
+        }
+        RemoteApply::RelDelete { rel } if rel.relationship_type == "mentions" => {
+            drop_pulled_mention(ns, &rel.in_node, &rel.out_node).await;
+            forget_edge_endpoint(order_cache, &rel.id).await;
+        }
+        // Custom edge types aren't routed through the sync apply path.
         RemoteApply::RelUpsert { .. } | RemoteApply::RelDelete { .. } => {}
     }
     Ok(Applied {
@@ -2640,13 +2659,13 @@ pub async fn apply_cold_rel_sweep_batched(
     }
 }
 
-/// Re-derive `src`'s outgoing mentions from its (just-applied) content so backlinks
-/// propagate across devices WITHOUT replicating mention edges (S5).
-/// Mentions are a pure function of content; this mirrors the editor's local
-/// `sync_mentions`. Best-effort: `create_mention` validates both endpoints exist,
-/// so a mention to a not-yet-synced target is skipped and reconciled on `src`'s
-/// next content sync. Mentions are never pushed (pushable_edge_row skips them) and
-/// the pull applies via a sync-tagged NodeService, so this creates no echo.
+/// Re-derive `src`'s outgoing mentions from its (just-applied) content: content stays
+/// the authority for which mention edges exist, whatever edge set the cloud holds.
+/// This mirrors the editor's local `sync_mentions`. Best-effort: `create_mention`
+/// validates both endpoints exist, so a mention to a not-yet-synced target is skipped
+/// and reconciled on `src`'s next content sync or when the target lands. The pull
+/// applies via a sync-tagged NodeService, so the edges made here are never pushed
+/// back; the author's device pushed its own.
 pub(super) async fn reconcile_mentions(
     ns: &Arc<NodeService>,
     src: &str,
@@ -2678,6 +2697,71 @@ pub(super) async fn reconcile_mentions(
         let _ = ns.delete_mention(src, target).await;
     }
     unresolved
+}
+
+/// Apply a mention edge pulled from the cloud: `source` holds the marker for `target`.
+///
+/// The edge is made only when this device holds both nodes and the source's content
+/// holds the marker. Otherwise it is parked with the links waiting for a target
+/// ([`PendingMentions`]) and re-evaluated when either node lands: a source landing
+/// re-derives its mentions from its content, a target landing makes the waiting links.
+/// When the content disagrees with the edge the content wins: the edge is not made and
+/// a stray local edge is dropped. The apply service is the Sync-tagged one, so the
+/// edge made here is never pushed back.
+async fn apply_pulled_mention(
+    ns: &Arc<NodeService>,
+    order_cache: &OrderCache,
+    edge_id: &str,
+    source: &str,
+    target: &str,
+) {
+    let (src, tgt) = match (ns.get_node(source).await, ns.get_node(target).await) {
+        (Ok(src), Ok(tgt)) => (src, tgt),
+        // A failed read says nothing about the nodes: wait for either to land.
+        _ => {
+            order_cache
+                .lock()
+                .await
+                .pending_mentions
+                .add(target, source);
+            return;
+        }
+    };
+    let (Some(src), Some(_)) = (src, tgt) else {
+        debug!(
+            source,
+            target, "apply: mention edge parked — an endpoint is not on this device"
+        );
+        order_cache
+            .lock()
+            .await
+            .pending_mentions
+            .add(target, source);
+        return;
+    };
+    if !extract_mentions(&src.content).iter().any(|m| m == target) {
+        debug!(
+            source,
+            target, "apply: mention edge not made — the source's content holds no marker for it"
+        );
+        reconcile_mentions(ns, source, &src.content).await;
+        return;
+    }
+    match ns.create_mention(source, target).await {
+        Ok(()) => cache_edge_endpoint(order_cache, edge_id, source, target).await,
+        Err(e) => {
+            debug!(source, target, error = %e, "apply: mention edge refused locally — not made")
+        }
+    }
+}
+
+/// The cloud no longer holds the mention `source -> target`: remove the local edge. An
+/// edge that is not here is a no-op; a marker still in the source's content is made
+/// again the next time the source's content lands.
+async fn drop_pulled_mention(ns: &Arc<NodeService>, source: &str, target: &str) {
+    if let Err(e) = ns.delete_mention(source, target).await {
+        debug!(source, target, error = %e, "apply: mention edge delete — local edge absent, skipping");
+    }
 }
 
 /// [`reconcile_mentions`] that remembers the links whose target has not landed, so
@@ -2733,10 +2817,10 @@ async fn resolve_pending_mentions(
 /// Re-derive content mentions for a just-replayed batch of nodes, now that every
 /// endpoint in the batch has landed locally.
 ///
-/// Mentions are a pure function of a node's content (`nodespace://<id>` markers)
-/// and are reproduced locally rather than replicated as edges — the tenant
-/// schema's `relationship_type` CHECK admits only `has_child` and `member_of`, so
-/// a mention never travels as a cloud `relationships` row. `apply_node_upsert`
+/// A node's mentions are derived from its content (`nodespace://<id>` markers), and
+/// content stays the authority for which edges exist even though the `mentions` edge
+/// replicates too: a pulled edge applies only where the content holds its marker.
+/// `apply_node_upsert`
 /// already reconciles each node's mentions as it lands, but a mention whose TARGET
 /// carries a higher `sync_seq` than its source is applied on a later page: at
 /// source-apply time the target is not yet in the local DB, `create_mention` fails
@@ -9398,6 +9482,238 @@ mod tests {
             ns.get_mentions(SRC_ID).await.unwrap(),
             vec![TGT_ID.to_string()]
         );
+    }
+
+    fn mention_edge_id() -> String {
+        nodespace_sync::push::supabase::edge_id(SRC_ID, TGT_ID, "mentions")
+    }
+
+    fn mention_rel() -> Box<nodespace_sync::pull::supabase::SupabaseRelationship> {
+        Box::new(
+            serde_json::from_value(serde_json::json!({
+                "id": mention_edge_id(),
+                "in_node": SRC_ID,
+                "out_node": TGT_ID,
+                "relationship_type": "mentions",
+                "properties": {},
+                "sync_seq": 7,
+            }))
+            .unwrap(),
+        )
+    }
+
+    /// A source holding a marker whose target was not here at the time has no edge:
+    /// the shape an import leaves on a device that never re-derived the source.
+    async fn source_with_marker_and_no_edge(ns: &Arc<NodeService>) {
+        ns.create_node(Node::new_with_id(
+            SRC_ID.into(),
+            "text".into(),
+            format!("See [Target](nodespace://{TGT_ID}) for details"),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+        assert!(ns.get_mentions(SRC_ID).await.unwrap().is_empty());
+    }
+
+    async fn plain_target(ns: &Arc<NodeService>) {
+        ns.create_node(Node::new_with_id(
+            TGT_ID.into(),
+            "text".into(),
+            "Target".into(),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+    }
+
+    /// A pulled mention edge is made when the receiver holds both nodes and the
+    /// source's content holds the marker, and its id is recorded so a delete that
+    /// carries only the id can be resolved.
+    #[tokio::test]
+    async fn a_pulled_mention_edge_is_made_when_both_nodes_and_the_marker_are_here() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = sync_ns(dir.path()).await;
+        let pe = Arc::new(Mutex::new(Vec::new()));
+        let oc = fresh_cache();
+        source_with_marker_and_no_edge(&ns).await;
+        plain_target(&ns).await;
+
+        apply_change(&ns, &pe, &oc, RemoteApply::RelUpsert { rel: mention_rel() })
+            .await
+            .unwrap();
+
+        assert_eq!(
+            ns.get_mentions(SRC_ID).await.unwrap(),
+            vec![TGT_ID.to_string()]
+        );
+        assert_eq!(
+            resolve_edge_endpoint(&oc, &mention_edge_id()).await,
+            Some((SRC_ID.to_string(), TGT_ID.to_string()))
+        );
+    }
+
+    /// An edge that reaches a device before its target is parked and made when the
+    /// target lands, with no further edge from the cloud.
+    #[tokio::test]
+    async fn a_pulled_mention_edge_waits_for_its_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = sync_ns(dir.path()).await;
+        let pe = Arc::new(Mutex::new(Vec::new()));
+        let oc = fresh_cache();
+        source_with_marker_and_no_edge(&ns).await;
+
+        apply_change(&ns, &pe, &oc, RemoteApply::RelUpsert { rel: mention_rel() })
+            .await
+            .unwrap();
+        assert!(ns.get_mentions(SRC_ID).await.unwrap().is_empty());
+        assert_eq!(waiting(&oc).await, 1, "the edge is parked");
+
+        apply_change(&ns, &pe, &oc, node_upsert_with_content(TGT_ID, "Target"))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            ns.get_mentions(SRC_ID).await.unwrap(),
+            vec![TGT_ID.to_string()]
+        );
+        assert_eq!(waiting(&oc).await, 0);
+    }
+
+    /// An edge that reaches a device before its source is parked and made when the
+    /// source's content lands.
+    #[tokio::test]
+    async fn a_pulled_mention_edge_waits_for_its_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = sync_ns(dir.path()).await;
+        let pe = Arc::new(Mutex::new(Vec::new()));
+        let oc = fresh_cache();
+        plain_target(&ns).await;
+
+        apply_change(&ns, &pe, &oc, RemoteApply::RelUpsert { rel: mention_rel() })
+            .await
+            .unwrap();
+        assert!(ns.get_mentioned_by(TGT_ID).await.unwrap().is_empty());
+
+        let content = format!("See [Target](nodespace://{TGT_ID}) for details");
+        apply_change(&ns, &pe, &oc, node_upsert_with_content(SRC_ID, &content))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            ns.get_mentions(SRC_ID).await.unwrap(),
+            vec![TGT_ID.to_string()]
+        );
+        assert_eq!(waiting(&oc).await, 0, "nothing stays parked");
+    }
+
+    /// Content is the authority: an edge whose marker the source's content does not
+    /// hold is not made, and a local edge the content does not support is dropped.
+    #[tokio::test]
+    async fn content_wins_over_a_pulled_mention_edge() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = sync_ns(dir.path()).await;
+        let pe = Arc::new(Mutex::new(Vec::new()));
+        let oc = fresh_cache();
+        ns.create_node(Node::new_with_id(
+            SRC_ID.into(),
+            "text".into(),
+            "the reference was taken out".into(),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+        plain_target(&ns).await;
+        // A stray local edge the content does not support.
+        ns.create_mention(SRC_ID, TGT_ID).await.unwrap();
+
+        apply_change(&ns, &pe, &oc, RemoteApply::RelUpsert { rel: mention_rel() })
+            .await
+            .unwrap();
+
+        assert!(
+            ns.get_mentions(SRC_ID).await.unwrap().is_empty(),
+            "the stray edge is dropped"
+        );
+        assert!(
+            resolve_edge_endpoint(&oc, &mention_edge_id())
+                .await
+                .is_none(),
+            "an edge that was not made is not recorded"
+        );
+    }
+
+    /// An edge into a node this device does not hold is never made, even when a node
+    /// of that id lands later without the marker in its source.
+    #[tokio::test]
+    async fn a_pulled_mention_edge_is_not_made_for_a_removed_endpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = sync_ns(dir.path()).await;
+        let pe = Arc::new(Mutex::new(Vec::new()));
+        let oc = fresh_cache();
+        source_with_marker_and_no_edge(&ns).await;
+        plain_target(&ns).await;
+        let v = ns.get_node(TGT_ID).await.unwrap().unwrap().version;
+        ns.delete_node(TGT_ID, v).await.unwrap();
+
+        apply_change(&ns, &pe, &oc, RemoteApply::RelUpsert { rel: mention_rel() })
+            .await
+            .unwrap();
+
+        assert!(ns.get_mentions(SRC_ID).await.unwrap().is_empty());
+        assert!(ns.get_node(TGT_ID).await.unwrap().is_none());
+    }
+
+    /// A delete that carries only the edge id finds the edge through the recorded
+    /// endpoints and removes it here.
+    #[tokio::test]
+    async fn a_mention_edge_delete_by_id_resolves_through_the_recorded_endpoints() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = sync_ns(dir.path()).await;
+        let pe = Arc::new(Mutex::new(Vec::new()));
+        let oc = fresh_cache();
+        source_with_marker_and_no_edge(&ns).await;
+        plain_target(&ns).await;
+        apply_change(&ns, &pe, &oc, RemoteApply::RelUpsert { rel: mention_rel() })
+            .await
+            .unwrap();
+        assert_eq!(ns.get_mentions(SRC_ID).await.unwrap().len(), 1);
+
+        apply_change(
+            &ns,
+            &pe,
+            &oc,
+            RemoteApply::RelDeleteById {
+                id: mention_edge_id(),
+            },
+        )
+        .await
+        .unwrap();
+
+        assert!(ns.get_mentions(SRC_ID).await.unwrap().is_empty());
+        assert!(resolve_edge_endpoint(&oc, &mention_edge_id())
+            .await
+            .is_none());
+    }
+
+    /// A delete row that names its endpoints removes the edge as well.
+    #[tokio::test]
+    async fn a_mention_edge_delete_row_removes_the_local_edge() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = sync_ns(dir.path()).await;
+        let pe = Arc::new(Mutex::new(Vec::new()));
+        let oc = fresh_cache();
+        source_with_marker_and_no_edge(&ns).await;
+        plain_target(&ns).await;
+        apply_change(&ns, &pe, &oc, RemoteApply::RelUpsert { rel: mention_rel() })
+            .await
+            .unwrap();
+
+        apply_change(&ns, &pe, &oc, RemoteApply::RelDelete { rel: mention_rel() })
+            .await
+            .unwrap();
+
+        assert!(ns.get_mentions(SRC_ID).await.unwrap().is_empty());
     }
 
     const TGT2_ID: &str = "33333333-3333-4333-8333-333333333333";

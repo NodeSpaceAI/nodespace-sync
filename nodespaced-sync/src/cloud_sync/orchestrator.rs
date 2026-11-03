@@ -1244,6 +1244,7 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
                 collection: config.collection.clone(),
                 poisoned: poisoned_pushes.clone(),
                 swept_memberships: Default::default(),
+                swept_mentions: Default::default(),
                 settled_at_local_version: Default::default(),
                 conflicts: Some(conflicts.clone()),
                 chat_gate: chat_gate.clone(),
@@ -1607,6 +1608,10 @@ struct PushSweepContext {
     /// (bounded to multi-membership nodes, all idempotent), which is what makes a
     /// dropped edge eventually converge.
     swept_memberships: Arc<Mutex<HashSet<String>>>,
+    /// Session-scoped set of mention edge ids the mention sweep has settled (sent, or
+    /// answered with a final refusal), so steady-state passes send nothing. An edge
+    /// whose endpoint is not in the cloud yet is not settled and is offered again.
+    swept_mentions: Arc<Mutex<HashSet<String>>>,
     /// Node ids this connection has already settled, mapped to the LOCAL version
     /// they held at that decision — the reconcile either wrote them, yielded them
     /// to the cloud, or found nothing it could act on.
@@ -1863,6 +1868,14 @@ impl PushSweepContext {
                     retry = true;
                     warn!(error = %e, "unsynced membership sweep ({what}) errored — sync unaffected");
                 }
+            }
+        }
+        // Last, the mention edges: they name two nodes, so both are written first.
+        match self.push_unsynced_mentions_once(jwt, cancel).await {
+            Ok(r) => retry |= r,
+            Err(e) => {
+                retry = true;
+                warn!(error = %e, "unsynced mention sweep ({what}) errored — sync unaffected");
             }
         }
         retry
@@ -3817,6 +3830,203 @@ impl PushSweepContext {
     }
 }
 
+impl PushSweepContext {
+    /// One mention sweep pass: replicate the mention edges the cloud might be missing
+    /// and retire the ones this device has since removed.
+    ///
+    /// The live push sends an edge the mention sync adds or removes, but an import
+    /// writes its notes through one path and its mentions through another that raises no
+    /// event, and a live push can be dropped (offline, an endpoint not in the cloud yet).
+    /// Every local note whose text carries a marker is offered its edges that are not
+    /// recorded as held (`edge_endpoints`, written by the push and by the pull apply)
+    /// and not settled this session. The deterministic edge id makes a repeat an
+    /// idempotent upsert. The nodes go first (see [`Self::run_pass`]); an edge whose
+    /// endpoint is still not in the cloud stays unsettled and is offered next pass.
+    ///
+    /// A recorded edge that is no longer here was removed on this device (the marker
+    /// left the text, or a note went) and its delete is sent. A pass that finds more of
+    /// them than [`MAX_INFERRED_CLOUD_REMOVALS`] sends none: that many at once is a
+    /// restored or rebuilt database, not an edit, and the edges are the workspace's.
+    async fn push_unsynced_mentions_once(
+        &self,
+        jwt: &str,
+        cancel: &CancellationToken,
+    ) -> anyhow::Result<bool> {
+        if !crate::sync_settings::get_sync_enabled(&self.node_service)
+            .await
+            .map_err(|e| anyhow!(e.to_string()))?
+        {
+            return Ok(false);
+        }
+        let all = self
+            .node_service
+            .query_nodes(nodespace_sync::built_in_policy::every_local_node())
+            .await
+            .map_err(|e| anyhow!(e.to_string()))?;
+        // Every edge this device holds, read from the sources whose text carries a marker.
+        let mut local: HashSet<(String, String)> = HashSet::new();
+        for node in all
+            .iter()
+            .filter(|n| is_migratable_id(&n.id) && n.content.contains("nodespace://"))
+        {
+            for target in self
+                .node_service
+                .get_mentions(&node.id)
+                .await
+                .map_err(|e| anyhow!(e.to_string()))?
+            {
+                if is_migratable_id(&target) {
+                    local.insert((node.id.clone(), target));
+                }
+            }
+        }
+
+        let recorded: HashMap<String, (String, String)> = self
+            .sync_state
+            .lock()
+            .await
+            .edge_endpoints_snapshot()
+            .into_iter()
+            .filter(|(id, (source, target))| {
+                *id == nodespace_sync::push::supabase::edge_id(source, target, "mentions")
+            })
+            .collect();
+        let mut retry = false;
+
+        // Retire the recorded edges this device no longer holds.
+        let removed: Vec<(String, String, String)> = recorded
+            .iter()
+            .filter(|(_, pair)| !local.contains(*pair))
+            .map(|(id, (source, target))| (id.clone(), source.clone(), target.clone()))
+            .collect();
+        if removed.len() > MAX_INFERRED_CLOUD_REMOVALS {
+            warn!(
+                count = removed.len(),
+                "unsynced mention sweep: too many recorded mention edges are gone from this device to be an edit — none deleted in the cloud"
+            );
+        } else {
+            for (id, source, target) in removed {
+                if cancel.is_cancelled() {
+                    return Ok(false);
+                }
+                match self
+                    .writer
+                    .delete_relationship(jwt, &id, &source, &target)
+                    .await
+                {
+                    Ok(_) => {}
+                    // A chat's edge is never sent and nothing is owed for it.
+                    Err(e)
+                        if e.downcast_ref::<nodespace_sync::push::postgrest::ChatWithheld>()
+                            .is_some() => {}
+                    Err(e) => {
+                        retry = true;
+                        warn!(source = %source, target = %target, error = %e, "unsynced mention sweep: delete errored — retry next sweep");
+                        continue;
+                    }
+                }
+                nodespace_sync::push::supabase::forget_mention_edge(
+                    &Some(self.sync_state.clone()),
+                    &id,
+                )
+                .await;
+            }
+        }
+
+        // Offer the edges the cloud might lack.
+        let swept = self.swept_mentions.lock().await.clone();
+        let mut to_push: Vec<(String, String)> = Vec::new();
+        for (source, target) in local {
+            let id = nodespace_sync::push::supabase::edge_id(&source, &target, "mentions");
+            if recorded.contains_key(&id) || swept.contains(&id) {
+                continue;
+            }
+            if self
+                .chat_gate
+                .permits(Subject::Edge {
+                    from: &source,
+                    to: &target,
+                })
+                .await
+            {
+                to_push.push((source, target));
+            }
+        }
+        if to_push.is_empty() {
+            return Ok(retry);
+        }
+        // A stable order, so a pass is the same pass whatever the map order was.
+        to_push.sort();
+        info!(
+            count = to_push.len(),
+            "unsynced mention sweep: pushing mention edges"
+        );
+        let mut pushed = 0usize;
+        let mut held = 0usize;
+        let mut settled: Vec<String> = Vec::new();
+        for page in to_push.chunks(PUSH_PAGE_SIZE) {
+            if cancel.is_cancelled() {
+                return Ok(false);
+            }
+            let writer = self.writer.clone();
+            let jwt_owned = jwt.to_string();
+            let outcomes: Vec<(String, String, anyhow::Result<WriteOutcome>)> =
+                futures::stream::iter(page.to_vec())
+                    .map(move |(source, target)| {
+                        let writer = writer.clone();
+                        let jwt = jwt_owned.clone();
+                        async move {
+                            let edge = serde_json::json!({
+                                "id": nodespace_sync::push::supabase::edge_id(&source, &target, "mentions"),
+                                "in_node": source,
+                                "out_node": target,
+                                "relationship_type": "mentions",
+                                "properties": {},
+                            });
+                            let r = writer.insert_relationship(&jwt, &edge).await;
+                            (source, target, r)
+                        }
+                    })
+                    .buffer_unordered(PUSH_CONCURRENCY)
+                    .collect()
+                    .await;
+            for (source, target, res) in outcomes {
+                let id = nodespace_sync::push::supabase::edge_id(&source, &target, "mentions");
+                match res {
+                    Ok(WriteOutcome::Applied { .. }) => {
+                        pushed += 1;
+                        nodespace_sync::push::supabase::record_mention_edge(
+                            &Some(self.sync_state.clone()),
+                            &source,
+                            &target,
+                        )
+                        .await;
+                        settled.push(id);
+                    }
+                    // Refused (no write access to the source, or no read access to the
+                    // target): an answer, not a fault.
+                    Ok(WriteOutcome::NotApplied) => settled.push(id),
+                    // An endpoint is not in the cloud yet: offered again next pass.
+                    Err(e) if e.downcast_ref::<FkViolation>().is_some() => held += 1,
+                    Err(e)
+                        if e.downcast_ref::<nodespace_sync::push::postgrest::ChatWithheld>()
+                            .is_some() =>
+                    {
+                        settled.push(id)
+                    }
+                    Err(e) => {
+                        retry = true;
+                        warn!(source = %source, target = %target, error = %e, "unsynced mention sweep: push errored — retry next sweep");
+                    }
+                }
+            }
+        }
+        self.swept_mentions.lock().await.extend(settled);
+        info!(pushed, held, retry, "unsynced mention sweep: complete");
+        Ok(retry)
+    }
+}
+
 /// Most memberships one reconcile deletes in the cloud on the strength of the recorded
 /// base alone (a membership recorded as synced, gone from this database, still in the
 /// cloud). A person removes a few notes from a collection at a time and the live push
@@ -5044,6 +5254,7 @@ mod tests {
             collection: "c0000000-0000-0000-0000-000000000001".to_string(),
             poisoned: Arc::new(Mutex::new(HashMap::new())),
             swept_memberships: Default::default(),
+            swept_mentions: Default::default(),
             settled_at_local_version: Default::default(),
             conflicts: None,
             chat_gate: ChatGate::by_type_only(),
@@ -5260,6 +5471,212 @@ mod tests {
                 && path.starts_with("/rest/v1/nodes")
                 && body.contains(&child)),
             "the child is inserted as a plain row: {requests:?}"
+        );
+    }
+
+    const MENTION_SRC: &str = "11111111-1111-4111-8111-111111111111";
+    const MENTION_TGT: &str = "22222222-2222-4222-8222-222222222222";
+
+    /// Two notes where the first names the second, and the edge between them made the
+    /// way an import makes it (in bulk, raising no event).
+    async fn imported_mention(dir: &std::path::Path) -> Arc<NodeService> {
+        let (ns, _) = local_node_with_edits(dir, &[]).await;
+        for (id, content) in [
+            (MENTION_TGT, "the target".to_string()),
+            (
+                MENTION_SRC,
+                format!("see [t](nodespace://{MENTION_TGT}) for more"),
+            ),
+        ] {
+            ns.create_node(nodespace_core::Node::new_with_id(
+                id.into(),
+                "text".into(),
+                content,
+                serde_json::json!({}),
+            ))
+            .await
+            .unwrap();
+        }
+        ns.store()
+            .bulk_create_mentions(&[(MENTION_SRC.to_string(), MENTION_TGT.to_string())])
+            .await
+            .unwrap();
+        ns
+    }
+
+    fn relationship_posts(requests: &[SeenRequest]) -> Vec<serde_json::Value> {
+        requests
+            .iter()
+            .filter(|(m, path, _)| m == "POST" && path.starts_with("/rest/v1/relationships"))
+            .map(|(_, _, body)| serde_json::from_str(body).unwrap())
+            .collect()
+    }
+
+    /// An import writes its notes first and its mentions after, raising no event for the
+    /// edges: the sweep sends them, with the deterministic id, and a second pass sends
+    /// nothing because the first recorded them.
+    #[tokio::test]
+    async fn the_mention_sweep_sends_an_imports_edges_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = imported_mention(dir.path()).await;
+        let script: Arc<CloudScript> = Arc::new(|_, _| (201, String::new()));
+        let (base, seen) = spawn_scripted_cloud(script).await;
+        let (ctx, sync_state) =
+            scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        let cancel = CancellationToken::new();
+
+        ctx.push_unsynced_mentions_once("jwt", &cancel)
+            .await
+            .unwrap();
+
+        let posts = relationship_posts(&seen.lock().unwrap());
+        assert_eq!(posts.len(), 1, "{posts:?}");
+        let id = nodespace_sync::push::supabase::edge_id(MENTION_SRC, MENTION_TGT, "mentions");
+        assert_eq!(posts[0]["id"], id);
+        assert_eq!(posts[0]["in_node"], MENTION_SRC);
+        assert_eq!(posts[0]["out_node"], MENTION_TGT);
+        assert_eq!(posts[0]["relationship_type"], "mentions");
+        assert_eq!(
+            sync_state.lock().await.edge_endpoints(&id),
+            Some((MENTION_SRC, MENTION_TGT))
+        );
+
+        ctx.push_unsynced_mentions_once("jwt", &cancel)
+            .await
+            .unwrap();
+        assert_eq!(relationship_posts(&seen.lock().unwrap()).len(), 1);
+    }
+
+    /// An edge whose endpoint is not in the cloud yet is held, not settled: it goes out
+    /// on the pass after the endpoint exists, and the pass does not ask for a retry timer.
+    #[tokio::test]
+    async fn the_mention_sweep_holds_an_edge_until_both_endpoints_exist() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let ns = imported_mention(dir.path()).await;
+        let target_in_cloud = Arc::new(AtomicBool::new(false));
+        let flag = target_in_cloud.clone();
+        let script: Arc<CloudScript> = Arc::new(move |_, _| {
+            if flag.load(Ordering::SeqCst) {
+                (201, String::new())
+            } else {
+                (
+                    409,
+                    r#"{"code":"23503","details":"Key (out_node)=(x) is not present in table \"nodes\".","message":"violates foreign key constraint \"relationships_out_node_fkey\""}"#.to_string(),
+                )
+            }
+        });
+        let (base, seen) = spawn_scripted_cloud(script).await;
+        let (ctx, sync_state) =
+            scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        let cancel = CancellationToken::new();
+        let id = nodespace_sync::push::supabase::edge_id(MENTION_SRC, MENTION_TGT, "mentions");
+
+        let retry = ctx
+            .push_unsynced_mentions_once("jwt", &cancel)
+            .await
+            .unwrap();
+        assert!(!retry, "a held edge waits for the node sweep, not a timer");
+        assert!(sync_state.lock().await.edge_endpoints(&id).is_none());
+
+        target_in_cloud.store(true, Ordering::SeqCst);
+        ctx.push_unsynced_mentions_once("jwt", &cancel)
+            .await
+            .unwrap();
+
+        assert_eq!(relationship_posts(&seen.lock().unwrap()).len(), 2);
+        assert!(sync_state.lock().await.edge_endpoints(&id).is_some());
+    }
+
+    /// An edge recorded as held by the cloud (by an earlier session's push or by the pull)
+    /// is not sent again by a new session, whose settled set starts empty.
+    #[tokio::test]
+    async fn the_mention_sweep_does_not_resend_an_edge_recorded_as_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = imported_mention(dir.path()).await;
+        let script: Arc<CloudScript> = Arc::new(|_, _| (201, String::new()));
+        let (base, seen) = spawn_scripted_cloud(script).await;
+        let (ctx, sync_state) =
+            scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        let id = nodespace_sync::push::supabase::edge_id(MENTION_SRC, MENTION_TGT, "mentions");
+        sync_state
+            .lock()
+            .await
+            .record_edge_endpoints(&id, MENTION_SRC, MENTION_TGT);
+
+        ctx.push_unsynced_mentions_once("jwt", &CancellationToken::new())
+            .await
+            .unwrap();
+
+        assert!(seen.lock().unwrap().is_empty(), "nothing is sent");
+    }
+
+    /// A mention recorded as held by the cloud that this device no longer has (the marker
+    /// left the text) is deleted there by its id.
+    #[tokio::test]
+    async fn the_mention_sweep_deletes_a_recorded_edge_the_device_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, gone_source) = local_node_with_edits(dir.path(), &[]).await;
+        let script: Arc<CloudScript> = Arc::new(|method, _| match method {
+            "DELETE" => (200, "[]".to_string()),
+            _ => (201, String::new()),
+        });
+        let (base, seen) = spawn_scripted_cloud(script).await;
+        let (ctx, sync_state) =
+            scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        let id = nodespace_sync::push::supabase::edge_id(&gone_source, MENTION_TGT, "mentions");
+        sync_state
+            .lock()
+            .await
+            .record_edge_endpoints(&id, &gone_source, MENTION_TGT);
+
+        ctx.push_unsynced_mentions_once("jwt", &CancellationToken::new())
+            .await
+            .unwrap();
+
+        let deletes: Vec<_> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(m, _, _)| m == "DELETE")
+            .map(|(_, path, _)| path.clone())
+            .collect();
+        assert_eq!(deletes.len(), 1, "{deletes:?}");
+        assert!(deletes[0].contains(&format!("id=eq.{id}")), "{deletes:?}");
+        assert!(sync_state.lock().await.edge_endpoints(&id).is_none());
+    }
+
+    /// More recorded edges gone at once than an edit explains is a restored or rebuilt
+    /// database: none is deleted in the cloud.
+    #[tokio::test]
+    async fn the_mention_sweep_deletes_nothing_when_too_many_recorded_edges_are_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, _) = local_node_with_edits(dir.path(), &[]).await;
+        let script: Arc<CloudScript> = Arc::new(|_, _| (200, "[]".to_string()));
+        let (base, seen) = spawn_scripted_cloud(script).await;
+        let (ctx, sync_state) =
+            scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        for n in 0..=MAX_INFERRED_CLOUD_REMOVALS {
+            let source = format!("00000000-0000-4000-8000-{n:012}");
+            let id = nodespace_sync::push::supabase::edge_id(&source, MENTION_TGT, "mentions");
+            sync_state
+                .lock()
+                .await
+                .record_edge_endpoints(&id, &source, MENTION_TGT);
+        }
+
+        ctx.push_unsynced_mentions_once("jwt", &CancellationToken::new())
+            .await
+            .unwrap();
+
+        assert!(
+            seen.lock().unwrap().iter().all(|(m, _, _)| m != "DELETE"),
+            "no delete is sent"
+        );
+        assert_eq!(
+            sync_state.lock().await.edge_endpoints_snapshot().len(),
+            MAX_INFERRED_CLOUD_REMOVALS + 1,
+            "the records stay"
         );
     }
 
@@ -5662,6 +6079,7 @@ mod tests {
             collection: "c0000000-0000-0000-0000-000000000001".to_string(),
             poisoned: Arc::new(Mutex::new(HashMap::new())),
             swept_memberships: Default::default(),
+            swept_mentions: Default::default(),
             settled_at_local_version: Default::default(),
             conflicts: None,
             chat_gate: ChatGate::by_type_only(),
@@ -6951,6 +7369,7 @@ mod tests {
             collection: "c0000000-0000-0000-0000-000000000001".to_string(),
             poisoned: Arc::new(Mutex::new(HashMap::new())),
             swept_memberships: Default::default(),
+            swept_mentions: Default::default(),
             settled_at_local_version: Default::default(),
             conflicts: None,
             chat_gate: ChatGate::by_type_only(),
@@ -10032,6 +10451,7 @@ mod tests {
             collection: "c0000000-0000-0000-0000-000000000001".to_string(),
             poisoned: Arc::new(Mutex::new(HashMap::new())),
             swept_memberships: Default::default(),
+            swept_mentions: Default::default(),
             settled_at_local_version: Default::default(),
             conflicts: None,
             chat_gate: ChatGate::by_type_only(),
@@ -10780,6 +11200,7 @@ mod tests {
             collection: "c0000000-0000-0000-0000-000000000001".to_string(),
             poisoned: Arc::new(Mutex::new(HashMap::new())),
             swept_memberships: Default::default(),
+            swept_mentions: Default::default(),
             settled_at_local_version: Default::default(),
             conflicts: None,
             chat_gate: ChatGate::by_type_only(),
