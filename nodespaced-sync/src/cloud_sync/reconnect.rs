@@ -1211,11 +1211,9 @@ pub async fn persist_reconnect_cursor(
 ///   (idempotent: `apply_node_upsert`'s stale-version gate skips rows already
 ///   current locally). Bounded by RLS to what the user may see.
 /// - **lost** → drop that collection's local content via its `has_child` subtree
-///   ([`drop_collection_subtree`]). NOTE: `member_of` edges are now replicated
-///   locally (so collections are browsable), but the lost-path drop still
-///   walks only `has_child` — dropping `member_of`-grouped members on collection
-///   loss is many-to-many (a node may belong to a still-accessible collection too)
-///   and is deferred to the membership-epic lost path.
+///   ([`drop_collection_subtree`]) and the roots filed into it through `member_of`
+///   ([`drop_lost_member_roots`]), except those also filed into a collection that
+///   is not lost.
 ///
 /// Best-effort: a failed fetch leaves the known set untouched and is retried next
 /// reconnect. A collection is folded into / removed from the persisted set ONLY
@@ -1542,8 +1540,22 @@ pub async fn reconcile_membership(
 
     // Lost: drop each lost collection's local subtree; only forget it once the drop
     // fully succeeded (a partial drop is retried next reconnect).
+    let lost_set: std::collections::HashSet<String> = delta.lost.iter().cloned().collect();
+    let lost_cache: Option<OrderCache> = if delta.lost.is_empty() {
+        None
+    } else {
+        Some(Arc::new(Mutex::new(
+            EdgeCache::persistent(sync_state)
+                .await
+                .with_chat_gate(chat_gate_for(ns, sync_state).await),
+        )))
+    };
     for collection in &delta.lost {
-        if drop_collection_subtree(ns, collection).await {
+        let members_dropped = match &lost_cache {
+            Some(cache) => drop_lost_member_roots(ns, cache, collection, &lost_set).await,
+            None => true,
+        };
+        if members_dropped && drop_collection_subtree(ns, collection).await {
             new_known.remove(collection);
         } else {
             warn!(collection = %collection, "membership reconcile: lost-collection drop incomplete — retrying next reconnect");
@@ -1654,15 +1666,90 @@ async fn chat_gate_for(
     ChatGate::new(sync_state.lock().await.chat_sync_setting(), ns.clone())
 }
 
+/// Most member roots one lost-collection pass drops. A collection filed with more
+/// than this keeps the rest (and its own node, which holds the `member_of` edges the
+/// next pass finds them by) for the next reconnect, so one pass stays bounded in time
+/// and in the journal it writes.
+const MAX_MEMBER_ROOTS_PER_DROP: usize = 500;
+
+/// A node the drop of a lost collection never takes: a collection (its own access is
+/// judged on its own), a person (the roster and the bound person are identity, not
+/// the collection's documents), an AI chat (local only), a schema, the settings node
+/// and a built-in root (seeded on every install; its filing is local only). This is
+/// a deliberately safe superset of what the removal wipe keeps.
+fn keeps_through_a_collection_loss(node: &nodespace_core::Node) -> bool {
+    nodespace_sync::node_kinds::is_collection(&node.node_type)
+        || nodespace_sync::node_kinds::is_person(&node.node_type)
+        || nodespace_sync::chat_policy::is_chat_family_type(&node.node_type)
+        || node.node_type == "schema"
+        || nodespace_sync::device_local::is_settings_node(&node.id)
+        || nodespace_sync::built_in_policy::is_built_in_root(node)
+}
+
+/// Drop the roots filed into the lost collection through `member_of` (and their
+/// `has_child` subtrees), which the `has_child` walk of [`drop_collection_subtree`]
+/// never reaches. Run BEFORE that drop: deleting the collection removes the edges
+/// that name its members.
+///
+/// A member is kept when it is also filed into a collection that is not lost (the
+/// person still reaches it that way), when it is itself a collection (its own access
+/// is judged on its own) or an AI chat (local only). Each dropped root goes through
+/// the journaled drop: unsynced text is saved to the conflict journal first and a node
+/// edited after that is held, not deleted. At most [`MAX_MEMBER_ROOTS_PER_DROP`] roots
+/// go per pass. `false` when anything was held, failed or left for the next pass: the
+/// collection must then stay known so the rest is retried.
+async fn drop_lost_member_roots(
+    ns: &Arc<NodeService>,
+    order_cache: &OrderCache,
+    collection_id: &str,
+    lost: &std::collections::HashSet<String>,
+) -> bool {
+    let members = match ns.store().get_collection_members(collection_id, true).await {
+        Ok(m) => m,
+        Err(e) => {
+            warn!(collection = %collection_id, error = %e, "membership reconcile: could not list the members of the lost collection");
+            return false;
+        }
+    };
+    let mut dropped = 0usize;
+    let mut complete = true;
+    for member in members {
+        if keeps_through_a_collection_loss(&member) {
+            continue;
+        }
+        let memberships = match ns.store().get_node_memberships(&member.id).await {
+            Ok(m) => m,
+            Err(e) => {
+                warn!(node_id = %member.id, error = %e, "membership reconcile: could not read a member's collections — keeping it");
+                complete = false;
+                continue;
+            }
+        };
+        if memberships.iter().any(|c| !lost.contains(c)) {
+            continue;
+        }
+        if dropped >= MAX_MEMBER_ROOTS_PER_DROP {
+            complete = false;
+            break;
+        }
+        if super::apply::drop_lost_member_root(ns, order_cache, &member).await {
+            dropped += 1;
+        } else {
+            complete = false;
+        }
+    }
+    if dropped > 0 {
+        info!(collection = %collection_id, dropped, "membership reconcile: dropped the lost collection's member_of documents");
+    }
+    complete
+}
+
 /// Delete a collection's local content: its `has_child` descendants (leaves first)
 /// then the collection node itself. A no-op for any id not present locally, so a
 /// collection that was never synced is harmless to "drop".
 ///
-/// Uses the local `has_child` tree as the collection's footprint. `member_of`
-/// members (now replicated locally for browsing) are intentionally NOT
-/// dropped here: membership is many-to-many, so a member may also belong to a
-/// still-accessible collection — that drop is deferred to the membership-epic lost
-/// path. Caveat (has_child): a node reachable from two collections' trees
+/// Uses the local `has_child` tree as the collection's footprint. The `member_of`
+/// members are dropped before this by [`drop_lost_member_roots`]. Caveat (has_child): a node reachable from two collections' trees
 /// would be removed with the first lost one; `has_child` is effectively a
 /// single-parent hierarchy, so that overlap is not expected in practice.
 ///
@@ -3898,6 +3985,248 @@ mod tests {
                 .unwrap();
         }
         (ns, sync_state)
+    }
+
+    fn member_note(n: u8, k: u8) -> String {
+        format!("00000000-0000-4000-8000-00000003{n:02x}{k:02x}")
+    }
+
+    /// Collections `colls` as real `collection` roots, each note of `notes` (a root
+    /// text node with text of its own) filed into the collections named by index.
+    async fn filed_fixture(
+        dir: &std::path::Path,
+        colls: &[u8],
+        notes: &[(u8, &[u8])],
+    ) -> (Arc<NodeService>, Arc<Mutex<SyncStateManager>>) {
+        let ids: Vec<String> = colls.iter().map(|n| coll(*n)).collect();
+        let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let (ns, st) = membership_fixture(dir, &refs).await;
+        for n in colls {
+            ns.create_node(Node::new_with_id(
+                coll(*n),
+                "collection".into(),
+                "a collection".into(),
+                serde_json::json!({}),
+            ))
+            .await
+            .unwrap();
+        }
+        for (k, into) in notes {
+            let id = member_note(0, *k);
+            ns.create_node(Node::new_with_id(
+                id.clone(),
+                "text".into(),
+                "filed note".into(),
+                serde_json::json!({}),
+            ))
+            .await
+            .unwrap();
+            for c in *into {
+                ns.create_relationship(&id, "member_of", &coll(*c), serde_json::json!({}))
+                    .await
+                    .unwrap();
+            }
+        }
+        (ns, st)
+    }
+
+    /// A document filed into a revoked collection only through `member_of` (and a
+    /// child under it) is dropped with the collection; the collection's `has_child`
+    /// walk alone never reaches it.
+    #[tokio::test]
+    async fn a_member_of_only_document_is_dropped_when_its_collection_is_lost() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, st) = filed_fixture(dir.path(), &[1, 2], &[(1, &[1])]).await;
+        let doc = member_note(0, 1);
+        let kid = member_note(0, 2);
+        ns.create_node(Node::new_with_id(
+            kid.clone(),
+            "text".into(),
+            "under the document".into(),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+        ns.create_parent_edge(&kid, &doc, InsertPosition::End)
+            .await
+            .unwrap();
+        // Still a member, but the row is hidden: the access-aware diff calls it lost.
+        let cloud = spawn_membership_cloud(typed(&[2]), colls(&[1, 2]), vec![], vec![]).await;
+
+        reconcile_against(cloud, &ns, &st).await;
+
+        assert!(ns.get_node(&coll(1)).await.unwrap().is_none());
+        assert!(
+            ns.get_node(&doc).await.unwrap().is_none(),
+            "document dropped"
+        );
+        assert!(ns.get_node(&kid).await.unwrap().is_none(), "its child too");
+        assert_eq!(st.lock().await.known_collections(), colls(&[2]));
+    }
+
+    /// A document also filed into a collection the person still reaches stays, as
+    /// does everything under it; one filed only into the lost collection goes.
+    #[tokio::test]
+    async fn a_document_filed_into_a_still_granted_collection_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, st) = filed_fixture(dir.path(), &[1, 2], &[(1, &[1, 2]), (2, &[1])]).await;
+        // Collection 2 stays visible and joined; collection 1 is hidden.
+        let cloud = spawn_membership_cloud(typed(&[2]), colls(&[1, 2]), vec![], vec![]).await;
+
+        reconcile_against(cloud, &ns, &st).await;
+
+        assert!(ns.get_node(&coll(1)).await.unwrap().is_none());
+        assert!(
+            ns.get_node(&member_note(0, 1)).await.unwrap().is_some(),
+            "reachable through the other collection"
+        );
+        assert!(
+            ns.get_node(&member_note(0, 2)).await.unwrap().is_none(),
+            "filed only into the lost one"
+        );
+        assert_eq!(st.lock().await.known_collections(), colls(&[2]));
+    }
+
+    /// Unsynced text of a dropped document is saved to the conflict journal before
+    /// the document goes.
+    #[tokio::test]
+    async fn a_dropped_member_documents_unsynced_text_is_journaled_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, st) = filed_fixture(dir.path(), &[1, 2], &[(1, &[1])]).await;
+        let journal = Arc::new(nodespace_sync::conflict_journal::ConflictJournal::at(
+            dir.path().join("journal.jsonl"),
+            1000,
+            nodespace_sync::conflict_journal::notice_channel(),
+        ));
+        let cloud = spawn_membership_cloud(typed(&[2]), colls(&[1, 2]), vec![], vec![]).await;
+
+        super::super::apply::with_task_journal(journal.clone(), reconcile_against(cloud, &ns, &st))
+            .await;
+
+        assert!(ns.get_node(&member_note(0, 1)).await.unwrap().is_none());
+        let saved: Vec<_> = journal.read_all().into_iter().map(|e| e.node_id).collect();
+        assert_eq!(saved, vec![member_note(0, 1)], "its text is on record");
+    }
+
+    /// More filed documents than one pass drops: the reconcile drops a bounded number,
+    /// keeps the collection known (and its node, which holds the edges), and the next
+    /// reconnect finishes.
+    #[tokio::test]
+    async fn a_pass_drops_a_bounded_number_of_member_documents() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, st) = filed_fixture(dir.path(), &[1, 2], &[]).await;
+        let total = MAX_MEMBER_ROOTS_PER_DROP + 3;
+        for k in 0..total {
+            let id = format!("00000000-0000-4000-8000-00000004{k:04x}");
+            ns.create_node(Node::new_with_id(
+                id.clone(),
+                "text".into(),
+                String::new(),
+                serde_json::json!({}),
+            ))
+            .await
+            .unwrap();
+            ns.create_relationship(&id, "member_of", &coll(1), serde_json::json!({}))
+                .await
+                .unwrap();
+        }
+        let members = || async {
+            ns.store()
+                .get_collection_members(&coll(1), true)
+                .await
+                .unwrap()
+                .len()
+        };
+        let cloud = || spawn_membership_cloud(typed(&[2]), colls(&[1, 2]), vec![], vec![]);
+
+        reconcile_against(cloud().await, &ns, &st).await;
+
+        assert_eq!(members().await, 3, "the pass stopped at the bound");
+        assert!(ns.get_node(&coll(1)).await.unwrap().is_some());
+        assert_eq!(
+            st.lock().await.known_collections(),
+            colls(&[1, 2]),
+            "the collection stays known while documents are left"
+        );
+
+        reconcile_against(cloud().await, &ns, &st).await;
+
+        assert!(ns.get_node(&coll(1)).await.unwrap().is_none());
+        assert_eq!(st.lock().await.known_collections(), colls(&[2]));
+    }
+
+    /// People filed into a lost collection (the roster, the bound person) are identity,
+    /// not documents: they stay, with a plain document next to them going.
+    #[tokio::test]
+    async fn people_filed_into_a_lost_collection_are_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, st) = filed_fixture(dir.path(), &[1, 2], &[(1, &[1])]).await;
+        let teammate = member_note(0, 9);
+        ns.create_node(Node::new_with_id(
+            teammate.clone(),
+            "person".into(),
+            String::new(),
+            serde_json::json!({ "first_name": "A", "last_name": "Teammate" }),
+        ))
+        .await
+        .unwrap();
+        ns.create_relationship(&teammate, "member_of", &coll(1), serde_json::json!({}))
+            .await
+            .unwrap();
+        let cloud = spawn_membership_cloud(typed(&[2]), colls(&[1, 2]), vec![], vec![]).await;
+
+        reconcile_against(cloud, &ns, &st).await;
+
+        assert!(ns.get_node(&member_note(0, 1)).await.unwrap().is_none());
+        assert!(
+            ns.get_node(&teammate).await.unwrap().is_some(),
+            "a person is not the collection's document"
+        );
+    }
+
+    /// A built-in root (a seeded item) that a person filed into a lost collection is not
+    /// the collection's document: it stays.
+    #[tokio::test]
+    async fn a_built_in_root_filed_into_a_lost_collection_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, st) = filed_fixture(dir.path(), &[1, 2], &[(1, &[1])]).await;
+        let seeded = member_note(0, 8);
+        ns.create_node(Node::new_with_id(
+            seeded.clone(),
+            "text".into(),
+            "a seeded item".into(),
+            serde_json::json!({ "_seed": { "version": 1 } }),
+        ))
+        .await
+        .unwrap();
+        ns.create_relationship(&seeded, "member_of", &coll(1), serde_json::json!({}))
+            .await
+            .unwrap();
+        let cloud = spawn_membership_cloud(typed(&[2]), colls(&[1, 2]), vec![], vec![]).await;
+
+        reconcile_against(cloud, &ns, &st).await;
+
+        assert!(ns.get_node(&member_note(0, 1)).await.unwrap().is_none());
+        assert!(ns.get_node(&seeded).await.unwrap().is_some());
+    }
+
+    /// A collection nested in the lost one is judged on its own: still accessible, it
+    /// stays with its documents.
+    #[tokio::test]
+    async fn a_nested_collection_that_is_still_accessible_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, st) = filed_fixture(dir.path(), &[1, 2], &[(2, &[2])]).await;
+        ns.create_relationship(&coll(2), "member_of", &coll(1), serde_json::json!({}))
+            .await
+            .unwrap();
+        let cloud = spawn_membership_cloud(typed(&[2]), colls(&[1, 2]), vec![], vec![]).await;
+
+        reconcile_against(cloud, &ns, &st).await;
+
+        assert!(ns.get_node(&coll(1)).await.unwrap().is_none());
+        assert!(ns.get_node(&coll(2)).await.unwrap().is_some());
+        assert!(ns.get_node(&member_note(0, 2)).await.unwrap().is_some());
+        assert_eq!(st.lock().await.known_collections(), colls(&[2]));
     }
 
     async fn holds(ns: &Arc<NodeService>, n: u8) -> bool {

@@ -103,7 +103,7 @@ pub fn resolve(
         }
         None => "",
         Some(u) => {
-            if u.starts_with("http://") {
+            if has_scheme(u, "http://") {
                 problems.push(format!(
                     "{SUPABASE_URL_VAR} must use https:// (got an http:// URL)"
                 ));

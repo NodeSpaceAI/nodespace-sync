@@ -376,6 +376,43 @@ fn sync_dir(dir: Option<&Path>) -> std::io::Result<()> {
     Ok(())
 }
 
+/// `carried` without the unsynced-note records (`notes`: position and save time) that
+/// are older than [`MAX_CARRIED_NOTE_AGE_DAYS`] at `now`, and then without the oldest
+/// of the rest beyond [`MAX_CARRIED_UNSYNCED_NOTES`]. Every other line is kept, in order.
+///
+/// The age bound trusts the clock only so far. A clock that jumped forward makes
+/// every note look old, and one that moved back (`now` before the newest save time)
+/// makes the ages meaningless; in both cases the notes are the only copy of text that
+/// was deleted from the database, so the age bound is skipped when `now` precedes the
+/// newest save time or when it alone would discard more than half of the notes. The
+/// count bound still applies. A save time in the future counts as `now` when the
+/// notes are ordered, so a note stamped ahead of the clock is not the last to go.
+fn retain_bounded_notes(
+    carried: Vec<String>,
+    notes: &[(usize, DateTime<Utc>)],
+    now: DateTime<Utc>,
+) -> Vec<String> {
+    let oldest = now - chrono::Duration::days(MAX_CARRIED_NOTE_AGE_DAYS);
+    let clock_went_back = notes.iter().any(|(_, saved)| *saved > now);
+    let expired = notes.iter().filter(|(_, saved)| *saved < oldest).count();
+    let age_applies = !clock_went_back && expired * 2 <= notes.len();
+    let mut live: Vec<(usize, DateTime<Utc>)> = notes
+        .iter()
+        .filter(|(_, saved)| !age_applies || *saved >= oldest)
+        .map(|(pos, saved)| (*pos, (*saved).min(now)))
+        .collect();
+    live.sort_by_key(|(pos, saved)| (*saved, *pos));
+    let excess = live.len().saturating_sub(MAX_CARRIED_UNSYNCED_NOTES);
+    let kept: HashSet<usize> = live.iter().skip(excess).map(|(pos, _)| *pos).collect();
+    let is_note: HashSet<usize> = notes.iter().map(|(pos, _)| *pos).collect();
+    carried
+        .into_iter()
+        .enumerate()
+        .filter(|(pos, _)| !is_note.contains(pos) || kept.contains(pos))
+        .map(|(_, line)| line)
+        .collect()
+}
+
 /// The append-only local journal. Cheap to share behind an `Arc`.
 pub struct ConflictJournal {
     path: PathBuf,
@@ -395,6 +432,15 @@ const PROTECTION_MAX_AGE_SECS: i64 = 30 * 24 * 3600;
 /// Most node ids the open-operation protection holds. Past it the oldest group is
 /// released: the journal stays bounded even if operations never complete.
 const MAX_PROTECTED_IDS: usize = 10_000;
+/// Most unsynced-note records (a removed person's notes) rotation carries forward.
+/// Past it the oldest are discarded, so the journal cannot grow without bound. Set
+/// high on purpose: these records are the only copy of a note, and the product is in
+/// beta. The records of an open held operation are not counted and never evicted.
+pub const MAX_CARRIED_UNSYNCED_NOTES: usize = 5_000;
+/// Oldest unsynced-note record (by when it was saved) rotation still carries
+/// forward, in days. Whichever of this and [`MAX_CARRIED_UNSYNCED_NOTES`] is hit
+/// first discards a record.
+pub const MAX_CARRIED_NOTE_AGE_DAYS: i64 = 365;
 /// Most nodes whose last record is remembered for duplicate suppression.
 const MAX_REMEMBERED: usize = 4096;
 
@@ -714,6 +760,8 @@ impl ConflictJournal {
             // operation still needs.
             let mut total = 0usize;
             let mut carried: Vec<String> = Vec::new();
+            // Position in `carried` and save time of each unsynced-note record.
+            let mut notes: Vec<(usize, DateTime<Utc>)> = Vec::new();
             // An unreadable old generation stops the rotation: replacing it would destroy
             // records that are the only copy.
             let old = match read_text(&self.rotated_path()) {
@@ -732,11 +780,16 @@ impl ConflictJournal {
                         // A removed person's unsynced note was deleted from the
                         // database right after it was written here: this is its only
                         // copy, so rotation never drops it.
-                        Ok(JournalRecord::UnsyncedNoteAtRemoval(_)) => carried.push(l.to_string()),
+                        // Bounded by age and by count (see below), never by protection.
+                        Ok(JournalRecord::UnsyncedNoteAtRemoval(n)) => {
+                            notes.push((carried.len(), n.saved_at));
+                            carried.push(l.to_string());
+                        }
                         _ => {}
                     }
                 }
             }
+            carried = retain_bounded_notes(carried, &notes, Utc::now());
             // Carried records are made durable in the CURRENT file first; the rename
             // below then moves them into `.1` together with it. Only after that is
             // the old `.1` replaced, so a failed write here leaves it intact.
@@ -1699,7 +1752,7 @@ mod tests {
             reason: UnsyncedReason::NeverSynced,
             removed_at: DateTime::from_timestamp(3_000, 0).unwrap(),
             workspace: Some("Acme".into()),
-            saved_at: DateTime::from_timestamp(3_001, 0).unwrap(),
+            saved_at: Utc::now(),
         }
     }
 
@@ -1772,6 +1825,132 @@ mod tests {
         // The ordinary edits rotated out as before.
         assert!(j.dropped_on_rotation() >= 1);
         assert_eq!(j.read_all().len(), 2);
+    }
+
+    fn aged(mut n: UnsyncedNoteAtRemoval, days: i64) -> UnsyncedNoteAtRemoval {
+        n.saved_at = Utc::now() - chrono::Duration::days(days);
+        n
+    }
+
+    /// A carried note older than the age bound is discarded by a real rotation, a
+    /// younger one is kept.
+    #[test]
+    fn rotation_discards_a_note_past_the_age_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        let j = journal(&dir, 1);
+        j.record_unsynced_note(&aged(unsynced("old", "x"), MAX_CARRIED_NOTE_AGE_DAYS + 1))
+            .unwrap();
+        j.record_unsynced_note(&aged(unsynced("young", "y"), MAX_CARRIED_NOTE_AGE_DAYS - 1))
+            .unwrap();
+        j.record_unsynced_note(&unsynced("fresh", "z")).unwrap();
+        for i in 0..6 {
+            j.record(&edit(&format!("other{i}"), ConflictCause::Occ))
+                .unwrap();
+        }
+        let mut notes: Vec<_> = j
+            .read_unsynced_notes()
+            .into_iter()
+            .map(|n| n.node_id)
+            .collect();
+        notes.sort();
+        assert_eq!(notes, vec!["fresh".to_string(), "young".to_string()]);
+    }
+
+    fn line_notes(saved: &[DateTime<Utc>]) -> (Vec<String>, Vec<(usize, DateTime<Utc>)>) {
+        (
+            (0..saved.len()).map(|i| format!("n{i}")).collect(),
+            saved.iter().copied().enumerate().collect(),
+        )
+    }
+
+    /// The age bound is `>=`: a note exactly at the limit stays, one second older goes.
+    #[test]
+    fn the_age_boundary_keeps_a_note_exactly_at_the_limit() {
+        let now = Utc::now();
+        let limit = now - chrono::Duration::days(MAX_CARRIED_NOTE_AGE_DAYS);
+        let (carried, notes) = line_notes(&[limit - chrono::Duration::seconds(1), limit, now, now]);
+        assert_eq!(
+            retain_bounded_notes(carried, &notes, now),
+            vec!["n1", "n2", "n3"]
+        );
+    }
+
+    /// A clock that jumped forward makes every note look old: nothing is discarded.
+    #[test]
+    fn a_forward_clock_jump_does_not_discard_the_notes() {
+        let saved = Utc::now();
+        let (carried, notes) = line_notes(&[saved, saved, saved]);
+        let later = saved + chrono::Duration::days(MAX_CARRIED_NOTE_AGE_DAYS * 3);
+        assert_eq!(
+            retain_bounded_notes(carried.clone(), &notes, later),
+            carried
+        );
+    }
+
+    /// A clock that moved back (a note saved after `now`) makes the ages meaningless:
+    /// the age bound is skipped, and a note stamped ahead is ordered as `now`.
+    #[test]
+    fn a_backward_clock_jump_skips_the_age_bound() {
+        let now = Utc::now();
+        let ancient = now - chrono::Duration::days(MAX_CARRIED_NOTE_AGE_DAYS + 30);
+        let (carried, notes) =
+            line_notes(&[ancient, now, now, now, now + chrono::Duration::days(1)]);
+        assert_eq!(retain_bounded_notes(carried.clone(), &notes, now), carried);
+        // One note over the count bound; line 0 is stamped a day ahead, the rest are
+        // at `now`. The future stamp counts as `now`, so it ties with them and the
+        // earlier line (0) goes; read as stamped, it would be the newest and line 1
+        // would go instead.
+        let mut saved = vec![now + chrono::Duration::days(1)];
+        saved.extend((1..=MAX_CARRIED_UNSYNCED_NOTES).map(|_| now));
+        let (carried, notes) = line_notes(&saved);
+        let kept = retain_bounded_notes(carried, &notes, now);
+        assert_eq!(kept.len(), MAX_CARRIED_UNSYNCED_NOTES);
+        assert!(
+            !kept.contains(&"n0".to_string()),
+            "the future stamp counts as now"
+        );
+        assert!(kept.contains(&"n1".to_string()));
+    }
+
+    /// Past the count bound the oldest notes go first; the newest bound's worth stay.
+    #[test]
+    fn the_count_bound_discards_the_oldest_notes() {
+        let now = Utc::now();
+        let total = MAX_CARRIED_UNSYNCED_NOTES + 3;
+        let mut carried = Vec::new();
+        let mut notes = Vec::new();
+        for i in 0..total {
+            // Line `i` was saved `total - i` minutes ago: the first lines are oldest.
+            notes.push((i, now - chrono::Duration::minutes((total - i) as i64)));
+            carried.push(format!("note{i}"));
+        }
+        carried.push("an edit".into());
+        let kept = retain_bounded_notes(carried, &notes, now);
+        assert_eq!(kept.len(), MAX_CARRIED_UNSYNCED_NOTES + 1);
+        assert_eq!(kept[0], "note3");
+        assert_eq!(kept.last().unwrap(), "an edit");
+    }
+
+    /// Whichever bound is hit first applies: old notes go even when the count is low,
+    /// and the count cuts young notes when there are too many.
+    #[test]
+    fn the_age_and_count_bounds_apply_together() {
+        let now = Utc::now();
+        let total = MAX_CARRIED_UNSYNCED_NOTES + 2;
+        let mut notes = vec![(
+            0,
+            now - chrono::Duration::days(MAX_CARRIED_NOTE_AGE_DAYS + 5),
+        )];
+        let mut carried = vec!["ancient".to_string()];
+        for i in 1..=total {
+            notes.push((i, now - chrono::Duration::seconds((total - i) as i64)));
+            carried.push(format!("n{i}"));
+        }
+        let kept = retain_bounded_notes(carried, &notes, now);
+        assert_eq!(kept.len(), MAX_CARRIED_UNSYNCED_NOTES);
+        assert!(!kept.contains(&"ancient".to_string()));
+        assert!(!kept.contains(&"n1".to_string()), "cut by count");
+        assert!(kept.contains(&format!("n{total}")));
     }
 
     /// A crash leaves a torn last line with no newline. Rotation then carries the
