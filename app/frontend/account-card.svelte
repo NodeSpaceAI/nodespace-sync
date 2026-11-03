@@ -108,7 +108,8 @@
           if (current) workspaces = Array.isArray(rows) ? rows : [];
         })
         .catch(() => {
-          if (current) workspaces = [];
+          // A read that fails while the session is down (the list needs the cloud) keeps the last
+          // good rows; they are cleared only when the session goes (below).
         });
       return () => {
         current = false;
