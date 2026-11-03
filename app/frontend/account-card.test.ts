@@ -209,6 +209,25 @@ describe('the Sync account card', () => {
     expect(screen.queryByTestId('account-workspace')).toBeNull();
   });
 
+  it('keeps the last workspace rows when a later read fails while the session is down', async () => {
+    let offline = false;
+    plugin(status('CONNECTED', { user_email: 'me@example.com' }), {
+      [`${P}list_workspaces`]: () => {
+        if (offline) throw 'cloud unreachable';
+        return workspaces;
+      }
+    });
+    render(AccountCard);
+    await waitFor(() => expect(screen.getByTestId('account-workspace').textContent).toBe('Acme Inc'));
+
+    offline = true;
+    emit(status('CONNECTING', { user_email: 'me@example.com' }));
+    await waitFor(() => expect(calls('list_workspaces')).toHaveLength(2));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(screen.getByTestId('account-workspace').textContent).toBe('Acme Inc');
+  });
+
   it('signed in still renders when the workspace cannot be read', async () => {
     plugin(status('SYNCING', { user_email: 'me@example.com' }), {
       [`${P}list_workspaces`]: () => {
