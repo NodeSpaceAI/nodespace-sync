@@ -1718,6 +1718,14 @@ where
     /// Run until cancelled or the broadcast sender drops. Recoverable errors are
     /// logged and the loop continues — the reconnect/reconciliation path is
     /// responsible for ensuring nothing is permanently dropped.
+    ///
+    /// Residual risk: when the consumer lags behind the broadcast, the skipped events
+    /// are gone, and a skipped local delete is neither parked in the pending-delete
+    /// outbox nor visible to the reconciliation sweep (it walks the local snapshot), so
+    /// its cloud row stays live. The per-node sync marks cannot stand in for a record
+    /// of what the cloud holds: they are not pruned when a note goes away (a pull that
+    /// removes a note, a restored database), so diffing them against the local store
+    /// would re-send deletes for notes other members still use.
     pub async fn run(mut self) {
         info!("supabase push consumer started");
         loop {
