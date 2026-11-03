@@ -1674,14 +1674,16 @@ const MAX_MEMBER_ROOTS_PER_DROP: usize = 500;
 
 /// A node the drop of a lost collection never takes: a collection (its own access is
 /// judged on its own), a person (the roster and the bound person are identity, not
-/// the collection's documents), an AI chat (local only), a schema and the settings
-/// node. The same classes the removal wipe keeps.
+/// the collection's documents), an AI chat (local only), a schema, the settings node
+/// and a built-in root (seeded on every install; its filing is local only). This is
+/// a deliberately safe superset of what the removal wipe keeps.
 fn keeps_through_a_collection_loss(node: &nodespace_core::Node) -> bool {
     nodespace_sync::node_kinds::is_collection(&node.node_type)
         || nodespace_sync::node_kinds::is_person(&node.node_type)
         || nodespace_sync::chat_policy::is_chat_family_type(&node.node_type)
         || node.node_type == "schema"
         || nodespace_sync::device_local::is_settings_node(&node.id)
+        || nodespace_sync::built_in_policy::is_built_in_root(node)
 }
 
 /// Drop the roots filed into the lost collection through `member_of` (and their
@@ -4180,6 +4182,32 @@ mod tests {
             ns.get_node(&teammate).await.unwrap().is_some(),
             "a person is not the collection's document"
         );
+    }
+
+    /// A built-in root (a seeded item) that a person filed into a lost collection is not
+    /// the collection's document: it stays.
+    #[tokio::test]
+    async fn a_built_in_root_filed_into_a_lost_collection_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, st) = filed_fixture(dir.path(), &[1, 2], &[(1, &[1])]).await;
+        let seeded = member_note(0, 8);
+        ns.create_node(Node::new_with_id(
+            seeded.clone(),
+            "text".into(),
+            "a seeded item".into(),
+            serde_json::json!({ "_seed": { "version": 1 } }),
+        ))
+        .await
+        .unwrap();
+        ns.create_relationship(&seeded, "member_of", &coll(1), serde_json::json!({}))
+            .await
+            .unwrap();
+        let cloud = spawn_membership_cloud(typed(&[2]), colls(&[1, 2]), vec![], vec![]).await;
+
+        reconcile_against(cloud, &ns, &st).await;
+
+        assert!(ns.get_node(&member_note(0, 1)).await.unwrap().is_none());
+        assert!(ns.get_node(&seeded).await.unwrap().is_some());
     }
 
     /// A collection nested in the lost one is judged on its own: still accessible, it
