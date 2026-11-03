@@ -5708,6 +5708,319 @@ mod tests {
         assert!(seen.lock().unwrap().is_empty(), "nothing is sent");
     }
 
+    fn mention_edge_id() -> String {
+        nodespace_sync::push::supabase::edge_id(MENTION_SRC, MENTION_TGT, "mentions")
+    }
+
+    fn denied_body() -> String {
+        r#"{"code":"42501","details":null,"hint":null,"message":"new row violates row-level security policy for table \"relationships\""}"#.to_string()
+    }
+
+    /// An edge the pull applied while a pass was running is recorded and held here by the
+    /// time its delete would go out: it is not a removal. (The pass reads the record
+    /// first and judges each candidate again against the live store and the record.)
+    #[tokio::test]
+    async fn a_mention_edge_held_here_is_not_retired_as_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = imported_mention(dir.path()).await;
+        let script: Arc<CloudScript> = Arc::new(|_, _| (200, "[]".to_string()));
+        let (base, seen) = spawn_scripted_cloud(script).await;
+        let (ctx, sync_state) =
+            scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        let id = mention_edge_id();
+        sync_state
+            .lock()
+            .await
+            .record_edge_endpoints(&id, MENTION_SRC, MENTION_TGT);
+        // The pass's early read said "gone"; the live store has the edge.
+        let stale: HashMap<String, (String, String)> = HashMap::from([(
+            id.clone(),
+            (MENTION_SRC.to_string(), MENTION_TGT.to_string()),
+        )]);
+        assert_eq!(ns.get_mentions(MENTION_SRC).await.unwrap().len(), 1);
+
+        ctx.retire_removed_mentions("jwt", &CancellationToken::new(), &stale)
+            .await
+            .unwrap();
+
+        assert!(seen.lock().unwrap().iter().all(|(m, _, _)| m != "DELETE"));
+        assert!(sync_state.lock().await.edge_endpoints(&id).is_some());
+    }
+
+    /// An edge that stopped being recorded (the pull's delete took it out) is not
+    /// deleted again by a pass that read it earlier.
+    #[tokio::test]
+    async fn a_mention_edge_no_longer_recorded_is_not_deleted_by_a_stale_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, gone_source) = local_node_with_edits(dir.path(), &[]).await;
+        let script: Arc<CloudScript> = Arc::new(|_, _| (200, "[]".to_string()));
+        let (base, seen) = spawn_scripted_cloud(script).await;
+        let (ctx, _sync_state) =
+            scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        let id = nodespace_sync::push::supabase::edge_id(&gone_source, MENTION_TGT, "mentions");
+        let stale: HashMap<String, (String, String)> =
+            HashMap::from([(id, (gone_source.clone(), MENTION_TGT.to_string()))]);
+
+        ctx.retire_removed_mentions("jwt", &CancellationToken::new(), &stale)
+            .await
+            .unwrap();
+
+        assert!(seen.lock().unwrap().is_empty(), "nothing was sent");
+    }
+
+    /// The cloud checks access before the foreign key, so a refusal for an edge whose
+    /// endpoint is not in the cloud yet says nothing: the edge stays unsettled and goes
+    /// out again once both nodes are there.
+    #[tokio::test]
+    async fn an_access_refusal_before_the_nodes_are_in_the_cloud_is_not_final() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = imported_mention(dir.path()).await;
+        let script: Arc<CloudScript> = Arc::new(|_, _| (403, denied_body()));
+        let (base, seen) = spawn_scripted_cloud(script).await;
+        let (ctx, sync_state) =
+            scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        let cancel = CancellationToken::new();
+
+        let retry = ctx
+            .push_unsynced_mentions_once("jwt", &cancel)
+            .await
+            .unwrap();
+        assert!(!retry);
+        ctx.push_unsynced_mentions_once("jwt", &cancel)
+            .await
+            .unwrap();
+        assert_eq!(
+            relationship_posts(&seen.lock().unwrap()).len(),
+            2,
+            "offered again while the nodes are not known to be in the cloud"
+        );
+
+        {
+            let mut st = sync_state.lock().await;
+            st.mark_synced(MENTION_SRC, 1);
+            st.mark_synced(MENTION_TGT, 1);
+        }
+        ctx.push_unsynced_mentions_once("jwt", &cancel)
+            .await
+            .unwrap();
+        assert_eq!(relationship_posts(&seen.lock().unwrap()).len(), 3);
+        ctx.push_unsynced_mentions_once("jwt", &cancel)
+            .await
+            .unwrap();
+        assert_eq!(
+            relationship_posts(&seen.lock().unwrap()).len(),
+            3,
+            "a refusal with both nodes in the cloud is final"
+        );
+    }
+
+    /// Before the cloud takes `mentions` it answers every such row with a CHECK
+    /// violation: settled for the session, no retry timer.
+    #[tokio::test]
+    async fn a_cloud_that_does_not_take_mentions_yet_settles_the_edge() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = imported_mention(dir.path()).await;
+        let script: Arc<CloudScript> = Arc::new(|_, _| {
+            (
+                400,
+                r#"{"code":"23514","details":null,"hint":null,"message":"new row for relation \"relationships\" violates check constraint"}"#.to_string(),
+            )
+        });
+        let (base, seen) = spawn_scripted_cloud(script).await;
+        let (ctx, _sync_state) =
+            scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        let cancel = CancellationToken::new();
+
+        let retry = ctx
+            .push_unsynced_mentions_once("jwt", &cancel)
+            .await
+            .unwrap();
+        assert!(!retry, "no retry timer for a cloud that is behind");
+        ctx.push_unsynced_mentions_once("jwt", &cancel)
+            .await
+            .unwrap();
+
+        assert_eq!(relationship_posts(&seen.lock().unwrap()).len(), 1);
+    }
+
+    /// An edge to a built-in item is withheld by the writer: nothing goes out and the
+    /// pass asks for no retry.
+    #[tokio::test]
+    async fn the_mention_sweep_sends_nothing_for_a_built_in_endpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = imported_mention(dir.path()).await;
+        let v = ns.get_node(MENTION_TGT).await.unwrap().unwrap().version;
+        ns.update_node(
+            MENTION_TGT,
+            v,
+            nodespace_core::NodeUpdate::new()
+                .with_properties(serde_json::json!({"_seed": {"key": "k", "config_version": "v"}})),
+        )
+        .await
+        .unwrap();
+        let script: Arc<CloudScript> = Arc::new(|_, _| (201, String::new()));
+        let (base, seen) = spawn_scripted_cloud(script).await;
+        let (mut ctx, _sync_state) =
+            scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        ctx.writer = ctx.writer.clone().with_built_in_gate(
+            nodespace_sync::built_in_policy::BuiltInGate::new(ns.clone()),
+        );
+
+        let retry = ctx
+            .push_unsynced_mentions_once("jwt", &CancellationToken::new())
+            .await
+            .unwrap();
+
+        assert!(!retry);
+        assert!(seen.lock().unwrap().is_empty(), "nothing was sent");
+    }
+
+    /// An edge touching an AI chat never leaves the device.
+    #[tokio::test]
+    async fn the_mention_sweep_never_sends_an_edge_touching_a_chat() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = imported_mention(dir.path()).await;
+        let script: Arc<CloudScript> = Arc::new(|_, _| (201, String::new()));
+        let (base, seen) = spawn_scripted_cloud(script).await;
+        let (ctx, _sync_state) =
+            scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        ctx.chat_gate.note_chat(MENTION_TGT);
+
+        let retry = ctx
+            .push_unsynced_mentions_once("jwt", &CancellationToken::new())
+            .await
+            .unwrap();
+
+        assert!(!retry);
+        assert!(seen.lock().unwrap().is_empty(), "nothing was sent");
+    }
+
+    /// A source that is archived keeps its edges here, so the cloud's are not retired.
+    #[tokio::test]
+    async fn an_archived_source_keeps_its_mention_edges_and_the_sweep_leaves_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, _) = local_node_with_edits(dir.path(), &[]).await;
+        ns.create_node(nodespace_core::Node::new_with_id(
+            MENTION_TGT.into(),
+            "text".into(),
+            "the target".into(),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+        ns.create_node_with_parent(nodespace_core::services::CreateNodeParams {
+            id: Some(MENTION_SRC.to_string()),
+            node_type: "text".into(),
+            content: format!("see [t](nodespace://{MENTION_TGT})"),
+            parent_id: None,
+            position: nodespace_core::services::InsertPositionOwned::End,
+            properties: serde_json::json!({}),
+            lifecycle_status: Some("archived".to_string()),
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            ns.get_node(MENTION_SRC)
+                .await
+                .unwrap()
+                .unwrap()
+                .lifecycle_status,
+            "archived"
+        );
+        assert_eq!(
+            ns.get_mentions(MENTION_SRC).await.unwrap(),
+            vec![MENTION_TGT.to_string()],
+            "an archived source keeps its edge"
+        );
+        let script: Arc<CloudScript> = Arc::new(|_, _| (200, "[]".to_string()));
+        let (base, seen) = spawn_scripted_cloud(script).await;
+        let (ctx, sync_state) =
+            scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        sync_state
+            .lock()
+            .await
+            .record_edge_endpoints(&mention_edge_id(), MENTION_SRC, MENTION_TGT);
+
+        ctx.push_unsynced_mentions_once("jwt", &CancellationToken::new())
+            .await
+            .unwrap();
+
+        assert!(seen.lock().unwrap().iter().all(|(m, _, _)| m != "DELETE"));
+    }
+
+    /// An edge made through the API has no marker in the source's text; it is still the
+    /// device's edge, not a removal.
+    #[tokio::test]
+    async fn an_edge_made_without_a_marker_is_not_retired() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, _) = local_node_with_edits(dir.path(), &[]).await;
+        for id in [MENTION_SRC, MENTION_TGT] {
+            ns.create_node(nodespace_core::Node::new_with_id(
+                id.into(),
+                "text".into(),
+                "no marker here".into(),
+                serde_json::json!({}),
+            ))
+            .await
+            .unwrap();
+        }
+        ns.create_mention(MENTION_SRC, MENTION_TGT).await.unwrap();
+        let script: Arc<CloudScript> = Arc::new(|_, _| (200, "[]".to_string()));
+        let (base, seen) = spawn_scripted_cloud(script).await;
+        let (ctx, sync_state) =
+            scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        sync_state
+            .lock()
+            .await
+            .record_edge_endpoints(&mention_edge_id(), MENTION_SRC, MENTION_TGT);
+
+        ctx.push_unsynced_mentions_once("jwt", &CancellationToken::new())
+            .await
+            .unwrap();
+
+        assert!(seen.lock().unwrap().iter().all(|(m, _, _)| m != "DELETE"));
+    }
+
+    /// A settled edge the device no longer holds is forgotten, so it is offered afresh
+    /// if it comes back.
+    #[tokio::test]
+    async fn a_settled_mention_edge_that_goes_away_is_offered_again_when_it_returns() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = imported_mention(dir.path()).await;
+        let script: Arc<CloudScript> = Arc::new(|_, _| (403, denied_body()));
+        let (base, seen) = spawn_scripted_cloud(script).await;
+        let (ctx, sync_state) =
+            scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        {
+            let mut st = sync_state.lock().await;
+            st.mark_synced(MENTION_SRC, 1);
+            st.mark_synced(MENTION_TGT, 1);
+        }
+        let cancel = CancellationToken::new();
+        ctx.push_unsynced_mentions_once("jwt", &cancel)
+            .await
+            .unwrap();
+        ctx.push_unsynced_mentions_once("jwt", &cancel)
+            .await
+            .unwrap();
+        assert_eq!(
+            relationship_posts(&seen.lock().unwrap()).len(),
+            1,
+            "settled"
+        );
+
+        ns.delete_mention(MENTION_SRC, MENTION_TGT).await.unwrap();
+        ctx.push_unsynced_mentions_once("jwt", &cancel)
+            .await
+            .unwrap();
+        ns.create_mention(MENTION_SRC, MENTION_TGT).await.unwrap();
+        ctx.push_unsynced_mentions_once("jwt", &cancel)
+            .await
+            .unwrap();
+
+        assert_eq!(relationship_posts(&seen.lock().unwrap()).len(), 2);
+    }
+
     /// A mention recorded as held by the cloud that this device no longer has (the marker
     /// left the text) is deleted there by its id.
     #[tokio::test]

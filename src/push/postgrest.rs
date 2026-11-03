@@ -4606,6 +4606,94 @@ mod tests {
         assert_eq!(requests.lock().unwrap().len(), 1, "the note itself is sent");
     }
 
+    /// A mention row never changes once written, so a repeat must not write it again:
+    /// the request asks the database to leave an existing row alone.
+    #[tokio::test]
+    async fn an_immutable_edge_is_sent_with_ignore_duplicates() {
+        let (writer, requests) = recording_writer(ChatGate::by_type_only()).await;
+        let mention = json!({
+            "id": "m-1", "in_node": "n-1", "out_node": "n-2",
+            "relationship_type": "mentions", "properties": {}
+        });
+        writer
+            .insert_immutable_relationship("jwt", &mention)
+            .await
+            .unwrap();
+        let sent = requests.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        let prefer = sent[0].header("prefer").unwrap();
+        assert!(prefer.contains("resolution=ignore-duplicates"), "{prefer}");
+        assert!(!prefer.contains("merge-duplicates"), "{prefer}");
+    }
+
+    /// The gates judge an immutable edge like any other: an edge touching a chat, or a
+    /// built-in item, never leaves the device.
+    #[tokio::test]
+    async fn an_immutable_edge_touching_a_chat_or_a_built_in_item_is_refused_before_any_request() {
+        use crate::built_in_policy::test_support::{put, seed};
+        use crate::chat_policy::test_support::local_store;
+        let (_dir, ns) = local_store().await;
+        let seeded = put(&ns, "text", "seeded", None, seed()).await;
+        let own = put(&ns, "text", "mine", None, json!({})).await;
+        let (writer, requests) = recording_writer(ChatGate::by_type_only()).await;
+        let writer = writer.with_built_in_gate(BuiltInGate::new(ns));
+        writer.chat_gate().note_chat("chat-1");
+        let edge = |from: &str, to: &str| {
+            json!({
+                "id": "m-1", "in_node": from, "out_node": to,
+                "relationship_type": "mentions", "properties": {}
+            })
+        };
+
+        let e = writer
+            .insert_immutable_relationship("jwt", &edge("chat-1", &own))
+            .await
+            .unwrap_err();
+        assert!(is_withheld(&e), "chat source: {e:#}");
+        let e = writer
+            .insert_immutable_relationship("jwt", &edge(&own, "chat-1"))
+            .await
+            .unwrap_err();
+        assert!(is_withheld(&e), "chat target: {e:#}");
+        let e = writer
+            .insert_immutable_relationship("jwt", &edge(&own, &seeded))
+            .await
+            .unwrap_err();
+        assert!(e.downcast_ref::<BuiltInWithheld>().is_some(), "{e:#}");
+        assert!(requests.lock().unwrap().is_empty(), "nothing was sent");
+    }
+
+    /// How the mention sweep reads each refusal: final ones settle, not-yet ones hold,
+    /// anything else is a fault for the retry timer.
+    #[test]
+    fn a_refused_mention_edge_is_settled_held_or_a_fault() {
+        let id = || "n-1".to_string();
+        let settled = [
+            anyhow::Error::new(ChatWithheld { id: id() }),
+            anyhow::Error::new(BuiltInWithheld { id: id() }),
+            anyhow::Error::new(CheckViolation {
+                status: 400,
+                body: "{}".into(),
+            }),
+        ];
+        for e in &settled {
+            assert_eq!(mention_refusal(e), Some(MentionRefusal::Settled), "{e:#}");
+        }
+        let held = [
+            anyhow::Error::new(FkViolation {
+                status: 409,
+                body: "{}".into(),
+            }),
+            anyhow::Error::new(ChatNotClassified { id: id() }),
+            anyhow::Error::new(ChatAwaitingTypedWorkspace { id: id() }),
+            anyhow::Error::new(BuiltInNotClassified { id: id() }),
+        ];
+        for e in &held {
+            assert_eq!(mention_refusal(e), Some(MentionRefusal::Held), "{e:#}");
+        }
+        assert_eq!(mention_refusal(&anyhow::anyhow!("connection reset")), None);
+    }
+
     // ── The built-in backstop (ADR-037) ──────────────────────────────────────────
 
     /// The writer is the last check: a built-in item, an edge to one, or a subject the
