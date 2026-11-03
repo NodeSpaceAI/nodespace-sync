@@ -1432,6 +1432,73 @@ async fn drop_local_subtree_journaled(
     Ok(())
 }
 
+/// Remove one root `existing` filed into a collection the person lost access to, and
+/// its subtree. Unsynced text goes to the conflict journal first: the root's own
+/// text unless the device holds it exactly as synced, then every descendant through
+/// the same journal-until-stable pass a cloud delete uses (the cloud still holds what
+/// this device holds as synced, so only the rest is recorded). The delete runs node by
+/// node, each re-checked against the journal, past the access gate that the lost
+/// access makes refuse it. `false` when anything was not journaled, was held back
+/// because it changed, or failed: the caller keeps the collection known and retries.
+pub(super) async fn drop_lost_member_root(
+    ns: &Arc<NodeService>,
+    order_cache: &OrderCache,
+    existing: &nodespace_core::Node,
+) -> bool {
+    let id = &existing.id;
+    if !move_chats_to_root(ns, id).await {
+        error!(node_id = %id, "membership reconcile: an AI chat could not be moved out of a lost member — keeping it");
+        return false;
+    }
+    let held_as_synced = synced_bases_of(order_cache, std::slice::from_ref(id))
+        .await
+        .remove(id)
+        .is_some_and(|b| b.is_held_by(existing));
+    if has_user_data(&existing.content, &existing.properties)
+        && !held_as_synced
+        && !record_superseded_edit(SupersededEdit::new(id.clone(), ConflictCause::Rls).losing(
+            Some(existing.content.clone()),
+            Some(existing.properties.clone()),
+            Some(existing.modified_at),
+        ))
+    {
+        error!(node_id = %id, "membership reconcile: a lost member could not be journaled — keeping it");
+        return false;
+    }
+    let Some((journaled, created)) =
+        journal_subtree_until_stable(ns, order_cache, id, ConflictCause::Rls, true).await
+    else {
+        error!(node_id = %id, "membership reconcile: a lost member's subtree could not be journaled — keeping it");
+        return false;
+    };
+    if !protect_held_tombstone(id, &journaled) {
+        error!(node_id = %id, "membership reconcile: the journal protection could not be persisted — keeping a lost member");
+        return false;
+    }
+    let outcome = super::reconnect::drop_journaled_subtree(
+        ns,
+        id,
+        &journaled,
+        Some(&created),
+        Some(existing.version),
+        Some(existing.created_at),
+        true,
+    )
+    .await;
+    forget_pushed_edits_of_dropped(
+        ns,
+        order_cache,
+        journaled.keys().cloned().chain([id.clone()]),
+    )
+    .await;
+    if outcome == super::reconnect::JournaledDrop::Dropped {
+        release_tombstone(id);
+        true
+    } else {
+        false
+    }
+}
+
 /// Pull-apply: write a decoded [`RemoteApply`] to the local DB via a
 /// `sync-service`-tagged NodeService so the resulting domain event is L1-skipped
 /// on push. Also advances the in-memory `sync_seq` cursor on each applied node

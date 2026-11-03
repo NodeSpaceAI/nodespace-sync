@@ -569,8 +569,11 @@ pub fn diff_membership(known: &[String], current: &[String]) -> MembershipDelta 
 /// - **gained** = newly a member (`current − known`) AND actually accessible — so a
 ///   membership to a collection that's shadowed/invisible isn't replayed.
 /// - **lost** = any known collection no longer accessible (`known − accessible`) —
-///   covering BOTH a removed membership AND a collection still in `my_collection_ids`
-///   that a newly-restricted ancestor has transitively hidden (the gap).
+///   covering a collection still in `my_collection_ids` that a newly-restricted
+///   ancestor has transitively hidden (the gap), and a removed membership of a
+///   collection whose row is hidden too. A TOP-LEVEL restricted collection's own row
+///   stays readable by the whole workspace, so a removal from one is not visible
+///   here: nothing the cloud answers to a non-member tells it from an open collection.
 ///
 /// `new_known` therefore converges to `accessible ∩ (known ∪ current)` = `accessible`,
 /// so a shadowed collection neither replays nor lingers (no flip-flop). Sorted for
