@@ -3900,7 +3900,10 @@ impl PushSweepContext {
             }
         }
         let mut retry = false;
-        let retired = self.retire_removed_mentions(jwt, cancel, &recorded).await?;
+        let candidates = self.removed_mention_candidates(&recorded).await?;
+        let retired = self
+            .retire_removed_mentions(jwt, cancel, candidates)
+            .await?;
         retry |= retired;
 
         // A settled edge this device no longer holds is forgotten, so it is offered
@@ -4024,23 +4027,13 @@ impl PushSweepContext {
         })
     }
 
-    /// Delete in the cloud the recorded mention edges this device has removed.
-    ///
-    /// An edge counts as removed when its source is gone from this device or no longer
+    /// The recorded mention edges whose source is gone from this device or no longer
     /// holds the edge, judged from the live store (not from the marker in the text: an
-    /// edge made through the API has none). Each candidate is judged again against the
-    /// live store and the record right before its delete, so an edge the pull applied
-    /// while the pass ran is never taken for a removal. More candidates than
-    /// [`MAX_INFERRED_CLOUD_REMOVALS`] send none: that many at once is a restored or
-    /// rebuilt database, not an edit, and the edges are the workspace's; they are
-    /// retired by their own deletes as they happen.
-    async fn retire_removed_mentions(
+    /// edge made through the API has none).
+    async fn removed_mention_candidates(
         &self,
-        jwt: &str,
-        cancel: &CancellationToken,
         recorded: &HashMap<String, (String, String)>,
-    ) -> anyhow::Result<bool> {
-        let mut retry = false;
+    ) -> anyhow::Result<Vec<(String, String, String)>> {
         let mut candidates: Vec<(String, String, String)> = Vec::new();
         let mut mentions_of: HashMap<String, Option<HashSet<String>>> = HashMap::new();
         for (id, (source, target)) in recorded {
@@ -4055,6 +4048,23 @@ impl PushSweepContext {
                 candidates.push((id.clone(), source.clone(), target.clone()));
             }
         }
+        Ok(candidates)
+    }
+
+    /// Delete in the cloud the recorded mention edges this device has removed.
+    ///
+    /// Each candidate is judged again against the live store and the record right before
+    /// its delete, so an edge the pull applied while the pass ran is never taken for a
+    /// removal. More candidates than [`MAX_INFERRED_CLOUD_REMOVALS`] send none: that many
+    /// at once is a restored or rebuilt database, not an edit, and the edges are the
+    /// workspace's; edges removed one at a time are deleted by the live push as they go.
+    async fn retire_removed_mentions(
+        &self,
+        jwt: &str,
+        cancel: &CancellationToken,
+        candidates: Vec<(String, String, String)>,
+    ) -> anyhow::Result<bool> {
+        let mut retry = false;
         if candidates.len() > MAX_INFERRED_CLOUD_REMOVALS {
             warn!(
                 count = candidates.len(),
@@ -5733,13 +5743,10 @@ mod tests {
             .await
             .record_edge_endpoints(&id, MENTION_SRC, MENTION_TGT);
         // The pass's early read said "gone"; the live store has the edge.
-        let stale: HashMap<String, (String, String)> = HashMap::from([(
-            id.clone(),
-            (MENTION_SRC.to_string(), MENTION_TGT.to_string()),
-        )]);
+        let stale = vec![(id.clone(), MENTION_SRC.to_string(), MENTION_TGT.to_string())];
         assert_eq!(ns.get_mentions(MENTION_SRC).await.unwrap().len(), 1);
 
-        ctx.retire_removed_mentions("jwt", &CancellationToken::new(), &stale)
+        ctx.retire_removed_mentions("jwt", &CancellationToken::new(), stale)
             .await
             .unwrap();
 
@@ -5758,10 +5765,9 @@ mod tests {
         let (ctx, _sync_state) =
             scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
         let id = nodespace_sync::push::supabase::edge_id(&gone_source, MENTION_TGT, "mentions");
-        let stale: HashMap<String, (String, String)> =
-            HashMap::from([(id, (gone_source.clone(), MENTION_TGT.to_string()))]);
+        let stale = vec![(id, gone_source.clone(), MENTION_TGT.to_string())];
 
-        ctx.retire_removed_mentions("jwt", &CancellationToken::new(), &stale)
+        ctx.retire_removed_mentions("jwt", &CancellationToken::new(), stale)
             .await
             .unwrap();
 
