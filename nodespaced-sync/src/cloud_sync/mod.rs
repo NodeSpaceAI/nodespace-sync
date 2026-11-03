@@ -47,7 +47,7 @@ pub use orchestrator::AutoSignin;
 pub use orchestrator::{seed_resumed_session, spawn_orchestrator};
 pub use subtree_gate::SyncSubtreeAccessGate;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -1156,6 +1156,28 @@ pub async fn load_sync_state_for_db(
     Ok(sync_state)
 }
 
+/// Delete `db_id`'s sync-state files: the JSON file, the node table beside it and their
+/// WAL files all start with the JSON file's stem.
+pub(crate) async fn remove_sync_state_files(state_root: &Path, user_id: &str, db_id: &str) {
+    let json = sync_state_path(state_root, user_id, db_id);
+    let (Some(dir), Some(stem)) = (json.parent(), json.file_stem().and_then(|s| s.to_str())) else {
+        return;
+    };
+    let Ok(mut entries) = tokio::fs::read_dir(dir).await else {
+        return;
+    };
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name == stem || name.starts_with(&format!("{stem}.")) {
+            if let Err(e) = tokio::fs::remove_file(entry.path()).await {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    warn!(error = %e, path = %entry.path().display(), "could not remove a sync-state file");
+                }
+            }
+        }
+    }
+}
+
 /// The live sync state of every database: one `SyncStateManager` per database id, handed out
 /// as the same `Arc` to every caller. Each instance writes its whole file on save, so two
 /// instances of one database would let whichever saves last overwrite the other (an unbind
@@ -1207,9 +1229,43 @@ impl SyncStates {
     pub async fn evict(&self, db_id: &str) {
         self.others.lock().await.remove(db_id);
     }
+
+    /// Forget every cached non-boot state whose id is not in `registered` (a database that
+    /// was removed from the registry), except `keep`. Returns the ids dropped.
+    pub async fn prune(&self, registered: &HashSet<String>, keep: Option<&str>) -> Vec<String> {
+        let mut others = self.others.lock().await;
+        let gone: Vec<String> = others
+            .keys()
+            .filter(|id| !registered.contains(*id) && Some(id.as_str()) != keep)
+            .cloned()
+            .collect();
+        for id in &gone {
+            others.remove(id);
+        }
+        gone
+    }
 }
 
 impl CloudSyncSvc {
+    /// Drop the live state and the state files of every database that has left the registry
+    /// since its state was loaded, so a removed database leaves nothing behind. The boot
+    /// database and the active one are never touched. Best effort: a failed registry read
+    /// prunes nothing.
+    pub(crate) async fn prune_removed_database_state(&self) {
+        let registered: HashSet<String> = self
+            .manager
+            .list()
+            .await
+            .databases
+            .into_iter()
+            .map(|l| l.entry.id.to_string())
+            .collect();
+        let active = self.active.lock().await.as_ref().map(|a| a.db_id.clone());
+        for id in self.states.prune(&registered, active.as_deref()).await {
+            remove_sync_state_files(&self.state_root, &self.config.user_id, &id).await;
+        }
+    }
+
     /// The one live sync state of `db_id`.
     pub(crate) async fn sync_state_of(
         &self,
@@ -1246,6 +1302,7 @@ impl CloudSyncSvc {
             self.deactivate_locked().await;
             return Ok((false, String::new()));
         }
+        self.prune_removed_database_state().await;
         // Resolve + open the target (validates it is registered) and read the
         // tenant it is bound to FIRST — before the idempotent short-circuit and
         // before tearing the current session down. Reading bound state first means
