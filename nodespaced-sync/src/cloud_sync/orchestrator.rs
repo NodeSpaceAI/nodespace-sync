@@ -3839,14 +3839,19 @@ impl PushSweepContext {
     /// event, and a live push can be dropped (offline, an endpoint not in the cloud yet).
     /// Every local note whose text carries a marker is offered its edges that are not
     /// recorded as held (`edge_endpoints`, written by the push and by the pull apply)
-    /// and not settled this session. The deterministic edge id makes a repeat an
-    /// idempotent upsert. The nodes go first (see [`Self::run_pass`]); an edge whose
-    /// endpoint is still not in the cloud stays unsettled and is offered next pass.
+    /// and not settled this session. The deterministic edge id makes a repeat harmless.
+    /// The nodes go first (see [`Self::run_pass`]).
     ///
-    /// A recorded edge that is no longer here was removed on this device (the marker
-    /// left the text, or a note went) and its delete is sent. A pass that finds more of
-    /// them than [`MAX_INFERRED_CLOUD_REMOVALS`] sends none: that many at once is a
-    /// restored or rebuilt database, not an edit, and the edges are the workspace's.
+    /// An edge is settled when the cloud gave a final answer: sent, withheld (an AI
+    /// chat's or a built-in item's), refused by a cloud that does not take `mentions`
+    /// yet, or refused by access once both nodes are known to be in the cloud. The
+    /// cloud checks access before the foreign key, so a refusal while an endpoint is
+    /// not yet in the cloud says nothing and the edge stays unsettled. An edge held
+    /// back this way, or by an endpoint the local store could not classify, never asks
+    /// for the retry timer: the next pass offers it again.
+    ///
+    /// A recorded edge whose source is gone, or no longer holds the edge, was removed on
+    /// this device and its delete is sent ([`Self::retire_removed_mentions`]).
     async fn push_unsynced_mentions_once(
         &self,
         jwt: &str,
@@ -3858,12 +3863,26 @@ impl PushSweepContext {
         {
             return Ok(false);
         }
+        // The recorded edges are read BEFORE the local ones: an edge the pull applies
+        // while this pass runs is then missing from the record, never recorded-and-
+        // not-yet-seen, and cannot look removed.
+        let recorded: HashMap<String, (String, String)> = self
+            .sync_state
+            .lock()
+            .await
+            .edge_endpoints_snapshot()
+            .into_iter()
+            .filter(|(id, (source, target))| {
+                *id == nodespace_sync::push::supabase::edge_id(source, target, "mentions")
+            })
+            .collect();
+
         let all = self
             .node_service
             .query_nodes(nodespace_sync::built_in_policy::every_local_node())
             .await
             .map_err(|e| anyhow!(e.to_string()))?;
-        // Every edge this device holds, read from the sources whose text carries a marker.
+        // The edges to offer: those of the notes whose text carries a marker.
         let mut local: HashSet<(String, String)> = HashSet::new();
         for node in all
             .iter()
@@ -3880,61 +3899,22 @@ impl PushSweepContext {
                 }
             }
         }
-
-        let recorded: HashMap<String, (String, String)> = self
-            .sync_state
-            .lock()
-            .await
-            .edge_endpoints_snapshot()
-            .into_iter()
-            .filter(|(id, (source, target))| {
-                *id == nodespace_sync::push::supabase::edge_id(source, target, "mentions")
-            })
-            .collect();
         let mut retry = false;
+        let retired = self.retire_removed_mentions(jwt, cancel, &recorded).await?;
+        retry |= retired;
 
-        // Retire the recorded edges this device no longer holds.
-        let removed: Vec<(String, String, String)> = recorded
-            .iter()
-            .filter(|(_, pair)| !local.contains(*pair))
-            .map(|(id, (source, target))| (id.clone(), source.clone(), target.clone()))
-            .collect();
-        if removed.len() > MAX_INFERRED_CLOUD_REMOVALS {
-            warn!(
-                count = removed.len(),
-                "unsynced mention sweep: too many recorded mention edges are gone from this device to be an edit — none deleted in the cloud"
-            );
-        } else {
-            for (id, source, target) in removed {
-                if cancel.is_cancelled() {
-                    return Ok(false);
-                }
-                match self
-                    .writer
-                    .delete_relationship(jwt, &id, &source, &target)
-                    .await
-                {
-                    Ok(_) => {}
-                    // A chat's edge is never sent and nothing is owed for it.
-                    Err(e)
-                        if e.downcast_ref::<nodespace_sync::push::postgrest::ChatWithheld>()
-                            .is_some() => {}
-                    Err(e) => {
-                        retry = true;
-                        warn!(source = %source, target = %target, error = %e, "unsynced mention sweep: delete errored — retry next sweep");
-                        continue;
-                    }
-                }
-                nodespace_sync::push::supabase::forget_mention_edge(
-                    &Some(self.sync_state.clone()),
-                    &id,
-                )
-                .await;
-            }
-        }
+        // A settled edge this device no longer holds is forgotten, so it is offered
+        // afresh if it comes back.
+        let swept = {
+            let mut guard = self.swept_mentions.lock().await;
+            let live_ids: HashSet<String> = local
+                .iter()
+                .map(|(s, t)| nodespace_sync::push::supabase::edge_id(s, t, "mentions"))
+                .collect();
+            guard.retain(|id| live_ids.contains(id));
+            guard.clone()
+        };
 
-        // Offer the edges the cloud might lack.
-        let swept = self.swept_mentions.lock().await.clone();
         let mut to_push: Vec<(String, String)> = Vec::new();
         for (source, target) in local {
             let id = nodespace_sync::push::supabase::edge_id(&source, &target, "mentions");
@@ -3983,7 +3963,7 @@ impl PushSweepContext {
                                 "relationship_type": "mentions",
                                 "properties": {},
                             });
-                            let r = writer.insert_relationship(&jwt, &edge).await;
+                            let r = writer.insert_immutable_relationship(&jwt, &edge).await;
                             (source, target, r)
                         }
                     })
@@ -4003,27 +3983,144 @@ impl PushSweepContext {
                         .await;
                         settled.push(id);
                     }
-                    // Refused (no write access to the source, or no read access to the
-                    // target): an answer, not a fault.
-                    Ok(WriteOutcome::NotApplied) => settled.push(id),
-                    // An endpoint is not in the cloud yet: offered again next pass.
-                    Err(e) if e.downcast_ref::<FkViolation>().is_some() => held += 1,
-                    Err(e)
-                        if e.downcast_ref::<nodespace_sync::push::postgrest::ChatWithheld>()
-                            .is_some() =>
-                    {
-                        settled.push(id)
+                    // Refused by access. The cloud checks access before the foreign key,
+                    // so this is final only once both nodes are known to be in the cloud.
+                    Ok(WriteOutcome::NotApplied) => {
+                        if self.both_in_cloud(&source, &target).await {
+                            settled.push(id);
+                        } else {
+                            held += 1;
+                        }
                     }
-                    Err(e) => {
-                        retry = true;
-                        warn!(source = %source, target = %target, error = %e, "unsynced mention sweep: push errored — retry next sweep");
-                    }
+                    Err(e) => match nodespace_sync::push::postgrest::mention_refusal(&e) {
+                        Some(nodespace_sync::push::postgrest::MentionRefusal::Settled) => {
+                            if e.downcast_ref::<nodespace_sync::push::postgrest::CheckViolation>()
+                                .is_some()
+                            {
+                                debug!("unsynced mention sweep: the cloud does not take mention edges yet — settled for this session");
+                            }
+                            settled.push(id)
+                        }
+                        Some(nodespace_sync::push::postgrest::MentionRefusal::Held) => held += 1,
+                        None => {
+                            retry = true;
+                            warn!(source = %source, target = %target, error = %e, "unsynced mention sweep: push errored — retry next sweep");
+                        }
+                    },
                 }
             }
         }
         self.swept_mentions.lock().await.extend(settled);
         info!(pushed, held, retry, "unsynced mention sweep: complete");
         Ok(retry)
+    }
+
+    /// Are both nodes recorded as held by the cloud (pushed by this device or pulled)?
+    async fn both_in_cloud(&self, a: &str, b: &str) -> bool {
+        let st = self.sync_state.lock().await;
+        [a, b].into_iter().all(|id| {
+            st.get_node_state(id)
+                .is_some_and(|n| n.last_synced_cloud_version > 0)
+        })
+    }
+
+    /// Delete in the cloud the recorded mention edges this device has removed.
+    ///
+    /// An edge counts as removed when its source is gone from this device or no longer
+    /// holds the edge, judged from the live store (not from the marker in the text: an
+    /// edge made through the API has none). Each candidate is judged again against the
+    /// live store and the record right before its delete, so an edge the pull applied
+    /// while the pass ran is never taken for a removal. More candidates than
+    /// [`MAX_INFERRED_CLOUD_REMOVALS`] send none: that many at once is a restored or
+    /// rebuilt database, not an edit, and the edges are the workspace's; they are
+    /// retired by their own deletes as they happen.
+    async fn retire_removed_mentions(
+        &self,
+        jwt: &str,
+        cancel: &CancellationToken,
+        recorded: &HashMap<String, (String, String)>,
+    ) -> anyhow::Result<bool> {
+        let mut retry = false;
+        let mut candidates: Vec<(String, String, String)> = Vec::new();
+        let mut mentions_of: HashMap<String, Option<HashSet<String>>> = HashMap::new();
+        for (id, (source, target)) in recorded {
+            if !mentions_of.contains_key(source) {
+                let held = self.local_mentions(source).await?;
+                mentions_of.insert(source.clone(), held);
+            }
+            if mentions_of[source]
+                .as_ref()
+                .is_none_or(|held| !held.contains(target))
+            {
+                candidates.push((id.clone(), source.clone(), target.clone()));
+            }
+        }
+        if candidates.len() > MAX_INFERRED_CLOUD_REMOVALS {
+            warn!(
+                count = candidates.len(),
+                "unsynced mention sweep: too many recorded mention edges are gone from this device to be an edit — none deleted in the cloud"
+            );
+            return Ok(false);
+        }
+        for (id, source, target) in candidates {
+            if cancel.is_cancelled() {
+                return Ok(false);
+            }
+            // Judged again, right before the delete.
+            let still_recorded = self.sync_state.lock().await.edge_endpoints(&id).is_some();
+            let still_removed = self
+                .local_mentions(&source)
+                .await?
+                .is_none_or(|held| !held.contains(&target));
+            if !still_recorded || !still_removed {
+                continue;
+            }
+            match self
+                .writer
+                .delete_relationship(jwt, &id, &source, &target)
+                .await
+            {
+                Ok(_) => {}
+                Err(e) => match nodespace_sync::push::postgrest::mention_refusal(&e) {
+                    // An AI chat's edge is never sent, nothing is owed for it.
+                    Some(nodespace_sync::push::postgrest::MentionRefusal::Settled) => {}
+                    // Asked again on a later pass.
+                    Some(nodespace_sync::push::postgrest::MentionRefusal::Held) => continue,
+                    None => {
+                        retry = true;
+                        warn!(source = %source, target = %target, error = %e, "unsynced mention sweep: delete errored — retry next sweep");
+                        continue;
+                    }
+                },
+            }
+            nodespace_sync::push::supabase::forget_mention_edge(
+                &Some(self.sync_state.clone()),
+                &id,
+            )
+            .await;
+        }
+        Ok(retry)
+    }
+
+    /// The nodes `source` mentions here right now; `None` when `source` is gone.
+    async fn local_mentions(&self, source: &str) -> anyhow::Result<Option<HashSet<String>>> {
+        if self
+            .node_service
+            .get_node(source)
+            .await
+            .map_err(|e| anyhow!(e.to_string()))?
+            .is_none()
+        {
+            return Ok(None);
+        }
+        Ok(Some(
+            self.node_service
+                .get_mentions(source)
+                .await
+                .map_err(|e| anyhow!(e.to_string()))?
+                .into_iter()
+                .collect(),
+        ))
     }
 }
 

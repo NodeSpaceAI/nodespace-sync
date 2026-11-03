@@ -382,6 +382,37 @@ impl std::fmt::Display for CloudNeedsUnfiledInsert {
 
 impl std::error::Error for CloudNeedsUnfiledInsert {}
 
+/// What a refused `mentions` edge write means for the mention sweep.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MentionRefusal {
+    /// A final answer: nothing is sent for this edge and it is settled (an AI chat's
+    /// edge, a built-in item's edge, or a cloud that does not take `mentions` yet).
+    Settled,
+    /// Not final and not a fault: an endpoint is not in the cloud yet, or the local
+    /// store could not classify an endpoint yet. The edge stays unsettled and is
+    /// offered on a later pass, without asking for a retry timer.
+    Held,
+}
+
+/// Classify the error of a `mentions` edge write. `None` is a fault (offline, a 5xx)
+/// that the retry timer should hear about.
+pub fn mention_refusal(err: &anyhow::Error) -> Option<MentionRefusal> {
+    if err.downcast_ref::<ChatWithheld>().is_some()
+        || err.downcast_ref::<BuiltInWithheld>().is_some()
+        || err.downcast_ref::<CheckViolation>().is_some()
+    {
+        Some(MentionRefusal::Settled)
+    } else if err.downcast_ref::<FkViolation>().is_some()
+        || err.downcast_ref::<ChatNotClassified>().is_some()
+        || err.downcast_ref::<ChatAwaitingTypedWorkspace>().is_some()
+        || err.downcast_ref::<BuiltInNotClassified>().is_some()
+    {
+        Some(MentionRefusal::Held)
+    } else {
+        None
+    }
+}
+
 /// A foreign-key violation (`23503`) on a cloud write, carried as a typed error
 /// so callers can recognize it (via `anyhow` downcast), materialize the missing
 /// referenced row, and retry — e.g. a relationship edge racing ahead of its
@@ -1316,6 +1347,28 @@ impl PostgrestWriter {
             "sync": { "permission": permission.as_str() },
         });
         self.post_relationship(jwt, &edge, "return=minimal, resolution=ignore-duplicates")
+            .await
+    }
+
+    /// INSERT an edge row that never changes once written (a `mentions` edge: its id is
+    /// derived from its endpoints and it carries no properties). A row that already
+    /// exists is left alone (`ignore-duplicates`), so a repeat push does not write the
+    /// row again and re-deliver it to every device under a new `sync_seq`.
+    pub async fn insert_immutable_relationship(
+        &self,
+        jwt: &str,
+        edge: &Value,
+    ) -> Result<WriteOutcome> {
+        self.permit_edge(
+            edge.get("in_node")
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
+            edge.get("out_node")
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
+        )
+        .await?;
+        self.post_relationship(jwt, edge, "return=minimal, resolution=ignore-duplicates")
             .await
     }
 

@@ -3131,7 +3131,11 @@ where
         };
         let in_node = strip_thing(&rel.from_id);
         let out_node = strip_thing(&rel.to_id);
-        match self.writer.insert_relationship(&self.token(), &edge).await {
+        match self
+            .writer
+            .insert_immutable_relationship(&self.token(), &edge)
+            .await
+        {
             Ok(WriteOutcome::Applied { .. }) => {
                 debug!(rel_id = %rel.id, "supabase push: mention edge applied");
                 record_mention_edge(&self.sync_state, in_node, out_node).await;
@@ -3141,8 +3145,11 @@ where
                 warn!(rel_id = %rel.id, "supabase push: mention edge RLS-rejected");
                 Ok(())
             }
-            Err(e) if e.downcast_ref::<FkViolation>().is_some() => {
-                debug!(rel_id = %rel.id, "supabase push: a mention endpoint is not in the cloud yet — held for the mention sweep");
+            // Held or settled, never an error: an endpoint not in the cloud yet or not
+            // classified yet waits for the mention sweep; an AI chat's or a built-in
+            // item's edge, or a cloud that does not take `mentions` yet, is not sent.
+            Err(e) if crate::push::postgrest::mention_refusal(&e).is_some() => {
+                debug!(rel_id = %rel.id, reason = %e, "supabase push: mention edge not sent — the mention sweep decides");
                 Ok(())
             }
             Err(e) => Err(e),
@@ -3157,10 +3164,21 @@ where
         let in_node = strip_thing(from_id);
         let out_node = strip_thing(to_id);
         let id = edge_id(in_node, out_node, "mentions");
-        let outcome = self
+        let outcome = match self
             .writer
             .delete_relationship(&self.token(), &id, in_node, out_node)
-            .await?;
+            .await
+        {
+            Ok(outcome) => outcome,
+            // Not sent, and nothing to retry by timer: the edge is withheld or its
+            // endpoints cannot be classified yet. The mention sweep compares the
+            // recorded edges with the local ones.
+            Err(e) if crate::push::postgrest::mention_refusal(&e).is_some() => {
+                debug!(reason = %e, "supabase push: mention edge delete not sent");
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        };
         debug!(
             source = in_node,
             target = out_node,
