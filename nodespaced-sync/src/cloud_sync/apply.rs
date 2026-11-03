@@ -2755,10 +2755,22 @@ async fn apply_pulled_mention(
     }
 }
 
-/// The cloud no longer holds the mention `source -> target`: remove the local edge. An
-/// edge that is not here is a no-op; a marker still in the source's content is made
-/// again the next time the source's content lands.
+/// The cloud no longer holds the mention `source -> target`. Content is the authority
+/// for which edges exist: where the source's text still holds the marker the local edge
+/// stays (the removal came from a device whose text is newer, and that text reaches this
+/// device as a node change, which re-derives the edges); where it holds none, the local
+/// edge is removed. An edge that is not here is a no-op.
 async fn drop_pulled_mention(ns: &Arc<NodeService>, source: &str, target: &str) {
+    if let Ok(Some(src)) = ns.get_node(source).await {
+        if extract_mentions(&src.content).iter().any(|m| m == target) {
+            debug!(
+                source,
+                target,
+                "apply: mention edge delete ignored — the source's content still holds the marker"
+            );
+            return;
+        }
+    }
     if let Err(e) = ns.delete_mention(source, target).await {
         debug!(source, target, error = %e, "apply: mention edge delete — local edge absent, skipping");
     }
@@ -9664,6 +9676,20 @@ mod tests {
         assert!(ns.get_node(TGT_ID).await.unwrap().is_none());
     }
 
+    /// The source's text no longer holds the marker, as after the edit that removed the
+    /// mention reached this device.
+    async fn drop_the_marker(ns: &Arc<NodeService>) {
+        let v = ns.get_node(SRC_ID).await.unwrap().unwrap().version;
+        ns.update_node(
+            SRC_ID,
+            v,
+            nodespace_core::NodeUpdate::new()
+                .with_content("the reference was taken out".to_string()),
+        )
+        .await
+        .unwrap();
+    }
+
     /// A delete that carries only the edge id finds the edge through the recorded
     /// endpoints and removes it here.
     #[tokio::test]
@@ -9678,6 +9704,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ns.get_mentions(SRC_ID).await.unwrap().len(), 1);
+        drop_the_marker(&ns).await;
+        ns.create_mention(SRC_ID, TGT_ID).await.unwrap();
 
         apply_change(
             &ns,
@@ -9709,11 +9737,38 @@ mod tests {
             .await
             .unwrap();
 
+        drop_the_marker(&ns).await;
+        ns.create_mention(SRC_ID, TGT_ID).await.unwrap();
+
         apply_change(&ns, &pe, &oc, RemoteApply::RelDelete { rel: mention_rel() })
             .await
             .unwrap();
 
         assert!(ns.get_mentions(SRC_ID).await.unwrap().is_empty());
+    }
+
+    /// Content is the authority: while the source's text still holds the marker, a
+    /// delete of the edge from the cloud leaves the local edge.
+    #[tokio::test]
+    async fn a_mention_edge_delete_leaves_the_edge_while_the_marker_is_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = sync_ns(dir.path()).await;
+        let pe = Arc::new(Mutex::new(Vec::new()));
+        let oc = fresh_cache();
+        source_with_marker_and_no_edge(&ns).await;
+        plain_target(&ns).await;
+        apply_change(&ns, &pe, &oc, RemoteApply::RelUpsert { rel: mention_rel() })
+            .await
+            .unwrap();
+
+        apply_change(&ns, &pe, &oc, RemoteApply::RelDelete { rel: mention_rel() })
+            .await
+            .unwrap();
+
+        assert_eq!(
+            ns.get_mentions(SRC_ID).await.unwrap(),
+            vec![TGT_ID.to_string()]
+        );
     }
 
     const TGT2_ID: &str = "33333333-3333-4333-8333-333333333333";
