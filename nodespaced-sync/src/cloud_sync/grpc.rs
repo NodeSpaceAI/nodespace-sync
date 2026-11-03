@@ -1317,21 +1317,8 @@ impl SigninTask {
             f.push(suffix);
             files.push(f.into());
         }
-        // Its sync state: the JSON file, the node table beside it and their WAL files all
-        // start with the JSON file's stem.
-        let json =
-            super::sync_state_path(&self.handles.state_root, &self.config.user_id, &created.id);
-        if let (Some(dir), Some(stem)) = (json.parent(), json.file_stem().and_then(|s| s.to_str()))
-        {
-            if let Ok(mut entries) = tokio::fs::read_dir(dir).await {
-                while let Ok(Some(entry)) = entries.next_entry().await {
-                    let name = entry.file_name().to_string_lossy().to_string();
-                    if name == stem || name.starts_with(&format!("{stem}.")) {
-                        files.push(entry.path());
-                    }
-                }
-            }
-        }
+        super::remove_sync_state_files(&self.handles.state_root, &self.config.user_id, &created.id)
+            .await;
         for f in files {
             if let Err(e) = tokio::fs::remove_file(&f).await {
                 if e.kind() != std::io::ErrorKind::NotFound {
@@ -8461,6 +8448,93 @@ mod tests {
             "the session's late save must not bring the unbound person back"
         );
         assert_eq!(svc.active_bound_person_id().await, None);
+    }
+
+    /// A database removed from the registry leaves no sync state behind: its cached state
+    /// and its state files go on the next switch, and the active and boot databases stay.
+    #[tokio::test]
+    async fn a_removed_databases_sync_state_is_dropped_on_the_next_switch() {
+        let (svc, dir) = make_test_svc().await;
+        let gone = svc
+            .manager
+            .create("Gone".into(), Some(dir.path().join("gone.db")))
+            .await
+            .unwrap();
+        let kept = svc
+            .manager
+            .create("Kept".into(), Some(dir.path().join("kept.db")))
+            .await
+            .unwrap();
+        let (gone_id, kept_id) = (gone.id.to_string(), kept.id.to_string());
+        let path_of =
+            |id: &str| super::super::sync_state_path(&svc.state_root, &svc.config.user_id, id);
+        for id in [&gone_id, &kept_id] {
+            let st = svc.sync_state_for(id).await.unwrap();
+            let mut st = st.lock().await;
+            st.set_bound_person_id("person", "uid");
+            st.save().unwrap();
+        }
+        let gone_live = svc.sync_state_for(&gone_id).await.unwrap();
+        let kept_live = svc.sync_state_for(&kept_id).await.unwrap();
+        assert!(path_of(&gone_id).exists() && path_of(&kept_id).exists());
+
+        svc.manager.remove(&gone.id).await.unwrap();
+        svc.activate(kept_id.clone()).await.unwrap();
+
+        assert!(
+            !path_of(&gone_id).exists(),
+            "the removed database's state file is deleted"
+        );
+        assert!(
+            path_of(&kept_id).exists(),
+            "a registered database keeps its file"
+        );
+        assert!(
+            Arc::ptr_eq(&kept_live, &svc.sync_state_for(&kept_id).await.unwrap()),
+            "a registered database keeps its one live state"
+        );
+        assert!(
+            !Arc::ptr_eq(
+                &gone_live,
+                &svc.states
+                    .get(&gone_id, &dir.path().join("gone.db"))
+                    .await
+                    .unwrap()
+            ),
+            "the removed database's cached state is dropped"
+        );
+        assert!(
+            svc.sync_state.lock().await.save().is_ok(),
+            "the boot state is untouched"
+        );
+    }
+
+    /// Removing the registry entry of the database a session is running on must not pull
+    /// its live state out from under that session.
+    #[tokio::test]
+    async fn the_active_databases_state_survives_a_prune() {
+        let (svc, dir) = make_test_svc().await;
+        let entry = svc
+            .manager
+            .create("Ws".into(), Some(dir.path().join("ws.db")))
+            .await
+            .unwrap();
+        let id = entry.id.to_string();
+        svc.activate(id.clone()).await.unwrap();
+        let live = svc.sync_state_for(&id).await.unwrap();
+        live.lock().await.save().unwrap();
+
+        svc.manager.remove(&entry.id).await.unwrap();
+        svc.prune_removed_database_state().await;
+
+        assert!(Arc::ptr_eq(
+            &live,
+            &svc.states
+                .get(&id, &dir.path().join("ws.db"))
+                .await
+                .unwrap()
+        ));
+        assert!(super::super::sync_state_path(&svc.state_root, &svc.config.user_id, &id).exists());
     }
 
     /// With no active session, `GetIdentity` keeps its original behavior —
