@@ -3646,6 +3646,58 @@ mod tests {
         assert!(!live.take_pulled(), "the same edges again: nothing new");
     }
 
+    /// The relationship catch-up brings `mentions` rows like any other edge: a note
+    /// whose text names another, with no edge here because the target arrived later,
+    /// gets its edge from the replay, and the edge cursor moves past it.
+    #[tokio::test]
+    async fn a_replay_applies_a_mention_edge() {
+        const MENTION_TARGET: &str = "00000000-0000-4000-8000-0000000000d5";
+        let edge = format!(
+            r#"[{{"id":"{}","in_node":"{REPLAY_CHILD}","out_node":"{MENTION_TARGET}","relationship_type":"mentions","properties":{{}},"sync_seq":9,"created_at":"2026-01-01T00:00:00Z"}}]"#,
+            nodespace_sync::push::supabase::edge_id(REPLAY_CHILD, MENTION_TARGET, "mentions")
+        );
+        let (ns, sync_state, config, _dir, _requests) =
+            replay_fixture("[]".into(), "[]".into(), edge).await;
+        // The note names a target that was not here when it landed, so it has no edge.
+        ns.create_node(Node::new_with_id(
+            REPLAY_CHILD.into(),
+            "text".into(),
+            format!("see [t](nodespace://{MENTION_TARGET})"),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+        ns.create_node(Node::new_with_id(
+            MENTION_TARGET.into(),
+            "text".into(),
+            "the target".into(),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+        assert!(ns.get_mentions(REPLAY_CHILD).await.unwrap().is_empty());
+        sync_state.lock().await.set_rel_cursor(1);
+        let live = LiveEdges::empty();
+
+        let (tx, _rx) = watch::channel(String::new());
+        run_reconnect_replay(
+            &config,
+            "jwt",
+            &ns,
+            &sync_state,
+            CycleToken::mint(),
+            &tx,
+            &live,
+        )
+        .await;
+
+        assert_eq!(
+            ns.get_mentions(REPLAY_CHILD).await.unwrap(),
+            vec![MENTION_TARGET.to_string()]
+        );
+        assert_eq!(sync_state.lock().await.last_rel_cursor(), Some(9));
+    }
+
     /// A membership edge that cannot apply yet is deferred without a buffer entry, so
     /// nothing could ever say it applied: the cursor stays held below it (a guard
     /// against releasing it, not a test of the fetch).
