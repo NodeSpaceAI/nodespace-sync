@@ -2843,6 +2843,9 @@ where
                 .await
                 .forget_pushed_edits(std::slice::from_ref(&node_id));
         }
+        // The local delete removed the note's mention edges with it (a cascade that raises
+        // no edge event); the cloud rows of the edges recorded for it go too.
+        self.delete_recorded_mention_edges_of(&node_id).await;
         // Delete-wins (ADR-026) — no OCC guard. Re-deleting an absent row is a
         // benign NotApplied.
         match self
@@ -3153,6 +3156,23 @@ where
                 Ok(())
             }
             Err(e) => Err(e),
+        }
+    }
+
+    /// Delete in the cloud the mention edges recorded for `node_id`, the note a person
+    /// has just deleted here. Deleting a note removes its edge rows locally without an
+    /// edge event, so nothing else would send these deletes. Each is sent by id and
+    /// forgotten, so a second note of the same edge finds nothing left to send; a
+    /// failure leaves the edge recorded for the mention sweep.
+    async fn delete_recorded_mention_edges_of(&self, node_id: &str) {
+        let Some(state) = &self.sync_state else {
+            return;
+        };
+        let edges = state.lock().await.recorded_mention_edges_of(node_id);
+        for (source, target) in edges {
+            if let Err(e) = self.delete_mention_edge(&source, &target).await {
+                warn!(source = %source, target = %target, error = %e, "supabase push: mention edge delete of a deleted note failed — the mention sweep retries");
+            }
         }
     }
 
@@ -4650,6 +4670,205 @@ mod tests {
             );
         }
         assert!(state.lock().await.edge_endpoints(&id).is_none());
+    }
+
+    /// A PostgREST that takes node tombstones and edge deletes, answering each edge
+    /// delete with the row it removed.
+    fn node_and_edge_delete_script() -> Arc<crate::push::test_server::Script> {
+        Arc::new(|_, path| {
+            if let Some(rest) = path.strip_prefix("/rest/v1/nodes?id=eq.") {
+                let id = rest.split('&').next().unwrap_or_default();
+                (200, format!(r#"[{{"id":"{id}","version":2}}]"#))
+            } else if path.starts_with("/rest/v1/relationships") {
+                (200, r#"[{"id":"x"}]"#.to_string())
+            } else {
+                (500, format!("unexpected request: {path}"))
+            }
+        })
+    }
+
+    /// The `id=eq.` values of the edge deletes a recording server saw.
+    fn edge_delete_ids(
+        requests: &Arc<std::sync::Mutex<Vec<crate::push::test_server::Recorded>>>,
+    ) -> Vec<String> {
+        requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.head.starts_with("DELETE /rest/v1/relationships?"))
+            .map(|r| {
+                r.head
+                    .split("id=eq.")
+                    .nth(1)
+                    .and_then(|t| t.split([' ', '&']).next())
+                    .unwrap_or_default()
+                    .to_string()
+            })
+            .collect()
+    }
+
+    async fn state_in(dir: &std::path::Path) -> Arc<Mutex<SyncStateManager>> {
+        Arc::new(Mutex::new(
+            SyncStateManager::load(dir.join("state.json")).unwrap(),
+        ))
+    }
+
+    /// Deleting a note removes its edge rows locally with no edge event, so the delete of
+    /// the note must send the delete of the mention edges recorded for it (as source or
+    /// as target) by id, and only those.
+    #[tokio::test]
+    async fn deleting_a_note_deletes_its_recorded_mention_edges_by_id() {
+        let (base, _seen, requests) =
+            crate::push::test_server::spawn_recording(node_and_edge_delete_script()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let state = state_in(dir.path()).await;
+        let out = edge_id("note-a", "note-b", "mentions");
+        let inc = edge_id("note-c", "note-a", "mentions");
+        let other = edge_id("note-d", "note-e", "mentions");
+        let child = edge_id("note-a", "note-x", "has_child");
+        {
+            let mut st = state.lock().await;
+            st.record_edge_endpoints(&out, "note-a", "note-b");
+            st.record_edge_endpoints(&inc, "note-c", "note-a");
+            st.record_edge_endpoints(&other, "note-d", "note-e");
+            st.record_edge_endpoints(&child, "note-a", "note-x");
+        }
+        let consumer = test_consumer_with_state(
+            &base,
+            no_fetch as fn(String) -> GateFut,
+            Some(state.clone()),
+        );
+
+        consumer
+            .handle_node_delete("note-a".to_string(), None)
+            .await
+            .unwrap();
+
+        let mut sent = edge_delete_ids(&requests);
+        sent.sort();
+        let mut want = vec![out.clone(), inc.clone()];
+        want.sort();
+        assert_eq!(sent, want, "both mention edges of the note, by id");
+        let st = state.lock().await;
+        assert!(st.edge_endpoints(&out).is_none() && st.edge_endpoints(&inc).is_none());
+        assert!(st.edge_endpoints(&other).is_some(), "another note's edge");
+        assert!(
+            st.edge_endpoints(&child).is_some(),
+            "a parent edge is not a mention"
+        );
+        assert!(requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|r| r.head.starts_with("PATCH /rest/v1/nodes?id=eq.note-a")));
+    }
+
+    /// The rig's clean-up: many linked notes deleted together. Every edge between them
+    /// is deleted exactly once, whatever the number (no cap), and none is left recorded.
+    #[tokio::test]
+    async fn deleting_many_linked_notes_deletes_every_mention_edge_once() {
+        let (base, _seen, requests) =
+            crate::push::test_server::spawn_recording(node_and_edge_delete_script()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let state = state_in(dir.path()).await;
+        let notes: Vec<String> = (0..12).map(|i| format!("n{i:02}")).collect();
+        let mut want = Vec::new();
+        {
+            let mut st = state.lock().await;
+            for (i, a) in notes.iter().enumerate() {
+                for b in notes.iter().skip(i + 1) {
+                    let id = edge_id(a, b, "mentions");
+                    st.record_edge_endpoints(&id, a, b);
+                    want.push(id);
+                }
+            }
+        }
+        assert!(want.len() > 60, "more edges than any removal cap");
+        let consumer = test_consumer_with_state(
+            &base,
+            no_fetch as fn(String) -> GateFut,
+            Some(state.clone()),
+        );
+
+        for n in &notes {
+            consumer.handle_node_delete(n.clone(), None).await.unwrap();
+        }
+
+        let mut sent = edge_delete_ids(&requests);
+        sent.sort();
+        want.sort();
+        assert_eq!(sent, want, "each edge deleted once");
+        assert!(state.lock().await.edge_endpoints_snapshot().is_empty());
+    }
+
+    /// An edge delete that fails leaves the edge recorded, so the mention sweep sends
+    /// it later; the note's own delete still goes.
+    #[tokio::test]
+    async fn a_failed_mention_edge_delete_stays_recorded_for_the_sweep() {
+        let script: Arc<crate::push::test_server::Script> = Arc::new(|_, path| {
+            if path.starts_with("/rest/v1/nodes?id=eq.") {
+                (200, r#"[{"id":"note-a","version":2}]"#.to_string())
+            } else {
+                (503, "upstream unavailable".to_string())
+            }
+        });
+        let (base, _seen, _requests) = crate::push::test_server::spawn_recording(script).await;
+        let dir = tempfile::tempdir().unwrap();
+        let state = state_in(dir.path()).await;
+        let id = edge_id("note-a", "note-b", "mentions");
+        state
+            .lock()
+            .await
+            .record_edge_endpoints(&id, "note-a", "note-b");
+        let consumer = test_consumer_with_state(
+            &base,
+            no_fetch as fn(String) -> GateFut,
+            Some(state.clone()),
+        );
+
+        consumer
+            .handle_node_delete("note-a".to_string(), None)
+            .await
+            .unwrap();
+
+        assert!(state.lock().await.edge_endpoints(&id).is_some());
+    }
+
+    /// A delete applied from the cloud (the sync origin tag) is not this device's to
+    /// send: it deletes no edge here.
+    #[tokio::test]
+    async fn a_node_delete_from_the_cloud_sends_no_edge_delete() {
+        let (base, _seen, requests) =
+            crate::push::test_server::spawn_recording(node_and_edge_delete_script()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let state = state_in(dir.path()).await;
+        let id = edge_id("note-a", "note-b", "mentions");
+        state
+            .lock()
+            .await
+            .record_edge_endpoints(&id, "note-a", "note-b");
+        let consumer = test_consumer_with_state(
+            &base,
+            no_fetch as fn(String) -> GateFut,
+            Some(state.clone()),
+        );
+
+        consumer
+            .handle_event(EventEnvelope {
+                event: DomainEvent::NodeDeleted {
+                    id: "note-a".to_string(),
+                    node_type: "text".to_string(),
+                },
+                metadata: nodespace_core::EventMetadata {
+                    source_client_id: Some(crate::echo::SYNC_SERVICE_CLIENT_ID.to_string()),
+                    playbook_context: None,
+                },
+            })
+            .await
+            .unwrap();
+
+        assert!(requests.lock().unwrap().is_empty());
+        assert!(state.lock().await.edge_endpoints(&id).is_some());
     }
 
     /// A mention that reaches the push consumer with the Sync client's tag came from
