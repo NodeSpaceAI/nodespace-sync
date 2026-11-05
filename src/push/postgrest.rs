@@ -27,6 +27,7 @@
 //! decisions. New node + `member_of` are written atomically through the
 //! `insert_node_with_member_of` RPC.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
@@ -1955,7 +1956,97 @@ impl PostgrestWriter {
         }
         Ok(found)
     }
+
+    /// Which of `ids` the cloud holds as deleted (soft-delete tombstones), asked in
+    /// batches of 100 with `id=in.(…)&is_deleted=eq.true`. An id the cloud does not
+    /// have, holds live, or hides from the caller is not in the answer.
+    pub async fn deleted_node_ids(&self, jwt: &str, ids: &[String]) -> Result<HashSet<String>> {
+        // An id the gate withholds (a chat, a built-in item) or cannot classify yet is
+        // not asked about.
+        let mut asked: Vec<String> = Vec::new();
+        for id in ids {
+            match self.permit_id(id).await {
+                Ok(()) => asked.push(id.clone()),
+                Err(e) if mention_refusal(&e).is_some() => {}
+                Err(e) => return Err(e),
+            }
+        }
+        let mut deleted = HashSet::new();
+        for chunk in asked.chunks(EDGE_DELETE_BATCH) {
+            let resp = self
+                .auth(
+                    self.http.get(table_url(&self.config.base_url, "nodes")),
+                    jwt,
+                )
+                .query(&[
+                    ("id".to_string(), crate::postgrest_filter::in_filter(chunk)),
+                    ("is_deleted".to_string(), "eq.true".to_string()),
+                    ("select".to_string(), "id".to_string()),
+                ])
+                .header("Accept-Profile", &self.config.schema)
+                .send()
+                .await
+                .context("deleted_node_ids request")?;
+            let status = resp.status().as_u16();
+            let body = resp.text().await.unwrap_or_default();
+            if !(200..300).contains(&status) {
+                bail!("PostgREST deleted_node_ids failed: HTTP {status}: {body}");
+            }
+            let rows: Vec<Value> = serde_json::from_str(&body).unwrap_or_default();
+            deleted.extend(
+                rows.iter()
+                    .filter_map(|r| r.get("id").and_then(Value::as_str).map(str::to_string)),
+            );
+        }
+        Ok(deleted)
+    }
+
+    /// DELETE the relationship rows `edges` (`(id, in_node, out_node)`) by id, one
+    /// request per [`EDGE_DELETE_BATCH`] (`id=in.(…)`). Each edge passes the same gate
+    /// as [`Self::delete_relationship`]: one that is withheld or cannot be classified yet
+    /// is skipped (not in the answer), any other gate failure is returned. The first
+    /// failed request stops the rest. Returns the ids whose request was answered: the
+    /// row is gone afterwards whether or not it removed one.
+    pub async fn delete_relationships_batch(
+        &self,
+        jwt: &str,
+        edges: &[(String, String, String)],
+    ) -> Result<Vec<String>> {
+        let mut permitted: Vec<&(String, String, String)> = Vec::new();
+        for edge in edges {
+            match self.permit_edge(&edge.1, &edge.2).await {
+                Ok(()) => permitted.push(edge),
+                Err(e) if mention_refusal(&e).is_some() => {}
+                Err(e) => return Err(e),
+            }
+        }
+        let mut answered = Vec::new();
+        for chunk in permitted.chunks(EDGE_DELETE_BATCH) {
+            let ids: Vec<String> = chunk.iter().map(|e| e.0.clone()).collect();
+            let resp = self
+                .auth(
+                    self.http
+                        .delete(table_url(&self.config.base_url, "relationships")),
+                    jwt,
+                )
+                .query(&[("id", crate::postgrest_filter::in_filter(&ids))])
+                .header("Content-Profile", &self.config.schema)
+                .header("Accept-Profile", &self.config.schema)
+                .header("Prefer", "return=representation")
+                .send()
+                .await
+                .context("DELETE relationships request (batch)")?;
+            let status = resp.status().as_u16();
+            let body = resp.text().await.unwrap_or_default();
+            classify_mutation(status, &body, 0)?;
+            answered.extend(ids);
+        }
+        Ok(answered)
+    }
 }
+
+/// The most relationship ids one batched delete (or node-id read) names.
+pub const EDGE_DELETE_BATCH: usize = 100;
 
 /// The replicated content columns of a cloud `nodes` row (see
 /// [`PostgrestWriter::probe_node_with_content`]).
