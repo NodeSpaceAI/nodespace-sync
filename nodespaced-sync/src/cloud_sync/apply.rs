@@ -16,6 +16,8 @@ use nodespace_sync::chat_policy::{is_chat_family_type, ChatGate, Subject};
 use nodespace_sync::conflict_journal::{ConflictCause, ConflictJournal, SupersededEdit};
 use nodespace_sync::pull::supabase::{synced_mark_version, ApplySupabase, RemoteApply};
 use nodespace_sync::state::{PushedEdit, SyncStateManager};
+
+use super::retained_text::RetainedTextReader;
 use tokio::sync::{Mutex, Notify};
 use tracing::{debug, error, info, warn};
 
@@ -235,9 +237,19 @@ pub struct EdgeCache {
     chat_gate: ChatGate,
     /// Mention links waiting for their target to land (see [`PendingMentions`]).
     pending_mentions: PendingMentions,
+    /// Reads the cloud's retained text of a deleted note, for the Saved copy of an edit
+    /// this device pushed. `None` (tests, a cache with no session): the copy keeps the
+    /// text this device pushed.
+    retained_text: Option<RetainedTextReader>,
 }
 
 impl EdgeCache {
+    /// This cache reading the cloud's retained text of deleted notes through `reader`.
+    pub fn with_retained_text(mut self, reader: RetainedTextReader) -> Self {
+        self.retained_text = Some(reader);
+        self
+    }
+
     /// This cache with the database's chat gate (its setting and local store).
     pub fn with_chat_gate(mut self, gate: ChatGate) -> Self {
         self.chat_gate = gate;
@@ -263,6 +275,7 @@ impl EdgeCache {
             durable: Some(sync_state.clone()),
             chat_gate: ChatGate::by_type_only(),
             pending_mentions: PendingMentions::default(),
+            retained_text: None,
         }
     }
 
@@ -425,13 +438,19 @@ pub(super) fn pushed_edit_to_save(edit: &PushedEdit, tombstone: Option<&Tombston
 
 /// The journal record that saves this device's pushed text of a note a remote delete is
 /// about to remove.
+///
+/// `cloud_text` is the text the cloud retained for the deleted note, when it has one:
+/// that is what the delete took, so it is the copy's text. Without it the copy is the
+/// text this device pushed. One copy per note either way.
 fn pushed_edit_copy(
     edit: &PushedEdit,
+    cloud_text: Option<&str>,
     winning_version: Option<i64>,
     winning_modified_at: Option<DateTime<Utc>>,
 ) -> SupersededEdit {
+    let text = cloud_text.unwrap_or(&edit.content).to_string();
     SupersededEdit::new(edit.node_id.clone(), ConflictCause::PushedEditLost)
-        .losing(Some(edit.content.clone()), None, Some(edit.pushed_at))
+        .losing(Some(text), None, Some(edit.pushed_at))
         .winning(winning_version, winning_modified_at)
         .base(Some(edit.cloud_version as i64))
 }
@@ -445,6 +464,28 @@ async fn pushed_edits_of(order_cache: &OrderCache, ids: &[String]) -> HashMap<St
     };
     let state = state.lock().await;
     state.pushed_edits_of(ids)
+}
+
+/// The cloud's retained text of the deleted notes `ids` (see [`RetainedTextReader`]);
+/// empty when this cache has no reader or the cloud has nothing. Never waits on the
+/// cache's lock while the request runs.
+async fn retained_text_of(order_cache: &OrderCache, ids: &[String]) -> HashMap<String, String> {
+    retained_text_within(order_cache, ids, None).await
+}
+
+async fn retained_text_within(
+    order_cache: &OrderCache,
+    ids: &[String],
+    timeout: Option<std::time::Duration>,
+) -> HashMap<String, String> {
+    if ids.is_empty() {
+        return HashMap::new();
+    }
+    let reader = order_cache.lock().await.retained_text.clone();
+    match reader {
+        Some(reader) => reader.read_within(ids, timeout).await,
+        None => HashMap::new(),
+    }
 }
 
 async fn mark_pushed_edits_saved(order_cache: &OrderCache, ids: &[String]) {
@@ -509,8 +550,15 @@ async fn save_pushed_edit_of_root(
     if !pushed_edit_to_save(edit, tombstone) {
         return true;
     }
+    let cloud = retained_text_within(
+        order_cache,
+        std::slice::from_ref(&id),
+        Some(super::retained_text::SINGLE_CALL_TIMEOUT),
+    )
+    .await;
     let saved = record_superseded_edit(pushed_edit_copy(
         edit,
+        cloud.get(&id).map(String::as_str),
         tombstone.map(|t| t.version),
         winning_modified_at,
     ));
@@ -1176,14 +1224,25 @@ async fn journal_subtree_until_stable(
                     .map(|(id, _)| id)
                     .collect();
                 let held_ids: Vec<String> = settled.iter().cloned().collect();
-                for (id, edit) in pushed_edits_of(order_cache, &held_ids).await {
-                    if pushed_edit_to_save(&edit, None) {
-                        settled.remove(&id);
-                        pushed_copies
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .insert(id, pushed_edit_copy(&edit, None, None));
-                    }
+                let due: Vec<PushedEdit> = pushed_edits_of(order_cache, &held_ids)
+                    .await
+                    .into_values()
+                    .filter(|edit| pushed_edit_to_save(edit, None))
+                    .collect();
+                let due_ids: Vec<String> = due.iter().map(|e| e.node_id.clone()).collect();
+                let cloud = retained_text_of(order_cache, &due_ids).await;
+                for edit in due {
+                    settled.remove(&edit.node_id);
+                    let copy = pushed_edit_copy(
+                        &edit,
+                        cloud.get(&edit.node_id).map(String::as_str),
+                        None,
+                        None,
+                    );
+                    pushed_copies
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .insert(edit.node_id.clone(), copy);
                 }
                 settled
             }
@@ -4178,6 +4237,24 @@ pub async fn apply_node_upserts_batched(
         })
         .collect();
     let pushed = pushed_edits_of(order_cache, &tombstoned).await;
+    // The cloud's retained text for the notes whose pushed edit is to be saved by this
+    // page (a note this device edited since is not: it gets the ordinary copy).
+    let retained = {
+        let due: Vec<String> = page
+            .iter()
+            .filter_map(|c| match c {
+                RemoteApply::NodeUpsert { node } if node.is_deleted => {
+                    let edit = pushed.get(&node.id)?;
+                    let ex = existing.get(&node.id)?;
+                    let held = bases.get(&node.id).is_some_and(|b| b.is_held_by(ex));
+                    (held && pushed_edit_to_save(edit, Some(&Tombstone::of(node))))
+                        .then(|| node.id.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        retained_text_of(order_cache, &due).await
+    };
 
     for change in page {
         let RemoteApply::NodeUpsert { node } = change else {
@@ -4208,7 +4285,12 @@ pub async fn apply_node_upserts_batched(
                             held_as_synced && pushed_edit_to_save(edit, Some(&Tombstone::of(node)))
                         })
                         .map(|edit| {
-                            pushed_edit_copy(edit, Some(node.version), Some(node.modified_at))
+                            pushed_edit_copy(
+                                edit,
+                                retained.get(&id).map(String::as_str),
+                                Some(node.version),
+                                Some(node.modified_at),
+                            )
                         })
                 };
                 deletes.push((id, ex.version, ex.created_at, snap));
@@ -11034,6 +11116,142 @@ mod tests {
                 ids.iter().all(|id| !st.has_pushed_edit(id)),
                 "the records go with the notes, batched={batched}"
             );
+        }
+    }
+
+    /// Point `apply`'s cache at a fake PostgREST that answers `get_deleted_text`.
+    async fn read_cloud_text_from(
+        apply: &DaemonApply,
+        fake: &super::super::fake_postgrest::FakePostgrest,
+    ) {
+        let rx = tokio::sync::watch::channel("jwt".to_string()).1;
+        apply.order_cache.lock().await.retained_text = Some(RetainedTextReader::new(
+            fake.url.clone(),
+            "anon".into(),
+            "tenant_t".into(),
+            rx,
+        ));
+    }
+
+    fn retained_rows(ids: &[String]) -> String {
+        let rows: Vec<_> = ids
+            .iter()
+            .map(|id| {
+                serde_json::json!({
+                    "id": id, "node_type": "text", "content": format!("cloud text of {id}"),
+                    "version": 1, "deleted_at": "2026-11-01T00:00:00Z",
+                    "retained_until": "2026-11-08T00:00:00Z",
+                })
+            })
+            .collect();
+        serde_json::Value::Array(rows).to_string()
+    }
+
+    /// When the cloud holds the retained text, the Saved copy carries it (one copy per
+    /// note, none twice), asked for in one call; per-row and batched.
+    #[tokio::test]
+    async fn tombstone_over_pushed_edits_saves_the_cloud_retained_text() {
+        for batched in [false, true] {
+            let (apply, _dir, ids, journal) = synced_tree(&[0, 1, 2]).await;
+            pushed(&apply, &[&ids[0], &ids[1], &ids[2]], 1).await;
+            let fake = super::super::fake_postgrest::FakePostgrest::start().await;
+            fake.rpc("get_deleted_text", "200 OK", &retained_rows(&ids));
+            read_cloud_text_from(&apply, &fake).await;
+            tombstone_both_ways_at(&apply, &journal, &ids[0], 1, batched).await;
+            let rows = journal.read_all();
+            assert_eq!(rows.len(), 3, "batched={batched}: {rows:?}");
+            for id in &ids {
+                let r = rows_of(&journal, id);
+                assert_eq!(r.len(), 1, "{id}");
+                assert_eq!(r[0].cause, ConflictCause::PushedEditLost);
+                assert_eq!(r[0].losing_content, Some(format!("cloud text of {id}")));
+            }
+            let asked: HashSet<String> = fake
+                .rpc_calls("get_deleted_text")
+                .iter()
+                .flat_map(|c| {
+                    c.json()["p_ids"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|v| v.as_str().unwrap().to_string())
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            assert_eq!(asked, ids.iter().cloned().collect::<HashSet<_>>());
+        }
+    }
+
+    /// An RPC that is absent (a tenant without the retention migration), failing, or
+    /// answering nothing leaves the Saved copy of the text this device pushed, and the
+    /// delete still goes through.
+    #[tokio::test]
+    async fn absent_failing_or_empty_cloud_text_keeps_the_local_saved_copy() {
+        for (status, body) in [
+            (None, ""),
+            (Some("404 Not Found"), r#"{"code":"PGRST202"}"#),
+            (Some("500 Internal Server Error"), "{}"),
+            (Some("200 OK"), "[]"),
+        ] {
+            for batched in [false, true] {
+                let (apply, _dir, ids, journal) = synced_tree(&[0, 1, 2]).await;
+                pushed(&apply, &[&ids[0], &ids[1], &ids[2]], 1).await;
+                let fake = super::super::fake_postgrest::FakePostgrest::start().await;
+                if let Some(status) = status {
+                    fake.rpc("get_deleted_text", status, body);
+                }
+                read_cloud_text_from(&apply, &fake).await;
+                tombstone_both_ways_at(&apply, &journal, &ids[0], 1, batched).await;
+                for id in &ids {
+                    assert!(apply.ns.get_node(id).await.unwrap().is_none(), "{id}");
+                }
+                let rows = journal.read_all();
+                assert_eq!(rows.len(), 3, "{status:?} batched={batched}: {rows:?}");
+                let texts: HashMap<_, _> = rows
+                    .iter()
+                    .map(|e| (e.node_id.clone(), e.losing_content.clone().unwrap()))
+                    .collect();
+                assert_eq!(texts[&ids[0]], "root text");
+                assert_eq!(texts[&ids[1]], "child text");
+                assert_eq!(texts[&ids[2]], "grandchild text");
+                assert!(!fake.rpc_calls("get_deleted_text").is_empty());
+            }
+        }
+    }
+
+    /// The cloud is not asked about a note this device did not edit and push, nor about
+    /// one it has edited again since (that gets the ordinary delete-wins copy).
+    #[tokio::test]
+    async fn cloud_text_is_not_read_for_notes_without_a_due_pushed_edit() {
+        for batched in [false, true] {
+            let (apply, _dir, ids, journal) = synced_tree(&[0, 1, 2]).await;
+            let fake = super::super::fake_postgrest::FakePostgrest::start().await;
+            fake.rpc("get_deleted_text", "200 OK", &retained_rows(&ids));
+            read_cloud_text_from(&apply, &fake).await;
+            // root: pushed an edit, then edited again here; child, grandchild: only synced
+            pushed(&apply, &[&ids[0]], 1).await;
+            let root = apply.ns.get_node(&ids[0]).await.unwrap().unwrap();
+            apply
+                .ns
+                .update_node(
+                    &ids[0],
+                    root.version,
+                    NodeUpdate {
+                        content: Some("typed since".into()),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            tombstone_both_ways_at(&apply, &journal, &ids[0], 1, batched).await;
+            assert!(
+                fake.rpc_calls("get_deleted_text").is_empty(),
+                "batched={batched}: {:?}",
+                fake.requests()
+            );
+            let rows = journal.read_all();
+            assert_eq!(rows.len(), 1, "batched={batched}: {rows:?}");
+            assert_eq!(rows[0].losing_content.as_deref(), Some("typed since"));
         }
     }
 

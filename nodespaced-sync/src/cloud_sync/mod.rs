@@ -35,6 +35,7 @@ mod grpc;
 mod identity;
 mod orchestrator;
 mod reconnect;
+mod retained_text;
 mod seed_adoption;
 mod signin_cancel;
 mod status;

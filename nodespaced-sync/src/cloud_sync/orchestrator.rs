@@ -56,6 +56,7 @@ use super::conflicts::DaemonLocalResolver;
 use super::grpc::sync_status_to_pb;
 use super::identity::jwt_email;
 use super::reconnect::run_catch_up_cycle;
+use super::retained_text::RetainedTextReader;
 use super::status::{
     evaluate_gate, park_until_recheck, poll_interval, Gate, StatusWatch, REMOVED_MESSAGE,
     SUSPENDED_MESSAGE,
@@ -618,7 +619,13 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
         let order_cache = Arc::new(Mutex::new(
             EdgeCache::persistent(&handles.sync_state)
                 .await
-                .with_chat_gate(chat_gate.clone()),
+                .with_chat_gate(chat_gate.clone())
+                .with_retained_text(RetainedTextReader::new(
+                    config.base_url.clone(),
+                    config.anon_key.clone(),
+                    config.schema.clone(),
+                    token_rx.clone(),
+                )),
         ));
         let apply = DaemonApply {
             ns: sync_service_local.clone(),
