@@ -693,6 +693,19 @@ impl SyncStateManager {
         self.edge_endpoints.clone()
     }
 
+    /// The `(source, target)` of every recorded `mentions` edge that has `node_id` at
+    /// either end. A recorded edge of another type (parent, membership) is not one.
+    pub fn recorded_mention_edges_of(&self, node_id: &str) -> Vec<(String, String)> {
+        self.edge_endpoints
+            .iter()
+            .filter(|(id, (a, b))| {
+                (a == node_id || b == node_id)
+                    && **id == crate::push::supabase::edge_id(a, b, "mentions")
+            })
+            .map(|(_, (a, b))| (a.clone(), b.clone()))
+            .collect()
+    }
+
     /// Forget a has_child edge's endpoint mapping once it has actually been
     /// detached locally, so the durable table stays bounded to edges that
     /// currently exist rather than growing for the tenant's lifetime.

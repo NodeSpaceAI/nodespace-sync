@@ -460,6 +460,11 @@ const TEST_SPELLINGS: &[(&str, &str)] = &[
         "nodespaced-sync/src/cloud_sync/orchestrator.rs",
         "created(),Some(nodespace_sync::echo::",
     ),
+    // A pulled delete is told from a local one by its origin.
+    (
+        "nodespaced-sync/src/cloud_sync/orchestrator.rs",
+        "deleted(),Some(nodespace_sync::echo::",
+    ),
     // The reserved id is refused when a gRPC client presents it.
     (
         "nodespaced-sync/src/sync_settings.rs",

@@ -1529,6 +1529,12 @@ fn is_local_node_create(env: &EventEnvelope) -> bool {
         && !EchoGuard::is_own_event(env.metadata.source_client_id.as_deref())
 }
 
+/// A node removed here by a change pulled from the cloud (the sync origin tag).
+fn is_pulled_node_delete(env: &EventEnvelope) -> bool {
+    matches!(env.event, DomainEvent::NodeDeleted { .. })
+        && EchoGuard::is_own_event(env.metadata.source_client_id.as_deref())
+}
+
 /// The node a `NodeCreated` event names.
 fn created_node_id(env: &EventEnvelope) -> Option<String> {
     match &env.event {
@@ -1960,6 +1966,10 @@ impl PushSweepContext {
         // for a genuine EnableSync bump, not the initial value.
         enable_sync_rx.borrow_and_update();
         let mut last_pass = tokio::time::Instant::now();
+        // Notes a pulled delete removed here that had recorded mention edges, and when
+        // they are settled.
+        let mut pulled_deleted: HashSet<String> = HashSet::new();
+        let mut pulled_flush_at: Option<tokio::time::Instant> = None;
 
         loop {
             // Wait for a trigger: a local node-create that may have left unsynced
@@ -2029,6 +2039,32 @@ impl PushSweepContext {
                         created.extend(created_node_id(&env));
                         deferred_attempts = 0;
                     }
+                    // A note deleted by a change pulled from the cloud: its mention edges
+                    // went with it locally, and nothing else sends their delete. Noted
+                    // when it had recorded edges; settled in one batch once the burst is
+                    // quiet (or at 100 notes).
+                    Ok(env) if is_pulled_node_delete(&env) => {
+                        if let DomainEvent::NodeDeleted { id, .. } = &env.event {
+                            let has_edges = !self
+                                .sync_state
+                                .lock()
+                                .await
+                                .recorded_mention_edges_of(id)
+                                .is_empty();
+                            if has_edges {
+                                pulled_deleted.insert(id.clone());
+                                pulled_flush_at.get_or_insert_with(|| {
+                                    tokio::time::Instant::now() + UNSYNCED_SWEEP_DEBOUNCE
+                                });
+                            }
+                        }
+                        deferred_children = created;
+                        if pulled_deleted.len() < 100 {
+                            continue;
+                        }
+                        pulled_flush_at = Some(tokio::time::Instant::now());
+                        continue;
+                    }
                     Ok(_) => {
                         // Not a trigger: put the retry set back and wait again.
                         deferred_children = created;
@@ -2037,6 +2073,19 @@ impl PushSweepContext {
                     Err(broadcast::error::RecvError::Lagged(_)) => heal_all = true, // missed events — sweep to be safe
                     Err(broadcast::error::RecvError::Closed) => return,
                 },
+                _ = tokio::time::sleep_until(pulled_flush_at.unwrap_or_else(tokio::time::Instant::now)), if pulled_flush_at.is_some() => {
+                    pulled_flush_at = None;
+                    let ids: Vec<String> = pulled_deleted.drain().collect();
+                    let jwt = token_rx.borrow().clone();
+                    if self.retire_mentions_of_deleted_notes(&jwt, &cancel, &ids).await
+                        && retry_at.is_none()
+                    {
+                        backoff.reset();
+                        retry_at = backoff.next_deadline();
+                    }
+                    deferred_children = created;
+                    continue;
+                }
                 _ = tokio::time::sleep_until(heal_retry_at.unwrap_or_else(tokio::time::Instant::now)), if heal_retry_at.is_some() => {
                     deferred_attempts += 1;
                     immediate = true;
@@ -2379,14 +2428,16 @@ impl PushSweepContext {
         // run BEFORE the unsynced-node scan and outside its early return: a deleted
         // node is gone from the local snapshot, so `find_unsynced_nodes` can never
         // surface it and an empty unsynced set says nothing about outstanding deletes.
-        nodespace_sync::push::supabase::retry_pending_deletes_restoring(
-            &self.writer,
-            jwt,
-            &self.sync_state,
-            self.conflicts.as_ref(),
-            &self.cloud_time,
-        )
-        .await;
+        let (_, edges_failed) =
+            nodespace_sync::push::supabase::retry_pending_deletes_settling_edges(
+                &self.writer,
+                jwt,
+                &self.sync_state,
+                self.conflicts.as_ref(),
+                &self.cloud_time,
+            )
+            .await;
+        retry |= edges_failed;
         // A delete the cloud still has not taken stays in the outbox; nothing else would
         // ask again, so the retry schedule has to. Refused and withheld deletes leave the
         // outbox, so this cannot loop on them.
@@ -4072,12 +4123,35 @@ impl PushSweepContext {
         candidates: Vec<(String, String, String)>,
     ) -> anyhow::Result<bool> {
         let mut retry = false;
+        let mut candidates = candidates;
         if candidates.len() > MAX_INFERRED_CLOUD_REMOVALS {
+            // That many gone at once may be a restored or rebuilt database, whose edges
+            // are the workspace's. An edge with a note the cloud holds as deleted is a
+            // removal either way: those are still sent, the rest are not.
+            let total = candidates.len();
+            let ends: Vec<String> = candidates
+                .iter()
+                .flat_map(|(_, source, target)| [source.clone(), target.clone()])
+                .collect::<HashSet<_>>()
+                .into_iter()
+                .collect();
+            let deleted = match self.writer.deleted_node_ids(jwt, &ends).await {
+                Ok(d) => d,
+                Err(_) => {
+                    retry = true;
+                    HashSet::new()
+                }
+            };
+            let explained: Vec<_> = candidates
+                .into_iter()
+                .filter(|(_, source, target)| deleted.contains(source) || deleted.contains(target))
+                .collect();
             warn!(
-                count = candidates.len(),
-                "unsynced mention sweep: too many recorded mention edges are gone from this device to be an edit — none deleted in the cloud"
+                count = total,
+                deleted_notes = explained.len(),
+                "unsynced mention sweep: too many recorded mention edges are gone from this device to be an edit — only those of notes the cloud holds as deleted are deleted in the cloud"
             );
-            return Ok(false);
+            candidates = explained;
         }
         for (id, source, target) in candidates {
             if cancel.is_cancelled() {
@@ -4117,6 +4191,40 @@ impl PushSweepContext {
             .await;
         }
         Ok(retry)
+    }
+
+    /// Delete in the cloud the recorded mention edges of notes just deleted by changes
+    /// pulled from the cloud (other devices' deletes): the local delete removed the edge
+    /// rows without an edge event, and the push consumer never sees a pulled change.
+    /// One read per 100 notes asks which the cloud holds as deleted, and only their
+    /// edges are sent, so a note dropped from this device for another reason (access
+    /// lost, a reset) leaves the workspace's edges alone. Returns whether a retry is owed.
+    async fn retire_mentions_of_deleted_notes(
+        &self,
+        jwt: &str,
+        cancel: &CancellationToken,
+        node_ids: &[String],
+    ) -> bool {
+        let deleted = match self.writer.deleted_node_ids(jwt, node_ids).await {
+            Ok(d) => d,
+            Err(_) => return true,
+        };
+        let mut candidates: Vec<(String, String, String)> = Vec::new();
+        {
+            let st = self.sync_state.lock().await;
+            for id in node_ids.iter().filter(|id| deleted.contains(*id)) {
+                for (source, target) in st.recorded_mention_edges_of(id) {
+                    let edge =
+                        nodespace_sync::push::supabase::edge_id(&source, &target, "mentions");
+                    if !candidates.iter().any(|(e, _, _)| *e == edge) {
+                        candidates.push((edge, source, target));
+                    }
+                }
+            }
+        }
+        self.retire_removed_mentions(jwt, cancel, candidates)
+            .await
+            .unwrap_or(true)
     }
 
     /// The nodes `source` mentions here right now; `None` when `source` is gone.
@@ -6101,6 +6209,159 @@ mod tests {
             MAX_INFERRED_CLOUD_REMOVALS + 1,
             "the records stay"
         );
+    }
+
+    /// A cloud that takes edge deletes and answers the read of which nodes are deleted
+    /// (`is_deleted=eq.true`) with every id asked about when `deleted`, else with none.
+    fn cloud_with_probe(deleted: bool) -> Arc<CloudScript> {
+        Arc::new(move |method, path| match method {
+            "DELETE" => (200, r#"[{"id":"x"}]"#.to_string()),
+            "GET" if path.starts_with("/rest/v1/nodes") && deleted => {
+                let rows: Vec<String> = path
+                    .replace("%22", " ")
+                    .split(|c: char| !(c.is_ascii_hexdigit() || c == '-'))
+                    .filter(|t| t.len() == 36)
+                    .map(|t| format!(r#"{{"id":"{t}"}}"#))
+                    .collect();
+                (200, format!("[{}]", rows.join(",")))
+            }
+            _ => (200, "[]".to_string()),
+        })
+    }
+
+    fn deletes_of(seen: &Arc<std::sync::Mutex<Vec<SeenRequest>>>) -> Vec<String> {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .filter(|(m, _, _)| m == "DELETE")
+            .map(|(_, path, _)| path.clone())
+            .collect()
+    }
+
+    /// The other device deleted a note this device mentions or is mentioned by: the
+    /// pulled delete removed the edge rows locally with no edge event, and the cloud
+    /// confirms the note is deleted, so the recorded edge is deleted by id (once).
+    #[tokio::test]
+    async fn a_note_deleted_on_the_other_device_has_its_recorded_mention_edge_deleted() {
+        for deleted in [MENTION_SRC, MENTION_TGT] {
+            let dir = tempfile::tempdir().unwrap();
+            let ns = imported_mention(dir.path()).await;
+            let (base, seen) = spawn_scripted_cloud(cloud_with_probe(true)).await;
+            let (ctx, sync_state) =
+                scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+            let id = mention_edge_id();
+            sync_state
+                .lock()
+                .await
+                .record_edge_endpoints(&id, MENTION_SRC, MENTION_TGT);
+            // what applying the other device's tombstone does to this device
+            let node = ns.get_node(deleted).await.unwrap().unwrap();
+            ns.delete_node(deleted, node.version).await.unwrap();
+
+            let retry = ctx
+                .retire_mentions_of_deleted_notes(
+                    "jwt",
+                    &CancellationToken::new(),
+                    &[deleted.to_string()],
+                )
+                .await;
+            assert!(!retry);
+            let deletes = deletes_of(&seen);
+            assert_eq!(deletes.len(), 1, "{deleted}: {deletes:?}");
+            assert!(deletes[0].contains(&format!("id=eq.{id}")), "{deletes:?}");
+            assert!(sync_state.lock().await.edge_endpoints(&id).is_none());
+
+            // asked again (the same delete seen twice): nothing recorded, nothing sent
+            ctx.retire_mentions_of_deleted_notes(
+                "jwt",
+                &CancellationToken::new(),
+                &[deleted.to_string()],
+            )
+            .await;
+            assert_eq!(deletes_of(&seen).len(), 1, "once");
+        }
+    }
+
+    /// A note gone from this device while the cloud still holds it live (access lost,
+    /// a reset) is not a delete: the workspace's edge stays.
+    #[tokio::test]
+    async fn a_note_dropped_from_the_device_but_live_in_the_cloud_keeps_its_cloud_edge() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = imported_mention(dir.path()).await;
+        let (base, seen) = spawn_scripted_cloud(cloud_with_probe(false)).await;
+        let (ctx, sync_state) =
+            scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        let id = mention_edge_id();
+        sync_state
+            .lock()
+            .await
+            .record_edge_endpoints(&id, MENTION_SRC, MENTION_TGT);
+        let node = ns.get_node(MENTION_SRC).await.unwrap().unwrap();
+        ns.delete_node(MENTION_SRC, node.version).await.unwrap();
+
+        ctx.retire_mentions_of_deleted_notes(
+            "jwt",
+            &CancellationToken::new(),
+            &[MENTION_SRC.to_string()],
+        )
+        .await;
+
+        assert!(deletes_of(&seen).is_empty());
+        assert!(sync_state.lock().await.edge_endpoints(&id).is_some());
+    }
+
+    /// The sweep's safety stays for an unexplained mass loss, but edges of notes the
+    /// cloud holds as deleted are removed even when there are more than the cap (a bulk
+    /// delete of linked notes).
+    #[tokio::test]
+    async fn the_mention_sweep_deletes_the_edges_of_deleted_notes_even_past_the_cap() {
+        for (probe, expect) in [(true, MAX_INFERRED_CLOUD_REMOVALS + 5), (false, 0)] {
+            let dir = tempfile::tempdir().unwrap();
+            let (ns, _) = local_node_with_edits(dir.path(), &[]).await;
+            let (base, seen) = spawn_scripted_cloud(cloud_with_probe(probe)).await;
+            let (ctx, sync_state) =
+                scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+            let total = MAX_INFERRED_CLOUD_REMOVALS + 5;
+            for n in 0..total {
+                let source = format!("00000000-0000-4000-8000-{n:012}");
+                let id = nodespace_sync::push::supabase::edge_id(&source, MENTION_TGT, "mentions");
+                sync_state
+                    .lock()
+                    .await
+                    .record_edge_endpoints(&id, &source, MENTION_TGT);
+            }
+
+            ctx.push_unsynced_mentions_once("jwt", &CancellationToken::new())
+                .await
+                .unwrap();
+
+            assert_eq!(deletes_of(&seen).len(), expect, "probe {probe}");
+            assert_eq!(
+                sync_state.lock().await.edge_endpoints_snapshot().len(),
+                total - expect
+            );
+        }
+    }
+
+    #[test]
+    fn only_a_delete_applied_from_the_cloud_is_a_pulled_node_delete() {
+        let env = |event: DomainEvent, source: Option<&str>| EventEnvelope {
+            event,
+            metadata: nodespace_core::EventMetadata {
+                source_client_id: source.map(str::to_string),
+                playbook_context: None,
+            },
+        };
+        let deleted = || DomainEvent::NodeDeleted {
+            id: "n".into(),
+            node_type: "text".into(),
+        };
+        assert!(is_pulled_node_delete(&env(
+            deleted(),
+            Some(nodespace_sync::echo::SYNC_SERVICE_CLIENT_ID)
+        )));
+        assert!(!is_pulled_node_delete(&env(deleted(), None)));
+        assert!(!is_pulled_node_delete(&env(deleted(), Some("desktop-ui"))));
     }
 
     /// An archived document root is workspace content like any other: archiving is a

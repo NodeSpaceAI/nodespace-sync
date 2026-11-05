@@ -612,6 +612,22 @@ pub async fn retry_pending_deletes_restoring(
     conflicts: Option<&ConflictHandling>,
     cloud_time: &CloudTimeCache,
 ) -> usize {
+    retry_pending_deletes_settling_edges(writer, jwt, state, conflicts, cloud_time)
+        .await
+        .0
+}
+
+/// [`retry_pending_deletes_restoring`], which also deletes in the cloud the recorded
+/// mention edges of each note whose delete the cloud has now taken (a note whose delete
+/// was only queued keeps them until here). The second value is `true` when such an edge
+/// delete failed: the edges stay recorded and a sweep pass should retire them.
+pub async fn retry_pending_deletes_settling_edges(
+    writer: &PostgrestWriter,
+    jwt: &str,
+    state: &Arc<Mutex<SyncStateManager>>,
+    conflicts: Option<&ConflictHandling>,
+    cloud_time: &CloudTimeCache,
+) -> (usize, bool) {
     let (cleared, not_applied, tombstoned) =
         drain_pending_deletes_collecting(writer, jwt, state).await;
     for (id, row) in &tombstoned {
@@ -633,7 +649,59 @@ pub async fn retry_pending_deletes_restoring(
             }
         }
     }
-    cleared
+    // The notes the cloud holds as deleted now: those this drain tombstoned, and the
+    // refused ones that are tombstones (not the ones restored).
+    let mut gone: Vec<String> = tombstoned.iter().map(|(id, _)| id.clone()).collect();
+    let mut edges_failed = false;
+    if !not_applied.is_empty() {
+        match writer.deleted_node_ids(jwt, &not_applied).await {
+            Ok(deleted) => gone.extend(
+                not_applied
+                    .iter()
+                    .filter(|id| deleted.contains(*id))
+                    .cloned(),
+            ),
+            Err(_) => edges_failed = true,
+        }
+    }
+    for id in gone {
+        if writer.exists_locally(&id).await == Some(true) {
+            continue;
+        }
+        if delete_recorded_mention_edges(writer, jwt, state, &id)
+            .await
+            .is_err()
+        {
+            edges_failed = true;
+            break;
+        }
+    }
+    (cleared, edges_failed)
+}
+
+/// Delete in the cloud the recorded mention edges of the deleted note `node_id` (see
+/// `SupabasePushConsumer::delete_mention_edges_of_deleted_note`), in batches, and forget
+/// the ones the cloud answered for. The first failed request is returned and stops the
+/// rest; edges not answered for stay recorded.
+async fn delete_recorded_mention_edges(
+    writer: &PostgrestWriter,
+    jwt: &str,
+    state: &Arc<Mutex<SyncStateManager>>,
+    node_id: &str,
+) -> Result<()> {
+    let edges: Vec<(String, String, String)> = state
+        .lock()
+        .await
+        .recorded_mention_edges_of(node_id)
+        .into_iter()
+        .map(|(source, target)| (edge_id(&source, &target, "mentions"), source, target))
+        .collect();
+    let answered = writer.delete_relationships_batch(jwt, &edges).await?;
+    let mut st = state.lock().await;
+    for id in answered {
+        st.forget_edge_endpoints(&id);
+    }
+    Ok(())
 }
 
 /// The drain itself: `(entries shed, ids whose delete matched no row, the tombstoned
@@ -2858,11 +2926,17 @@ where
                     journal_unseen_cloud_text(self.conflicts.as_ref(), state, &node_id, row).await;
                 }
                 self.clear_delete_retry(&node_id).await;
+                self.delete_mention_edges_of_deleted_note(&node_id, false)
+                    .await;
             }
             Ok((WriteOutcome::NotApplied, _)) => {
                 debug!(node_id, "supabase push delete: absent / RLS-rejected");
                 self.clear_delete_retry(&node_id).await;
                 self.handle_delete_not_applied(&node_id).await;
+                // Only a note the cloud holds as deleted loses its edges: a refused
+                // delete that brought the note back leaves them alone.
+                self.delete_mention_edges_of_deleted_note(&node_id, true)
+                    .await;
             }
             // Transport fault / 5xx — the delete did NOT reach the cloud. Letting
             // this propagate would drop it for good: the local row is already gone,
@@ -2942,7 +3016,7 @@ where
                 _ => *last = Some(Instant::now()),
             }
         }
-        retry_pending_deletes_restoring(
+        let (_, edges_failed) = retry_pending_deletes_settling_edges(
             &self.writer,
             &self.token(),
             state,
@@ -2950,6 +3024,9 @@ where
             &self.cloud_time,
         )
         .await;
+        if edges_failed {
+            self.note_push_failed();
+        }
     }
 
     /// Park `node_id`'s failed cloud delete durably so a later drain re-issues it.
@@ -3153,6 +3230,47 @@ where
                 Ok(())
             }
             Err(e) => Err(e),
+        }
+    }
+
+    /// The cloud now holds `node_id` as deleted: delete in the cloud the mention edges
+    /// recorded for it. Deleting a note removes its edge rows locally with no edge event,
+    /// so nothing else would send these deletes. They go in one request per 100 and are
+    /// forgotten once answered, so an edge between two deleted notes is sent once. With
+    /// `confirm`, the cloud row is read first and nothing is sent unless it is a
+    /// tombstone (a refused delete may have brought the note back). A failure leaves the
+    /// edges recorded and asks for a sweep pass, which retires them.
+    async fn delete_mention_edges_of_deleted_note(&self, node_id: &str, confirm: bool) {
+        let Some(state) = &self.sync_state else {
+            return;
+        };
+        if state
+            .lock()
+            .await
+            .recorded_mention_edges_of(node_id)
+            .is_empty()
+        {
+            return;
+        }
+        let jwt = self.token();
+        if confirm {
+            match self
+                .writer
+                .deleted_node_ids(&jwt, &[node_id.to_string()])
+                .await
+            {
+                Ok(deleted) if deleted.contains(node_id) => {}
+                Ok(_) => return,
+                Err(e) => {
+                    debug!(node_id, error = %e, "supabase push: could not confirm the note is deleted — its mention edges stay for the sweep");
+                    self.note_push_failed();
+                    return;
+                }
+            }
+        }
+        if let Err(e) = delete_recorded_mention_edges(&self.writer, &jwt, state, node_id).await {
+            warn!(node_id, error = %e, "supabase push: mention edge delete of a deleted note failed — the mention sweep retries");
+            self.note_push_failed();
         }
     }
 
@@ -4650,6 +4768,349 @@ mod tests {
             );
         }
         assert!(state.lock().await.edge_endpoints(&id).is_none());
+    }
+
+    /// A PostgREST that takes node tombstones and edge deletes (answering each with a
+    /// row); the read of which nodes are deleted answers `deleted_nodes`.
+    fn node_and_edge_delete_script(
+        deleted_nodes: &'static [&'static str],
+    ) -> Arc<crate::push::test_server::Script> {
+        Arc::new(move |_, path| {
+            if let Some(rest) = path.strip_prefix("/rest/v1/nodes?id=eq.") {
+                let id = rest.split('&').next().unwrap_or_default();
+                (200, format!(r#"[{{"id":"{id}","version":2}}]"#))
+            } else if path.starts_with("/rest/v1/nodes") && path.contains("is_deleted=eq.true") {
+                let rows: Vec<String> = deleted_nodes
+                    .iter()
+                    .map(|id| format!(r#"{{"id":"{id}"}}"#))
+                    .collect();
+                (200, format!("[{}]", rows.join(",")))
+            } else if path.starts_with("/rest/v1/relationships") {
+                (200, r#"[{"id":"x"}]"#.to_string())
+            } else {
+                (500, format!("unexpected request: {path}"))
+            }
+        })
+    }
+
+    /// The edge ids named by the edge deletes a recording server saw, and how many
+    /// requests carried them.
+    fn edge_deletes(
+        requests: &Arc<std::sync::Mutex<Vec<crate::push::test_server::Recorded>>>,
+    ) -> (Vec<String>, usize) {
+        let heads: Vec<String> = requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.head.starts_with("DELETE /rest/v1/relationships?"))
+            .map(|r| r.head.clone())
+            .collect();
+        let ids = heads
+            .iter()
+            .flat_map(|h| {
+                h.replace("%22", " ")
+                    .split(|c: char| !(c.is_ascii_hexdigit() || c == '-'))
+                    .filter(|t| t.len() == 36)
+                    .map(str::to_string)
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        (ids, heads.len())
+    }
+
+    async fn state_in(dir: &std::path::Path) -> Arc<Mutex<SyncStateManager>> {
+        Arc::new(Mutex::new(
+            SyncStateManager::load(dir.join("state.json")).unwrap(),
+        ))
+    }
+
+    /// Deleting a note removes its edge rows locally with no edge event, so once the
+    /// cloud has taken the note's delete the delete of the mention edges recorded for it
+    /// (as source or as target) goes by id, in one request, and only those.
+    #[tokio::test]
+    async fn deleting_a_note_deletes_its_recorded_mention_edges_by_id() {
+        let (base, _seen, requests) =
+            crate::push::test_server::spawn_recording(node_and_edge_delete_script(&[])).await;
+        let dir = tempfile::tempdir().unwrap();
+        let state = state_in(dir.path()).await;
+        let out = edge_id("note-a", "note-b", "mentions");
+        let inc = edge_id("note-c", "note-a", "mentions");
+        let other = edge_id("note-d", "note-e", "mentions");
+        let child = edge_id("note-a", "note-x", "has_child");
+        {
+            let mut st = state.lock().await;
+            st.record_edge_endpoints(&out, "note-a", "note-b");
+            st.record_edge_endpoints(&inc, "note-c", "note-a");
+            st.record_edge_endpoints(&other, "note-d", "note-e");
+            st.record_edge_endpoints(&child, "note-a", "note-x");
+        }
+        let consumer = test_consumer_with_state(
+            &base,
+            no_fetch as fn(String) -> GateFut,
+            Some(state.clone()),
+        );
+
+        consumer
+            .handle_node_delete("note-a".to_string(), None)
+            .await
+            .unwrap();
+
+        let (mut sent, n) = edge_deletes(&requests);
+        sent.sort();
+        let mut want = vec![out.clone(), inc.clone()];
+        want.sort();
+        assert_eq!(sent, want, "both mention edges of the note, by id");
+        assert_eq!(n, 1, "in one request");
+        let st = state.lock().await;
+        assert!(st.edge_endpoints(&out).is_none() && st.edge_endpoints(&inc).is_none());
+        assert!(st.edge_endpoints(&other).is_some(), "another note's edge");
+        assert!(
+            st.edge_endpoints(&child).is_some(),
+            "a parent edge is not a mention"
+        );
+        let reqs = requests.lock().unwrap();
+        let node_at = reqs
+            .iter()
+            .position(|r| r.head.starts_with("PATCH /rest/v1/nodes?id=eq.note-a"))
+            .expect("the note's own delete");
+        let edge_at = reqs
+            .iter()
+            .position(|r| r.head.starts_with("DELETE /rest/v1/relationships?"))
+            .unwrap();
+        assert!(node_at < edge_at, "the edges go after the note's delete");
+    }
+
+    /// The rig's clean-up: many linked notes deleted together. Every edge between them
+    /// is deleted exactly once, whatever the number (no cap), and none is left recorded.
+    #[tokio::test]
+    async fn deleting_many_linked_notes_deletes_every_mention_edge_once() {
+        let (base, _seen, requests) =
+            crate::push::test_server::spawn_recording(node_and_edge_delete_script(&[])).await;
+        let dir = tempfile::tempdir().unwrap();
+        let state = state_in(dir.path()).await;
+        let notes: Vec<String> = (0..12).map(|i| format!("n{i:02}")).collect();
+        let mut want = Vec::new();
+        {
+            let mut st = state.lock().await;
+            for (i, a) in notes.iter().enumerate() {
+                for b in notes.iter().skip(i + 1) {
+                    let id = edge_id(a, b, "mentions");
+                    st.record_edge_endpoints(&id, a, b);
+                    want.push(id);
+                }
+            }
+        }
+        assert!(want.len() > 60, "more edges than any removal cap");
+        let consumer = test_consumer_with_state(
+            &base,
+            no_fetch as fn(String) -> GateFut,
+            Some(state.clone()),
+        );
+
+        for n in &notes {
+            consumer.handle_node_delete(n.clone(), None).await.unwrap();
+        }
+
+        let (mut sent, _) = edge_deletes(&requests);
+        sent.sort();
+        want.sort();
+        assert_eq!(sent, want, "each edge deleted once");
+        assert!(state.lock().await.edge_endpoints_snapshot().is_empty());
+    }
+
+    /// More edges than one request holds go in chunks of 100.
+    #[tokio::test]
+    async fn mention_edge_deletes_are_batched_at_a_hundred() {
+        let (base, _seen, requests) =
+            crate::push::test_server::spawn_recording(node_and_edge_delete_script(&[])).await;
+        let dir = tempfile::tempdir().unwrap();
+        let state = state_in(dir.path()).await;
+        {
+            let mut st = state.lock().await;
+            for i in 0..250 {
+                let t = format!("t{i:03}");
+                st.record_edge_endpoints(&edge_id("hub", &t, "mentions"), "hub", &t);
+            }
+        }
+        let consumer = test_consumer_with_state(
+            &base,
+            no_fetch as fn(String) -> GateFut,
+            Some(state.clone()),
+        );
+
+        consumer
+            .handle_node_delete("hub".to_string(), None)
+            .await
+            .unwrap();
+
+        let (ids, n) = edge_deletes(&requests);
+        assert_eq!((ids.len(), n), (250, 3));
+        assert!(state.lock().await.edge_endpoints_snapshot().is_empty());
+    }
+
+    /// An edge delete that fails leaves the edges recorded and asks for a sweep pass
+    /// (the retry trigger); the first failed request stops the rest.
+    #[tokio::test]
+    async fn a_failed_mention_edge_delete_stays_recorded_and_arms_a_retry() {
+        let script: Arc<crate::push::test_server::Script> = Arc::new(|_, path| {
+            if path.starts_with("/rest/v1/nodes?id=eq.") {
+                (200, r#"[{"id":"note-a","version":2}]"#.to_string())
+            } else {
+                (503, "upstream unavailable".to_string())
+            }
+        });
+        let (base, _seen, requests) = crate::push::test_server::spawn_recording(script).await;
+        let dir = tempfile::tempdir().unwrap();
+        let state = state_in(dir.path()).await;
+        {
+            let mut st = state.lock().await;
+            for i in 0..150 {
+                let t = format!("t{i:03}");
+                st.record_edge_endpoints(&edge_id("note-a", &t, "mentions"), "note-a", &t);
+            }
+        }
+        let signal = Arc::new(Notify::new());
+        let mut consumer = test_consumer_with_state(
+            &base,
+            no_fetch as fn(String) -> GateFut,
+            Some(state.clone()),
+        );
+        consumer.push_failed = Some(signal.clone());
+
+        consumer
+            .handle_node_delete("note-a".to_string(), None)
+            .await
+            .unwrap();
+
+        assert_eq!(state.lock().await.edge_endpoints_snapshot().len(), 150);
+        tokio::time::timeout(std::time::Duration::from_secs(1), signal.notified())
+            .await
+            .expect("a sweep pass is asked for");
+        assert_eq!(edge_deletes(&requests).1, 1, "stopped at the first failure");
+    }
+
+    /// A delete the database refuses (zero rows) while the cloud still holds the note
+    /// live (it may be brought back) deletes none of its edges; a refusal that finds a
+    /// tombstone does.
+    #[tokio::test]
+    async fn a_refused_node_delete_keeps_the_edges_unless_the_note_is_a_tombstone() {
+        for (deleted_nodes, expect_delete) in [(&[][..], false), (&["note-a"][..], true)] {
+            let script: Arc<crate::push::test_server::Script> = {
+                let inner = node_and_edge_delete_script(deleted_nodes);
+                Arc::new(move |n, path| {
+                    if path.starts_with("/rest/v1/nodes?id=eq.note-a") {
+                        (200, "[]".to_string())
+                    } else {
+                        inner(n, path)
+                    }
+                })
+            };
+            let (base, _seen, requests) = crate::push::test_server::spawn_recording(script).await;
+            let dir = tempfile::tempdir().unwrap();
+            let state = state_in(dir.path()).await;
+            let id = edge_id("note-a", "note-b", "mentions");
+            state
+                .lock()
+                .await
+                .record_edge_endpoints(&id, "note-a", "note-b");
+            let consumer = test_consumer_with_state(
+                &base,
+                no_fetch as fn(String) -> GateFut,
+                Some(state.clone()),
+            );
+
+            consumer
+                .handle_node_delete("note-a".to_string(), None)
+                .await
+                .unwrap();
+
+            assert_eq!(edge_deletes(&requests).1 == 1, expect_delete);
+            assert_eq!(
+                state.lock().await.edge_endpoints(&id).is_none(),
+                expect_delete
+            );
+        }
+    }
+
+    /// A note delete that only reaches the outbox (offline, a 5xx) deletes no edge; when
+    /// the drain finally gets the delete through, the edges go then.
+    #[tokio::test]
+    async fn queued_note_delete_sends_its_edge_deletes_when_the_retry_lands() {
+        let script: Arc<crate::push::test_server::Script> = Arc::new(|nth, path| {
+            if path.starts_with("/rest/v1/nodes?id=eq.note-a") {
+                if nth == 1 {
+                    (503, "upstream unavailable".to_string())
+                } else {
+                    (200, r#"[{"id":"note-a","version":2}]"#.to_string())
+                }
+            } else if path.starts_with("/rest/v1/relationships") {
+                (200, r#"[{"id":"x"}]"#.to_string())
+            } else {
+                (500, format!("unexpected request: {path}"))
+            }
+        });
+        let (base, _seen, requests) = crate::push::test_server::spawn_recording(script).await;
+        let dir = tempfile::tempdir().unwrap();
+        let state = state_in(dir.path()).await;
+        let id = edge_id("note-a", "note-b", "mentions");
+        state
+            .lock()
+            .await
+            .record_edge_endpoints(&id, "note-a", "note-b");
+        let consumer = test_consumer_with_state(
+            &base,
+            no_fetch as fn(String) -> GateFut,
+            Some(state.clone()),
+        );
+
+        consumer
+            .handle_node_delete("note-a".to_string(), None)
+            .await
+            .unwrap();
+        assert_eq!(edge_deletes(&requests).1, 0, "the delete is only queued");
+        assert!(state.lock().await.edge_endpoints(&id).is_some());
+
+        consumer.drain_pending_deletes().await;
+
+        assert_eq!(edge_deletes(&requests).0, vec![id.clone()]);
+        assert!(state.lock().await.edge_endpoints(&id).is_none());
+    }
+
+    /// A delete applied from the cloud (the sync origin tag) is not this device's to
+    /// send: it deletes no edge here.
+    #[tokio::test]
+    async fn a_node_delete_from_the_cloud_sends_no_edge_delete() {
+        let (base, _seen, requests) =
+            crate::push::test_server::spawn_recording(node_and_edge_delete_script(&[])).await;
+        let dir = tempfile::tempdir().unwrap();
+        let state = state_in(dir.path()).await;
+        let id = edge_id("note-a", "note-b", "mentions");
+        state
+            .lock()
+            .await
+            .record_edge_endpoints(&id, "note-a", "note-b");
+        let consumer = test_consumer_with_state(
+            &base,
+            no_fetch as fn(String) -> GateFut,
+            Some(state.clone()),
+        );
+
+        consumer
+            .handle_event(EventEnvelope {
+                event: DomainEvent::NodeDeleted {
+                    id: "note-a".to_string(),
+                    node_type: "text".to_string(),
+                },
+                metadata: nodespace_core::EventMetadata {
+                    source_client_id: Some(crate::echo::SYNC_SERVICE_CLIENT_ID.to_string()),
+                    playbook_context: None,
+                },
+            })
+            .await
+            .unwrap();
+
+        assert!(requests.lock().unwrap().is_empty());
+        assert!(state.lock().await.edge_endpoints(&id).is_some());
     }
 
     /// A mention that reaches the push consumer with the Sync client's tag came from
