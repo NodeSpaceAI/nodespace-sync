@@ -8,7 +8,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use nodespace_sync::pull::membership::call_membership_rpc;
 use serde::Deserialize;
@@ -19,6 +20,14 @@ use tracing::{debug, info};
 pub(super) const MAX_IDS_PER_CALL: usize = 100;
 
 const RPC: &str = "get_deleted_text";
+
+/// After the RPC answered 404 (a tenant without the retention migration) no call is made
+/// for this long.
+const ABSENT_WINDOW: Duration = Duration::from_secs(600);
+/// After a transport fault, a timeout or a server/auth error no call is made for this long.
+const FAULT_COOLDOWN: Duration = Duration::from_secs(60);
+/// The longest one call may take when a single note's copy waits on it (the per-row apply).
+pub(super) const SINGLE_CALL_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Deserialize)]
 struct RetainedRow {
@@ -37,6 +46,10 @@ pub struct RetainedTextReader {
     token: watch::Receiver<String>,
     /// The first failed read is logged at info; later ones at debug.
     logged: Arc<AtomicBool>,
+    /// No call before this instant (see [`ABSENT_WINDOW`], [`FAULT_COOLDOWN`]).
+    paused_until: Arc<Mutex<Option<Instant>>>,
+    absent_window: Duration,
+    fault_cooldown: Duration,
 }
 
 impl RetainedTextReader {
@@ -57,7 +70,19 @@ impl RetainedTextReader {
             schema,
             token,
             logged: Arc::new(AtomicBool::new(false)),
+            paused_until: Arc::new(Mutex::new(None)),
+            absent_window: ABSENT_WINDOW,
+            fault_cooldown: FAULT_COOLDOWN,
         }
+    }
+
+    fn paused(&self) -> bool {
+        let g = self.paused_until.lock().unwrap_or_else(|p| p.into_inner());
+        g.is_some_and(|until| Instant::now() < until)
+    }
+
+    fn pause_for(&self, d: Duration) {
+        *self.paused_until.lock().unwrap_or_else(|p| p.into_inner()) = Some(Instant::now() + d);
     }
 
     fn note_failure(&self, what: &str) {
@@ -77,7 +102,19 @@ impl RetainedTextReader {
     /// The retained text of each id the cloud answers for, in batches of at most
     /// [`MAX_IDS_PER_CALL`]. An id the cloud does not answer, an empty text, and every
     /// failure are simply missing from the result.
+    #[cfg(test)]
     pub(super) async fn read(&self, ids: &[String]) -> HashMap<String, String> {
+        self.read_within(ids, None).await
+    }
+
+    /// [`Self::read`] with each call bounded by `timeout` (none: the client's own).
+    /// While the RPC is known absent or the cloud is in a fault cooldown, nothing is
+    /// sent and the answer is empty at once.
+    pub(super) async fn read_within(
+        &self,
+        ids: &[String],
+        timeout: Option<Duration>,
+    ) -> HashMap<String, String> {
         let mut out = HashMap::new();
         let mut unique: Vec<&String> = Vec::new();
         let mut seen = HashSet::new();
@@ -87,9 +124,12 @@ impl RetainedTextReader {
             }
         }
         for batch in unique.chunks(MAX_IDS_PER_CALL) {
+            if self.paused() {
+                break;
+            }
             let jwt = self.token.borrow().clone();
             let args = serde_json::json!({ "p_ids": batch });
-            let (status, body) = match call_membership_rpc(
+            let call = call_membership_rpc(
                 &self.http,
                 &self.base_url,
                 &self.anon_key,
@@ -97,18 +137,30 @@ impl RetainedTextReader {
                 &jwt,
                 RPC,
                 &args,
-            )
-            .await
-            {
+            );
+            let answer = match timeout {
+                Some(t) => tokio::time::timeout(t, call)
+                    .await
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("get_deleted_text timed out"))),
+                None => call.await,
+            };
+            let (status, body) = match answer {
                 Ok(r) => r,
                 Err(_) => {
                     self.note_failure("request failed");
-                    continue;
+                    self.pause_for(self.fault_cooldown);
+                    break;
                 }
             };
+            if status == 404 {
+                self.note_failure("the cloud has no get_deleted_text");
+                self.pause_for(self.absent_window);
+                break;
+            }
             if !(200..300).contains(&status) {
                 self.note_failure(&format!("HTTP {status}"));
-                continue;
+                self.pause_for(self.fault_cooldown);
+                break;
             }
             let Ok(rows) = serde_json::from_str::<Vec<RetainedRow>>(&body) else {
                 self.note_failure("unreadable answer");
@@ -176,15 +228,20 @@ mod tests {
     /// back and nothing fails; so do server errors and garbage.
     #[tokio::test]
     async fn an_absent_or_failing_rpc_yields_nothing() {
+        // each failure on its own reader: the first one starts a pause
+        for (status, body) in [
+            ("404 Not Found", r#"{"code":"PGRST202"}"#),
+            ("401 Unauthorized", "{}"),
+            ("403 Forbidden", "{}"),
+            ("500 Internal Server Error", r#"{"message":"boom"}"#),
+        ] {
+            let fake = FakePostgrest::start().await;
+            fake.rpc(RPC, status, body);
+            assert!(reader(&fake).await.read(&["a".into()]).await.is_empty());
+        }
         let fake = FakePostgrest::start().await;
-        // no rpc registered: the fake answers 404
-        let r = reader(&fake).await;
-        assert!(r.read(&["a".into()]).await.is_empty());
-        fake.rpc(RPC, "500 Internal Server Error", r#"{"message":"boom"}"#);
-        assert!(r.read(&["a".into()]).await.is_empty());
         fake.rpc(RPC, "200 OK", "not json");
-        assert!(r.read(&["a".into()]).await.is_empty());
-        assert_eq!(fake.rpc_calls(RPC).len(), 3);
+        assert!(reader(&fake).await.read(&["a".into()]).await.is_empty());
         let dead = RetainedTextReader::new(
             "http://127.0.0.1:1".into(),
             "anon".into(),
@@ -192,5 +249,67 @@ mod tests {
             watch::channel(String::new()).1,
         );
         assert!(dead.read(&["a".into()]).await.is_empty());
+    }
+
+    /// A 404 stops further requests for the window; a fault stops them for the
+    /// cooldown, after which a call is made again.
+    #[tokio::test]
+    async fn an_absent_rpc_and_a_fault_pause_further_calls() {
+        // absent: the second and third reads send nothing
+        let fake = FakePostgrest::start().await;
+        let r = reader(&fake).await;
+        for _ in 0..3 {
+            assert!(r.read(&["a".into()]).await.is_empty());
+        }
+        assert_eq!(fake.requests().len(), 1, "one request, then paused");
+
+        // fault: paused for the cooldown, then asked again
+        let fake = FakePostgrest::start().await;
+        fake.rpc(RPC, "500 Internal Server Error", "{}");
+        let mut r = reader(&fake).await;
+        r.fault_cooldown = Duration::from_millis(300);
+        r.read(&["a".into()]).await;
+        r.read(&["a".into()]).await;
+        assert_eq!(
+            fake.rpc_calls(RPC).len(),
+            1,
+            "no request inside the cooldown"
+        );
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        fake.rpc(RPC, "200 OK", r#"[{"id":"a","content":"back"}]"#);
+        let got = r.read(&["a".into()]).await;
+        assert_eq!(fake.rpc_calls(RPC).len(), 2, "asked again after it");
+        assert_eq!(got["a"], "back");
+
+        // the absent window also ends
+        let fake = FakePostgrest::start().await;
+        let mut r = reader(&fake).await;
+        r.absent_window = Duration::from_millis(300);
+        r.read(&["a".into()]).await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        r.read(&["a".into()]).await;
+        assert_eq!(fake.requests().len(), 2);
+    }
+
+    /// A call that hangs is cut at the given timeout and starts the cooldown.
+    #[tokio::test]
+    async fn a_hung_call_is_cut_at_the_timeout() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((s, _)) = l.accept().await {
+                held.push(s);
+            }
+        });
+        let r =
+            RetainedTextReader::new(url, "a".into(), "s".into(), watch::channel(String::new()).1);
+        let t = Instant::now();
+        let got = r
+            .read_within(&["a".into()], Some(Duration::from_millis(200)))
+            .await;
+        assert!(got.is_empty());
+        assert!(t.elapsed() < Duration::from_secs(3));
+        assert!(r.paused());
     }
 }

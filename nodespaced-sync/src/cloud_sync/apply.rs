@@ -470,12 +470,20 @@ async fn pushed_edits_of(order_cache: &OrderCache, ids: &[String]) -> HashMap<St
 /// empty when this cache has no reader or the cloud has nothing. Never waits on the
 /// cache's lock while the request runs.
 async fn retained_text_of(order_cache: &OrderCache, ids: &[String]) -> HashMap<String, String> {
+    retained_text_within(order_cache, ids, None).await
+}
+
+async fn retained_text_within(
+    order_cache: &OrderCache,
+    ids: &[String],
+    timeout: Option<std::time::Duration>,
+) -> HashMap<String, String> {
     if ids.is_empty() {
         return HashMap::new();
     }
     let reader = order_cache.lock().await.retained_text.clone();
     match reader {
-        Some(reader) => reader.read(ids).await,
+        Some(reader) => reader.read_within(ids, timeout).await,
         None => HashMap::new(),
     }
 }
@@ -542,7 +550,12 @@ async fn save_pushed_edit_of_root(
     if !pushed_edit_to_save(edit, tombstone) {
         return true;
     }
-    let cloud = retained_text_of(order_cache, std::slice::from_ref(&id)).await;
+    let cloud = retained_text_within(
+        order_cache,
+        std::slice::from_ref(&id),
+        Some(super::retained_text::SINGLE_CALL_TIMEOUT),
+    )
+    .await;
     let saved = record_superseded_edit(pushed_edit_copy(
         edit,
         cloud.get(&id).map(String::as_str),
