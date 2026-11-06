@@ -33,7 +33,10 @@ INSERT INTO auth_identities (person_node_id, supabase_uid, status, role) VALUES
   ('e2e-admin',  '11111111-0000-0000-0000-0000000000a1', 'active', 'owner'),
   ('e2e-member', '22222222-0000-0000-0000-0000000000b2', 'active', 'member');
 
--- Admin restricts the collection → auto_admin_on_restrict grants the admin admin.
+-- Admin asks to restrict the collection. The flag restricts nothing by itself (a collection
+-- is restricted when a registered person has a member_of edge into it); the
+-- nodes_auto_admin_on_restrict trigger reads the flag as the request and grants the acting
+-- admin admin through grant_actor_admin, and that member_of edge is what restricts it.
 SET LOCAL role authenticated;
 SELECT set_config('request.jwt.claims',
   '{"sub":"11111111-0000-0000-0000-0000000000a1","role":"authenticated"}', true);

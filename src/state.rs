@@ -2748,10 +2748,6 @@ mod tests {
         );
     }
 
-    /// A has_child edge id → endpoints mapping recorded and saved by one
-    /// `SyncStateManager` instance must be readable by a completely separate
-    /// instance loaded from the same path afterward — the durability a
-    /// process restart depends on to resolve a later `RelDeleteById`.
     /// The by-node index answers the same as a scan would, through every way the recorded
     /// edges change: a re-record with other endpoints, a forget, the membership drop and
     /// the workspace reset, and a fresh load.
@@ -2816,6 +2812,10 @@ mod tests {
         );
     }
 
+    /// A has_child edge id → endpoints mapping recorded and saved by one
+    /// `SyncStateManager` instance must be readable by a completely separate
+    /// instance loaded from the same path afterward — the durability a
+    /// process restart depends on to resolve a later `RelDeleteById`.
     #[test]
     fn edge_endpoints_round_trip_across_a_fresh_load() {
         let dir = tempdir().unwrap();

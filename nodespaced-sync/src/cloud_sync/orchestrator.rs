@@ -6370,6 +6370,49 @@ mod tests {
         assert!(sync_state.lock().await.edge_endpoints(&id).is_none());
     }
 
+    /// A recorded mention edge the gate holds for good (an admitted chat's edge while the
+    /// workspace is not typed) must not keep a retry going: the sweep pass sends nothing,
+    /// leaves the edge recorded and owes no retry, so the backoff is reset rather than
+    /// escalated and nothing re-arms a timer after each pass. The pulled-delete path is
+    /// the same (the held ids are not even asked about).
+    #[tokio::test]
+    async fn a_permanently_held_mention_edge_owes_no_retry_pass_after_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, _) = local_node_with_edits(dir.path(), &[]).await;
+        let (base, seen) = spawn_scripted_cloud(cloud_with_probe(true)).await;
+        let (mut ctx, sync_state) =
+            scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        let setting = nodespace_sync::chat_policy::ChatSyncSetting::unknown();
+        setting.set_read(Some(true));
+        setting.set_private_collection(Some("eeeeeeee-0000-0000-0000-00000000000a"));
+        setting.record_created_here("chat-1");
+        setting.record_created_here("msg-1");
+        let gate = ChatGate::by_type_only().with_setting(setting);
+        gate.note_chat("chat-1");
+        gate.note_chat("msg-1");
+        ctx.writer = ctx.writer.clone().with_chat_gate(gate);
+        assert!(!ctx.writer.typed_wire().is_typed());
+        let id = nodespace_sync::push::supabase::edge_id("chat-1", "msg-1", "mentions");
+        sync_state
+            .lock()
+            .await
+            .record_edge_endpoints(&id, "chat-1", "msg-1");
+
+        for pass in 0..3 {
+            let retry = ctx
+                .push_unsynced_mentions_once("jwt", &CancellationToken::new())
+                .await
+                .unwrap();
+            assert!(!retry, "pass {pass}: a held edge asks for no retry");
+        }
+        let retry = ctx
+            .retire_mentions_of_deleted_notes("jwt", &CancellationToken::new(), &["chat-1".into()])
+            .await;
+        assert!(!retry, "the pulled-delete path asks for none either");
+        assert!(sync_state.lock().await.edge_endpoints(&id).is_some());
+        assert!(deletes_of(&seen).is_empty(), "nothing was sent");
+    }
+
     /// A note gone from this device while the cloud still holds it live (access lost,
     /// a reset) is not a delete: the workspace's edge stays.
     #[tokio::test]
