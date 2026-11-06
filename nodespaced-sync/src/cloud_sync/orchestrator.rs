@@ -6332,18 +6332,14 @@ mod tests {
         let node = ns.get_node(MENTION_TGT).await.unwrap().unwrap();
         ns.delete_node(MENTION_TGT, node.version).await.unwrap();
         let before = deletes_of(&seen).len();
-        let delete_event = |source: Option<&str>| EventEnvelope {
-            event: DomainEvent::NodeDeleted {
-                id: MENTION_TGT.to_string(),
-                node_type: "text".to_string(),
-            },
-            metadata: nodespace_core::EventMetadata {
-                source_client_id: source.map(str::to_string),
-                playbook_context: None,
-            },
+        let deleted = || DomainEvent::NodeDeleted {
+            id: MENTION_TGT.to_string(),
+            node_type: "text".to_string(),
         };
 
-        events_tx.send(delete_event(Some("tauri-main"))).unwrap();
+        events_tx
+            .send(envelope(deleted(), Some("tauri-main")))
+            .unwrap();
         tokio::time::sleep(Duration::from_millis(500)).await;
         assert_eq!(
             deletes_of(&seen).len(),
@@ -6352,9 +6348,10 @@ mod tests {
         );
 
         events_tx
-            .send(delete_event(Some(
-                nodespace_sync::echo::SYNC_SERVICE_CLIENT_ID,
-            )))
+            .send(envelope(
+                deleted(),
+                Some(nodespace_sync::echo::SYNC_SERVICE_CLIENT_ID),
+            ))
             .unwrap();
         let landed = until_true(|| deletes_of(&seen).len() > before).await;
         cancel.cancel();
