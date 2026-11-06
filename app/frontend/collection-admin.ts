@@ -150,6 +150,8 @@ export const OPEN_CONFIRM_BUTTON_LABEL = 'Yes, open to everyone';
 export const OPEN_EXPLANATION = 'This collection is open: everyone in the workspace can see and edit it. Adding a person limits it to the people on this list, and you become its admin.';
 export const RESTRICTED_EXPLANATION = 'Only the people on this list can use this collection. Their level decides what they can do. Admins decide who is on the list.';
 export const BACKSTOP_NOTE = 'This collection has no admin. You can manage it because you own the workspace: make someone an admin, or open it to everyone.';
+/** Shown while the session is down: the screen is the last known state and changes are off until the connection returns. */
+export const OFFLINE_NOTE = 'You are offline. This is what was last known; changes are off until the connection returns.';
 export const PRIVATE_NOTE = 'This collection is private to its owner. Nobody else can see it, and its access cannot be changed here.';
 export const NO_LONGER_ALLOWED = "You can't change who can use this collection. If this changed while the window was open, close it and open it again.";
 /** Shown once a change went through and left the caller with nothing more to do here (the collection has an admin now, or it is open). */

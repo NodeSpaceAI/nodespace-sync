@@ -201,6 +201,31 @@ export function viewOfStatus(status: SyncStatus | null): AccountView {
   }
 }
 
+// ─── The hold-off before "Connecting" ────────────────────────────────────────────────────
+
+/** How long a steady session keeps its status when it drops to Connecting: a routine socket close is over in about half a second. */
+export const CONNECTING_HOLD_OFF_MS = 1500;
+
+const isSteady = (view: AccountView) => view.kind === 'signed-in' && (view.health === 'connected' || view.health === 'syncing');
+const isConnecting = (view: AccountView) => view.kind === 'signed-in' && view.health === 'connecting';
+
+/** What the card remembers to hold "Connecting" off: the last steady view, and whether the hold-off has run out. */
+export type Hold = { steady: AccountView | null; expired: boolean };
+export const noHold: Hold = { steady: null, expired: false };
+
+/** The hold after `view` arrived: a steady view is remembered, Connecting after one keeps it, anything else forgets it. */
+export function stepHold(hold: Hold, view: AccountView): Hold {
+  if (isSteady(view)) return { steady: view, expired: false };
+  if (isConnecting(view) && hold.steady) return hold;
+  return noHold;
+}
+
+/** Whether the hold-off timer should be running: a steady session dropped to Connecting and the wait is not over. */
+export const holdingOff = (hold: Hold, view: AccountView): boolean => isConnecting(view) && hold.steady !== null && !hold.expired;
+
+/** The view to show: the last steady one while the hold-off runs, else the real one. */
+export const viewShown = (hold: Hold, view: AccountView): AccountView => (holdingOff(hold, view) ? hold.steady! : view);
+
 /** What the card remembers between events. */
 export type AccountState = {
   /** Whether the first status read finished (successfully or not). */

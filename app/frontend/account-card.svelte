@@ -21,6 +21,11 @@
     SIGN_IN_WAIT_MS,
     WORKSPACE_STATUS_LABELS,
     boundWorkspace,
+    CONNECTING_HOLD_OFF_MS,
+    holdingOff,
+    noHold,
+    stepHold,
+    viewShown,
     initialAccountState,
     onSignInEnded,
     onSignInStarted,
@@ -34,6 +39,7 @@
     viewOf,
     workspaceAction,
     type AccountState,
+    type Hold,
     type Workspace
   } from './account';
   import {
@@ -60,7 +66,21 @@
   let actionError = $state('');
   let waitTimer: ReturnType<typeof setTimeout> | undefined;
 
-  const view = $derived(viewOf(account));
+  const current = $derived(viewOf(account));
+  // A steady session that drops to Connecting keeps showing its status for a moment: a routine
+  // socket close would otherwise flash Connecting. The wait ends early when anything else arrives.
+  let hold = $state.raw<Hold>(noHold);
+  let holdTimer: ReturnType<typeof setTimeout> | undefined;
+  $effect(() => {
+    const next = stepHold(hold, current);
+    if (next.steady !== hold.steady || next.expired !== hold.expired) hold = next;
+    clearTimeout(holdTimer);
+    if (holdingOff(next, current)) {
+      holdTimer = setTimeout(() => (hold = { ...hold, expired: true }), CONNECTING_HOLD_OFF_MS);
+    }
+    return () => clearTimeout(holdTimer);
+  });
+  const view = $derived(viewShown(hold, current));
   const attempting = $derived(account.attempt);
   const workspace = $derived(boundWorkspace(workspaces));
   const others = $derived(otherWorkspaces(workspaces));
