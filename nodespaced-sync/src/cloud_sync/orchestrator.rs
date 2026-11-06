@@ -111,6 +111,10 @@ const BULK_CATCH_UP_RETRY_CAP: Duration = Duration::from_secs(5 * 60);
 /// channel's own lock, and whoever cancels a session sends its own final status after
 /// cancelling, so a late write either lands before that status (and is replaced) or sees the
 /// cancel and is dropped.
+///
+/// A live session's status is whatever was published last: the connection bridge's
+/// status replaces one other code set (a second workspace's bind failure, a sign-in
+/// started from the session), so the connection state is never masked.
 pub(super) fn publish_session_status(
     status_tx: &watch::Sender<SyncStatusEvent>,
     cancel: &CancellationToken,

@@ -26,6 +26,7 @@
     LEVELS,
     NO_LONGER_ALLOWED,
     NOBODY_ELSE,
+    OFFLINE_NOTE,
     OPEN_CONFIRM_TITLE,
     OPEN_EXPLANATION,
     offeredLevels,
@@ -42,7 +43,7 @@
     type DirectoryEntry,
     type Refusal
   } from './collection-admin';
-  import { closeRoster, refreshState, rosterTarget } from './collab-store';
+  import { closeRoster, entryOf, isOffline, refreshState, rememberedRoster, rememberRoster, rosterTarget } from './collab-store';
   import { focusNoButton } from './dialog-focus';
   import { failureText, listMembers, listTenantMembers, openCollectionToEveryone, removeMember, setMember } from './sync-api';
 
@@ -60,7 +61,9 @@
   let busy = $state(false);
   /** The answers are being read again after a change: the controls wait, but the dialog can be closed. */
   let refreshing = $state(false);
-  const locked = $derived(busy || refreshing);
+  /** The session is down: the dialog shows what was last known and changes nothing. */
+  const offline = $derived(isOffline());
+  const locked = $derived(busy || refreshing || offline);
   /** The collection the dialog was opened for, to give focus back to its lock when it closes. */
   let openedFor = '';
   let confirmingOpen = $state(false);
@@ -108,6 +111,17 @@
       )
     ]);
     if (mine !== generation) return;
+    // Offline the reads fail: show what the dialog last read for this collection, if it read anything.
+    const known = entryOf(id);
+    const last = rememberedRoster(id);
+    if (isOffline() && last && known?.phase === 'ready' && (!state || !members.ok)) {
+      adminState = known.state;
+      roster = last.roster;
+      directory = last.directory;
+      directoryFailure = last.directoryFailure;
+      phase = 'ready';
+      return;
+    }
     if (!state) {
       adminState = null;
       failure = "The workspace could not say what you may do on this collection. Close this window and try again.";
@@ -123,6 +137,7 @@
     roster = members.value;
     directory = people.ok && Array.isArray(people.value) ? people.value : [];
     directoryFailure = people.ok ? '' : people.message;
+    rememberRoster(id, { roster, directory, directoryFailure });
     phase = 'ready';
   }
 
@@ -150,6 +165,17 @@
       });
       phase = 'loading';
       void load(id);
+    });
+  });
+
+  // The connection coming back reads the answers again, so the controls match what the database says now.
+  let wasOffline = false;
+  $effect(() => {
+    const off = offline;
+    untrack(() => {
+      const id = target;
+      if (wasOffline && !off && id) void load(id, true);
+      wasOffline = off;
     });
   });
 
@@ -202,7 +228,7 @@
 
   async function openToEveryone() {
     confirmingOpen = false;
-    if (!target || !controls.openToEveryone) return;
+    if (!target || !controls.openToEveryone || offline) return;
     await change(() => openCollectionToEveryone(target!), 'This collection is now open to everyone in the workspace.');
   }
 
@@ -250,6 +276,10 @@
         <p class="m-0" data-testid="roster-error-message">{refusal.message}</p>
         {#if refusal.guidance}<p class="m-0 mt-1" data-testid="roster-error-guidance">{refusal.guidance}</p>{/if}
       </div>
+    {/if}
+
+    {#if offline}
+      <p class="text-muted-foreground m-0 text-sm" role="status" data-testid="roster-offline">{OFFLINE_NOTE}</p>
     {/if}
 
     <svelte:boundary onerror={(error) => console.error('nodespace-sync: the collaboration dialog threw and was replaced by a message', error)}>

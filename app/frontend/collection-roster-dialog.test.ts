@@ -4,7 +4,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, mockTauriCore, render, screen, waitFor } from '@nodespace/extension-api/testing';
 import Dialog from './collection-roster-dialog.svelte';
 import { OPEN_BUTTON_LABEL, OPEN_CONFIRM_BUTTON_LABEL, type CollectionAdminState, type CollectionMember } from './collection-admin';
-import { closeRoster, invalidateStates, openRoster, rosterTarget } from './collab-store';
+import { closeRoster, forgetSession, invalidateStates, onSessionStatus, openRoster, rosterTarget } from './collab-store';
 
 const mockInvoke = vi.fn();
 vi.mock('@tauri-apps/api/core', () => mockTauriCore({ invoke: (...args: unknown[]) => mockInvoke(...args) }));
@@ -82,7 +82,59 @@ describe('the roster dialog', () => {
     cleanup();
     mockInvoke.mockReset();
     invalidateStates();
+    forgetSession();
     closeRoster();
+  });
+
+  describe('while offline', () => {
+    const me = (state_name: string) => onSessionStatus({ state_name, user_email: 'ann@example.com' });
+    const cut = () => mockInvoke.mockImplementation(async () => { throw 'The request timed out. Try again.'; });
+
+    it('keeps the open dialog as it was, marked offline, with every change off', async () => {
+      plugin();
+      me('CONNECTED');
+      await open();
+      expect(screen.queryByTestId('roster-offline')).toBeNull();
+      me('CONNECTING');
+      await waitFor(() => expect(screen.getByTestId('roster-offline')).toBeTruthy());
+      expect(rowOf('bob@example.com')).toBeTruthy();
+      expect(levelSelect('bob@example.com').disabled).toBe(true);
+      expect((screen.getByLabelText('Remove bob@example.com from this collection') as HTMLButtonElement).disabled).toBe(true);
+      expect((screen.getByTestId('open-to-everyone') as HTMLButtonElement).disabled).toBe(true);
+      expect(writes()).toEqual([]);
+    });
+
+    it('opens on the last roster it read when the reads fail, read-only; back online it reads again and offers the changes', async () => {
+      plugin();
+      me('CONNECTED');
+      await open();
+      closeRoster();
+      await waitFor(() => expect(screen.queryByTestId('roster-dialog')).toBeNull());
+      me('DISCONNECTED');
+      cut();
+      const reads = calls('list_members').length;
+      openRoster('c-1');
+      await waitFor(() => expect(calls('list_members').length).toBeGreaterThan(reads));
+      await waitFor(() => expect(screen.getByTestId('roster-offline')).toBeTruthy());
+      await waitFor(() => expect(rowOf('bob@example.com')).toBeTruthy());
+      expect(screen.queryByTestId('roster-failed')).toBeNull();
+      expect(levelSelect('bob@example.com').disabled).toBe(true);
+      plugin();
+      const before = calls('list_members').length;
+      me('CONNECTED');
+      await waitFor(() => expect(calls('list_members').length).toBeGreaterThan(before));
+      await waitFor(() => expect(screen.queryByTestId('roster-offline')).toBeNull());
+      await waitFor(() => expect(levelSelect('bob@example.com').disabled).toBe(false));
+    });
+
+    it('says the read failed when nothing was read before', async () => {
+      plugin();
+      me('DISCONNECTED');
+      cut();
+      render(Dialog);
+      openRoster('c-never');
+      await screen.findByTestId('roster-failed');
+    });
   });
 
   it('shows each member with their level as Admin, Editor or Viewer, read through ListMembers', async () => {

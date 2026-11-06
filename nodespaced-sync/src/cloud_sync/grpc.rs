@@ -4080,6 +4080,32 @@ mod tests {
         assert_eq!(rx.borrow().state, PbState::AuthRequired as i32);
     }
 
+    /// The connection bridge's status wins: a status another part of the daemon set on a
+    /// live session (a bind failure of a second workspace, a sign-in started from the
+    /// session) is replaced by the bridge's next one, whatever the earlier one said.
+    #[tokio::test]
+    async fn the_bridge_status_replaces_a_status_other_code_set_on_a_live_session() {
+        use crate::cloud_sync::orchestrator::publish_session_status;
+
+        let (tx, rx) = tokio::sync::watch::channel(SyncStatusEvent::default());
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let ev = |state: PbState, detail: &str| SyncStatusEvent {
+            state: state as i32,
+            detail: detail.into(),
+            ..Default::default()
+        };
+        publish_session_status(&tx, &cancel, ev(PbState::Connected, "connected"));
+        for other in [
+            ev(PbState::Error, "could not bind the second workspace"),
+            ev(PbState::Authenticating, "sign-in started"),
+        ] {
+            tx.send(other).unwrap();
+            publish_session_status(&tx, &cancel, ev(PbState::Syncing, "catching up with cloud"));
+            assert_eq!(rx.borrow().state, PbState::Syncing as i32);
+            assert_eq!(rx.borrow().detail, "catching up with cloud");
+        }
+    }
+
     /// S6: SignOut drops the in-memory token, wipes the persisted refresh
     /// token from the keychain (so a restart won't auto-resume), clears the
     /// surfaced identity, signals the live connection to tear down, and reflects
@@ -8507,6 +8533,95 @@ mod tests {
             svc.sync_state.lock().await.save().is_ok(),
             "the boot state is untouched"
         );
+    }
+
+    /// Switching databases while the first one's session runs ends exactly that session
+    /// and nothing else: the outgoing cancel token fires, the new database becomes the
+    /// active one, each database keeps its own live state (what the first recorded is not
+    /// in the second, on disk or in memory), and switching back resumes on the same state.
+    #[tokio::test]
+    async fn switching_databases_mid_session_keeps_each_database_its_own_state() {
+        let (svc, dir) = make_test_svc().await;
+        let a = svc
+            .manager
+            .create("A".into(), Some(dir.path().join("a.db")))
+            .await
+            .unwrap();
+        let b = svc
+            .manager
+            .create("B".into(), Some(dir.path().join("b.db")))
+            .await
+            .unwrap();
+        let (a_id, b_id) = (a.id.to_string(), b.id.to_string());
+        svc.bind_tenant(a_id.clone(), "tenant_a".into(), "c-a".into())
+            .await
+            .unwrap();
+        svc.bind_tenant(b_id.clone(), "tenant_b".into(), "c-b".into())
+            .await
+            .unwrap();
+
+        // Back to A: its session is the running one.
+        svc.activate(a_id.clone()).await.unwrap();
+        let a_cancel = svc
+            .active
+            .lock()
+            .await
+            .as_ref()
+            .and_then(|s| s.cancel.clone())
+            .expect("A runs a session");
+        assert!(!a_cancel.is_cancelled());
+        let a_state = svc.sync_state_for(&a_id).await.unwrap();
+        {
+            let mut st = a_state.lock().await;
+            st.set_bound_person_id("person-a", "uid-a");
+            st.advance_live_cursor(42);
+            st.save().unwrap();
+        }
+
+        // Switch to B while A's session is live.
+        let (synced, schema) = svc.activate(b_id.clone()).await.unwrap();
+        assert!(synced);
+        assert_eq!(schema, "tenant_b");
+        assert!(a_cancel.is_cancelled(), "A's session ends on the switch");
+        {
+            let active = svc.active.lock().await;
+            let active = active.as_ref().expect("B is active");
+            assert_eq!(active.db_id, b_id);
+            assert!(!active.cancel.as_ref().unwrap().is_cancelled());
+        }
+        let b_state = svc.sync_state_for(&b_id).await.unwrap();
+        assert!(!Arc::ptr_eq(&a_state, &b_state));
+        assert_eq!(b_state.lock().await.bound_person_id(), None);
+        assert_ne!(b_state.lock().await.last_sync_cursor(), Some(42));
+        let a_on_disk = SyncStateManager::load(super::super::sync_state_path(
+            &svc.state_root,
+            &svc.config.user_id,
+            &a_id,
+        ))
+        .unwrap();
+        assert_eq!(a_on_disk.bound_person_id(), Some("person-a"));
+        assert_eq!(a_on_disk.last_sync_cursor(), Some(42));
+        let a_ns = svc
+            .manager
+            .get_or_open(&a.id)
+            .await
+            .unwrap()
+            .node_service_grpc
+            .node_service();
+        assert_eq!(
+            crate::sync_settings::get_auth_status(&a_ns).await.unwrap(),
+            crate::sync_settings::AUTH_LOCAL,
+            "the switched-away database leaves the connected state"
+        );
+
+        // Back to A: a fresh session on the same live state.
+        svc.activate(a_id.clone()).await.unwrap();
+        assert!(Arc::ptr_eq(
+            &a_state,
+            &svc.sync_state_for(&a_id).await.unwrap()
+        ));
+        assert_eq!(a_state.lock().await.last_sync_cursor(), Some(42));
+        svc.deactivate_locked().await;
     }
 
     /// Removing the registry entry of the database a session is running on must not pull

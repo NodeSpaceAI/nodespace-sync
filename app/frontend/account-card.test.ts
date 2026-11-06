@@ -1,10 +1,10 @@
 // The account card, one test per state, with the plugin mocked at the Tauri boundary: the
 // invoke calls it makes and the `sync:status` events it listens to.
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, mockTauriCore, render, screen, waitFor } from '@nodespace/extension-api/testing';
 import AccountCard from './account-card.svelte';
 import listWorkspacesReply from './fixtures/list-workspaces.json';
-import { BIND_FAILURES, SIGN_IN_EXPLANATION, SIGN_IN_NEEDS_SERVICE, SYNC_NO_ANSWER, SYNC_UNAVAILABLE_TEXT, type SyncStatus, type Workspace } from './account';
+import { BIND_FAILURES, CONNECTING_HOLD_OFF_MS, SIGN_IN_EXPLANATION, SIGN_IN_NEEDS_SERVICE, SYNC_NO_ANSWER, SYNC_UNAVAILABLE_TEXT, type SyncStatus, type Workspace } from './account';
 
 const mockInvoke = vi.fn();
 vi.mock('@tauri-apps/api/core', () => mockTauriCore({ invoke: (...args: unknown[]) => mockInvoke(...args) }));
@@ -351,6 +351,42 @@ describe('the Sync account card', () => {
     await screen.findByTestId('account-email');
     emit(status('AUTH_REQUIRED', { detail: 'signed out' }));
     await screen.findByTestId('account-signed-out');
+  });
+
+  describe('a brief drop to Connecting', () => {
+    afterEach(() => vi.useRealTimers());
+    const shownStatus = () => screen.getByTestId('account-status').textContent?.trim();
+
+    it('keeps the steady status for a moment, then shows Connecting if it lasts', async () => {
+      plugin(status('CONNECTED', { user_email: 'me@example.com' }));
+      render(AccountCard);
+      await screen.findByTestId('account-email');
+      vi.useFakeTimers();
+      emit(status('CONNECTING', { user_email: 'me@example.com' }));
+      await vi.advanceTimersByTimeAsync(CONNECTING_HOLD_OFF_MS - 100);
+      expect(shownStatus()).toBe('Connected');
+      await vi.advanceTimersByTimeAsync(200);
+      expect(shownStatus()).toBe('Connecting');
+    });
+
+    it('never shows Connecting when the session is back inside the wait', async () => {
+      plugin(status('CONNECTED', { user_email: 'me@example.com' }));
+      render(AccountCard);
+      await screen.findByTestId('account-email');
+      vi.useFakeTimers();
+      emit(status('CONNECTING', { user_email: 'me@example.com' }));
+      await vi.advanceTimersByTimeAsync(300);
+      emit(status('CONNECTED', { user_email: 'me@example.com' }));
+      await vi.advanceTimersByTimeAsync(CONNECTING_HOLD_OFF_MS * 2);
+      expect(shownStatus()).toBe('Connected');
+    });
+
+    it('shows the first Connecting of a card that was not steady at once', async () => {
+      plugin(status('CONNECTING', { user_email: 'me@example.com' }));
+      render(AccountCard);
+      await screen.findByTestId('account-email');
+      expect(shownStatus()).toBe('Connecting');
+    });
   });
 
   it('Sign out calls the plugin and keeps the person on the card until the daemon reports', async () => {

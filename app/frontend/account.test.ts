@@ -3,6 +3,12 @@
 import { describe, expect, it } from 'vitest';
 import {
   BIND_FAILURES,
+  CONNECTING_HOLD_OFF_MS,
+  holdingOff,
+  noHold,
+  stepHold,
+  viewShown,
+  type AccountView,
   SIGN_IN_FAILED_FALLBACK,
   SIGN_IN_REFUSALS,
   bindFailureOf,
@@ -436,5 +442,40 @@ describe('a second workspace sign-in on a live session', () => {
     const cancelled = onSignInEnded(started(), null);
     expect(cancelled.attempt).toBe(false);
     expect(viewOf(onStatusEvent(cancelled, live('CONNECTED'))).kind).toBe('signed-in');
+  });
+});
+
+describe('the hold-off before Connecting', () => {
+  const signedIn = (health: 'connected' | 'syncing' | 'connecting' | 'offline' | 'problem'): AccountView => ({ kind: 'signed-in', email: 'me@example.com', health, detail: '' });
+
+  it('keeps the steady view while a steady session is Connecting, until the wait runs out', () => {
+    const steady = signedIn('connected');
+    const connecting = signedIn('connecting');
+    let hold = stepHold(noHold, steady);
+    hold = stepHold(hold, connecting);
+    expect(holdingOff(hold, connecting)).toBe(true);
+    expect(viewShown(hold, connecting)).toBe(steady);
+    hold = { ...hold, expired: true };
+    expect(holdingOff(hold, connecting)).toBe(false);
+    expect(viewShown(hold, connecting)).toBe(connecting);
+    // Still Connecting after the wait: the hold stays spent.
+    expect(stepHold(hold, connecting).expired).toBe(true);
+    expect(CONNECTING_HOLD_OFF_MS).toBeGreaterThan(500);
+  });
+
+  it('shows Connecting at once when there was no steady session, and anything but Connecting at once', () => {
+    const connecting = signedIn('connecting');
+    expect(viewShown(stepHold(noHold, connecting), connecting)).toBe(connecting);
+    const held = stepHold(stepHold(noHold, signedIn('syncing')), connecting);
+    for (const next of [signedIn('offline'), signedIn('problem'), { kind: 'signed-out' } as AccountView]) {
+      expect(viewShown(stepHold(held, next), next)).toBe(next);
+    }
+    // After a non-Connecting view the memory is gone: a later Connecting is not held.
+    expect(holdingOff(stepHold(stepHold(held, signedIn('offline')), connecting), connecting)).toBe(false);
+  });
+
+  it('a new steady view starts a fresh hold-off', () => {
+    const hold = stepHold({ steady: signedIn('connected'), expired: true }, signedIn('syncing'));
+    expect(hold.expired).toBe(false);
   });
 });

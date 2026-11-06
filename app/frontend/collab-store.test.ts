@@ -3,7 +3,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mockTauriCore } from '@nodespace/extension-api/testing';
 import type { CollectionAdminState } from './collection-admin';
-import { closeRoster, ensureState, MAX_PARALLEL_QUESTIONS, entryOf, FAILED_TTL_MS, invalidateStates, isolated, lockMayShow, openRoster, READY_TTL_MS, refreshState, resetIsolationLog, revalidateStale, rosterTarget } from './collab-store';
+import { closeRoster, ensureState, forgetSession, isOffline, MAX_PARALLEL_QUESTIONS, entryOf, FAILED_TTL_MS, invalidateStates, isolated, lockMayShow, openRoster, READY_TTL_MS, refreshState, resetIsolationLog, revalidateStale, rosterTarget } from './collab-store';
 import extensions from './index';
 
 const mockInvoke = vi.fn();
@@ -297,10 +297,11 @@ describe("the extension's lifecycle drops the answers when the session changes",
     mockInvoke.mockReset();
     mockInvoke.mockImplementation(async () => adminState());
     invalidateStates();
+    forgetSession();
     stopListening.mockReset();
   });
 
-  it('drops them when someone signs in or out or the session goes up or down, not on every status event', async () => {
+  it('drops them when someone signs in or out, not on every status event', async () => {
     const stop = (await extensions[0].lifecycle!.start!()) as () => void;
     ensureState('c-1');
     await settle();
@@ -320,6 +321,31 @@ describe("the extension's lifecycle drops the answers when the session changes",
     expect(entryOf('c-1')).toBeUndefined();
     stop();
     expect(stopListening).toHaveBeenCalled();
+  });
+
+  it('keeps them while the connection is down, as the last known state, and asks them again when it is back', async () => {
+    const stop = (await extensions[0].lifecycle!.start!()) as () => void;
+    emitStatus({ state_name: 'CONNECTED', user_email: 'me@example.com' });
+    expect(isOffline()).toBe(false);
+    ensureState('c-1');
+    await settle();
+    emitStatus({ state_name: 'CONNECTING', user_email: 'me@example.com' });
+    expect(isOffline()).toBe(true);
+    expect(entryOf('c-1')?.phase).toBe('ready');
+    expect(lockMayShow('c-1')).toBe(true);
+    emitStatus({ state_name: 'DISCONNECTED', user_email: 'me@example.com' });
+    expect(entryOf('c-1')?.phase).toBe('ready');
+    const before = calls().length;
+    emitStatus({ state_name: 'CONNECTED', user_email: 'me@example.com' });
+    expect(isOffline()).toBe(false);
+    await settle();
+    expect(calls()).toHaveLength(before + 1);
+    // Signing out while down still drops them: they belong to the person who left.
+    emitStatus({ state_name: 'DISCONNECTED', user_email: 'me@example.com' });
+    emitStatus({ state_name: 'AUTH_REQUIRED', user_email: '' });
+    expect(entryOf('c-1')).toBeUndefined();
+    stop();
+    expect(isOffline()).toBe(false);
   });
 
   it('asks what is old again on a timer while the window is visible, and on focus, and stops when stopped', async () => {

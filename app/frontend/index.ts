@@ -7,14 +7,13 @@ import type { NodespaceExtension } from '@nodespace/extension-api';
 import { isCollectionNodeType } from './collection-admin';
 import { LEGACY_DEFAULT_COLLECTION_ID } from './legacy-default-collection';
 import { onStatus } from './sync-api';
-import { invalidateStates, isolated, lockMayShow, revalidateStale } from './collab-store';
+import { forgetSession, isolated, lockMayShow, onSessionStatus, revalidateStale, invalidateStates } from './collab-store';
 
 /** The extension id, also the prefix of its contribution keys in core's registry. */
 export const SYNC_EXTENSION_ID = 'nodespace-sync';
 
 export { LEGACY_DEFAULT_COLLECTION_ID };
 
-let lastStatusKey: string | null = null;
 /** How often the answers are checked for age while the window is visible. */
 const REVALIDATE_EVERY_MS = 60_000;
 
@@ -57,19 +56,13 @@ const syncExtension: NodespaceExtension = {
       load: () => import('./collection-lock-action.svelte')
     }
   ],
-  // What a collection allows is asked per session: when the daemon's state changes (sign-out, another
-  // workspace, a reconnect) every answer is dropped and the rows that still show the lock ask again.
+  // What a collection allows is asked per session: when who is signed in changes (sign-out, another
+  // workspace) every answer is dropped and the rows that still show the lock ask again; a dropped connection keeps them as the
+  // last known state (read-only), and a reconnect asks them again.
   lifecycle: {
     async start() {
-      const stop = await onStatus((status) => {
-        // Only a change of who is signed in, or of whether the session is up, changes the answers.
-        const up = status?.state_name === 'CONNECTED' || status?.state_name === 'SYNCING';
-        const key = `${up}|${status?.user_email ?? ''}`;
-        if (key !== lastStatusKey) {
-          lastStatusKey = key;
-          invalidateStates();
-        }
-      });
+      // Who is signed in drops the answers; the session going down keeps them as the last known state.
+      const stop = await onStatus((status) => onSessionStatus(status));
       // What a person may do on a collection also changes through other people's edits, so the answers
       // are asked again when they are old, while the window is visible and when it gets focus.
       const again = () => {
@@ -81,7 +74,7 @@ const syncExtension: NodespaceExtension = {
         stop();
         clearInterval(timer);
         window.removeEventListener('focus', again);
-        lastStatusKey = null;
+        forgetSession();
       };
     },
     onDatabaseActivated: () => invalidateStates()

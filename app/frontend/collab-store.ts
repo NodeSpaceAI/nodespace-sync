@@ -3,7 +3,7 @@
 // roster is open (read by the roster dialog). Reactive through `svelte/reactivity`, so a host
 // `when()` that reads it re-runs when an answer arrives. Nothing here runs at import time.
 import { SvelteMap } from 'svelte/reactivity';
-import { controlsOf, type CollectionAdminState } from './collection-admin';
+import { controlsOf, type CollectionAdminState, type CollectionRoster, type DirectoryEntry } from './collection-admin';
 import { collectionAdminState, failureText } from './sync-api';
 
 /** `at` is when the database last answered (or failed to), for the revalidation below. */
@@ -17,6 +17,11 @@ export const READY_TTL_MS = 120_000;
 export const FAILED_TTL_MS = 30_000;
 
 const entries = new SvelteMap<string, StateEntry>();
+/** Whether the session is down: the collection screens then show what was last known and change nothing. */
+const connection = new SvelteMap<'offline', true>();
+/** The roster and workspace directory each collection's dialog last read, kept to show while offline. */
+export type RememberedRoster = { roster: CollectionRoster; directory: DirectoryEntry[]; directoryFailure: string };
+const rosters = new Map<string, RememberedRoster>();
 const open = new SvelteMap<'collection', string>();
 /** Bumped when the cache is dropped, so an answer to an older question is not stored. */
 let epoch = 0;
@@ -25,6 +30,12 @@ const newest = new Map<string, number>();
 let questions = 0;
 
 export const entryOf = (collectionId: string): StateEntry | undefined => entries.get(collectionId);
+
+/** Whether the session is down. While it is, the collection screens are read-only and say so. */
+export const isOffline = (): boolean => connection.has('offline');
+
+export const rememberRoster = (collectionId: string, remembered: RememberedRoster): void => void rosters.set(collectionId, remembered);
+export const rememberedRoster = (collectionId: string): RememberedRoster | undefined => rosters.get(collectionId);
 
 /**
  * Whether the lock button may show on a tree row. Unknown and loading say yes, so the button's
@@ -106,6 +117,46 @@ export function invalidateStates(): void {
   epoch++;
   newest.clear();
   entries.clear();
+  rosters.clear();
+}
+
+let lastUser: string | null = null;
+let lastUp: boolean | null = null;
+
+/**
+ * Follows the daemon's status. A change of who is signed in drops every answer (they belong to the other person).
+ * The session going down or coming back keeps the answers: while it is down they are shown as the last known state
+ * and nothing can be changed, and when it is back every answer is asked again.
+ */
+export function onSessionStatus(status: { state_name?: string; user_email?: string } | null | undefined): void {
+  const up = status?.state_name === 'CONNECTED' || status?.state_name === 'SYNCING';
+  const user = status?.user_email ?? '';
+  if (user !== lastUser) {
+    lastUser = user;
+    invalidateStates();
+  }
+  if (up === lastUp) return;
+  const wasDown = lastUp === false;
+  lastUp = up;
+  if (up) connection.delete('offline');
+  else connection.set('offline', true);
+  if (up && wasDown) void isolated('refreshing the collection answers after a reconnect', () => refreshAll(), undefined);
+}
+
+/** Forgets what the status handler remembered (the extension stops). */
+export function forgetSession(): void {
+  lastUser = null;
+  lastUp = null;
+  connection.delete('offline');
+}
+
+/** Asks every answer again, one after the other (the session is back after a drop). */
+export async function refreshAll(): Promise<void> {
+  const mine = epoch;
+  for (const [id, entry] of [...entries.entries()]) {
+    if (mine !== epoch) break;
+    if (entry.phase !== 'loading') await ask(id);
+  }
 }
 
 let revalidating = false;

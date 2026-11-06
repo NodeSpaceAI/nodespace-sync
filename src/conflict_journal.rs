@@ -438,9 +438,9 @@ const MAX_PROTECTED_IDS: usize = 10_000;
 /// beta. The records of an open held operation are not counted and never evicted.
 pub const MAX_CARRIED_UNSYNCED_NOTES: usize = 5_000;
 /// Oldest unsynced-note record (by when it was saved) rotation still carries
-/// forward, in days. Whichever of this and [`MAX_CARRIED_UNSYNCED_NOTES`] is hit
+/// forward, in days: the cloud's tombstone window. Whichever of this and [`MAX_CARRIED_UNSYNCED_NOTES`] is hit
 /// first discards a record.
-pub const MAX_CARRIED_NOTE_AGE_DAYS: i64 = 365;
+pub const MAX_CARRIED_NOTE_AGE_DAYS: i64 = 90;
 /// Most nodes whose last record is remembered for duplicate suppression.
 const MAX_REMEMBERED: usize = 4096;
 
@@ -1854,6 +1854,28 @@ mod tests {
             .collect();
         notes.sort();
         assert_eq!(notes, vec!["fresh".to_string(), "young".to_string()]);
+    }
+
+    /// The retention window is the cloud's tombstone window: a note saved 91 days
+    /// ago is gone after a real rotation, one saved 89 days ago stays.
+    #[test]
+    fn rotation_keeps_unsynced_notes_for_ninety_days() {
+        let dir = tempfile::tempdir().unwrap();
+        let j = journal(&dir, 1);
+        j.record_unsynced_note(&aged(unsynced("past", "x"), 91))
+            .unwrap();
+        j.record_unsynced_note(&aged(unsynced("within", "y"), 89))
+            .unwrap();
+        for i in 0..6 {
+            j.record(&edit(&format!("other{i}"), ConflictCause::Occ))
+                .unwrap();
+        }
+        let notes: Vec<_> = j
+            .read_unsynced_notes()
+            .into_iter()
+            .map(|n| n.node_id)
+            .collect();
+        assert_eq!(notes, vec!["within".to_string()]);
     }
 
     fn line_notes(saved: &[DateTime<Utc>]) -> (Vec<String>, Vec<(usize, DateTime<Utc>)>) {
