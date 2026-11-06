@@ -156,6 +156,11 @@ pub struct PendingCursorAdvance {
     /// would let the next live change advance straight past the row it just failed
     /// to apply, which is the very unreachability the freezes exist to prevent.
     halted: bool,
+    /// Whether the replay brought every edge: the edge sweep answered, applied each
+    /// edge (none failed or was held back unbuffered, none is still buffered) and the
+    /// node replay did not halt. Only then are the local `has_child` / `member_of`
+    /// edges complete enough to judge a collection a root.
+    edges_complete: bool,
     /// The cycle this advance belongs to — must match the reconcile witness.
     cycle: CycleToken,
 }
@@ -291,7 +296,7 @@ pub async fn run_catch_up_cycle(
     // which are complete only when this run's replay (nodes and edges) finished and no
     // edge is still waiting for an endpoint.
     let edges_complete = match &pending {
-        Some(p) => !p.halted && live.pending_edges.lock().await.is_empty(),
+        Some(p) => p.edges_complete && live.pending_edges.lock().await.is_empty(),
         None => false,
     };
     let witness = reconcile_membership(config, jwt, ns, sync_state, cycle, edges_complete).await;
@@ -865,6 +870,8 @@ pub async fn run_reconnect_replay(
             // The sweep's batch max and the buffered links, when the only thing that held
             // the cursor below it was edges waiting for their nodes (see below).
             let mut held_by_buffered: Option<(u64, Vec<EdgeLink>)> = None;
+            // Set only by a sweep that answered and applied every edge it carried.
+            let mut edges_complete = false;
             live.note_pulled(applies.iter().filter_map(|c| c.sync_seq()).max(), None);
             match replay_relationships_since(
                 &http,
@@ -895,6 +902,9 @@ pub async fn run_reconnect_replay(
                         ColdRelSweep::FellBack
                     };
                     let batched = !matches!(sweep, ColdRelSweep::FellBack);
+                    if matches!(sweep, ColdRelSweep::Applied) {
+                        edges_complete = true;
+                    }
                     if batched {
                         // Applied → advance to the page max. Deferred → hold the cursor
                         // just below the earliest member_of edge buffered to the in-memory
@@ -979,6 +989,7 @@ pub async fn run_reconnect_replay(
                                             // No gap → safe to jump to the batch max (covers no-op RelUpserts
                                             // that carry a seq but apply trivially); otherwise the low-water mark.
                         let advance = if gap { applied_through } else { rel_max };
+                        edges_complete = !gap;
                         if let (true, Some(max)) = (gap && !gap_unbuffered, rel_max) {
                             held_by_buffered = Some((max, deferred_links));
                         }
@@ -1017,6 +1028,8 @@ pub async fn run_reconnect_replay(
             if let Some((rel_max, links)) = held_by_buffered {
                 if !buffer_holds_any(&live.pending_edges, &links).await {
                     sync_state.lock().await.set_rel_cursor(rel_max);
+                    // Every held-back edge attached: the sweep is complete after all.
+                    edges_complete = true;
                 }
             }
             // Mentions reconciliation sweep. The node replay reconciles each node's
@@ -1039,6 +1052,7 @@ pub async fn run_reconnect_replay(
             Some(PendingCursorAdvance {
                 applied_up_to,
                 halted,
+                edges_complete: edges_complete && !halted,
                 cycle,
             })
         }
@@ -2959,6 +2973,7 @@ mod tests {
         let pending = PendingCursorAdvance {
             applied_up_to: Some(42),
             halted: false,
+            edges_complete: false,
             cycle: cycle_a,
         };
         let stale_witness = ReconcileWitness { cycle: cycle_b };
@@ -2982,6 +2997,7 @@ mod tests {
         let pending = PendingCursorAdvance {
             applied_up_to: Some(42),
             halted: false,
+            edges_complete: false,
             cycle,
         };
         let witness = ReconcileWitness { cycle };
@@ -3007,6 +3023,7 @@ mod tests {
         let pending = PendingCursorAdvance {
             applied_up_to: None,
             halted: false,
+            edges_complete: false,
             cycle,
         };
         persist_reconnect_cursor(&sync_state, pending, ReconcileWitness { cycle })
@@ -3867,6 +3884,58 @@ mod tests {
             Some(1),
             "the member that has not landed holds the cursor"
         );
+    }
+
+    async fn edges_complete_after_replay(edge_rows: String) -> bool {
+        let (ns, sync_state, config, _dir, _requests) =
+            replay_fixture("[]".into(), "[]".into(), edge_rows).await;
+        // A warm sweep (the per-row path).
+        sync_state.lock().await.set_rel_cursor(1);
+        let (tx, _rx) = watch::channel(String::new());
+        run_reconnect_replay(
+            &config,
+            "jwt",
+            &ns,
+            &sync_state,
+            CycleToken::mint(),
+            &tx,
+            &LiveEdges::empty(),
+        )
+        .await
+        .expect("the node replay answered")
+        .edges_complete
+    }
+
+    /// An edge sweep that applies everything it carries makes the local edges complete.
+    #[tokio::test]
+    async fn a_clean_edge_sweep_reports_the_edges_complete() {
+        assert!(edges_complete_after_replay("[]".into()).await);
+    }
+
+    /// An edge still waiting for its node (buffered) leaves the edges incomplete.
+    #[tokio::test]
+    async fn a_buffered_edge_does_not_report_the_edges_complete() {
+        assert!(!edges_complete_after_replay(parent_edge_row()).await);
+    }
+
+    /// A failed edge sweep leaves the node replay un-halted and nothing buffered, yet
+    /// the local edges are not known to be complete.
+    #[tokio::test]
+    async fn a_failed_edge_sweep_does_not_report_the_edges_complete() {
+        assert!(!edges_complete_after_replay("this is not json".into()).await);
+    }
+
+    /// An edge that fails to apply is held back without a buffer entry; the sweep is
+    /// not complete although the buffer is empty.
+    #[tokio::test]
+    async fn an_edge_held_back_unbuffered_does_not_report_the_edges_complete() {
+        // The sibling is a child of the parent: making the parent a child of the
+        // sibling closes a cycle, which cannot apply.
+        let cycle = format!(
+            r#"[{{"id":"{}","in_node":"{REPLAY_SIBLING}","out_node":"{REPLAY_PARENT}","relationship_type":"has_child","properties":{{"order":1.0}},"sync_seq":9,"created_at":"2026-01-01T00:00:00Z"}}]"#,
+            nodespace_sync::push::supabase::edge_id(REPLAY_SIBLING, REPLAY_PARENT, "has_child")
+        );
+        assert!(!edges_complete_after_replay(cycle).await);
     }
 
     /// Re-pulling rows an earlier cycle already saw is nothing new, so a held node
@@ -4963,17 +5032,24 @@ mod tests {
     #[tokio::test]
     async fn a_failed_probe_drops_and_prunes_nothing() {
         let dir = tempfile::tempdir().unwrap();
-        let (ns, st) = bound_fixture(dir.path()).await;
+        let (ns, st) = filed_fixture(dir.path(), &[1, 2], &[(1, &[1])]).await;
+        st.lock().await.set_bound_person_id(ME, "uid-me");
         private_row(&ns, OTHERS_PRIVATE, OTHER).await;
+        // Membership no longer lists collection 1, and the probe answers 500: the
+        // probe-based rules (loss by hidden row, the new rule, the prune) have no
+        // evidence and do nothing; only the membership-only fallback acts, on
+        // collection 1 alone. Collection 2, still a member, and the foreign row stay.
         let cloud =
-            spawn_membership_cloud_full("active", 500, typed(&[1]), colls(&[1]), vec![], vec![])
+            spawn_membership_cloud_full("active", 500, typed(&[1, 2]), colls(&[2]), vec![], vec![])
                 .await;
 
         reconcile_against(cloud, &ns, &st).await;
 
         assert!(ns.get_node(OTHERS_PRIVATE).await.unwrap().is_some());
-        assert!(ns.get_node(&coll(1)).await.unwrap().is_some());
-        assert_eq!(st.lock().await.known_collections(), colls(&[1]));
+        assert!(ns.get_node(&coll(2)).await.unwrap().is_some());
+        // The membership-only fallback (unchanged) still acts on the removal itself.
+        assert!(ns.get_node(&coll(1)).await.unwrap().is_none());
+        assert_eq!(st.lock().await.known_collections(), colls(&[2]));
     }
 
     /// Everything the new rule and the prune delete is applied as the sync service:
