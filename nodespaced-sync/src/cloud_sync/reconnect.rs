@@ -1290,26 +1290,56 @@ pub async fn reconcile_membership(
         .collect::<std::collections::BTreeSet<_>>()
         .into_iter()
         .collect();
+    // The rows of OTHER people's private collections this device still holds ride on
+    // the same probe, so the prune below keys on what the cloud returns for them.
+    let own_person = sync_state
+        .lock()
+        .await
+        .bound_person_id()
+        .map(str::to_string);
+    let foreign_private = match &own_person {
+        Some(own) => foreign_private_collections(ns, own).await,
+        None => Vec::new(),
+    };
+    let probe_ids: Vec<String> = candidate
+        .iter()
+        .chain(foreign_private.iter())
+        .cloned()
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    // Known collections that are roots on this device: only for these is the probe
+    // blind to a removed membership (see `diff_membership_with_access`).
+    let top_level = top_level_collections(ns, &known).await;
     let mut delta = match fetch_accessible_collections(
         &http,
         &config.base_url,
         &config.anon_key,
         &config.schema,
         jwt,
-        &candidate,
+        &probe_ids,
     )
     .await
     {
-        Ok(accessible) if !is_suspicious_wholesale_loss(&candidate, &accessible) => {
-            diff_membership_with_access(&known, &current, &accessible)
-        }
         Ok(accessible) => {
-            warn!(
-                candidate = candidate.len(),
-                accessible = accessible.len(),
-                "membership reconcile: accessibility probe looks like a wholesale loss — suspect, using membership-only diff"
-            );
-            diff_membership(&known, &current)
+            let members_accessible: Vec<String> = accessible
+                .iter()
+                .filter(|a| candidate.contains(a))
+                .cloned()
+                .collect();
+            if !is_suspicious_wholesale_loss(&candidate, &members_accessible) {
+                if !hold_losses && !candidate.is_empty() && !members_accessible.is_empty() {
+                    prune_foreign_private_collections(ns, &foreign_private, &accessible).await;
+                }
+                diff_membership_with_access(&known, &current, &accessible, &top_level)
+            } else {
+                warn!(
+                    candidate = candidate.len(),
+                    accessible = members_accessible.len(),
+                    "membership reconcile: accessibility probe looks like a wholesale loss — suspect, using membership-only diff"
+                );
+                diff_membership(&known, &current)
+            }
         }
         Err(e) => {
             warn!(error = %e, "membership reconcile: accessibility probe failed — using membership-only diff");
@@ -1571,6 +1601,95 @@ pub async fn reconcile_membership(
     }
 
     ReconcileWitness { cycle }
+}
+
+/// The collections of `known` that are roots on this device: filed under no other
+/// collection and no parent. Only a root's own row is readable by the whole workspace
+/// whatever its restriction, which is why the probe cannot show a removed membership
+/// for one. A collection with no local row counts as a root (there is nothing to
+/// drop, and the known set is cleaned); a read that fails counts as not a root, so
+/// the probe alone decides it.
+async fn top_level_collections(ns: &Arc<NodeService>, known: &[String]) -> Vec<String> {
+    let mut roots = Vec::new();
+    for id in known {
+        match ns.get_node(id).await {
+            Ok(None) => {
+                roots.push(id.clone());
+                continue;
+            }
+            Ok(Some(_)) => {}
+            Err(_) => continue,
+        }
+        let Ok(parent) = ns.get_parent(id).await else {
+            continue;
+        };
+        let Ok(filed) = ns.store().get_node_memberships(id).await else {
+            continue;
+        };
+        if parent.is_none() && filed.is_empty() {
+            roots.push(id.clone());
+        }
+    }
+    roots
+}
+
+/// The ids of the private collections of OTHER people held on this device: a
+/// collection row naming an owner that is not `own_person`.
+async fn foreign_private_collections(ns: &Arc<NodeService>, own_person: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for kind in nodespace_sync::node_kinds::COLLECTION_KINDS {
+        let Ok(rows) = ns.query_nodes_by_type(kind, true).await else {
+            continue;
+        };
+        for node in rows {
+            let owner = node
+                .properties
+                .pointer("/sync-collection/owner_person_id")
+                .and_then(|o| o.as_str())
+                .map(str::trim)
+                .filter(|o| !o.is_empty());
+            if owner.is_some_and(|o| o != own_person) && !out.contains(&node.id) {
+                out.push(node.id);
+            }
+        }
+    }
+    out
+}
+
+/// Drop the local row of every other person's private collection that the
+/// accessibility probe did not return. The cloud hides such a row from everyone but
+/// its owner, the workspace owner and the admins, yet a device that pulled it before
+/// that rule keeps its copy, because the cloud sends no delete for a row it merely
+/// hides. The prune is local only (the delete is applied under the sync origin, never
+/// pushed) and is not a membership change.
+///
+/// Only a row that is bare is dropped: one with a child, or with a document filed
+/// into it, is kept, so nothing the person wrote is ever lost to this. A row the probe
+/// returned (an admin or the workspace owner still receives it) is kept, and so is any
+/// row when the probe was not a clean answer (the caller does not call this then).
+async fn prune_foreign_private_collections(
+    ns: &Arc<NodeService>,
+    foreign: &[String],
+    accessible: &[String],
+) {
+    for id in foreign {
+        if accessible.contains(id) {
+            continue;
+        }
+        let children = ns.get_children(id).await.map(|c| c.len());
+        let members = ns.store().get_collection_members(id, true).await.map(|m| {
+            m.iter()
+                .filter(|n| !nodespace_sync::node_kinds::is_person(&n.node_type))
+                .count()
+        });
+        if !matches!(children, Ok(0)) || !matches!(members, Ok(0)) {
+            warn!(collection = %id, "membership reconcile: another person's private collection holds local content — keeping it");
+            continue;
+        }
+        if drop_collection_subtree(ns, id).await {
+            info!(collection = %id, "membership reconcile: pruned another person's private collection row the workspace no longer sends");
+        }
+    }
 }
 
 /// Whether the losses of this membership read must be held back: `true` while the read
@@ -2972,7 +3091,7 @@ mod tests {
 
         // The access-aware diff classifies it as lost even though raw membership is
         // unchanged — the case the upsert-only replay is blind to.
-        let delta = diff_membership_with_access(&known, &current, &accessible);
+        let delta = diff_membership_with_access(&known, &current, &accessible, &known);
         assert_eq!(
             delta.lost,
             vec!["00000000-0000-4000-8000-000000b0001f".to_string()],
@@ -4525,5 +4644,175 @@ mod tests {
             st.lock().await.suspect_collection_loss(),
             Some(&corroborated)
         );
+    }
+
+    // ── removal from a top-level restricted collection; other people's private rows ──
+
+    const ME: &str = "00000000-0000-4000-8000-0000000004a1";
+    const OTHER: &str = "00000000-0000-4000-8000-0000000004a2";
+    const OTHERS_PRIVATE: &str = "00000000-0000-4000-8000-0000000004b1";
+    const MY_PRIVATE: &str = "00000000-0000-4000-8000-0000000004b2";
+
+    /// The probe still returns a top-level restricted collection after the person was
+    /// removed from it (its row is readable by the whole workspace); only the person's
+    /// own membership edges show the removal. The collection and the document filed
+    /// into it are dropped, the collection the person still belongs to stays.
+    #[tokio::test]
+    async fn a_removal_from_a_top_level_collection_the_probe_still_returns_is_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, st) = filed_fixture(dir.path(), &[1, 2], &[(1, &[1]), (2, &[2])]).await;
+        // Both rows are readable; the person is a member of collection 2 only.
+        let cloud = spawn_membership_cloud(typed(&[1, 2]), colls(&[2]), vec![], vec![]).await;
+
+        reconcile_against(cloud, &ns, &st).await;
+
+        assert!(ns.get_node(&coll(1)).await.unwrap().is_none());
+        assert!(ns.get_node(&member_note(0, 1)).await.unwrap().is_none());
+        assert!(ns.get_node(&coll(2)).await.unwrap().is_some());
+        assert!(ns.get_node(&member_note(0, 2)).await.unwrap().is_some());
+        assert_eq!(st.lock().await.known_collections(), colls(&[2]));
+    }
+
+    /// A collection the person is still a member of is never dropped.
+    #[tokio::test]
+    async fn a_top_level_collection_the_person_is_still_a_member_of_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, st) = filed_fixture(dir.path(), &[1, 2], &[(1, &[1])]).await;
+        let cloud = spawn_membership_cloud(typed(&[1, 2]), colls(&[1, 2]), vec![], vec![]).await;
+
+        reconcile_against(cloud, &ns, &st).await;
+
+        assert!(ns.get_node(&coll(1)).await.unwrap().is_some());
+        assert!(ns.get_node(&member_note(0, 1)).await.unwrap().is_some());
+        assert_eq!(st.lock().await.known_collections(), colls(&[1, 2]));
+    }
+
+    /// A sub-collection (filed under another collection) is judged by the probe alone:
+    /// its own membership edge may be gone while the parent still grants it.
+    #[tokio::test]
+    async fn a_sub_collection_the_probe_returns_is_kept_without_its_own_membership() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, st) = filed_fixture(dir.path(), &[1, 2], &[]).await;
+        ns.create_relationship(&coll(2), "member_of", &coll(1), serde_json::json!({}))
+            .await
+            .unwrap();
+        // Member of collection 1 only; both rows readable (2 through its parent).
+        let cloud = spawn_membership_cloud(typed(&[1, 2]), colls(&[1]), vec![], vec![]).await;
+
+        reconcile_against(cloud, &ns, &st).await;
+
+        assert!(ns.get_node(&coll(2)).await.unwrap().is_some());
+        assert_eq!(st.lock().await.known_collections(), colls(&[1, 2]));
+    }
+
+    /// An unsound probe answer (nothing returned) drops nothing while the membership
+    /// read is unchanged: the probe is the only evidence of hidden rows.
+    #[tokio::test]
+    async fn an_empty_probe_drops_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, st) = filed_fixture(dir.path(), &[1, 2], &[(1, &[1])]).await;
+        let cloud = spawn_membership_cloud(vec![], colls(&[1, 2]), vec![], vec![]).await;
+
+        reconcile_against(cloud, &ns, &st).await;
+
+        assert!(ns.get_node(&coll(1)).await.unwrap().is_some());
+        assert!(ns.get_node(&member_note(0, 1)).await.unwrap().is_some());
+    }
+
+    async fn private_row(ns: &Arc<NodeService>, id: &str, owner: &str) {
+        crate::sync_types::ensure_schemas(ns).await.unwrap();
+        ns.create_node(Node::new_with_id(
+            id.into(),
+            "sync-collection".into(),
+            "AI chats".into(),
+            serde_json::json!({ "sync-collection": { "owner_person_id": owner } }),
+        ))
+        .await
+        .unwrap();
+    }
+
+    async fn bound_fixture(
+        dir: &std::path::Path,
+    ) -> (Arc<NodeService>, Arc<Mutex<SyncStateManager>>) {
+        let (ns, st) = filed_fixture(dir, &[1], &[]).await;
+        st.lock().await.set_bound_person_id(ME, "uid-me");
+        (ns, st)
+    }
+
+    /// Another person's private collection row, pulled before the cloud hid it, is
+    /// dropped when the probe no longer returns it. The person's own private row stays.
+    #[tokio::test]
+    async fn another_persons_private_row_the_probe_does_not_return_is_pruned() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, st) = bound_fixture(dir.path()).await;
+        private_row(&ns, OTHERS_PRIVATE, OTHER).await;
+        private_row(&ns, MY_PRIVATE, ME).await;
+        // The probe returns neither private row; only the owner field tells them apart.
+        let cloud = spawn_membership_cloud(typed(&[1]), colls(&[1]), vec![], vec![]).await;
+
+        reconcile_against(cloud, &ns, &st).await;
+
+        assert!(ns.get_node(OTHERS_PRIVATE).await.unwrap().is_none());
+        assert!(ns.get_node(MY_PRIVATE).await.unwrap().is_some());
+        assert!(ns.get_node(&coll(1)).await.unwrap().is_some());
+        assert_eq!(st.lock().await.known_collections(), colls(&[1]));
+    }
+
+    /// An admin or the workspace owner still receives other people's private rows: a
+    /// row the probe returns is kept.
+    #[tokio::test]
+    async fn a_private_row_the_probe_returns_to_an_admin_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, st) = bound_fixture(dir.path()).await;
+        private_row(&ns, OTHERS_PRIVATE, OTHER).await;
+        let rows = vec![
+            (coll(1), "collection".to_string()),
+            (OTHERS_PRIVATE.to_string(), "sync-collection".to_string()),
+        ];
+        let cloud = spawn_membership_cloud(rows, colls(&[1]), vec![], vec![]).await;
+
+        reconcile_against(cloud, &ns, &st).await;
+
+        assert!(ns.get_node(OTHERS_PRIVATE).await.unwrap().is_some());
+    }
+
+    /// An empty probe answer is no evidence the row is hidden: nothing is pruned.
+    #[tokio::test]
+    async fn an_empty_probe_prunes_no_private_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, st) = bound_fixture(dir.path()).await;
+        private_row(&ns, OTHERS_PRIVATE, OTHER).await;
+        let cloud = spawn_membership_cloud(vec![], colls(&[1]), vec![], vec![]).await;
+
+        reconcile_against(cloud, &ns, &st).await;
+
+        assert!(ns.get_node(OTHERS_PRIVATE).await.unwrap().is_some());
+    }
+
+    /// A private row of another person that holds something the person wrote or filed
+    /// is kept even when the probe hides it: the prune takes bare rows only.
+    #[tokio::test]
+    async fn another_persons_private_row_holding_local_content_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, st) = bound_fixture(dir.path()).await;
+        private_row(&ns, OTHERS_PRIVATE, OTHER).await;
+        let note = member_note(0, 9);
+        ns.create_node(Node::new_with_id(
+            note.clone(),
+            "text".into(),
+            "mine".into(),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+        ns.create_relationship(&note, "member_of", OTHERS_PRIVATE, serde_json::json!({}))
+            .await
+            .unwrap();
+        let cloud = spawn_membership_cloud(typed(&[1]), colls(&[1]), vec![], vec![]).await;
+
+        reconcile_against(cloud, &ns, &st).await;
+
+        assert!(ns.get_node(OTHERS_PRIVATE).await.unwrap().is_some());
+        assert!(ns.get_node(&note).await.unwrap().is_some());
     }
 }
