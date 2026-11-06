@@ -341,6 +341,9 @@ pub struct CloudSyncSvc {
     /// `WatchSyncStatus` event so the UI can show "signed in as <email>" (S6).
     /// Empty when signed out.
     user_email_tx: watch::Sender<String>,
+    /// The workspace (tenant schema) of the signed-in session, stamped onto every
+    /// `WatchSyncStatus` event beside the email. Empty when signed out.
+    workspace_tx: watch::Sender<String>,
     /// The receiver every status stream reads the email through, held for the
     /// service's lifetime so the channel always keeps the latest write. A `watch`
     /// sender with no receiver discards what it is sent, and the email is written
@@ -348,6 +351,8 @@ pub struct CloudSyncSvc {
     /// app starts publishes it with nobody subscribed, and a sign-out or an expiry
     /// can clear it after the app has closed.
     user_email_rx: watch::Receiver<String>,
+    /// The receiver the status streams read the workspace through (kept for the same reason as `user_email_rx`).
+    workspace_rx: watch::Receiver<String>,
     /// Conflict notifications. ONE channel for the daemon's lifetime, so a
     /// `WatchConflicts` stream survives a database switch (each orchestrator
     /// session writes its own journal but reports on this channel).
@@ -689,6 +694,7 @@ impl CloudSyncSvc {
         let (signout_tx, _) = watch::channel(0u64);
         let (enable_sync_tx, _) = watch::channel(0u64);
         let (user_email_tx, user_email_rx) = watch::channel(String::new());
+        let (workspace_tx, workspace_rx) = watch::channel(String::new());
         let conflict_tx = notice_channel();
         Self {
             config,
@@ -706,6 +712,8 @@ impl CloudSyncSvc {
             chat_policy: ChatPolicyHub::default(),
             user_email_tx,
             user_email_rx,
+            workspace_tx,
+            workspace_rx,
             conflict_tx,
             serving_ended: CancellationToken::new(),
             manager,
@@ -809,6 +817,7 @@ impl CloudSyncSvc {
             enable_sync_tx: self.enable_sync_tx.clone(),
             chat_policy: self.chat_policy.clone(),
             user_email_tx: self.user_email_tx.clone(),
+            workspace_tx: self.workspace_tx.clone(),
             conflict_tx: self.conflict_tx.clone(),
             state_root: self.state_root.clone(),
             transition_lock: self.transition_lock.clone(),
@@ -855,6 +864,8 @@ pub struct OrchestratorHandles {
     /// Publishes the signed-in user's email so `WatchSyncStatus` can stamp it
     /// onto outgoing events (S6). The loop sets it on each connect.
     pub user_email_tx: watch::Sender<String>,
+    /// Publishes the workspace (tenant schema) the session is on, stamped beside the email.
+    pub workspace_tx: watch::Sender<String>,
     /// Base directory for this daemon's local sync-service state — the same
     /// injected root `CloudSyncSvc` resolves its own per-database sync-state paths
     /// under. Threaded through so the orchestrator's conflict journal

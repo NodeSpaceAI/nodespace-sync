@@ -322,6 +322,10 @@ pub struct SyncStateManager {
     /// this PROCESS never itself upserted — e.g. one pulled in a prior session
     /// before a daemon restart. See [`Self::record_edge_endpoints`].
     edge_endpoints: HashMap<String, (String, String)>,
+    /// Node id → the ids of the recorded edges that have it at either end: the index
+    /// `recorded_mention_edges_of` reads, so finding the edges of one node does not scan every
+    /// recorded edge. Kept in step with `edge_endpoints` by `index_edge` / `unindex_edge` only.
+    edges_by_node: HashMap<String, HashSet<String>>,
     /// Edge ids mutated since the last flush — upserted into the table on `save`.
     edges_dirty: HashSet<String>,
     /// Edge ids removed since the last flush — deleted from the table on `save`.
@@ -479,6 +483,7 @@ impl SyncStateManager {
             nodes,
             dirty: HashSet::new(),
             removed: HashSet::new(),
+            edges_by_node: index_edges_by_node(&edge_endpoints),
             edge_endpoints,
             edges_dirty: HashSet::new(),
             edges_removed: HashSet::new(),
@@ -669,10 +674,12 @@ impl SyncStateManager {
     /// fresh process that never itself saw the upsert. Durable: persisted on
     /// the next [`Self::save`], surviving a daemon restart.
     pub fn record_edge_endpoints(&mut self, edge_id: &str, parent_id: &str, child_id: &str) {
+        self.unindex_edge(edge_id);
         self.edge_endpoints.insert(
             edge_id.to_owned(),
             (parent_id.to_owned(), child_id.to_owned()),
         );
+        self.index_edge(edge_id);
         self.edges_removed.remove(edge_id);
         self.edges_dirty.insert(edge_id.to_owned());
     }
@@ -696,20 +703,50 @@ impl SyncStateManager {
     /// The `(source, target)` of every recorded `mentions` edge that has `node_id` at
     /// either end. A recorded edge of another type (parent, membership) is not one.
     pub fn recorded_mention_edges_of(&self, node_id: &str) -> Vec<(String, String)> {
-        self.edge_endpoints
+        let Some(ids) = self.edges_by_node.get(node_id) else {
+            return Vec::new();
+        };
+        let mut edges: Vec<(String, String)> = ids
             .iter()
-            .filter(|(id, (a, b))| {
-                (a == node_id || b == node_id)
-                    && **id == crate::push::supabase::edge_id(a, b, "mentions")
-            })
+            .filter_map(|id| self.edge_endpoints.get(id).map(|ends| (id, ends)))
+            .filter(|(id, (a, b))| **id == crate::push::supabase::edge_id(a, b, "mentions"))
             .map(|(_, (a, b))| (a.clone(), b.clone()))
-            .collect()
+            .collect();
+        edges.sort();
+        edges
+    }
+
+    /// Add the recorded edge `edge_id` to the by-node index (both ends).
+    fn index_edge(&mut self, edge_id: &str) {
+        if let Some((a, b)) = self.edge_endpoints.get(edge_id) {
+            for node in [a, b] {
+                self.edges_by_node
+                    .entry(node.clone())
+                    .or_default()
+                    .insert(edge_id.to_owned());
+            }
+        }
+    }
+
+    /// Remove the recorded edge `edge_id` from the by-node index, before its endpoints change or go.
+    fn unindex_edge(&mut self, edge_id: &str) {
+        if let Some((a, b)) = self.edge_endpoints.get(edge_id) {
+            for node in [a, b] {
+                if let Some(ids) = self.edges_by_node.get_mut(node) {
+                    ids.remove(edge_id);
+                    if ids.is_empty() {
+                        self.edges_by_node.remove(node);
+                    }
+                }
+            }
+        }
     }
 
     /// Forget a has_child edge's endpoint mapping once it has actually been
     /// detached locally, so the durable table stays bounded to edges that
     /// currently exist rather than growing for the tenant's lifetime.
     pub fn forget_edge_endpoints(&mut self, edge_id: &str) {
+        self.unindex_edge(edge_id);
         if self.edge_endpoints.remove(edge_id).is_some() {
             self.edges_dirty.remove(edge_id);
             self.edges_removed.insert(edge_id.to_owned());
@@ -1041,6 +1078,7 @@ impl SyncStateManager {
         // restored database holds again.
         self.state.pending_deletes.clear();
         for id in membership {
+            self.unindex_edge(&id);
             self.edge_endpoints.remove(&id);
             self.edges_dirty.remove(&id);
             self.edges_removed.insert(id);
@@ -1260,6 +1298,7 @@ impl SyncStateManager {
             self.edges_removed.insert(id);
         }
         self.edge_endpoints.clear();
+        self.edges_by_node.clear();
         self.edges_dirty.clear();
         // The text this device pushed to the workspace goes with the workspace's data:
         // the person no longer has access to it (the removal wipe saves what the cloud
@@ -2286,6 +2325,19 @@ fn read_pushed_ids(conn: &Connection) -> Result<HashSet<String>, anyhow::Error> 
     Ok(ids)
 }
 
+/// The by-node index of a set of recorded edges (see `SyncStateManager::edges_by_node`).
+fn index_edges_by_node(
+    edges: &HashMap<String, (String, String)>,
+) -> HashMap<String, HashSet<String>> {
+    let mut index: HashMap<String, HashSet<String>> = HashMap::new();
+    for (id, (a, b)) in edges {
+        for node in [a, b] {
+            index.entry(node.clone()).or_default().insert(id.clone());
+        }
+    }
+    index
+}
+
 /// Read the whole `has_child_edge_endpoints` table into memory (called once at
 /// startup, alongside [`read_node_table`]).
 fn read_edge_table(conn: &Connection) -> Result<HashMap<String, (String, String)>, anyhow::Error> {
@@ -2700,6 +2752,70 @@ mod tests {
     /// `SyncStateManager` instance must be readable by a completely separate
     /// instance loaded from the same path afterward — the durability a
     /// process restart depends on to resolve a later `RelDeleteById`.
+    /// The by-node index answers the same as a scan would, through every way the recorded
+    /// edges change: a re-record with other endpoints, a forget, the membership drop and
+    /// the workspace reset, and a fresh load.
+    #[test]
+    fn recorded_mention_edges_are_found_by_node_through_every_change() {
+        use crate::push::supabase::edge_id;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let mut mgr = SyncStateManager::load(path.clone()).unwrap();
+        let ab = edge_id("a", "b", "mentions");
+        let ac = edge_id("a", "c", "mentions");
+        mgr.record_edge_endpoints(&ab, "a", "b");
+        mgr.record_edge_endpoints(&ac, "a", "c");
+        // Not a mention: a parent edge and a membership edge touching "a".
+        mgr.record_edge_endpoints("parent-edge", "a", "kid");
+        mgr.record_edge_endpoints(
+            &crate::push::postgrest::member_of_edge_id("coll", "a"),
+            "coll",
+            "a",
+        );
+        let pair = |x: &str, y: &str| (x.to_string(), y.to_string());
+
+        assert_eq!(
+            mgr.recorded_mention_edges_of("a"),
+            vec![pair("a", "b"), pair("a", "c")]
+        );
+        assert_eq!(mgr.recorded_mention_edges_of("b"), vec![pair("a", "b")]);
+        assert!(
+            mgr.recorded_mention_edges_of("kid").is_empty(),
+            "a parent edge is not a mention"
+        );
+        assert!(mgr.recorded_mention_edges_of("nobody").is_empty());
+
+        // Re-recorded under the same id with other endpoints: the old ends let go.
+        mgr.record_edge_endpoints(&ab, "x", "y");
+        assert!(mgr.recorded_mention_edges_of("b").is_empty());
+        assert!(
+            !mgr.edges_by_node.contains_key("b"),
+            "the index let the old end go"
+        );
+        mgr.record_edge_endpoints(&ab, "a", "b");
+        assert_eq!(mgr.recorded_mention_edges_of("b"), vec![pair("a", "b")]);
+
+        mgr.forget_edge_endpoints(&ab);
+        assert!(mgr.recorded_mention_edges_of("b").is_empty());
+        assert!(
+            !mgr.edges_by_node.contains_key("b"),
+            "a forgotten edge leaves the index"
+        );
+        assert_eq!(mgr.recorded_mention_edges_of("a"), vec![pair("a", "c")]);
+
+        mgr.save().unwrap();
+        let mut back = SyncStateManager::load(path).unwrap();
+        assert_eq!(back.recorded_mention_edges_of("c"), vec![pair("a", "c")]);
+
+        back.reset_workspace_data();
+        assert!(back.recorded_mention_edges_of("a").is_empty());
+        assert!(back.recorded_mention_edges_of("c").is_empty());
+        assert!(
+            back.edges_by_node.is_empty(),
+            "a reset leaves no index entries"
+        );
+    }
+
     #[test]
     fn edge_endpoints_round_trip_across_a_fresh_load() {
         let dir = tempdir().unwrap();

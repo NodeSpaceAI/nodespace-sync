@@ -60,6 +60,9 @@ pub struct SyncStatus {
     pub reason_name: String,
     /// Email of the signed-in user; empty when signed out.
     pub user_email: String,
+    /// The workspace (tenant schema) the session is on; empty when signed out or from a daemon
+    /// that does not report it.
+    pub workspace: String,
     /// Present with `AWAITING_FIRST_SYNC_CONFIRMATION`: what the confirmation shows.
     pub first_sync: Option<FirstSyncPrompt>,
 }
@@ -89,6 +92,7 @@ impl From<SyncStatusEvent> for SyncStatus {
             reason: event.reason,
             reason_name,
             user_email: event.user_email,
+            workspace: event.workspace,
             first_sync: event.first_sync.map(|p| FirstSyncPrompt {
                 workspace_name: p.workspace_name,
                 node_count: p.node_count,
@@ -133,6 +137,7 @@ impl SyncStatus {
             state: State::Disconnected as i32,
             detail: reason,
             user_email: String::new(),
+            workspace: String::new(),
             first_sync: None,
             reason: Reason::Unspecified as i32,
         }

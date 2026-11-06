@@ -4,7 +4,9 @@
 //! edit another device's delete took reads it here, so the Saved copy carries what the
 //! cloud held. The read is best effort: an RPC that is absent (a tenant without the
 //! retention migration answers 404), an HTTP error, a transport failure or an unreadable
-//! answer all mean "nothing to recover from the cloud", never a failed sync round.
+//! answer all mean "nothing to recover from the cloud", never a failed sync round. Every
+//! one of those failures, an unreadable 200 body included, pauses further calls for a
+//! while, so a tenant that keeps failing costs one request per pause, not one per row.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -24,7 +26,8 @@ const RPC: &str = "get_deleted_text";
 /// After the RPC answered 404 (a tenant without the retention migration) no call is made
 /// for this long.
 const ABSENT_WINDOW: Duration = Duration::from_secs(600);
-/// After a transport fault, a timeout or a server/auth error no call is made for this long.
+/// After a transport fault, a timeout, a server/auth error or an unreadable answer no call
+/// is made for this long.
 const FAULT_COOLDOWN: Duration = Duration::from_secs(60);
 /// The longest one call may take when a single note's copy waits on it (the per-row apply).
 pub(super) const SINGLE_CALL_TIMEOUT: Duration = Duration::from_secs(5);
@@ -35,6 +38,9 @@ struct RetainedRow {
     #[serde(default)]
     content: String,
 }
+
+/// Where the reader gets "now" from; a test replaces it with a clock it moves by hand.
+type Clock = Arc<dyn Fn() -> Instant + Send + Sync>;
 
 /// Reads retained text with the signed-in session's current token.
 #[derive(Clone)]
@@ -50,6 +56,9 @@ pub struct RetainedTextReader {
     paused_until: Arc<Mutex<Option<Instant>>>,
     absent_window: Duration,
     fault_cooldown: Duration,
+    /// The longest one call may take when a single note's copy waits on it.
+    single_call_timeout: Duration,
+    clock: Clock,
 }
 
 impl RetainedTextReader {
@@ -73,16 +82,30 @@ impl RetainedTextReader {
             paused_until: Arc::new(Mutex::new(None)),
             absent_window: ABSENT_WINDOW,
             fault_cooldown: FAULT_COOLDOWN,
+            single_call_timeout: SINGLE_CALL_TIMEOUT,
+            clock: Arc::new(Instant::now),
         }
+    }
+
+    /// For a test: a shorter single-call timeout than the five seconds.
+    #[cfg(test)]
+    pub(super) fn with_single_call_timeout(mut self, timeout: Duration) -> Self {
+        self.single_call_timeout = timeout;
+        self
+    }
+
+    /// The longest one call may take when a single note's copy waits on it (the per-row apply).
+    pub(super) fn single_call_timeout(&self) -> Duration {
+        self.single_call_timeout
     }
 
     fn paused(&self) -> bool {
         let g = self.paused_until.lock().unwrap_or_else(|p| p.into_inner());
-        g.is_some_and(|until| Instant::now() < until)
+        g.is_some_and(|until| (self.clock)() < until)
     }
 
     fn pause_for(&self, d: Duration) {
-        *self.paused_until.lock().unwrap_or_else(|p| p.into_inner()) = Some(Instant::now() + d);
+        *self.paused_until.lock().unwrap_or_else(|p| p.into_inner()) = Some((self.clock)() + d);
     }
 
     fn note_failure(&self, what: &str) {
@@ -164,7 +187,8 @@ impl RetainedTextReader {
             }
             let Ok(rows) = serde_json::from_str::<Vec<RetainedRow>>(&body) else {
                 self.note_failure("unreadable answer");
-                continue;
+                self.pause_for(self.fault_cooldown);
+                break;
             };
             for row in rows {
                 if !row.content.is_empty() && batch.iter().any(|id| **id == row.id) {
@@ -267,7 +291,8 @@ mod tests {
         let fake = FakePostgrest::start().await;
         fake.rpc(RPC, "500 Internal Server Error", "{}");
         let mut r = reader(&fake).await;
-        r.fault_cooldown = Duration::from_millis(300);
+        let clock = ManualClock::new();
+        r.clock = clock.clock();
         r.read(&["a".into()]).await;
         r.read(&["a".into()]).await;
         assert_eq!(
@@ -275,7 +300,10 @@ mod tests {
             1,
             "no request inside the cooldown"
         );
-        tokio::time::sleep(Duration::from_millis(400)).await;
+        clock.advance(FAULT_COOLDOWN - Duration::from_secs(1));
+        r.read(&["a".into()]).await;
+        assert_eq!(fake.rpc_calls(RPC).len(), 1, "still inside the cooldown");
+        clock.advance(Duration::from_secs(2));
         fake.rpc(RPC, "200 OK", r#"[{"id":"a","content":"back"}]"#);
         let got = r.read(&["a".into()]).await;
         assert_eq!(fake.rpc_calls(RPC).len(), 2, "asked again after it");
@@ -284,11 +312,57 @@ mod tests {
         // the absent window also ends
         let fake = FakePostgrest::start().await;
         let mut r = reader(&fake).await;
-        r.absent_window = Duration::from_millis(300);
+        let clock = ManualClock::new();
+        r.clock = clock.clock();
         r.read(&["a".into()]).await;
-        tokio::time::sleep(Duration::from_millis(400)).await;
+        clock.advance(ABSENT_WINDOW - Duration::from_secs(1));
+        r.read(&["a".into()]).await;
+        assert_eq!(fake.requests().len(), 1, "still inside the window");
+        clock.advance(Duration::from_secs(2));
         r.read(&["a".into()]).await;
         assert_eq!(fake.requests().len(), 2);
+    }
+
+    /// A tenant that keeps answering 200 with a body that cannot be read costs one request
+    /// per cooldown, not one per batch or per row; it is asked again after the cooldown.
+    #[tokio::test]
+    async fn an_unreadable_answer_pauses_further_calls() {
+        let fake = FakePostgrest::start().await;
+        fake.rpc(RPC, "200 OK", "not json");
+        let mut r = reader(&fake).await;
+        let clock = ManualClock::new();
+        r.clock = clock.clock();
+        let ids: Vec<String> = (0..250).map(|i| format!("n{i}")).collect();
+        assert!(r.read(&ids).await.is_empty());
+        assert_eq!(
+            fake.rpc_calls(RPC).len(),
+            1,
+            "the first batch stops the rest"
+        );
+        for _ in 0..5 {
+            assert!(r.read(&["a".into()]).await.is_empty());
+        }
+        assert_eq!(fake.rpc_calls(RPC).len(), 1, "paused: no request per row");
+        clock.advance(FAULT_COOLDOWN + Duration::from_secs(1));
+        fake.rpc(RPC, "200 OK", r#"[{"id":"a","content":"back"}]"#);
+        assert_eq!(r.read(&["a".into()]).await["a"], "back");
+        assert_eq!(fake.rpc_calls(RPC).len(), 2);
+    }
+
+    /// A clock the test moves by hand, in place of sleeping through a pause.
+    struct ManualClock(Arc<Mutex<Instant>>);
+
+    impl ManualClock {
+        fn new() -> Self {
+            Self(Arc::new(Mutex::new(Instant::now())))
+        }
+        fn clock(&self) -> Clock {
+            let now = self.0.clone();
+            Arc::new(move || *now.lock().unwrap())
+        }
+        fn advance(&self, by: Duration) {
+            *self.0.lock().unwrap() += by;
+        }
     }
 
     /// A call that hangs is cut at the given timeout and starts the cooldown.
@@ -311,5 +385,16 @@ mod tests {
         assert!(got.is_empty());
         assert!(t.elapsed() < Duration::from_secs(3));
         assert!(r.paused());
+    }
+
+    #[test]
+    fn a_single_notes_call_is_bounded_at_five_seconds() {
+        let r = RetainedTextReader::new(
+            "http://127.0.0.1:1".into(),
+            "a".into(),
+            "s".into(),
+            watch::channel(String::new()).1,
+        );
+        assert_eq!(r.single_call_timeout(), Duration::from_secs(5));
     }
 }

@@ -254,9 +254,11 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
         // (they don't know the identity); this read path injects the latest value,
         // which is set on connect and cleared on sign-out.
         let email_rx = self.user_email_rx.clone();
+        let workspace_rx = self.workspace_rx.clone();
         let stream = WatchStream::new(self.status_rx.clone())
             .map(move |mut ev| {
                 ev.user_email = email_rx.borrow().clone();
+                ev.workspace = workspace_rx.borrow().clone();
                 ev
             })
             .map(Ok);
@@ -1565,6 +1567,7 @@ impl SigninTask {
             .auth_state_tx
             .send(crate::auth::AuthState::Authenticated);
         let _ = self.handles.user_email_tx.send(user_email.clone());
+        let _ = self.handles.workspace_tx.send(workspace.clone());
 
         // The first sync needs the person's confirmation: unless this database was
         // already confirmed, the session is held and the status stream asks.
@@ -1811,6 +1814,7 @@ impl CloudSyncSvc {
             }
         }
         let _ = self.user_email_tx.send(String::new());
+        let _ = self.workspace_tx.send(String::new());
         self.signout_tx.send_modify(|g| *g = g.wrapping_add(1));
         let _ = self
             .auth_state_tx
@@ -1881,6 +1885,7 @@ impl CloudSyncSvc {
         // (`publish_session_email`, `publish_session_status`), so these are the last word
         // and a signed-out device always ends in AUTH_REQUIRED with no email.
         let _ = self.user_email_tx.send(String::new());
+        let _ = self.workspace_tx.send(String::new());
         let _ = self.status_tx.send(SyncStatusEvent {
             state: PbState::AuthRequired as i32,
             detail: "signed out".into(),
@@ -8720,6 +8725,10 @@ mod tests {
             .into_inner();
         let ev = stream.next().await.unwrap().unwrap();
         assert_eq!(ev.user_email, "alice@example.test", "{ev:?}");
+        assert_eq!(
+            ev.workspace, "tenant_demo",
+            "the resumed session reports the workspace it is on: {ev:?}"
+        );
         let identity = svc
             .get_identity(Request::new(GetIdentityRequest {}))
             .await
@@ -9279,6 +9288,7 @@ mod tests {
             .unwrap();
         // The session that ran had published its address.
         let _ = svc.user_email_tx.send("alice@example.test".into());
+        let _ = svc.workspace_tx.send("tenant_demo".into());
         svc.token_store
             .set(TokenEntry {
                 access_token: crate::auth::fake_worker::jwt("uid-alice", "alice@example.test"),
@@ -9312,6 +9322,10 @@ mod tests {
             .into_inner();
         let ev = stream.next().await.unwrap().unwrap();
         assert_eq!(ev.user_email, "", "{ev:?}");
+        assert_eq!(
+            ev.workspace, "",
+            "the old workspace is not stamped on later events: {ev:?}"
+        );
         drop(stream);
         svc.deactivate_locked().await;
     }

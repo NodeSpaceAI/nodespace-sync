@@ -150,6 +150,22 @@ pub(super) fn publish_session_email(
     });
 }
 
+/// Publish `workspace` as this session's workspace, unless the session was cancelled (the rule of
+/// [`publish_session_email`], for the workspace the status stream stamps beside the email).
+pub(super) fn publish_session_workspace(
+    workspace_tx: &watch::Sender<String>,
+    cancel: &CancellationToken,
+    workspace: String,
+) {
+    workspace_tx.send_if_modified(|current| {
+        if cancel.is_cancelled() || *current == workspace {
+            return false;
+        }
+        *current = workspace;
+        true
+    });
+}
+
 /// Spawn the Supabase orchestrator loop.
 ///
 /// Each iteration: read the current JWT from [`crate::auth::TokenStore`]
@@ -352,6 +368,7 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
                 // session ending here (a refresh rejected outside this loop), and the
                 // status stream would stamp the old address on every later event.
                 publish_session_email(&handles.user_email_tx, &cancel, String::new());
+                publish_session_workspace(&handles.workspace_tx, &cancel, String::new());
                 publish_session_status(
                     &status_tx,
                     &cancel,
@@ -450,6 +467,7 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
             let (state, detail, reason) = terminal_pill(terminal);
             let user_email = jwt_email(&token.access_token).unwrap_or_default();
             publish_session_email(&handles.user_email_tx, &cancel, user_email.clone());
+            publish_session_workspace(&handles.workspace_tx, &cancel, config.schema.clone());
             publish_session_status(
                 &status_tx,
                 &cancel,
@@ -519,6 +537,7 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
         // the frontend never sees an OAuth response.
         let user_email = jwt_email(&jwt).unwrap_or_default();
         publish_session_email(&handles.user_email_tx, &cancel, user_email.clone());
+        publish_session_workspace(&handles.workspace_tx, &cancel, config.schema.clone());
         // Cloned for the background startup catch-up task below; `jwt` itself is
         // moved into the live `RealtimeConfig` a few lines down.
         let sweep_jwt = jwt.clone();
@@ -1503,6 +1522,7 @@ async fn end_rejected_session(
     {
         warn!(error = %e, tenant = %config.schema, "could not drop the dead persisted session");
     }
+    publish_session_workspace(&handles.workspace_tx, cancel, String::new());
     announce_session_expired(&handles.user_email_tx, status_tx, cancel);
     true
 }
@@ -4214,13 +4234,15 @@ impl PushSweepContext {
             Err(_) => return true,
         };
         let mut candidates: Vec<(String, String, String)> = Vec::new();
+        // An edge between two deleted notes is found from both ends: kept once, by id.
+        let mut seen: HashSet<String> = HashSet::new();
         {
             let st = self.sync_state.lock().await;
             for id in node_ids.iter().filter(|id| deleted.contains(*id)) {
                 for (source, target) in st.recorded_mention_edges_of(id) {
                     let edge =
                         nodespace_sync::push::supabase::edge_id(&source, &target, "mentions");
-                    if !candidates.iter().any(|(e, _, _)| *e == edge) {
+                    if seen.insert(edge.clone()) {
                         candidates.push((edge, source, target));
                     }
                 }
@@ -6284,6 +6306,71 @@ mod tests {
             .await;
             assert_eq!(deletes_of(&seen).len(), 1, "once");
         }
+    }
+
+    /// The same pulled delete, arriving as an event on the sweep loop's channel: the loop
+    /// notes the note (it has recorded edges), settles the burst once it is quiet, and the
+    /// cloud then receives the edge delete. A delete the person made here (no sync origin
+    /// tag) is not a trigger.
+    #[tokio::test]
+    async fn a_pulled_delete_event_reaches_the_cloud_through_the_sweep_loop() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = imported_mention(dir.path()).await;
+        let (base, seen) = spawn_scripted_cloud(cloud_with_probe(true)).await;
+        let (ctx, sync_state) =
+            scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        let id = mention_edge_id();
+        let (events_tx, events_rx) = broadcast::channel::<EventEnvelope>(16);
+        let (cancel, task) = spawn_sweep_loop(ctx, events_rx);
+        // Past the connect-time passes, which would retire the edge themselves if it were
+        // recorded and its note gone by now.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        sync_state
+            .lock()
+            .await
+            .record_edge_endpoints(&id, MENTION_SRC, MENTION_TGT);
+        let node = ns.get_node(MENTION_TGT).await.unwrap().unwrap();
+        ns.delete_node(MENTION_TGT, node.version).await.unwrap();
+        let before = deletes_of(&seen).len();
+        let delete_event = |source: Option<&str>| EventEnvelope {
+            event: DomainEvent::NodeDeleted {
+                id: MENTION_TGT.to_string(),
+                node_type: "text".to_string(),
+            },
+            metadata: nodespace_core::EventMetadata {
+                source_client_id: source.map(str::to_string),
+                playbook_context: None,
+            },
+        };
+
+        events_tx.send(delete_event(Some("tauri-main"))).unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(
+            deletes_of(&seen).len(),
+            before,
+            "a local delete is not a trigger"
+        );
+
+        events_tx
+            .send(delete_event(Some(
+                nodespace_sync::echo::SYNC_SERVICE_CLIENT_ID,
+            )))
+            .unwrap();
+        let landed = until_true(|| deletes_of(&seen).len() > before).await;
+        cancel.cancel();
+        let _ = task.await;
+
+        assert!(
+            landed,
+            "the flush sent the edge delete: {:?}",
+            deletes_of(&seen)
+        );
+        let deletes = deletes_of(&seen);
+        assert!(
+            deletes.iter().any(|d| d.contains(&format!("id=eq.{id}"))),
+            "{deletes:?}"
+        );
+        assert!(sync_state.lock().await.edge_endpoints(&id).is_none());
     }
 
     /// A note gone from this device while the cloud still holds it live (access lost,
@@ -12412,6 +12499,7 @@ mod tests {
             enable_sync_tx: watch::channel(0u64).0,
             chat_policy: super::super::ChatPolicyHub::default(),
             user_email_tx: watch::channel(String::new()).0,
+            workspace_tx: watch::channel(String::new()).0,
             state_root: dir.path().to_path_buf(),
             conflict_tx: nodespace_sync::conflict_journal::notice_channel(),
             transition_lock: Arc::new(Mutex::new(())),
