@@ -121,19 +121,30 @@ export function invalidateStates(): void {
 }
 
 let lastUser: string | null = null;
+/** The workspace the answers were read in; `null` until a status names one (an older daemon never does). */
+let lastWorkspace: string | null = null;
 let lastUp: boolean | null = null;
 
 /**
- * Follows the daemon's status. A change of who is signed in drops every answer (they belong to the other person).
+ * Follows the daemon's status. A change of who is signed in drops every answer (they belong to the other person),
+ * and so does a change of workspace: the same person on the same database can sign in to another workspace, whose
+ * roster and rights are another's. A status that names no workspace (signing in, or a daemon that does not report
+ * one) leaves what is remembered alone.
  * The session going down or coming back keeps the answers: while it is down they are shown as the last known state
  * and nothing can be changed, and when it is back every answer is asked again.
  */
-export function onSessionStatus(status: { state_name?: string; user_email?: string } | null | undefined): void {
+export function onSessionStatus(status: { state_name?: string; user_email?: string; workspace?: string } | null | undefined): void {
   const up = status?.state_name === 'CONNECTED' || status?.state_name === 'SYNCING';
   const user = status?.user_email ?? '';
+  const workspace = status?.workspace ?? '';
   if (user !== lastUser) {
     lastUser = user;
+    lastWorkspace = null;
     invalidateStates();
+  }
+  if (workspace !== '') {
+    if (lastWorkspace !== null && workspace !== lastWorkspace) invalidateStates();
+    lastWorkspace = workspace;
   }
   if (up === lastUp) return;
   const wasDown = lastUp === false;
@@ -146,6 +157,7 @@ export function onSessionStatus(status: { state_name?: string; user_email?: stri
 /** Forgets what the status handler remembered (the extension stops). */
 export function forgetSession(): void {
   lastUser = null;
+  lastWorkspace = null;
   lastUp = null;
   connection.delete('offline');
 }

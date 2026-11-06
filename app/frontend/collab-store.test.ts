@@ -3,12 +3,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mockTauriCore } from '@nodespace/extension-api/testing';
 import type { CollectionAdminState } from './collection-admin';
-import { closeRoster, ensureState, forgetSession, isOffline, MAX_PARALLEL_QUESTIONS, entryOf, FAILED_TTL_MS, invalidateStates, isolated, lockMayShow, openRoster, READY_TTL_MS, refreshState, resetIsolationLog, revalidateStale, rosterTarget } from './collab-store';
+import { closeRoster, ensureState, forgetSession, isOffline, rememberRoster, rememberedRoster, MAX_PARALLEL_QUESTIONS, entryOf, FAILED_TTL_MS, invalidateStates, isolated, lockMayShow, openRoster, READY_TTL_MS, refreshState, resetIsolationLog, revalidateStale, rosterTarget } from './collab-store';
 import extensions from './index';
 
 const mockInvoke = vi.fn();
 vi.mock('@tauri-apps/api/core', () => mockTauriCore({ invoke: (...args: unknown[]) => mockInvoke(...args) }));
-let emitStatus: (payload: { state_name?: string; user_email?: string }) => void = () => {};
+let emitStatus: (payload: { state_name?: string; user_email?: string; workspace?: string }) => void = () => {};
 const stopListening = vi.fn();
 vi.mock('@tauri-apps/api/event', () => ({
   listen: vi.fn(async (_event: string, handler: (e: { payload: unknown }) => void) => {
@@ -366,6 +366,44 @@ describe("the extension's lifecycle drops the answers when the session changes",
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('drops the answers and the remembered rosters when the same person signs in to another workspace on the same database', async () => {
+    const stop = (await extensions[0].lifecycle!.start!()) as () => void;
+    mockInvoke.mockImplementation(async () => adminState());
+    emitStatus({ state_name: 'CONNECTED', user_email: 'me@example.com', workspace: 'tenant_a' });
+    ensureState('c-1');
+    await settle();
+    rememberRoster('c-1', { roster: { members: [], is_restricted: true } as never, directory: [], directoryFailure: '' });
+    expect(entryOf('c-1')?.phase).toBe('ready');
+
+    // The session goes down and comes back on the same workspace: everything is kept.
+    emitStatus({ state_name: 'CONNECTING', user_email: 'me@example.com', workspace: 'tenant_a' });
+    emitStatus({ state_name: 'CONNECTED', user_email: 'me@example.com', workspace: 'tenant_a' });
+    expect(rememberedRoster('c-1')).toBeDefined();
+
+    // The same person, the same database, another workspace: the old answers are not shown.
+    emitStatus({ state_name: 'CONNECTING', user_email: 'me@example.com', workspace: 'tenant_b' });
+    expect(entryOf('c-1')).toBeUndefined();
+    expect(rememberedRoster('c-1')).toBeUndefined();
+    stop();
+  });
+
+  it('keeps the answers across statuses that do not name a workspace, and across a first report of one', async () => {
+    const stop = (await extensions[0].lifecycle!.start!()) as () => void;
+    mockInvoke.mockImplementation(async () => adminState());
+    emitStatus({ state_name: 'CONNECTED', user_email: 'me@example.com' });
+    ensureState('c-1');
+    await settle();
+    // An older daemon reports no workspace; a status between two reports of the same one may omit it.
+    emitStatus({ state_name: 'CONNECTING', user_email: 'me@example.com', workspace: '' });
+    expect(entryOf('c-1')?.phase).toBe('ready');
+    emitStatus({ state_name: 'CONNECTED', user_email: 'me@example.com', workspace: 'tenant_a' });
+    expect(entryOf('c-1')?.phase).toBe('ready');
+    emitStatus({ state_name: 'CONNECTING', user_email: 'me@example.com', workspace: '' });
+    emitStatus({ state_name: 'CONNECTED', user_email: 'me@example.com', workspace: 'tenant_a' });
+    expect(entryOf('c-1')?.phase).toBe('ready');
+    stop();
   });
 
   it('drops them when another database becomes the active one', async () => {

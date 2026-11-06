@@ -10,7 +10,7 @@
 -- Run after the tenant schema (M1/M2/M4) is deployed; replace <SCHEMA>:
 --   PGPASSWORD=$SUPABASE_DB_PASSWORD psql "host=aws-0-eu-west-1.pooler.supabase.com \
 --     port=5432 user=postgres.<ref> dbname=postgres sslmode=require" \
---     -v ON_ERROR_STOP=1 -f docs/rbac-e2e.sql
+--     -v ON_ERROR_STOP=1 -f scripts/rbac-e2e.sql
 --
 -- ADMIN uid = 11111111-0000-0000-0000-0000000000a1
 -- MEMBER uid = 22222222-0000-0000-0000-0000000000b2
@@ -29,18 +29,27 @@ INSERT INTO nodes (id, node_type, content, properties, version) VALUES
 -- member_of is the person->collection edge, set later by the grant.
 INSERT INTO relationships (in_node, out_node, relationship_type) VALUES
   ('e2e-coll', 'e2e-doc', 'has_child');
-INSERT INTO auth_identities (person_node_id, supabase_uid) VALUES
-  ('e2e-admin',  '11111111-0000-0000-0000-0000000000a1'),
-  ('e2e-member', '22222222-0000-0000-0000-0000000000b2');
+INSERT INTO auth_identities (person_node_id, supabase_uid, status, role) VALUES
+  ('e2e-admin',  '11111111-0000-0000-0000-0000000000a1', 'active', 'owner'),
+  ('e2e-member', '22222222-0000-0000-0000-0000000000b2', 'active', 'member');
 
--- Admin restricts the collection → auto_admin_on_restrict grants the admin admin.
+-- Admin asks to restrict the collection. The flag restricts nothing by itself (a collection
+-- is restricted when a registered person has a member_of edge into it); the
+-- nodes_auto_admin_on_restrict trigger reads the flag as the request and grants the acting
+-- admin admin through grant_actor_admin, and that member_of edge is what restricts it.
 SET LOCAL role authenticated;
 SELECT set_config('request.jwt.claims',
   '{"sub":"11111111-0000-0000-0000-0000000000a1","role":"authenticated"}', true);
 UPDATE nodes SET properties = '{"collection":{"restrictedToMembers":true}}' WHERE id = 'e2e-coll';
 RESET role;
 
+-- The access helpers answer only for the JWT's own uid (a service context aside), so
+-- each helper assert below first sets the MEMBER's claims; with the admin's claims
+-- still in place they would answer false for the member's id whatever the grants say
+-- (which also makes the negative asserts pass for the wrong reason).
 -- [1/6] Before being granted, the member can't reach the restricted content.
+SELECT set_config('request.jwt.claims',
+  '{"sub":"22222222-0000-0000-0000-0000000000b2","role":"authenticated"}', true);
 DO $$ BEGIN
   ASSERT NOT user_can_access_node('e2e-doc', '22222222-0000-0000-0000-0000000000b2'),
     'non-member must not access restricted content';
@@ -57,6 +66,8 @@ RESET role;
 
 -- [2/6] Granted readOnly: can read, but a REAL write through the RLS policy is
 -- rejected (drives nodes_update's USING = user_can_write_node, not just the helper).
+SELECT set_config('request.jwt.claims',
+  '{"sub":"22222222-0000-0000-0000-0000000000b2","role":"authenticated"}', true);
 DO $$ BEGIN
   ASSERT user_can_access_node('e2e-doc', '22222222-0000-0000-0000-0000000000b2'),
     'readOnly member must access';
@@ -107,6 +118,8 @@ SELECT remove_member('e2e-coll', 'e2e-member');
 RESET role;
 
 -- [4/6] Access + write revoked.
+SELECT set_config('request.jwt.claims',
+  '{"sub":"22222222-0000-0000-0000-0000000000b2","role":"authenticated"}', true);
 DO $$ BEGIN
   ASSERT NOT user_can_access_node('e2e-doc', '22222222-0000-0000-0000-0000000000b2'),
     'kicked member must lose access';

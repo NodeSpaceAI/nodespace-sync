@@ -488,6 +488,24 @@ async fn retained_text_within(
     }
 }
 
+/// [`retained_text_of`] for one note whose delete waits on the answer (the per-row apply):
+/// the call is cut at the reader's single-call timeout, so a slow cloud cannot hold the
+/// delete up.
+async fn retained_text_of_single_note(
+    order_cache: &OrderCache,
+    id: &str,
+) -> HashMap<String, String> {
+    let reader = order_cache.lock().await.retained_text.clone();
+    match reader {
+        Some(reader) => {
+            reader
+                .read_within(&[id.to_string()], Some(reader.single_call_timeout()))
+                .await
+        }
+        None => HashMap::new(),
+    }
+}
+
 async fn mark_pushed_edits_saved(order_cache: &OrderCache, ids: &[String]) {
     if ids.is_empty() {
         return;
@@ -550,12 +568,7 @@ async fn save_pushed_edit_of_root(
     if !pushed_edit_to_save(edit, tombstone) {
         return true;
     }
-    let cloud = retained_text_within(
-        order_cache,
-        std::slice::from_ref(&id),
-        Some(super::retained_text::SINGLE_CALL_TIMEOUT),
-    )
-    .await;
+    let cloud = retained_text_of_single_note(order_cache, &id).await;
     let saved = record_superseded_edit(pushed_edit_copy(
         edit,
         cloud.get(&id).map(String::as_str),
@@ -11217,6 +11230,43 @@ mod tests {
                 assert!(!fake.rpc_calls("get_deleted_text").is_empty());
             }
         }
+    }
+
+    /// The per-row apply bounds the retained-text read of the one note it waits on by the
+    /// reader's single-call timeout: a cloud that never answers cannot hold the delete up
+    /// (the client's own timeout is 15 s), and the Saved copy keeps the pushed text.
+    #[tokio::test]
+    async fn a_cloud_that_never_answers_does_not_hold_the_per_row_delete_up() {
+        let (apply, _dir, ids, journal) = synced_tree(&[0, 1, 2]).await;
+        pushed(&apply, &[&ids[0], &ids[1], &ids[2]], 1).await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                held.push(socket);
+            }
+        });
+        let rx = tokio::sync::watch::channel("jwt".to_string()).1;
+        apply.order_cache.lock().await.retained_text = Some(
+            RetainedTextReader::new(url, "anon".into(), "tenant_t".into(), rx)
+                .with_single_call_timeout(std::time::Duration::from_millis(200)),
+        );
+
+        let started = std::time::Instant::now();
+        tombstone_both_ways_at(&apply, &journal, &ids[0], 1, false).await;
+
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "the delete waited {:?} for the cloud",
+            started.elapsed()
+        );
+        for id in &ids {
+            assert!(apply.ns.get_node(id).await.unwrap().is_none(), "{id}");
+        }
+        let rows = rows_of(&journal, &ids[0]);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].losing_content.as_deref(), Some("root text"));
     }
 
     /// The cloud is not asked about a note this device did not edit and push, nor about

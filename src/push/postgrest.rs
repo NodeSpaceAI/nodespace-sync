@@ -2003,21 +2003,26 @@ impl PostgrestWriter {
 
     /// DELETE the relationship rows `edges` (`(id, in_node, out_node)`) by id, one
     /// request per [`EDGE_DELETE_BATCH`] (`id=in.(…)`). Each edge passes the same gate
-    /// as [`Self::delete_relationship`]: one that is withheld or cannot be classified yet
-    /// is skipped (not in the answer), any other gate failure is returned. The first
-    /// failed request stops the rest. Returns the ids whose request was answered: the
-    /// row is gone afterwards whether or not it removed one.
+    /// as [`Self::delete_relationship`]: one that is withheld is skipped for good, one that
+    /// cannot be classified yet (or whose workspace is not typed yet) is skipped and
+    /// counted in `held`, any other gate failure is returned. The first failed request
+    /// stops the rest. `answered` holds the ids whose request was answered: the row is
+    /// gone afterwards whether or not it removed one.
     pub async fn delete_relationships_batch(
         &self,
         jwt: &str,
         edges: &[(String, String, String)],
-    ) -> Result<Vec<String>> {
+    ) -> Result<EdgeBatchDelete> {
         let mut permitted: Vec<&(String, String, String)> = Vec::new();
+        let mut held = 0;
         for edge in edges {
             match self.permit_edge(&edge.1, &edge.2).await {
                 Ok(()) => permitted.push(edge),
-                Err(e) if mention_refusal(&e).is_some() => {}
-                Err(e) => return Err(e),
+                Err(e) => match mention_refusal(&e) {
+                    Some(MentionRefusal::Held) => held += 1,
+                    Some(MentionRefusal::Settled) => {}
+                    None => return Err(e),
+                },
             }
         }
         let mut answered = Vec::new();
@@ -2041,8 +2046,18 @@ impl PostgrestWriter {
             classify_mutation(status, &body, 0)?;
             answered.extend(ids);
         }
-        Ok(answered)
+        Ok(EdgeBatchDelete { answered, held })
     }
+}
+
+/// What [`PostgrestWriter::delete_relationships_batch`] did.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct EdgeBatchDelete {
+    /// The ids whose request was answered.
+    pub answered: Vec<String>,
+    /// How many edges were skipped because their gate could not answer yet. They are not
+    /// final: the caller asks again later.
+    pub held: usize,
 }
 
 /// The most relationship ids one batched delete (or node-id read) names.
@@ -4653,6 +4668,88 @@ mod tests {
             vec!["/rest/v1/rpc/insert_node_with_member_of".to_string()],
             "no placeholder collection was written and no retry made: {paths:?}"
         );
+    }
+
+    /// More than a hundred ids are asked in batches of at most a hundred, and the answers
+    /// of every batch are gathered.
+    #[tokio::test]
+    async fn deleted_node_ids_asks_in_batches_of_a_hundred_and_gathers_every_answer() {
+        // The ids a request names (`n` and three digits), in order.
+        fn named(path: &str) -> Vec<String> {
+            let query = path.split("id=in.").nth(1).unwrap_or_default();
+            let bytes = query.as_bytes();
+            (0..bytes.len().saturating_sub(3))
+                .filter(|&i| bytes[i] == b'n' && bytes[i + 1..i + 4].iter().all(u8::is_ascii_digit))
+                .map(|i| query[i..i + 4].to_string())
+                .collect()
+        }
+        // Each request is answered with the first id it names as deleted.
+        let script: Arc<crate::push::test_server::Script> = Arc::new(|_, path| {
+            let first = named(path).into_iter().next().unwrap_or_default();
+            (200, format!(r#"[{{"id":"{first}"}}]"#))
+        });
+        let (base, _seen, requests) = crate::push::test_server::spawn_recording(script).await;
+        let writer = PostgrestWriter::new(
+            PostgrestConfig::new(base, "anon", "tenant_test"),
+            Arc::new(EchoGuard::new()),
+        );
+        let ids: Vec<String> = (0..250).map(|i| format!("n{i:03}")).collect();
+
+        let deleted = writer.deleted_node_ids("jwt", &ids).await.unwrap();
+
+        let sent = requests.lock().unwrap();
+        assert_eq!(sent.len(), 3, "100 + 100 + 50");
+        for (request, size) in sent.iter().zip([100, 100, 50]) {
+            assert_eq!(
+                named(&request.head).len(),
+                size,
+                "a request names at most a hundred ids: {}",
+                request.head
+            );
+        }
+        assert_eq!(
+            deleted,
+            ["n000", "n100", "n200"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+            "every batch's answer is kept"
+        );
+    }
+
+    /// An edge whose gate cannot answer yet is skipped and counted as held, not sent and
+    /// not a failure; the others in the batch are sent.
+    #[tokio::test]
+    async fn a_batch_edge_delete_counts_the_edges_the_gate_holds() {
+        let gate = on_gate(&["chat-1", "msg-1"]);
+        gate.note_chat("chat-1");
+        gate.note_chat("msg-1");
+        let (writer, requests) = recording_writer(gate).await;
+        assert!(!writer.typed_wire().is_typed());
+        let edges = vec![
+            (
+                "e-held".to_string(),
+                "chat-1".to_string(),
+                "msg-1".to_string(),
+            ),
+            ("e-plain".to_string(), "n-1".to_string(), "n-2".to_string()),
+        ];
+
+        let outcome = writer
+            .delete_relationships_batch("jwt", &edges)
+            .await
+            .unwrap();
+
+        assert_eq!(outcome.answered, vec!["e-plain".to_string()]);
+        assert_eq!(outcome.held, 1);
+        assert_eq!(requests.lock().unwrap().len(), 1);
+
+        let only_held = writer
+            .delete_relationships_batch("jwt", &edges[..1])
+            .await
+            .unwrap();
+        assert_eq!((only_held.answered.len(), only_held.held), (0, 1));
+        assert_eq!(requests.lock().unwrap().len(), 1, "nothing more was sent");
     }
 
     /// An ordinary node and edge are untouched by the gate.

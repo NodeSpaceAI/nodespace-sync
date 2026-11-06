@@ -17,6 +17,8 @@ export type SyncStatus = {
   reason_name: string;
   /** Email of the signed-in person; empty when signed out. */
   user_email: string;
+  /** The workspace (tenant schema) the session is on; empty when signed out or from a daemon that does not report it. */
+  workspace?: string;
   /** Present with `AWAITING_FIRST_SYNC_CONFIRMATION` (the daemon's bind flow). */
   first_sync?: { workspace_name: string; node_count: number } | null;
 };

@@ -258,6 +258,11 @@ message SyncStatusEvent {
     SIGN_IN_NO_WORKSPACE = 9;
   }
   Reason reason = 5;
+
+  // The workspace (its tenant schema, such as `tenant_acme`) the signed-in session is on.
+  // Empty when nobody is signed in or no workspace is bound yet. It lets the UI tell two
+  // workspaces apart for the same person on the same database: the email alone does not.
+  string workspace = 6;
 }
 
 message WatchConflictsRequest {}

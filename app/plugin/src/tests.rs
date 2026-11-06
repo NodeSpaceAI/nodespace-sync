@@ -351,6 +351,7 @@ fn event(state: State, email: &str) -> SyncStatusEvent {
         user_email: email.into(),
         first_sync: None,
         reason: 0,
+        workspace: String::new(),
     }
 }
 
@@ -412,6 +413,15 @@ fn a_status_carries_the_state_number_its_name_and_the_signed_in_email() {
     assert_eq!(status.state, State::AuthRequired as i32);
     assert_eq!(status.state_name, "AUTH_REQUIRED");
     assert_eq!(status.user_email, "a@example.com");
+}
+
+#[test]
+fn a_status_carries_the_workspace_the_session_is_on() {
+    let mut on = event(State::Connected, "a@example.com");
+    on.workspace = "tenant_acme".into();
+    assert_eq!(SyncStatus::from(on).workspace, "tenant_acme");
+    let json = serde_json::to_value(SyncStatus::from(event(State::AuthRequired, ""))).unwrap();
+    assert_eq!(json["workspace"], "");
 }
 
 #[test]

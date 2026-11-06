@@ -696,10 +696,19 @@ async fn delete_recorded_mention_edges(
         .into_iter()
         .map(|(source, target)| (edge_id(&source, &target, "mentions"), source, target))
         .collect();
-    let answered = writer.delete_relationships_batch(jwt, &edges).await?;
+    let outcome = writer.delete_relationships_batch(jwt, &edges).await?;
     let mut st = state.lock().await;
-    for id in answered {
+    for id in outcome.answered {
         st.forget_edge_endpoints(&id);
+    }
+    // An edge the gate could not answer for yet (an endpoint not classified, the workspace
+    // not typed yet) was not sent and stays recorded. Nothing else would ask again, so it is
+    // reported as a failure: the callers arm the retry that comes back to it.
+    if outcome.held > 0 {
+        anyhow::bail!(
+            "{} recorded mention edge(s) of {node_id} were held back and stay recorded",
+            outcome.held
+        );
     }
     Ok(())
 }
@@ -5073,6 +5082,172 @@ mod tests {
         consumer.drain_pending_deletes().await;
 
         assert_eq!(edge_deletes(&requests).0, vec![id.clone()]);
+        assert!(state.lock().await.edge_endpoints(&id).is_none());
+    }
+
+    /// A writer pointed at a recording server, as the free drain functions take it.
+    fn writer_at(base: &str) -> PostgrestWriter {
+        PostgrestWriter::new(
+            crate::push::postgrest::PostgrestConfig::new(base, "anon", "tenant_test"),
+            Arc::new(EchoGuard::new()),
+        )
+    }
+
+    /// The queued delete lands in the drain, but the edge delete behind it fails: the
+    /// drain reports `edges_failed` (the caller arms the sweep retry), the owed delete is
+    /// settled, and the edges stay recorded for the sweep.
+    #[tokio::test]
+    async fn a_failing_edge_delete_after_a_queued_node_delete_lands_reports_edges_failed() {
+        let script: Arc<crate::push::test_server::Script> = Arc::new(|_, path| {
+            if path.starts_with("/rest/v1/nodes?id=eq.note-a") {
+                (200, r#"[{"id":"note-a","version":2}]"#.to_string())
+            } else {
+                (503, "upstream unavailable".to_string())
+            }
+        });
+        let (base, _seen, requests) = crate::push::test_server::spawn_recording(script).await;
+        let dir = tempfile::tempdir().unwrap();
+        let state = state_in(dir.path()).await;
+        let id = edge_id("note-a", "note-b", "mentions");
+        {
+            let mut st = state.lock().await;
+            st.record_edge_endpoints(&id, "note-a", "note-b");
+            st.mark_pending_delete("note-a");
+        }
+
+        let (cleared, edges_failed) = retry_pending_deletes_settling_edges(
+            &writer_at(&base),
+            "jwt",
+            &state,
+            None,
+            &CloudTimeCache::new(),
+        )
+        .await;
+
+        assert_eq!(cleared, 1, "the node delete landed");
+        assert!(edges_failed, "the failed edge delete is reported");
+        assert!(state.lock().await.pending_deletes().is_empty());
+        assert!(
+            state.lock().await.edge_endpoints(&id).is_some(),
+            "the edge stays recorded"
+        );
+        assert_eq!(edge_deletes(&requests).1, 1);
+    }
+
+    /// The drain's batch read (which of the refused deletes are tombstones) failing is a
+    /// failure too: nothing is sent and the edges stay recorded.
+    #[tokio::test]
+    async fn a_failed_tombstone_read_in_the_drain_reports_edges_failed() {
+        let script: Arc<crate::push::test_server::Script> = Arc::new(|_, path| {
+            if path.starts_with("/rest/v1/nodes?id=eq.note-a") {
+                (200, "[]".to_string())
+            } else {
+                (503, "upstream unavailable".to_string())
+            }
+        });
+        let (base, _seen, requests) = crate::push::test_server::spawn_recording(script).await;
+        let dir = tempfile::tempdir().unwrap();
+        let state = state_in(dir.path()).await;
+        let id = edge_id("note-a", "note-b", "mentions");
+        {
+            let mut st = state.lock().await;
+            st.record_edge_endpoints(&id, "note-a", "note-b");
+            st.mark_pending_delete("note-a");
+        }
+
+        let (_, edges_failed) = retry_pending_deletes_settling_edges(
+            &writer_at(&base),
+            "jwt",
+            &state,
+            None,
+            &CloudTimeCache::new(),
+        )
+        .await;
+
+        assert!(edges_failed);
+        assert!(state.lock().await.edge_endpoints(&id).is_some());
+        assert_eq!(edge_deletes(&requests).1, 0);
+    }
+
+    /// A refused node delete is confirmed against the cloud before its edges go. When the
+    /// confirming read fails, nothing is deleted, the edges stay recorded and a sweep pass
+    /// is asked for.
+    #[tokio::test]
+    async fn a_failed_confirm_probe_keeps_the_edges_recorded_and_arms_a_retry() {
+        let script: Arc<crate::push::test_server::Script> = Arc::new(|_, path| {
+            if path.starts_with("/rest/v1/nodes?id=eq.note-a") {
+                (200, "[]".to_string())
+            } else {
+                (503, "upstream unavailable".to_string())
+            }
+        });
+        let (base, _seen, requests) = crate::push::test_server::spawn_recording(script).await;
+        let dir = tempfile::tempdir().unwrap();
+        let state = state_in(dir.path()).await;
+        let id = edge_id("note-a", "note-b", "mentions");
+        state
+            .lock()
+            .await
+            .record_edge_endpoints(&id, "note-a", "note-b");
+        let signal = Arc::new(Notify::new());
+        let mut consumer = test_consumer_with_state(
+            &base,
+            no_fetch as fn(String) -> GateFut,
+            Some(state.clone()),
+        );
+        consumer.push_failed = Some(signal.clone());
+
+        consumer
+            .handle_node_delete("note-a".to_string(), None)
+            .await
+            .unwrap();
+
+        assert!(state.lock().await.edge_endpoints(&id).is_some());
+        assert_eq!(edge_deletes(&requests).1, 0, "nothing was sent");
+        tokio::time::timeout(std::time::Duration::from_secs(1), signal.notified())
+            .await
+            .expect("a sweep pass is asked for");
+    }
+
+    /// Every recorded edge of a deleted note is held by the gate (an admitted chat's edge
+    /// while the workspace is not typed yet): nothing is sent, the edges stay recorded,
+    /// and the call reports a failure so the caller arms a retry rather than relying on
+    /// the next pass.
+    #[tokio::test]
+    async fn a_batch_wholly_held_by_the_gate_is_reported_so_a_retry_is_armed() {
+        let (base, _seen, requests) =
+            crate::push::test_server::spawn_recording(node_and_edge_delete_script(&[])).await;
+        let setting = crate::chat_policy::ChatSyncSetting::unknown();
+        setting.set_read(Some(true));
+        setting.set_private_collection(Some("eeeeeeee-0000-0000-0000-00000000000a"));
+        setting.record_created_here("chat-1");
+        setting.record_created_here("msg-1");
+        let gate = crate::chat_policy::ChatGate::by_type_only().with_setting(setting);
+        gate.note_chat("chat-1");
+        gate.note_chat("msg-1");
+        let writer = writer_at(&base).with_chat_gate(gate);
+        assert!(!writer.typed_wire().is_typed());
+        let dir = tempfile::tempdir().unwrap();
+        let state = state_in(dir.path()).await;
+        let id = edge_id("chat-1", "msg-1", "mentions");
+        state
+            .lock()
+            .await
+            .record_edge_endpoints(&id, "chat-1", "msg-1");
+
+        let outcome = delete_recorded_mention_edges(&writer, "jwt", &state, "chat-1").await;
+
+        assert!(outcome.is_err(), "the held edge is reported: {outcome:?}");
+        assert!(state.lock().await.edge_endpoints(&id).is_some());
+        assert_eq!(edge_deletes(&requests).1, 0, "nothing was sent");
+
+        // Once the workspace is typed the same call sends it and forgets it.
+        writer
+            .typed_wire()
+            .set_level(crate::typed_wire::REQUIRED_LEVEL);
+        delete_recorded_mention_edges(&writer, "jwt", &state, "chat-1")
+            .await
+            .expect("no longer held");
         assert!(state.lock().await.edge_endpoints(&id).is_none());
     }
 
