@@ -916,6 +916,9 @@ impl StatusWatch {
                         &self.ns,
                         &self.sync_state,
                         CycleToken::mint(),
+                        // No replay ran here, so the local edges are not known to be
+                        // complete: the probe alone judges (keep).
+                        false,
                     )
                     .await;
                 }

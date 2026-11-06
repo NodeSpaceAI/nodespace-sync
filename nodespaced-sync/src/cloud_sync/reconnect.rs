@@ -156,6 +156,11 @@ pub struct PendingCursorAdvance {
     /// would let the next live change advance straight past the row it just failed
     /// to apply, which is the very unreachability the freezes exist to prevent.
     halted: bool,
+    /// Whether the replay brought every edge: the edge sweep answered, applied each
+    /// edge (none failed or was held back unbuffered, none is still buffered) and the
+    /// node replay did not halt. Only then are the local `has_child` / `member_of`
+    /// edges complete enough to judge a collection a root.
+    edges_complete: bool,
     /// The cycle this advance belongs to — must match the reconcile witness.
     cycle: CycleToken,
 }
@@ -287,7 +292,14 @@ pub async fn run_catch_up_cycle(
     // kicked user's collection drops out of my_collection_ids here → the lost path
     // wipes its local subtree. Returns the witness that releases the withheld
     // cursor advance.
-    let witness = reconcile_membership(config, jwt, ns, sync_state, cycle).await;
+    // The removal rule for top-level collections reads root status from local edges,
+    // which are complete only when this run's replay (nodes and edges) finished and no
+    // edge is still waiting for an endpoint.
+    let edges_complete = match &pending {
+        Some(p) => p.edges_complete && live.pending_edges.lock().await.is_empty(),
+        None => false,
+    };
+    let witness = reconcile_membership(config, jwt, ns, sync_state, cycle, edges_complete).await;
     // Skipped only when the replay GET itself failed (no advance to persist).
     let Some(pending) = pending else {
         warn!("reconnect catch-up: replay failed — cursor held for the next attempt");
@@ -858,6 +870,8 @@ pub async fn run_reconnect_replay(
             // The sweep's batch max and the buffered links, when the only thing that held
             // the cursor below it was edges waiting for their nodes (see below).
             let mut held_by_buffered: Option<(u64, Vec<EdgeLink>)> = None;
+            // Set only by a sweep that answered and applied every edge it carried.
+            let mut edges_complete = false;
             live.note_pulled(applies.iter().filter_map(|c| c.sync_seq()).max(), None);
             match replay_relationships_since(
                 &http,
@@ -888,6 +902,9 @@ pub async fn run_reconnect_replay(
                         ColdRelSweep::FellBack
                     };
                     let batched = !matches!(sweep, ColdRelSweep::FellBack);
+                    if matches!(sweep, ColdRelSweep::Applied) {
+                        edges_complete = true;
+                    }
                     if batched {
                         // Applied → advance to the page max. Deferred → hold the cursor
                         // just below the earliest member_of edge buffered to the in-memory
@@ -972,6 +989,7 @@ pub async fn run_reconnect_replay(
                                             // No gap → safe to jump to the batch max (covers no-op RelUpserts
                                             // that carry a seq but apply trivially); otherwise the low-water mark.
                         let advance = if gap { applied_through } else { rel_max };
+                        edges_complete = !gap;
                         if let (true, Some(max)) = (gap && !gap_unbuffered, rel_max) {
                             held_by_buffered = Some((max, deferred_links));
                         }
@@ -1010,6 +1028,8 @@ pub async fn run_reconnect_replay(
             if let Some((rel_max, links)) = held_by_buffered {
                 if !buffer_holds_any(&live.pending_edges, &links).await {
                     sync_state.lock().await.set_rel_cursor(rel_max);
+                    // Every held-back edge attached: the sweep is complete after all.
+                    edges_complete = true;
                 }
             }
             // Mentions reconciliation sweep. The node replay reconciles each node's
@@ -1032,6 +1052,7 @@ pub async fn run_reconnect_replay(
             Some(PendingCursorAdvance {
                 applied_up_to,
                 halted,
+                edges_complete: edges_complete && !halted,
                 cycle,
             })
         }
@@ -1225,6 +1246,13 @@ pub async fn persist_reconnect_cursor(
 /// applies its gains; its losses wait until later reads corroborate them
 /// ([`wholesale_loss_held`]).
 ///
+/// `edges_complete` says the local `has_child` / `member_of` edges are known to be
+/// complete (this cycle's replay of nodes and edges finished and left no edge
+/// buffered). Only then may a collection be judged a root on this device and dropped
+/// for a missing membership edge of the person; otherwise a sub-collection whose
+/// parent edge has not arrived yet would look like a root, so the judgment stays
+/// with the accessibility probe alone (keep).
+///
 /// Returns a [`ReconcileWitness`] on EVERY path (including the fail-safe early
 /// returns — the reconcile still executed and made its decision this cycle). The
 /// witness is the token [`persist_reconnect_cursor`] requires to release the
@@ -1236,6 +1264,7 @@ pub async fn reconcile_membership(
     ns: &Arc<NodeService>,
     sync_state: &Arc<Mutex<SyncStateManager>>,
     cycle: CycleToken,
+    edges_complete: bool,
 ) -> ReconcileWitness {
     // Timeout-bounded so a hung RPC can't stall the reconnect indefinitely.
     let http = match super::bounded_http_client() {
@@ -1290,26 +1319,60 @@ pub async fn reconcile_membership(
         .collect::<std::collections::BTreeSet<_>>()
         .into_iter()
         .collect();
+    // The rows of OTHER people's private collections this device still holds ride on
+    // the same probe, so the prune below keys on what the cloud returns for them.
+    let own_person = sync_state
+        .lock()
+        .await
+        .bound_person_id()
+        .map(str::to_string);
+    let foreign_private = match &own_person {
+        Some(own) => foreign_private_collections(ns, own).await,
+        None => Vec::new(),
+    };
+    let probe_ids: Vec<String> = candidate
+        .iter()
+        .chain(foreign_private.iter())
+        .cloned()
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    // Known collections that are roots on this device: only for these is the probe
+    // blind to a removed membership (see `diff_membership_with_access`).
+    let top_level = if edges_complete {
+        top_level_collections(ns, &known).await
+    } else {
+        Vec::new()
+    };
     let mut delta = match fetch_accessible_collections(
         &http,
         &config.base_url,
         &config.anon_key,
         &config.schema,
         jwt,
-        &candidate,
+        &probe_ids,
     )
     .await
     {
-        Ok(accessible) if !is_suspicious_wholesale_loss(&candidate, &accessible) => {
-            diff_membership_with_access(&known, &current, &accessible)
-        }
         Ok(accessible) => {
-            warn!(
-                candidate = candidate.len(),
-                accessible = accessible.len(),
-                "membership reconcile: accessibility probe looks like a wholesale loss — suspect, using membership-only diff"
-            );
-            diff_membership(&known, &current)
+            let members_accessible: Vec<String> = accessible
+                .iter()
+                .filter(|a| candidate.contains(a))
+                .cloned()
+                .collect();
+            if !is_suspicious_wholesale_loss(&candidate, &members_accessible) {
+                if !hold_losses && !candidate.is_empty() && !members_accessible.is_empty() {
+                    prune_foreign_private_collections(ns, &foreign_private, &accessible).await;
+                }
+                diff_membership_with_access(&known, &current, &accessible, &top_level)
+            } else {
+                warn!(
+                    candidate = candidate.len(),
+                    accessible = members_accessible.len(),
+                    "membership reconcile: accessibility probe looks like a wholesale loss — suspect, using membership-only diff"
+                );
+                diff_membership(&known, &current)
+            }
         }
         Err(e) => {
             warn!(error = %e, "membership reconcile: accessibility probe failed — using membership-only diff");
@@ -1571,6 +1634,95 @@ pub async fn reconcile_membership(
     }
 
     ReconcileWitness { cycle }
+}
+
+/// The collections of `known` that are roots on this device: filed under no other
+/// collection and no parent. Only a root's own row is readable by the whole workspace
+/// whatever its restriction, which is why the probe cannot show a removed membership
+/// for one. A collection with no local row counts as a root (there is nothing to
+/// drop, and the known set is cleaned); a read that fails counts as not a root, so
+/// the probe alone decides it.
+async fn top_level_collections(ns: &Arc<NodeService>, known: &[String]) -> Vec<String> {
+    let mut roots = Vec::new();
+    for id in known {
+        match ns.get_node(id).await {
+            Ok(None) => {
+                roots.push(id.clone());
+                continue;
+            }
+            Ok(Some(_)) => {}
+            Err(_) => continue,
+        }
+        let Ok(parent) = ns.get_parent(id).await else {
+            continue;
+        };
+        let Ok(filed) = ns.store().get_node_memberships(id).await else {
+            continue;
+        };
+        if parent.is_none() && filed.is_empty() {
+            roots.push(id.clone());
+        }
+    }
+    roots
+}
+
+/// The ids of the private collections of OTHER people held on this device: a
+/// collection row naming an owner that is not `own_person`.
+async fn foreign_private_collections(ns: &Arc<NodeService>, own_person: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for kind in nodespace_sync::node_kinds::COLLECTION_KINDS {
+        let Ok(rows) = ns.query_nodes_by_type(kind, true).await else {
+            continue;
+        };
+        for node in rows {
+            let owner = node
+                .properties
+                .pointer("/sync-collection/owner_person_id")
+                .and_then(|o| o.as_str())
+                .map(str::trim)
+                .filter(|o| !o.is_empty());
+            if owner.is_some_and(|o| o != own_person) && !out.contains(&node.id) {
+                out.push(node.id);
+            }
+        }
+    }
+    out
+}
+
+/// Drop the local row of every other person's private collection that the
+/// accessibility probe did not return. The cloud hides such a row from everyone but
+/// its owner, the workspace owner and the admins, yet a device that pulled it before
+/// that rule keeps its copy, because the cloud sends no delete for a row it merely
+/// hides. The prune is local only (the delete is applied under the sync origin, never
+/// pushed) and is not a membership change.
+///
+/// Only a row that is bare is dropped: one with a child, or with a document filed
+/// into it, is kept, so nothing the person wrote is ever lost to this. A row the probe
+/// returned (an admin or the workspace owner still receives it) is kept, and so is any
+/// row when the probe was not a clean answer (the caller does not call this then).
+async fn prune_foreign_private_collections(
+    ns: &Arc<NodeService>,
+    foreign: &[String],
+    accessible: &[String],
+) {
+    for id in foreign {
+        if accessible.contains(id) {
+            continue;
+        }
+        let children = ns.get_children(id).await.map(|c| c.len());
+        let members = ns.store().get_collection_members(id, true).await.map(|m| {
+            m.iter()
+                .filter(|n| !nodespace_sync::node_kinds::is_person(&n.node_type))
+                .count()
+        });
+        if !matches!(children, Ok(0)) || !matches!(members, Ok(0)) {
+            warn!(collection = %id, "membership reconcile: another person's private collection holds local content — keeping it");
+            continue;
+        }
+        if drop_collection_subtree(ns, id).await {
+            info!(collection = %id, "membership reconcile: pruned another person's private collection row the workspace no longer sends");
+        }
+    }
 }
 
 /// Whether the losses of this membership read must be held back: `true` while the read
@@ -2821,6 +2973,7 @@ mod tests {
         let pending = PendingCursorAdvance {
             applied_up_to: Some(42),
             halted: false,
+            edges_complete: false,
             cycle: cycle_a,
         };
         let stale_witness = ReconcileWitness { cycle: cycle_b };
@@ -2844,6 +2997,7 @@ mod tests {
         let pending = PendingCursorAdvance {
             applied_up_to: Some(42),
             halted: false,
+            edges_complete: false,
             cycle,
         };
         let witness = ReconcileWitness { cycle };
@@ -2869,6 +3023,7 @@ mod tests {
         let pending = PendingCursorAdvance {
             applied_up_to: None,
             halted: false,
+            edges_complete: false,
             cycle,
         };
         persist_reconnect_cursor(&sync_state, pending, ReconcileWitness { cycle })
@@ -2972,7 +3127,7 @@ mod tests {
 
         // The access-aware diff classifies it as lost even though raw membership is
         // unchanged — the case the upsert-only replay is blind to.
-        let delta = diff_membership_with_access(&known, &current, &accessible);
+        let delta = diff_membership_with_access(&known, &current, &accessible, &known);
         assert_eq!(
             delta.lost,
             vec!["00000000-0000-4000-8000-000000b0001f".to_string()],
@@ -3731,6 +3886,58 @@ mod tests {
         );
     }
 
+    async fn edges_complete_after_replay(edge_rows: String) -> bool {
+        let (ns, sync_state, config, _dir, _requests) =
+            replay_fixture("[]".into(), "[]".into(), edge_rows).await;
+        // A warm sweep (the per-row path).
+        sync_state.lock().await.set_rel_cursor(1);
+        let (tx, _rx) = watch::channel(String::new());
+        run_reconnect_replay(
+            &config,
+            "jwt",
+            &ns,
+            &sync_state,
+            CycleToken::mint(),
+            &tx,
+            &LiveEdges::empty(),
+        )
+        .await
+        .expect("the node replay answered")
+        .edges_complete
+    }
+
+    /// An edge sweep that applies everything it carries makes the local edges complete.
+    #[tokio::test]
+    async fn a_clean_edge_sweep_reports_the_edges_complete() {
+        assert!(edges_complete_after_replay("[]".into()).await);
+    }
+
+    /// An edge still waiting for its node (buffered) leaves the edges incomplete.
+    #[tokio::test]
+    async fn a_buffered_edge_does_not_report_the_edges_complete() {
+        assert!(!edges_complete_after_replay(parent_edge_row()).await);
+    }
+
+    /// A failed edge sweep leaves the node replay un-halted and nothing buffered, yet
+    /// the local edges are not known to be complete.
+    #[tokio::test]
+    async fn a_failed_edge_sweep_does_not_report_the_edges_complete() {
+        assert!(!edges_complete_after_replay("this is not json".into()).await);
+    }
+
+    /// An edge that fails to apply is held back without a buffer entry; the sweep is
+    /// not complete although the buffer is empty.
+    #[tokio::test]
+    async fn an_edge_held_back_unbuffered_does_not_report_the_edges_complete() {
+        // The sibling is a child of the parent: making the parent a child of the
+        // sibling closes a cycle, which cannot apply.
+        let cycle = format!(
+            r#"[{{"id":"{}","in_node":"{REPLAY_SIBLING}","out_node":"{REPLAY_PARENT}","relationship_type":"has_child","properties":{{"order":1.0}},"sync_seq":9,"created_at":"2026-01-01T00:00:00Z"}}]"#,
+            nodespace_sync::push::supabase::edge_id(REPLAY_SIBLING, REPLAY_PARENT, "has_child")
+        );
+        assert!(!edges_complete_after_replay(cycle).await);
+    }
+
     /// Re-pulling rows an earlier cycle already saw is nothing new, so a held node
     /// cursor does not chain follow-up cycles.
     #[tokio::test]
@@ -3794,6 +4001,19 @@ mod tests {
         reachable: Vec<String>,
         rows: Vec<serde_json::Value>,
     ) -> String {
+        spawn_membership_cloud_full(status, 200, collections, current, reachable, rows).await
+    }
+
+    /// [`spawn_membership_cloud_with_status`] whose accessibility probe answers HTTP
+    /// `probe_http`.
+    async fn spawn_membership_cloud_full(
+        status: &'static str,
+        probe_http: u16,
+        collections: Vec<(String, String)>,
+        current: Vec<String>,
+        reachable: Vec<String>,
+        rows: Vec<serde_json::Value>,
+    ) -> String {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -3834,6 +4054,7 @@ mod tests {
                             serde_json::json!(reachable).to_string()
                         }
                         "/rest/v1/nodes" => match (param("node_type"), param("id")) {
+                            (Some(_), Some(_)) if probe_http != 200 => "[]".to_string(),
                             (Some(types), Some(ids)) => {
                                 let (types, ids) =
                                     (postgrest_values(&types), postgrest_values(&ids));
@@ -3861,8 +4082,13 @@ mod tests {
                         },
                         _ => "[]".to_string(),
                     };
+                    let probe_failed = url.path() == "/rest/v1/nodes"
+                        && param("node_type").is_some()
+                        && param("id").is_some()
+                        && probe_http != 200;
+                    let code = if probe_failed { probe_http } else { 200 };
                     let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        "HTTP/1.1 {code} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
                     );
                     let _ = sock.write_all(resp.as_bytes()).await;
@@ -3943,7 +4169,7 @@ mod tests {
         let config = crate::cloud_sync::subtree_gate::test_support::test_config(cloud);
 
         let _witness =
-            reconcile_membership(&config, "jwt", &ns, &sync_state, CycleToken::mint()).await;
+            reconcile_membership(&config, "jwt", &ns, &sync_state, CycleToken::mint(), true).await;
 
         for id in [TYPED_COLLECTION, FILED_NOTE] {
             assert!(
@@ -3986,7 +4212,7 @@ mod tests {
         let config = crate::cloud_sync::subtree_gate::test_support::test_config(cloud);
 
         let _witness =
-            reconcile_membership(&config, "jwt", &ns, &sync_state, CycleToken::mint()).await;
+            reconcile_membership(&config, "jwt", &ns, &sync_state, CycleToken::mint(), true).await;
 
         assert!(
             ns.get_node(FILED_NOTE).await.unwrap().is_some(),
@@ -4301,8 +4527,18 @@ mod tests {
         ns: &Arc<NodeService>,
         st: &Arc<Mutex<SyncStateManager>>,
     ) {
+        reconcile_against_edges(base, ns, st, true).await;
+    }
+
+    async fn reconcile_against_edges(
+        base: String,
+        ns: &Arc<NodeService>,
+        st: &Arc<Mutex<SyncStateManager>>,
+        edges_complete: bool,
+    ) {
         let config = crate::cloud_sync::subtree_gate::test_support::test_config(base);
-        let _witness = reconcile_membership(&config, "jwt", ns, st, CycleToken::mint()).await;
+        let _witness =
+            reconcile_membership(&config, "jwt", ns, st, CycleToken::mint(), edges_complete).await;
     }
 
     /// Move the first sighting of the suspect loss on record `minutes` into the past.
@@ -4525,5 +4761,347 @@ mod tests {
             st.lock().await.suspect_collection_loss(),
             Some(&corroborated)
         );
+    }
+
+    // ── removal from a top-level restricted collection; other people's private rows ──
+
+    const ME: &str = "00000000-0000-4000-8000-0000000004a1";
+    const OTHER: &str = "00000000-0000-4000-8000-0000000004a2";
+    const OTHERS_PRIVATE: &str = "00000000-0000-4000-8000-0000000004b1";
+    const MY_PRIVATE: &str = "00000000-0000-4000-8000-0000000004b2";
+
+    /// The probe still returns a top-level restricted collection after the person was
+    /// removed from it (its row is readable by the whole workspace); only the person's
+    /// own membership edges show the removal. The collection and the document filed
+    /// into it are dropped, the collection the person still belongs to stays.
+    #[tokio::test]
+    async fn a_removal_from_a_top_level_collection_the_probe_still_returns_is_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, st) = filed_fixture(dir.path(), &[1, 2], &[(1, &[1]), (2, &[2])]).await;
+        // Both rows are readable; the person is a member of collection 2 only.
+        let cloud = spawn_membership_cloud(typed(&[1, 2]), colls(&[2]), vec![], vec![]).await;
+
+        reconcile_against(cloud, &ns, &st).await;
+
+        assert!(ns.get_node(&coll(1)).await.unwrap().is_none());
+        assert!(ns.get_node(&member_note(0, 1)).await.unwrap().is_none());
+        assert!(ns.get_node(&coll(2)).await.unwrap().is_some());
+        assert!(ns.get_node(&member_note(0, 2)).await.unwrap().is_some());
+        assert_eq!(st.lock().await.known_collections(), colls(&[2]));
+    }
+
+    /// A collection the person is still a member of is never dropped.
+    #[tokio::test]
+    async fn a_top_level_collection_the_person_is_still_a_member_of_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, st) = filed_fixture(dir.path(), &[1, 2], &[(1, &[1])]).await;
+        let cloud = spawn_membership_cloud(typed(&[1, 2]), colls(&[1, 2]), vec![], vec![]).await;
+
+        reconcile_against(cloud, &ns, &st).await;
+
+        assert!(ns.get_node(&coll(1)).await.unwrap().is_some());
+        assert!(ns.get_node(&member_note(0, 1)).await.unwrap().is_some());
+        assert_eq!(st.lock().await.known_collections(), colls(&[1, 2]));
+    }
+
+    /// A sub-collection (filed under another collection) is judged by the probe alone:
+    /// its own membership edge may be gone while the parent still grants it.
+    #[tokio::test]
+    async fn a_sub_collection_the_probe_returns_is_kept_without_its_own_membership() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, st) = filed_fixture(dir.path(), &[1, 2], &[]).await;
+        ns.create_relationship(&coll(2), "member_of", &coll(1), serde_json::json!({}))
+            .await
+            .unwrap();
+        // Member of collection 1 only; both rows readable (2 through its parent).
+        let cloud = spawn_membership_cloud(typed(&[1, 2]), colls(&[1]), vec![], vec![]).await;
+
+        reconcile_against(cloud, &ns, &st).await;
+
+        assert!(ns.get_node(&coll(2)).await.unwrap().is_some());
+        assert_eq!(st.lock().await.known_collections(), colls(&[1, 2]));
+    }
+
+    /// An unsound probe answer (nothing returned) drops nothing while the membership
+    /// read is unchanged: the probe is the only evidence of hidden rows.
+    #[tokio::test]
+    async fn an_empty_probe_drops_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, st) = filed_fixture(dir.path(), &[1, 2], &[(1, &[1])]).await;
+        let cloud = spawn_membership_cloud(vec![], colls(&[1, 2]), vec![], vec![]).await;
+
+        reconcile_against(cloud, &ns, &st).await;
+
+        assert!(ns.get_node(&coll(1)).await.unwrap().is_some());
+        assert!(ns.get_node(&member_note(0, 1)).await.unwrap().is_some());
+    }
+
+    async fn private_row(ns: &Arc<NodeService>, id: &str, owner: &str) {
+        crate::sync_types::ensure_schemas(ns).await.unwrap();
+        ns.create_node(Node::new_with_id(
+            id.into(),
+            "sync-collection".into(),
+            "AI chats".into(),
+            serde_json::json!({ "sync-collection": { "owner_person_id": owner } }),
+        ))
+        .await
+        .unwrap();
+    }
+
+    async fn bound_fixture(
+        dir: &std::path::Path,
+    ) -> (Arc<NodeService>, Arc<Mutex<SyncStateManager>>) {
+        let (ns, st) = filed_fixture(dir, &[1], &[]).await;
+        st.lock().await.set_bound_person_id(ME, "uid-me");
+        (ns, st)
+    }
+
+    /// Another person's private collection row, pulled before the cloud hid it, is
+    /// dropped when the probe no longer returns it. The person's own private row stays.
+    #[tokio::test]
+    async fn another_persons_private_row_the_probe_does_not_return_is_pruned() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, st) = bound_fixture(dir.path()).await;
+        private_row(&ns, OTHERS_PRIVATE, OTHER).await;
+        private_row(&ns, MY_PRIVATE, ME).await;
+        // The probe returns neither private row; only the owner field tells them apart.
+        let cloud = spawn_membership_cloud(typed(&[1]), colls(&[1]), vec![], vec![]).await;
+
+        reconcile_against(cloud, &ns, &st).await;
+
+        assert!(ns.get_node(OTHERS_PRIVATE).await.unwrap().is_none());
+        assert!(ns.get_node(MY_PRIVATE).await.unwrap().is_some());
+        assert!(ns.get_node(&coll(1)).await.unwrap().is_some());
+        assert_eq!(st.lock().await.known_collections(), colls(&[1]));
+    }
+
+    /// An admin or the workspace owner still receives other people's private rows: a
+    /// row the probe returns is kept.
+    #[tokio::test]
+    async fn a_private_row_the_probe_returns_to_an_admin_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, st) = bound_fixture(dir.path()).await;
+        private_row(&ns, OTHERS_PRIVATE, OTHER).await;
+        let rows = vec![
+            (coll(1), "collection".to_string()),
+            (OTHERS_PRIVATE.to_string(), "sync-collection".to_string()),
+        ];
+        let cloud = spawn_membership_cloud(rows, colls(&[1]), vec![], vec![]).await;
+
+        reconcile_against(cloud, &ns, &st).await;
+
+        assert!(ns.get_node(OTHERS_PRIVATE).await.unwrap().is_some());
+    }
+
+    /// An empty probe answer is no evidence the row is hidden: nothing is pruned.
+    #[tokio::test]
+    async fn an_empty_probe_prunes_no_private_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, st) = bound_fixture(dir.path()).await;
+        private_row(&ns, OTHERS_PRIVATE, OTHER).await;
+        let cloud = spawn_membership_cloud(vec![], colls(&[1]), vec![], vec![]).await;
+
+        reconcile_against(cloud, &ns, &st).await;
+
+        assert!(ns.get_node(OTHERS_PRIVATE).await.unwrap().is_some());
+    }
+
+    /// A private row of another person that holds something the person wrote or filed
+    /// is kept even when the probe hides it: the prune takes bare rows only.
+    #[tokio::test]
+    async fn another_persons_private_row_holding_local_content_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, st) = bound_fixture(dir.path()).await;
+        private_row(&ns, OTHERS_PRIVATE, OTHER).await;
+        let note = member_note(0, 9);
+        ns.create_node(Node::new_with_id(
+            note.clone(),
+            "text".into(),
+            "mine".into(),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+        ns.create_relationship(&note, "member_of", OTHERS_PRIVATE, serde_json::json!({}))
+            .await
+            .unwrap();
+        let cloud = spawn_membership_cloud(typed(&[1]), colls(&[1]), vec![], vec![]).await;
+
+        reconcile_against(cloud, &ns, &st).await;
+
+        assert!(ns.get_node(OTHERS_PRIVATE).await.unwrap().is_some());
+        assert!(ns.get_node(&note).await.unwrap().is_some());
+    }
+
+    // ── review follow-ups: edges not known, journal, guards, probe failure, echo ──
+
+    /// Root status comes from local edges. When they are not known to be complete (a
+    /// sub-collection's parent edge may not have arrived), the probe alone judges, so
+    /// a collection the person lost their own edge on is kept.
+    #[tokio::test]
+    async fn a_collection_is_not_judged_a_root_while_the_local_edges_are_incomplete() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, st) = filed_fixture(dir.path(), &[1, 2], &[(1, &[1])]).await;
+        // No local parent edge on collection 1 (as if not pulled yet); the person's own
+        // edge on it is gone but the probe still returns it (reachable via its parent).
+        let cloud = spawn_membership_cloud(typed(&[1, 2]), colls(&[2]), vec![], vec![]).await;
+
+        reconcile_against_edges(cloud, &ns, &st, false).await;
+
+        assert!(ns.get_node(&coll(1)).await.unwrap().is_some());
+        assert!(ns.get_node(&member_note(0, 1)).await.unwrap().is_some());
+        assert_eq!(st.lock().await.known_collections(), colls(&[1, 2]));
+    }
+
+    /// A document with text no sync has seen, filed into a collection the person was
+    /// removed from, is saved to the conflict journal before it goes.
+    #[tokio::test]
+    async fn a_dropped_top_level_collections_unsynced_document_is_journaled() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, st) = filed_fixture(dir.path(), &[1, 2], &[]).await;
+        let doc = member_note(0, 1);
+        ns.create_node(Node::new_with_id(
+            doc.clone(),
+            "text".into(),
+            "my unsent words".into(),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+        ns.create_relationship(&doc, "member_of", &coll(1), serde_json::json!({}))
+            .await
+            .unwrap();
+        let journal = Arc::new(nodespace_sync::conflict_journal::ConflictJournal::at(
+            dir.path().join("journal.jsonl"),
+            nodespace_sync::conflict_journal::ConflictJournal::DEFAULT_MAX_BYTES,
+            nodespace_sync::conflict_journal::notice_channel(),
+        ));
+        let cloud = spawn_membership_cloud(typed(&[1, 2]), colls(&[2]), vec![], vec![]).await;
+
+        super::super::apply::with_task_journal(journal.clone(), reconcile_against(cloud, &ns, &st))
+            .await;
+
+        assert!(ns.get_node(&doc).await.unwrap().is_none(), "dropped");
+        let rows = journal.read_all();
+        assert!(
+            rows.iter().any(|r| r.node_id == doc
+                && r.losing_content.as_deref() == Some("my unsent words")),
+            "the text is in the journal: {rows:?}"
+        );
+    }
+
+    /// A read that drops most of the known set trips the wholesale guard: the new
+    /// removal rule is held with the rest of the losses.
+    #[tokio::test]
+    async fn a_mass_top_level_removal_is_held_by_the_wholesale_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, st) = known_collections_with_notes(dir.path(), &[1, 2, 3, 4, 5]).await;
+        let cloud =
+            spawn_membership_cloud(typed(&[1, 2, 3, 4, 5]), colls(&[5]), vec![], vec![]).await;
+
+        reconcile_against(cloud, &ns, &st).await;
+
+        for n in 1..=5 {
+            assert!(holds(&ns, n).await, "collection {n} must stay");
+        }
+        assert_eq!(st.lock().await.known_collections(), colls(&[1, 2, 3, 4, 5]));
+    }
+
+    /// While the losses are held the prune waits too, even though a gain makes the
+    /// reconcile run on past the early return.
+    #[tokio::test]
+    async fn the_prune_waits_while_the_losses_are_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, st) = known_collections_with_notes(dir.path(), &[1, 2, 3, 4, 5]).await;
+        st.lock().await.set_bound_person_id(ME, "uid-me");
+        private_row(&ns, OTHERS_PRIVATE, OTHER).await;
+        let cloud =
+            spawn_membership_cloud(typed(&[1, 2, 3, 4, 5, 6]), colls(&[5, 6]), vec![], vec![])
+                .await;
+
+        reconcile_against(cloud, &ns, &st).await;
+
+        assert!(ns.get_node(OTHERS_PRIVATE).await.unwrap().is_some());
+        for n in 1..=5 {
+            assert!(holds(&ns, n).await);
+        }
+    }
+
+    /// A failed probe falls back to the membership diff: with membership unchanged
+    /// nothing is dropped, and the foreign private row is not pruned on no evidence.
+    #[tokio::test]
+    async fn a_failed_probe_drops_and_prunes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, st) = filed_fixture(dir.path(), &[1, 2], &[(1, &[1])]).await;
+        st.lock().await.set_bound_person_id(ME, "uid-me");
+        private_row(&ns, OTHERS_PRIVATE, OTHER).await;
+        // Membership no longer lists collection 1, and the probe answers 500: the
+        // probe-based rules (loss by hidden row, the new rule, the prune) have no
+        // evidence and do nothing; only the membership-only fallback acts, on
+        // collection 1 alone. Collection 2, still a member, and the foreign row stay.
+        let cloud =
+            spawn_membership_cloud_full("active", 500, typed(&[1, 2]), colls(&[2]), vec![], vec![])
+                .await;
+
+        reconcile_against(cloud, &ns, &st).await;
+
+        assert!(ns.get_node(OTHERS_PRIVATE).await.unwrap().is_some());
+        assert!(ns.get_node(&coll(2)).await.unwrap().is_some());
+        // The membership-only fallback (unchanged) still acts on the removal itself.
+        assert!(ns.get_node(&coll(1)).await.unwrap().is_none());
+        assert_eq!(st.lock().await.known_collections(), colls(&[2]));
+    }
+
+    /// Everything the new rule and the prune delete is applied as the sync service:
+    /// nothing reaches the push stream and no delete is owed to the cloud. A person's
+    /// own delete through an ordinary handle is seen by the same subscription.
+    #[tokio::test]
+    async fn the_new_rule_and_the_prune_queue_nothing_to_push() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, st) = filed_fixture(dir.path(), &[1, 2], &[(1, &[1])]).await;
+        st.lock().await.set_bound_person_id(ME, "uid-me");
+        private_row(&ns, OTHERS_PRIVATE, OTHER).await;
+        let mut push_rx = ns.subscribe_to_events();
+        let cloud = spawn_membership_cloud(typed(&[1, 2]), colls(&[2]), vec![], vec![]).await;
+
+        reconcile_against(cloud, &ns, &st).await;
+
+        assert!(ns.get_node(&coll(1)).await.unwrap().is_none(), "dropped");
+        assert!(
+            ns.get_node(OTHERS_PRIVATE).await.unwrap().is_none(),
+            "pruned"
+        );
+        let mut pushed = Vec::new();
+        // The push path skips an event labelled with the sync service's own origin.
+        while let Ok(env) = push_rx.try_recv() {
+            if !nodespace_sync::echo::EchoGuard::is_own_event(
+                env.metadata.source_client_id.as_deref(),
+            ) {
+                pushed.push(format!("{:?}", env.event));
+            }
+        }
+        assert!(pushed.is_empty(), "nothing is pushed: {pushed:?}");
+        assert!(st.lock().await.pending_deletes().is_empty());
+
+        // Control: an ordinary delete is visible to the same subscription.
+        let ctl = member_note(0, 7);
+        ns.create_node(Node::new_with_id(
+            ctl.clone(),
+            "text".into(),
+            "x".into(),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+        let user = Arc::new(ns.with_client("user"));
+        user.delete_node_unchecked(&ctl).await.unwrap();
+        let mut seen = false;
+        while let Ok(env) = push_rx.try_recv() {
+            seen |= matches!(env.event, nodespace_core::DomainEvent::NodeDeleted { .. })
+                && !nodespace_sync::echo::EchoGuard::is_own_event(
+                    env.metadata.source_client_id.as_deref(),
+                );
+        }
+        assert!(seen, "the subscription does see an ordinary delete");
     }
 }

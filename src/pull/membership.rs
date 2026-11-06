@@ -562,30 +562,41 @@ pub fn diff_membership(known: &[String], current: &[String]) -> MembershipDelta 
     }
 }
 
-/// Access-aware diff: keyed on ACCESSIBILITY, not raw membership.
-/// `accessible` is the RLS-visible subset of `known ∪ current` (from
-/// [`fetch_accessible_collections`]). Versus [`diff_membership`]:
+/// Access-aware diff: keyed on ACCESSIBILITY plus the person's own membership
+/// edges. `accessible` is the RLS-visible subset of `known ∪ current` (from
+/// [`fetch_accessible_collections`]); `top_level` names the collections of `known`
+/// that are roots on this device (filed under no other collection). Versus
+/// [`diff_membership`]:
 ///
 /// - **gained** = newly a member (`current − known`) AND actually accessible — so a
 ///   membership to a collection that's shadowed/invisible isn't replayed.
-/// - **lost** = any known collection no longer accessible (`known − accessible`) —
+/// - **lost** = a known collection that is no longer accessible (`known − accessible`),
 ///   covering a collection still in `my_collection_ids` that a newly-restricted
 ///   ancestor has transitively hidden (the gap), and a removed membership of a
-///   collection whose row is hidden too. A TOP-LEVEL restricted collection's own row
-///   stays readable by the whole workspace, so a removal from one is not visible
-///   here: nothing the cloud answers to a non-member tells it from an open collection.
+///   collection whose row is hidden too; PLUS a known TOP-LEVEL collection the person
+///   is no longer a member of (`top_level − current`). The second part exists because a
+///   collection is always a root in the cloud and the access walk covers only a
+///   node's ancestors: the row of a top-level restricted collection stays readable by
+///   the whole workspace, so the probe still returns it after a removal, and nothing
+///   the cloud answers to a non-member tells it from an open collection. The person's
+///   own membership edges (`my_collection_ids`) are what shows the removal. A
+///   sub-collection is judged by the probe alone (its row is gated by its ancestors),
+///   and the default open collection is never lost this way: it is open to everyone
+///   whatever the edges say.
 ///
-/// `new_known` therefore converges to `accessible ∩ (known ∪ current)` = `accessible`,
-/// so a shadowed collection neither replays nor lingers (no flip-flop). Sorted for
-/// determinism.
+/// `new_known` therefore converges to `accessible ∩ (known ∪ current)` minus the
+/// removed top-level collections, so a shadowed or removed collection neither
+/// replays nor lingers (no flip-flop). Sorted for determinism.
 pub fn diff_membership_with_access(
     known: &[String],
     current: &[String],
     accessible: &[String],
+    top_level: &[String],
 ) -> MembershipDelta {
     let known: BTreeSet<&String> = known.iter().collect();
     let current: BTreeSet<&String> = current.iter().collect();
     let accessible: BTreeSet<&String> = accessible.iter().collect();
+    let top_level: BTreeSet<&String> = top_level.iter().collect();
     MembershipDelta {
         gained: current
             .difference(&known)
@@ -593,8 +604,14 @@ pub fn diff_membership_with_access(
             .map(|s| (*s).clone())
             .collect(),
         lost: known
-            .difference(&accessible)
-            .map(|s| (*s).clone())
+            .iter()
+            .filter(|c| {
+                !accessible.contains(*c)
+                    || (top_level.contains(*c)
+                        && !current.contains(*c)
+                        && c.as_str() != crate::push::LEGACY_DEFAULT_COLLECTION_ID)
+            })
+            .map(|s| (**s).clone())
             .collect(),
     }
 }
@@ -703,7 +720,7 @@ mod tests {
         let known = v(&["a", "b"]);
         let current = v(&["a", "b"]); // membership unchanged
         let accessible = v(&["a"]); // b now invisible to RLS
-        let d = diff_membership_with_access(&known, &current, &accessible);
+        let d = diff_membership_with_access(&known, &current, &accessible, &[]);
         assert!(d.gained.is_empty());
         assert_eq!(
             d.lost,
@@ -718,7 +735,7 @@ mod tests {
     fn access_diff_gains_only_accessible() {
         // A newly-member collection that's accessible replays; one that's invisible
         // (shadowed at the moment of join) does not.
-        let d = diff_membership_with_access(&v(&["a"]), &v(&["a", "b", "c"]), &v(&["a", "b"]));
+        let d = diff_membership_with_access(&v(&["a"]), &v(&["a", "b", "c"]), &v(&["a", "b"]), &[]);
         assert_eq!(
             d.gained,
             v(&["b"]),
@@ -735,7 +752,7 @@ mod tests {
         // After `b` is dropped (no longer known) but still a member, the next pass
         // must NOT re-gain it while it stays inaccessible — else replay/drop churns
         // every reconnect.
-        let d = diff_membership_with_access(&v(&["a"]), &v(&["a", "b"]), &v(&["a"]));
+        let d = diff_membership_with_access(&v(&["a"]), &v(&["a", "b"]), &v(&["a"]), &[]);
         assert!(
             d.gained.is_empty(),
             "a shadowed member must not be re-gained"
@@ -744,15 +761,46 @@ mod tests {
     }
 
     #[test]
-    fn access_diff_keeps_open_non_member() {
-        // Membership to an OPEN collection removed, but it stays RLS-accessible
-        // (open-by-default) ⇒ keep it (accessibility, not membership, is the gate).
-        let d = diff_membership_with_access(&v(&["a", "o"]), &v(&["a"]), &v(&["a", "o"]));
-        assert!(
-            d.lost.is_empty(),
-            "an open collection still accessible is not dropped"
-        );
+    fn access_diff_keeps_a_non_member_sub_collection_the_probe_still_returns() {
+        // A sub-collection's row is gated by its ancestors, so the probe is
+        // truthful for it: still returned ⇒ still reachable (here through the
+        // parent) ⇒ kept, whatever its own membership edge says.
+        let d =
+            diff_membership_with_access(&v(&["a", "s"]), &v(&["a"]), &v(&["a", "s"]), &v(&["a"]));
+        assert!(d.lost.is_empty());
         assert!(d.gained.is_empty());
+    }
+
+    #[test]
+    fn access_diff_drops_a_removed_top_level_collection_the_probe_still_returns() {
+        // The row of a top-level restricted collection stays readable by the whole
+        // workspace, so the probe still returns it after the removal: the person's
+        // own membership edges are what show it.
+        let d = diff_membership_with_access(
+            &v(&["a", "t"]),
+            &v(&["a"]),
+            &v(&["a", "t"]),
+            &v(&["a", "t"]),
+        );
+        assert_eq!(d.lost, v(&["t"]));
+    }
+
+    #[test]
+    fn access_diff_keeps_a_top_level_collection_the_person_is_still_a_member_of() {
+        let d = diff_membership_with_access(
+            &v(&["a", "t"]),
+            &v(&["a", "t"]),
+            &v(&["a", "t"]),
+            &v(&["a", "t"]),
+        );
+        assert!(d.lost.is_empty());
+    }
+
+    #[test]
+    fn access_diff_never_drops_the_default_open_collection_for_a_missing_edge() {
+        let open = crate::push::LEGACY_DEFAULT_COLLECTION_ID;
+        let d = diff_membership_with_access(&v(&[open]), &[], &v(&[open]), &v(&[open]));
+        assert!(d.lost.is_empty());
     }
 
     #[test]
