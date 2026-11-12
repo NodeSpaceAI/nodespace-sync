@@ -56,7 +56,9 @@ use nodespace_sync::pull::membership::{
 };
 
 use super::bind::{bind_workspace, discover_workspace_kind, BindContext, BindResult};
-use super::bind_choice::{decide, BindChoice, BindChoiceGate, Pending, SigninTarget, Step};
+use super::bind_choice::{
+    decide, restore_prior, BindChoice, BindChoiceGate, Pending, SigninTarget, Step,
+};
 use super::first_sync::{ConfirmError, FirstSyncGate, Launch};
 use super::CloudSyncSvc;
 #[cfg(test)]
@@ -245,7 +247,7 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
         // A sign-in waiting for the person's choice of database ends here too: nothing
         // was created or bound, so only the status goes back to signed out.
         if let Some(prior) = self.bind_choice.clear().await {
-            let _ = self.status_tx.send(prior);
+            restore_prior(&self.status_tx, prior);
             was_in_progress = true;
         }
         info!(was_in_progress, "CancelSignIn");
@@ -1215,6 +1217,8 @@ pub(crate) struct SigninTask {
     /// The status the daemon reported before this attempt began, which a sign-in that ends
     /// at the bind choice without binding goes back to. Unknown for a task not started by `run`.
     prior: Option<SyncStatusEvent>,
+    /// The attempt epoch this sign-in began in (`BindChoiceGate::begin_attempt`).
+    epoch: u64,
     /// Fired by `CancelSignIn` (or a newer attempt): ends the browser step and
     /// drops the loopback listener.
     cancel: tokio_util::sync::CancellationToken,
@@ -1467,29 +1471,34 @@ impl SigninTask {
                 outcome,
                 prompt,
             } => {
-                // A newer attempt began while this one was finishing: it owns the status
-                // stream now, and this sign-in is dropped with its token.
-                if task.signin.newer_attempt_in_progress().await {
-                    info!("sign-in: a newer attempt replaced this one before its choice was asked");
-                    return Ok(workspace);
-                }
                 let gate = task.bind_choice.clone();
                 let status_tx = task.status_tx.clone();
+                let epoch = task.epoch;
                 let prior = task.prior.clone().unwrap_or_else(|| SyncStatusEvent {
                     state: PbState::Disconnected as i32,
                     ..Default::default()
                 });
-                let _ = status_tx.send(SyncStatusEvent {
+                let question = SyncStatusEvent {
                     state: PbState::AwaitingBindChoice as i32,
                     detail: format!("Choose how to bind {}", prompt.workspace_name),
                     bind_choice: Some(prompt),
                     ..Default::default()
-                });
-                info!(
-                    "sign-in: waiting for the person's choice of database; nothing is created or bound"
-                );
-                gate.park(Pending::new(*task, outcome, prior), status_tx)
-                    .await;
+                };
+                // Parked only while no newer attempt began and the wait was not ended; the
+                // question is announced with it.
+                if gate
+                    .park(
+                        Pending::new(*task, outcome, prior, question, epoch),
+                        status_tx,
+                    )
+                    .await
+                {
+                    info!(
+                        "sign-in: waiting for the person's choice of database; nothing is created or bound"
+                    );
+                } else {
+                    info!("sign-in: a newer attempt or a cancel ended this one before its choice was asked");
+                }
                 Ok(workspace)
             }
         }
@@ -1865,6 +1874,7 @@ impl CloudSyncSvc {
             signin: self.signin.clone(),
             attempt_id: String::new(),
             prior: None,
+            epoch: self.bind_choice.begin_attempt(),
             cancel: tokio_util::sync::CancellationToken::new(),
         })
     }
@@ -1880,8 +1890,12 @@ impl CloudSyncSvc {
     where
         F: FnOnce(&str) -> anyhow::Result<()> + Send + 'static,
     {
-        // A newer attempt replaces a sign-in waiting for the person's choice.
-        self.bind_choice.clear().await;
+        // A newer attempt replaces a sign-in waiting for the person's choice. The status goes
+        // back to what it was before registering, so the new attempt does not take the old
+        // question for the status to return to.
+        if let Some(prior) = self.bind_choice.clear().await {
+            restore_prior(&self.status_tx, prior);
+        }
         let mut task = self.begin_signin().await?;
         task.cancel = self.signin.register(&attempt_id, &self.status_tx).await;
         task.attempt_id = attempt_id;
@@ -6478,7 +6492,8 @@ mod tests {
         let worker = Arc::new(crate::auth::fake_worker::FakeWorker::start().await);
         let (svc, _dir, _pg) = svc_for_worker(&worker, "").await;
         let (task, outcome) = browser_step(&svc, &worker, "tenant_acme").await.unwrap();
-        // Attempt 2 begins (it announces itself on the status stream).
+        // Attempt 2 begins (it takes the next epoch and announces itself on the status stream).
+        let _newer_task = svc.begin_signin().await.unwrap();
         let _newer = svc.signin.register("a2", &svc.status_tx).await;
 
         task.complete(outcome).await.unwrap();
@@ -6488,6 +6503,168 @@ mod tests {
             "the older attempt was dropped"
         );
         assert_eq!(status_state(&svc), PbState::Authenticating as i32);
+    }
+
+    fn moved_on_status() -> SyncStatusEvent {
+        SyncStatusEvent {
+            state: PbState::Connected as i32,
+            user_email: "someone@example.test".into(),
+            ..Default::default()
+        }
+    }
+
+    /// A new sign-in that replaces a parked one goes back to the status from before the old
+    /// question first, so a later cancel of the new attempt restores that, not the stale question.
+    #[tokio::test]
+    async fn a_new_sign_in_after_a_parked_one_does_not_remember_the_stale_question() {
+        let worker = Arc::new(crate::auth::fake_worker::FakeWorker::start().await);
+        let (svc, _dir, _pg) = svc_for_worker(&worker, "").await;
+        legacy_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
+        let first_status = svc.status_tx.borrow().clone();
+        start_until_parked(&svc, &worker, "tenant_beta", "a1").await;
+        assert_eq!(status_state(&svc), PbState::AwaitingBindChoice as i32);
+
+        // A second attempt starts and waits in its browser.
+        let port = start_waiting_signin(&svc, "a2").await;
+        assert!(
+            !svc.bind_choice.is_pending().await,
+            "the old question is gone"
+        );
+        assert!(cancel(&svc).await);
+
+        assert_eq!(
+            *svc.status_tx.borrow(),
+            first_status,
+            "not the stale question"
+        );
+        assert!(port_closes(port).await);
+        svc.deactivate_locked().await;
+    }
+
+    /// A cancel or sign-out that lands while an answer is being worked on wins: the re-park
+    /// of the refused answer is dropped with its token, and the status goes back.
+    #[tokio::test]
+    async fn a_cancel_or_sign_out_while_an_answer_is_worked_on_wins_over_the_re_park() {
+        for sign_out in [false, true] {
+            let worker = Arc::new(crate::auth::fake_worker::FakeWorker::start().await);
+            let (svc, _dir, _pg) = svc_for_worker(&worker, "").await;
+            let before = svc.status_tx.borrow().clone();
+            start_until_parked(&svc, &worker, "tenant_acme", "a1").await;
+            // `ConfirmBind` has taken the sign-in and keeps a copy to put back.
+            let taken = svc.bind_choice.take().await.expect("parked");
+            let again = taken.duplicate();
+
+            if sign_out {
+                svc.do_sign_out().await;
+            } else {
+                assert!(!cancel(&svc).await, "nothing is parked to cancel");
+            }
+            let parked = svc.bind_choice.park(again, svc.status_tx.clone()).await;
+
+            assert!(!parked, "sign_out={sign_out}: the re-park lost");
+            assert!(!svc.bind_choice.is_pending().await, "sign_out={sign_out}");
+            if !sign_out {
+                assert_eq!(
+                    *svc.status_tx.borrow(),
+                    before,
+                    "the stale question is gone"
+                );
+            } else {
+                assert_ne!(status_state(&svc), PbState::AwaitingBindChoice as i32);
+            }
+        }
+    }
+
+    /// An answer that was refused while a newer sign-in parked does not overwrite it.
+    #[tokio::test]
+    async fn a_re_park_does_not_overwrite_a_newer_sign_in_that_parked() {
+        let worker = Arc::new(crate::auth::fake_worker::FakeWorker::start().await);
+        let (svc, _dir, _pg) = svc_for_worker(&worker, "").await;
+        start_until_parked(&svc, &worker, "tenant_acme", "a1").await;
+        let taken = svc.bind_choice.take().await.expect("parked");
+        let again = taken.duplicate();
+        // Sign-in B starts and parks while A's answer is being worked on.
+        start_until_parked(&svc, &worker, "tenant_beta", "a2").await;
+
+        let parked = svc.bind_choice.park(again, svc.status_tx.clone()).await;
+
+        assert!(!parked);
+        let shown = svc
+            .status_tx
+            .borrow()
+            .bind_choice
+            .clone()
+            .expect("B's question");
+        assert_eq!(shown.workspace_name, "Beta", "B is still the one waiting");
+        assert!(svc.bind_choice.is_pending().await);
+        svc.deactivate_locked().await;
+    }
+
+    /// Expiry and cancel put the status back only while the stream still shows the question.
+    #[tokio::test]
+    async fn expiry_and_cancel_leave_a_status_that_moved_on_alone() {
+        let worker = Arc::new(crate::auth::fake_worker::FakeWorker::start().await);
+        let (svc, _dir, _pg) = svc_for_worker(&worker, "").await;
+        start_until_parked(&svc, &worker, "tenant_acme", "a1").await;
+        let _ = svc.status_tx.send(moved_on_status());
+        assert!(cancel(&svc).await);
+        assert_eq!(*svc.status_tx.borrow(), moved_on_status(), "cancel left it");
+
+        start_until_parked(&svc, &worker, "tenant_acme", "a2").await;
+        let _ = svc.status_tx.send(moved_on_status());
+        tokio::time::pause();
+        tokio::time::advance(super::super::bind_choice::BIND_CHOICE_TTL + Duration::from_secs(1))
+            .await;
+        for _ in 0..50 {
+            if !svc.bind_choice.is_pending().await {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(!svc.bind_choice.is_pending().await);
+        assert_eq!(*svc.status_tx.borrow(), moved_on_status(), "expiry left it");
+    }
+
+    /// The timer of an earlier park must not end a later park of the same sign-in: after a
+    /// re-park the wait runs a full ten minutes from the re-park.
+    #[tokio::test]
+    async fn an_old_timer_does_not_clear_a_re_parked_sign_in() {
+        let worker = Arc::new(crate::auth::fake_worker::FakeWorker::start().await);
+        let (svc, _dir, _pg) = svc_for_worker(&worker, "").await;
+        let before = svc.status_tx.borrow().clone();
+        start_until_parked(&svc, &worker, "tenant_acme", "a1").await;
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(6 * 60)).await;
+        let taken = svc.bind_choice.take().await.expect("parked");
+        assert!(svc.bind_choice.park(taken, svc.status_tx.clone()).await);
+        // Let the re-park's timer register its deadline at this instant (an advance moves the
+        // clock before it yields).
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+
+        // The first timer is due now (10 minutes after the first park).
+        tokio::time::advance(Duration::from_secs(5 * 60)).await;
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            svc.bind_choice.is_pending().await,
+            "the old timer did not clear it"
+        );
+        assert_eq!(status_state(&svc), PbState::AwaitingBindChoice as i32);
+
+        // The re-park's own timer ends it (ten minutes after the re-park, at minute 16).
+        tokio::time::advance(Duration::from_secs(5 * 60)).await;
+        for _ in 0..50 {
+            tokio::time::advance(Duration::from_secs(1)).await;
+            if !svc.bind_choice.is_pending().await {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(!svc.bind_choice.is_pending().await);
+        assert_eq!(*svc.status_tx.borrow(), before);
     }
 
     /// A bind that fails leaves nothing behind: the new database is removed and the

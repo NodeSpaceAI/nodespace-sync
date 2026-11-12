@@ -16,12 +16,14 @@
 //! (its browser result in memory, nothing on disk), the status stream reports
 //! `AWAITING_BIND_CHOICE`, and `ConfirmBind` resumes it. Declining is `CancelSignIn`.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use tokio::sync::{watch, Mutex};
 
 use super::grpc::SigninTask;
 use crate::auth::pkce::PkceOutcome;
+use crate::pb::sync_status_event::State as PbState;
 use crate::pb::SyncStatusEvent;
 
 /// The person's answer to the bind choice.
@@ -101,15 +103,27 @@ pub(crate) struct Pending {
     pub outcome: PkceOutcome,
     /// The status to go back to when the sign-in ends without binding (cancel, timeout).
     pub prior: SyncStatusEvent,
+    /// The question, sent when the sign-in is parked.
+    prompt: SyncStatusEvent,
+    /// The attempt epoch the sign-in began in (see [`BindChoiceGate::begin_attempt`]).
+    epoch: u64,
     generation: u64,
 }
 
 impl Pending {
-    pub(crate) fn new(task: SigninTask, outcome: PkceOutcome, prior: SyncStatusEvent) -> Self {
+    pub(crate) fn new(
+        task: SigninTask,
+        outcome: PkceOutcome,
+        prior: SyncStatusEvent,
+        prompt: SyncStatusEvent,
+        epoch: u64,
+    ) -> Self {
         Self {
             task,
             outcome,
             prior,
+            prompt,
+            epoch,
             generation: 0,
         }
     }
@@ -120,51 +134,88 @@ impl Pending {
             task: self.task.clone(),
             outcome: self.outcome.clone(),
             prior: self.prior.clone(),
+            prompt: self.prompt.clone(),
+            epoch: self.epoch,
             generation: 0,
         }
     }
 }
 
+/// Put `prior` back, but only while the stream still shows the bind question: anything that
+/// moved it on since (a newer attempt, a result) owns the stream now.
+pub(crate) fn restore_prior(status_tx: &watch::Sender<SyncStatusEvent>, prior: SyncStatusEvent) {
+    if status_tx.borrow().state == PbState::AwaitingBindChoice as i32 {
+        let _ = status_tx.send(prior);
+    }
+}
+
 /// The one sign-in waiting for an answer. Cheap to clone; clones share the slot.
+///
+/// Every attempt takes an epoch when it begins ([`Self::begin_attempt`]), and every end of a
+/// wait (cancel, sign-out, a switch, a newer attempt) moves the epoch on. A sign-in is parked
+/// only while its own epoch is still the current one, under the slot's lock, so a sign-in
+/// that was cancelled or replaced while its answer was being worked on is dropped, with the
+/// token it holds, instead of being put back.
 #[derive(Clone, Default)]
 pub(crate) struct BindChoiceGate {
     slot: Arc<Mutex<Option<Pending>>>,
-    next_generation: Arc<std::sync::atomic::AtomicU64>,
+    next_generation: Arc<AtomicU64>,
+    epoch: Arc<AtomicU64>,
 }
 
 impl BindChoiceGate {
-    /// Hold `pending` and start its timeout. A newer park replaces an older one.
+    /// A new attempt begins: it is the newest, and every older one is superseded.
+    pub(crate) fn begin_attempt(&self) -> u64 {
+        self.epoch.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// Hold `pending`, announce its question and start its timeout, unless a newer attempt
+    /// began or the wait was ended since `pending` began. Then it is dropped (and, when
+    /// nothing else is parked and the stream still shows the question, the status goes back).
+    /// Returns whether it was parked.
     pub(crate) async fn park(
         &self,
         mut pending: Pending,
         status_tx: watch::Sender<SyncStatusEvent>,
-    ) {
-        let generation = self
-            .next_generation
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-            + 1;
+    ) -> bool {
+        let mut slot = self.slot.lock().await;
+        if pending.epoch != self.epoch.load(Ordering::SeqCst) {
+            if slot.is_none() {
+                restore_prior(&status_tx, pending.prior.clone());
+            }
+            return false;
+        }
+        let generation = self.next_generation.fetch_add(1, Ordering::SeqCst) + 1;
         pending.generation = generation;
-        *self.slot.lock().await = Some(pending);
+        let _ = status_tx.send(pending.prompt.clone());
+        *slot = Some(pending);
+        drop(slot);
         let gate = self.clone();
         tokio::spawn(async move {
             tokio::time::sleep(BIND_CHOICE_TTL).await;
             let mut slot = gate.slot.lock().await;
             if slot.as_ref().is_some_and(|p| p.generation == generation) {
                 if let Some(expired) = slot.take() {
-                    let _ = status_tx.send(expired.prior);
+                    gate.epoch.fetch_add(1, Ordering::SeqCst);
+                    restore_prior(&status_tx, expired.prior);
                 }
             }
         });
+        true
     }
 
+    /// Take the parked sign-in to answer it. The wait it was in is over for everyone else.
     pub(crate) async fn take(&self) -> Option<Pending> {
         self.slot.lock().await.take()
     }
 
-    /// Forget a parked sign-in (cancel, sign-out, a database switch, a newer attempt).
-    /// Gives back the status it was to restore, when one was waiting.
+    /// End the wait (cancel, sign-out, a database switch, a newer attempt): drop a parked
+    /// sign-in and supersede any that is being answered right now. Gives back the status the
+    /// parked one was to restore, when one was waiting.
     pub(crate) async fn clear(&self) -> Option<SyncStatusEvent> {
-        self.slot.lock().await.take().map(|p| p.prior)
+        let mut slot = self.slot.lock().await;
+        self.epoch.fetch_add(1, Ordering::SeqCst);
+        slot.take().map(|p| p.prior)
     }
 
     #[cfg(test)]

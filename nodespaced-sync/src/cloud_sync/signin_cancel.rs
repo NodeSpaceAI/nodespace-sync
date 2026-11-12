@@ -83,12 +83,6 @@ impl SigninSlot {
         }
     }
 
-    /// Whether another attempt is in progress. An attempt that already took itself out of
-    /// the slot (`finish`) finds one here only when a newer attempt began after it.
-    pub(crate) async fn newer_attempt_in_progress(&self) -> bool {
-        self.0.lock().await.is_some()
-    }
-
     /// Cancel the attempt in progress. Returns whether there was one. With none
     /// (never started, finished, already cancelled) nothing changes and nothing is
     /// sent: cancelling is idempotent.
