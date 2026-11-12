@@ -379,6 +379,7 @@ fn event(state: State, email: &str) -> SyncStatusEvent {
         detail: String::new(),
         user_email: email.into(),
         first_sync: None,
+        bind_choice: None,
         reason: 0,
         workspace: String::new(),
     }
@@ -469,6 +470,30 @@ fn the_first_sync_prompt_reaches_the_frontend_with_its_state() {
     );
     assert!(SyncStatus::from(event(State::Connected, ""))
         .first_sync
+        .is_none());
+}
+
+#[test]
+fn the_bind_choice_prompt_reaches_the_frontend_with_its_state() {
+    let mut awaiting = event(State::AwaitingBindChoice, "");
+    awaiting.bind_choice = Some(crate::pb::BindChoicePrompt {
+        workspace_name: "Acme Inc".into(),
+        owner_first_bind: true,
+        current_database_name: "Mine".into(),
+    });
+    let status = SyncStatus::from(awaiting);
+    assert_eq!(status.state_name, "AWAITING_BIND_CHOICE");
+    let prompt = status.bind_choice.expect("the prompt is forwarded");
+    assert_eq!(
+        (
+            prompt.workspace_name.as_str(),
+            prompt.owner_first_bind,
+            prompt.current_database_name.as_str()
+        ),
+        ("Acme Inc", true, "Mine")
+    );
+    assert!(SyncStatus::from(event(State::Connected, ""))
+        .bind_choice
         .is_none());
 }
 
