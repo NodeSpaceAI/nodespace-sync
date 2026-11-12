@@ -280,6 +280,9 @@ const handlers: Record<string, Handler> = {
   confirm_first_sync: () => {
     setStatus({ state_name: 'SYNCING', detail: '', first_sync: null });
   },
+  confirm_bind: () => {
+    setStatus({ state_name: 'SYNCING', detail: '', bind_choice: null });
+  },
   uninstall_sync: () => uninstallReport
 };
 

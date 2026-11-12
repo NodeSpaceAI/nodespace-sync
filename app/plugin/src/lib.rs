@@ -71,6 +71,7 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
             chat_sync::set_chat_sync,
             workspaces::switch_workspace,
             commands::confirm_first_sync,
+            commands::confirm_bind,
             commands::subscribe_conflicts,
             uninstall::uninstall_sync,
             saved_copies::list_saved_copies,

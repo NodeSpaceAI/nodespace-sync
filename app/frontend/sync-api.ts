@@ -66,6 +66,8 @@ export const setChatSync = (enabled: boolean, confirmedUploadCount: number) =>
   invoke<unknown>(`${PLUGIN}|set_chat_sync`, { enabled, confirmedUploadCount });
 /** The person's go-ahead for the first push of a freshly bound workspace. */
 export const confirmFirstSync = () => invoke<void>(`${PLUGIN}|confirm_first_sync`);
+/** The person's answer to the bind choice (ADR-106). Declining is `cancelSignIn`. A refusal rejects with the daemon's message. */
+export const confirmBind = (choice: 'use_current' | 'start_fresh') => invoke<void>(`${PLUGIN}|confirm_bind`, { choice });
 /** Signs out, then removes NodeSpace Sync with the bundled script (asks for the administrator password). Call it only after the person confirmed. */
 export const uninstallSync = () => invoke<UninstallReport>(`${PLUGIN}|uninstall_sync`);
 /** Idempotent: starts the plugin's forwarder of the daemon's conflict notifications as `sync:conflict` events. */

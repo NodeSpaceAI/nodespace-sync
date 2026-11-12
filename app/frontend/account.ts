@@ -21,6 +21,8 @@ export type SyncStatus = {
   workspace?: string;
   /** Present with `AWAITING_FIRST_SYNC_CONFIRMATION` (the daemon's bind flow). */
   first_sync?: { workspace_name: string; node_count: number } | null;
+  /** Present with `AWAITING_BIND_CHOICE`: the workspace and the database that is kept (ADR-106). */
+  bind_choice?: { workspace_name: string; owner_first_bind: boolean; current_database_name: string } | null;
 };
 
 /** One row of the daemon's workspace discovery (the plugin's `list_workspaces`). */
@@ -152,6 +154,7 @@ export type AccountView =
   | { kind: 'sign-in-again' }
   | { kind: 'signed-in'; email: string; health: Health; detail: string }
   | { kind: 'first-sync-pending'; email: string; workspaceName: string }
+  | { kind: 'bind-choice-pending'; workspaceName: string }
   | { kind: 'workspace-stopped'; email: string; reason: 'removed' | 'suspended'; message: string };
 
 /** The status as a view, without regard to a sign-in the person just started. */
@@ -198,6 +201,8 @@ export function viewOfStatus(status: SyncStatus | null): AccountView {
     }
     case 'AWAITING_FIRST_SYNC_CONFIRMATION':
       return { kind: 'first-sync-pending', email, workspaceName: status.first_sync?.workspace_name ?? '' };
+    case 'AWAITING_BIND_CHOICE':
+      return { kind: 'bind-choice-pending', workspaceName: status.bind_choice?.workspace_name ?? '' };
     default:
       return { kind: 'unavailable', detail };
   }
@@ -279,9 +284,13 @@ export function onStatusFailed(state: AccountState, reason: string): AccountStat
 export function onStatusEvent(state: AccountState, status: SyncStatus): AccountState {
   // An attempt started on a live session (the daemon stamps that session's email on every event)
   // ends only on what the attempt itself produces; the first workspace's SYNCING and CONNECTED do not.
-  const ended = state.attempt && state.fromSession
+  // The choice of database is the attempt's last wait: any event after it (a cancel, the bind's
+  // result) ends the attempt, and the choice itself does not.
+  const choiceWait = status.state_name === 'AWAITING_BIND_CHOICE';
+  const leftChoice = state.status?.state_name === 'AWAITING_BIND_CHOICE' && !choiceWait;
+  const ended = !choiceWait && (leftChoice || (state.attempt && state.fromSession
     ? ATTEMPT_RESULT.has(status.state_name) || status.state_name === 'AUTH_REQUIRED'
-    : ENDS_ATTEMPT.has(status.state_name) || status.user_email !== '';
+    : ENDS_ATTEMPT.has(status.state_name) || status.user_email !== ''));
   return { ...state, loaded: true, status, unreachable: null, attempt: ended ? false : state.attempt, fromSession: ended ? false : state.fromSession, error: ended ? null : state.error };
 }
 

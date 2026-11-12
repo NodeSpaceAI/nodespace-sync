@@ -252,10 +252,14 @@ describe('the commands', () => {
     expect(daemon.requests.length).toBe(before);
     daemon.unary.ActivateDatabase = () => ({});
     daemon.unary.ConfirmFirstSync = () => ({});
+    daemon.unary.ConfirmBind = () => ({});
     daemon.unary.SignOut = () => ({});
     daemon.unary.BindTenant = () => ({});
     expect((await invoke('switch_workspace', { databaseId: 'db2' })).status).toBe(200);
     expect((await invoke('confirm_first_sync')).status).toBe(200);
+    expect((await invoke('confirm_bind', { choice: 'start_fresh' })).status).toBe(200);
+    expect(daemon.requests.at(-1)?.request).toEqual({ choice: 'BIND_CHOICE_START_FRESH' });
+    expect((await invoke('confirm_bind', { choice: 'merge' })).body).toBe('unknown bind choice "merge"');
     expect((await invoke('sign_out')).status).toBe(200);
     const mark = daemon.requests.length;
     expect((await invoke('sign_out_and_unbind')).status).toBe(200);
@@ -288,7 +292,7 @@ describe('the commands', () => {
     const ready = new Promise((r) => setTimeout(r, 200)).then(() => daemon.pushStatus({ state: 'AWAITING_FIRST_SYNC_CONFIRMATION', detail: '', userEmail: 'o@x.test', reason: 'REASON_UNSPECIFIED', firstSync: { workspaceName: 'W', nodeCount: '7' } }));
     const r = await invoke('current_status');
     await ready;
-    expect(r.body).toEqual({ state: surface.states.AWAITING_FIRST_SYNC_CONFIRMATION, state_name: 'AWAITING_FIRST_SYNC_CONFIRMATION', detail: '', reason: 0, reason_name: 'REASON_UNSPECIFIED', user_email: 'o@x.test', first_sync: { workspace_name: 'W', node_count: 7 } });
+    expect(r.body).toEqual({ state: surface.states.AWAITING_FIRST_SYNC_CONFIRMATION, state_name: 'AWAITING_FIRST_SYNC_CONFIRMATION', detail: '', reason: 0, reason_name: 'REASON_UNSPECIFIED', user_email: 'o@x.test', first_sync: { workspace_name: 'W', node_count: 7 }, bind_choice: null });
   });
 });
 

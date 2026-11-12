@@ -283,6 +283,10 @@ pub(crate) struct BindContext<'a> {
     pub journal: &'a Arc<nodespace_sync::conflict_journal::ConflictJournal>,
     pub base_url: &'a str,
     pub anon_key: &'a str,
+    /// The database is one this sign-in created for the workspace and holds nothing but
+    /// core's seed (ADR-106): there is no local content to confirm, so the bind records
+    /// the first sync as confirmed. Every other database keeps the consent rule below.
+    pub fresh_database: bool,
 }
 
 /// A successful bind.
@@ -306,6 +310,46 @@ pub(crate) enum BindResult {
         outcome: Outcome,
         text: &'static str,
     },
+}
+
+/// What discovery says about a workspace the person is about to bind (ADR-106).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WorkspaceKind {
+    pub workspace_name: String,
+    /// The owner's first bind of the workspace: the only bind that may publish a local
+    /// database. Everyone else, and the owner on another device or after unbinding
+    /// (`bound`), gets a copy of the workspace's database.
+    pub owner_first_bind: bool,
+}
+
+/// Read discovery with the person's own session and say what kind of bind `workspace` is.
+pub(crate) async fn discover_workspace_kind(
+    base_url: &str,
+    anon_key: &str,
+    jwt: &str,
+    workspace: &str,
+) -> anyhow::Result<WorkspaceKind> {
+    let http = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .context("http client")?;
+    let rows = fetch_my_tenant_memberships(&http, base_url, anon_key, jwt)
+        .await
+        .context("workspace discovery")?;
+    let row = pick_row(&rows, workspace)?;
+    let owner_first_bind = match row.source.as_deref() {
+        Some("owner") => true,
+        Some("entry" | "bound") => false,
+        _ => bail!("discovery returned an unknown source for this workspace"),
+    };
+    Ok(WorkspaceKind {
+        workspace_name: row
+            .display_name
+            .clone()
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| row.schema_name().to_string()),
+        owner_first_bind,
+    })
 }
 
 /// What discovery said to bind and how.
@@ -472,7 +516,8 @@ pub(crate) async fn bind_workspace(
     let bound_here = prior_collection.is_some();
     let same_account = ctx.sync_state.lock().await.account_uid() == Some(uid.as_str());
     if was_removed || !(bound_here && same_account) {
-        crate::sync_settings::set_sync_enabled(ctx.ns, false)
+        // A database created by this sign-in has nothing to confirm; any other starts unconfirmed.
+        crate::sync_settings::set_sync_enabled(ctx.ns, ctx.fresh_database)
             .await
             .map_err(|e| anyhow!("reset sync consent: {e}"))?;
     }

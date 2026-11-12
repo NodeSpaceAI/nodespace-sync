@@ -91,7 +91,10 @@ export function toStatus(surface: Surface, event: any) {
     reason: surface.reasons[reasonName] ?? event.reason,
     reason_name: reasonName,
     user_email: event.userEmail ?? '',
-    first_sync: event.firstSync ? { workspace_name: event.firstSync.workspaceName ?? '', node_count: Number(event.firstSync.nodeCount ?? 0) } : null
+    first_sync: event.firstSync ? { workspace_name: event.firstSync.workspaceName ?? '', node_count: Number(event.firstSync.nodeCount ?? 0) } : null,
+    bind_choice: event.bindChoice
+      ? { workspace_name: event.bindChoice.workspaceName ?? '', owner_first_bind: Boolean(event.bindChoice.ownerFirstBind), current_database_name: event.bindChoice.currentDatabaseName ?? '' }
+      : null
   };
 }
 
@@ -297,6 +300,15 @@ export const COMMANDS: Record<string, Command> = {
     args: {},
     run: async (ctx) => {
       await timed(ctx, 'ConfirmFirstSync', {}, 10_000);
+      return null;
+    }
+  },
+  confirm_bind: {
+    args: { choice: 'string' },
+    run: async (ctx, a) => {
+      const choice = { use_current: 'BIND_CHOICE_USE_CURRENT', start_fresh: 'BIND_CHOICE_START_FRESH' }[a.choice as string];
+      if (!choice) throw new CommandError(`unknown bind choice "${a.choice}"`);
+      await timed(ctx, 'ConfirmBind', { choice }, 60_000);
       return null;
     }
   },

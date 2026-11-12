@@ -98,6 +98,11 @@ const syncExtension: NodespaceExtension = {
       load: () => import('./first-sync-dialog.svelte')
     },
     {
+      id: 'bind-choice-dialog',
+      slot: 'app-shell-modal',
+      load: () => import('./bind-choice-dialog.svelte')
+    },
+    {
       id: 'state-notices',
       slot: 'app-shell-overlay',
       load: () => import('./state-notices.svelte')

@@ -24,6 +24,7 @@
 
 mod apply;
 mod bind;
+mod bind_choice;
 mod bulk_catch_up;
 mod catch_up_backoff;
 mod chat_sync;
@@ -443,6 +444,9 @@ pub struct CloudSyncSvc {
     first_sync: FirstSyncGate,
     /// The browser sign-in in progress, which `CancelSignIn` stops.
     signin: signin_cancel::SigninSlot,
+    /// A sign-in that finished its browser step and waits for the person to choose
+    /// which local database the bind uses (`ConfirmBind`).
+    bind_choice: bind_choice::BindChoiceGate,
 }
 
 /// The database whose cloud-sync session is live (ADR-053 single-active sync).
@@ -726,6 +730,7 @@ impl CloudSyncSvc {
             transition_lock: Arc::new(Mutex::new(())),
             first_sync,
             signin: signin_cancel::SigninSlot::default(),
+            bind_choice: bind_choice::BindChoiceGate::default(),
         }
     }
 
@@ -1429,6 +1434,7 @@ impl CloudSyncSvc {
     /// caller in those bodies, so the lock is immaterial there.
     async fn deactivate_locked(&self) {
         self.first_sync.clear().await;
+        self.bind_choice.clear().await;
         let prev = self.active.lock().await.take();
         if let Some(session) = prev {
             if let Some(c) = session.cancel {

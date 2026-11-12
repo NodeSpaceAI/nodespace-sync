@@ -28,10 +28,10 @@ use crate::commands::{
 use crate::pb::conflict_notification::Cause;
 use crate::pb::sync_status_event::State;
 use crate::pb::{
-    BindTenantRequest, BindTenantResponse, CancelSignInRequest, CancelSignInResponse,
-    ConfirmFirstSyncRequest, ConfirmFirstSyncResponse, ConflictNotification, InitiateOAuthRequest,
-    InitiateOAuthResponse, SignOutRequest, SignOutResponse, SyncStatusEvent, WatchConflictsRequest,
-    WatchSyncStatusRequest,
+    BindChoice, BindTenantRequest, BindTenantResponse, CancelSignInRequest, CancelSignInResponse,
+    ConfirmBindRequest, ConfirmBindResponse, ConfirmFirstSyncRequest, ConfirmFirstSyncResponse,
+    ConflictNotification, InitiateOAuthRequest, InitiateOAuthResponse, SignOutRequest,
+    SignOutResponse, SyncStatusEvent, WatchConflictsRequest, WatchSyncStatusRequest,
 };
 
 type EventStream = Pin<Box<dyn Stream<Item = Result<SyncStatusEvent, Status>> + Send>>;
@@ -70,6 +70,8 @@ struct Fake {
     /// The refusal `ConfirmFirstSync` answers with; unset means it succeeds.
     confirm_result: Mutex<Option<Status>>,
     confirm_calls: AtomicUsize,
+    /// The choices `ConfirmBind` received.
+    bind_choices: Mutex<Vec<i32>>,
     /// One script per `WatchConflicts` call (events, then the stream stays open or ends).
     conflict_watches: Mutex<VecDeque<(Vec<ConflictNotification>, bool)>>,
     conflict_watch_calls: AtomicUsize,
@@ -268,6 +270,33 @@ impl tower::Service<http::Request<tonic::body::BoxBody>> for FakeService {
                             match fake.confirm_result.lock().unwrap().clone() {
                                 Some(status) => Err(status),
                                 None => Ok(Response::new(ConfirmFirstSyncResponse {})),
+                            }
+                        })
+                    }
+                }
+                Box::pin(async move {
+                    Ok(
+                        tonic::server::Grpc::new(tonic::codec::ProstCodec::default())
+                            .unary(Svc(fake), request)
+                            .await,
+                    )
+                })
+            }
+            "/nodespace.sync.v1.CloudSyncService/ConfirmBind" => {
+                struct Svc(Arc<Fake>);
+                impl tonic::server::UnaryService<ConfirmBindRequest> for Svc {
+                    type Response = ConfirmBindResponse;
+                    type Future = BoxFuture<Response<ConfirmBindResponse>, Status>;
+                    fn call(&mut self, req: Request<ConfirmBindRequest>) -> Self::Future {
+                        let fake = self.0.clone();
+                        Box::pin(async move {
+                            fake.bind_choices
+                                .lock()
+                                .unwrap()
+                                .push(req.into_inner().choice);
+                            match fake.confirm_result.lock().unwrap().clone() {
+                                Some(status) => Err(status),
+                                None => Ok(Response::new(ConfirmBindResponse {})),
                             }
                         })
                     }
@@ -529,6 +558,10 @@ async fn every_command_fails_cleanly_before_the_daemon_is_connected() {
     );
     assert_eq!(
         commands::confirm_first_sync(handle.clone()).await,
+        Err(not_connected.into())
+    );
+    assert_eq!(
+        commands::confirm_bind(handle.clone(), "start_fresh".into()).await,
         Err(not_connected.into())
     );
     // And a rebuild notice before connect is harmless.
@@ -950,6 +983,53 @@ async fn confirm_first_sync_reports_the_daemons_refusal() {
 
     assert!(error.contains("ConfirmFirstSync failed"), "{error}");
     assert!(error.contains("nothing to confirm"), "{error}");
+}
+
+// ─── The bind choice ─────────────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn confirm_bind_sends_the_choice_the_person_made() {
+    let fake = Arc::new(Fake::default());
+    let app = app_connected_to(&fake);
+
+    commands::confirm_bind(app.clone(), "start_fresh".into())
+        .await
+        .unwrap();
+    commands::confirm_bind(app, "use_current".into())
+        .await
+        .unwrap();
+
+    assert_eq!(
+        *fake.bind_choices.lock().unwrap(),
+        vec![BindChoice::StartFresh as i32, BindChoice::UseCurrent as i32]
+    );
+}
+
+#[tokio::test]
+async fn confirm_bind_refuses_an_unknown_choice_without_calling_the_daemon() {
+    let fake = Arc::new(Fake::default());
+    let app = app_connected_to(&fake);
+
+    let error = commands::confirm_bind(app, "merge".into())
+        .await
+        .unwrap_err();
+
+    assert!(error.contains("unknown bind choice"), "{error}");
+    assert!(fake.bind_choices.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn confirm_bind_reports_the_daemons_refusal() {
+    let fake = Arc::new(Fake::default());
+    *fake.confirm_result.lock().unwrap() = Some(Status::failed_precondition("no sign-in waiting"));
+    let app = app_connected_to(&fake);
+
+    let error = commands::confirm_bind(app, "start_fresh".into())
+        .await
+        .unwrap_err();
+
+    assert!(error.contains("ConfirmBind failed"), "{error}");
+    assert!(error.contains("no sign-in waiting"), "{error}");
 }
 
 // ─── The conflict subscription ───────────────────────────────────────────────────────────
