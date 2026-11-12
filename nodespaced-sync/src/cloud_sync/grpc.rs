@@ -7646,7 +7646,7 @@ mod tests {
         assert!(!crate::sync_settings::get_sync_enabled(&ns).await.unwrap());
         {
             let st = svc.sync_state.lock().await;
-            assert!(st.bound_person_id().is_none(), "no sync-person recorded");
+            assert!(st.bound_person_id().is_none(), "no bound person recorded");
             assert!(st.workspace_name().is_none());
             assert!(st.local_seed_person_id().is_none());
         }
@@ -7955,7 +7955,7 @@ mod tests {
         assert_eq!(fields["version"], local.version);
         assert_eq!(fields["lifecycle_status"], local.lifecycle_status.as_str());
         assert!(fields["created_at"].is_string() && fields["modified_at"].is_string());
-        // The owner's own person is the sync-person; nothing is withheld, and
+        // The owner's own person is the bound person; nothing is withheld, and
         // bind_identity already placed that node in the workspace, so the sweep has
         // nothing left to send for it.
         {

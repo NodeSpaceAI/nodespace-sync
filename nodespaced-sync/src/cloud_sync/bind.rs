@@ -294,7 +294,7 @@ pub(crate) struct BindContext<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Bound {
     pub outcome: Outcome,
-    /// The person node recorded for this database (its `sync-person`).
+    /// The person node recorded for this database (its person).
     pub person_node_id: String,
     pub workspace_name: String,
     pub role: Option<String>,
@@ -574,8 +574,8 @@ pub(crate) async fn bind_workspace(
         });
     }
 
-    // Success: record the sync-person and the connected state. The person id lives
-    // in the daemon's sync state (the `sync-person` subtype does not exist yet).
+    // Success: record the bound person and the connected state. The person id lives
+    // in the daemon's sync state.
     // The recorded seed outlives an unbind, but one whose row is gone withholds nothing
     // and would keep the freshly planned seed from being recorded. A read that fails
     // leaves it alone.

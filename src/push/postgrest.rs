@@ -870,9 +870,9 @@ impl PostgrestWriter {
         let mut body_obj = patch.clone();
         if carries_bucket {
             let bucket = if local_type.is_some_and(crate::node_kinds::is_person) {
-                crate::node_kinds::SYNC_PERSON
+                crate::node_kinds::WIRE_SYNC_PERSON
             } else {
-                crate::node_kinds::SYNC_COLLECTION
+                crate::node_kinds::WIRE_SYNC_COLLECTION
             };
             self.keep_cloud_bucket(jwt, id, expected_version, &mut body_obj, bucket)
                 .await?;
@@ -918,7 +918,7 @@ impl PostgrestWriter {
         patch: &mut Value,
         bucket: &str,
     ) -> Result<()> {
-        let is_person_bucket = bucket == crate::node_kinds::SYNC_PERSON;
+        let is_person_bucket = bucket == crate::node_kinds::WIRE_SYNC_PERSON;
         let Some(cloud) = self
             .probe_node_selecting(jwt, id, "content,properties,node_type,lifecycle_status,")
             .await?

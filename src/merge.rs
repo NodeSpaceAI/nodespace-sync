@@ -61,8 +61,11 @@ fn write_canonical(value: &Value, out: &mut String) {
 
 /// A stable digest of everything a pushed node row replicates as content: its type,
 /// text, properties (as pushed: the machine-bound ones already stripped) and
-/// lifecycle. The same inputs always give the same digest on every device. A Sync
-/// subtype counts as its base type, and an empty subtype bucket as absent.
+/// lifecycle. The same inputs always give the same digest on every device. The
+/// workspace's subtype counts as its base type, an empty subtype bucket as absent, and
+/// Sync's `plugin:` keys count as the bucket field the workspace holds them in, so a
+/// node digests the same on a device and as a cloud row, and as it did before the
+/// subtypes were removed (sync#992).
 pub fn content_fingerprint(
     node_type: &str,
     content: &str,
@@ -71,11 +74,10 @@ pub fn content_fingerprint(
 ) -> String {
     let mut canonical = String::new();
     canonical.push('[');
-    // A node and its Sync subtype are the same content: the retype of a collection to
-    // `sync-collection` (which also adds an empty bucket of the subtype) must not read
-    // as an edit against the digest recorded before it, and a row the cloud holds
+    // A node and the workspace's subtype are the same content: a row the cloud holds
     // under the plain name has the digest of the same row typed `sync-collection`.
     let properties = crate::node_kinds::without_empty_subtype_buckets(properties);
+    let properties = crate::node_kinds::properties_to_wire(&properties);
     for part in [
         Value::String(crate::node_kinds::base_kind(node_type).to_owned()),
         Value::String(content.to_owned()),
@@ -537,5 +539,53 @@ mod tests {
             !same_content(&plain, &other_kind),
             "a different kind is a different node"
         );
+    }
+
+    /// A collection's owner as `plugin:owner_person_id` (how a device holds it) digests the
+    /// same as the owner in the workspace's `sync-collection` bucket (how the cloud and an
+    /// earlier version hold it), and so does a person's status: moving a database between
+    /// the two shapes is not an edit (sync#992).
+    #[test]
+    fn plugin_keys_digest_as_the_workspaces_bucket() {
+        let device = content_fingerprint(
+            "collection",
+            "Team",
+            &json!({ "collection": { "description": "d", "plugin:owner_person_id": "p" } }),
+            "active",
+        );
+        let cloud = content_fingerprint(
+            "sync-collection",
+            "Team",
+            &json!({ "collection": { "description": "d" }, "sync-collection": { "owner_person_id": "p" } }),
+            "active",
+        );
+        assert!(same_content(&device, &cloud));
+        let other_owner = content_fingerprint(
+            "collection",
+            "Team",
+            &json!({ "collection": { "description": "d", "plugin:owner_person_id": "q" } }),
+            "active",
+        );
+        assert!(!same_content(&device, &other_owner), "the owner is content");
+        let bound = content_fingerprint(
+            "person",
+            "",
+            &json!({ "person": { "plugin:auth_status": "bound" } }),
+            "active",
+        );
+        let bound_cloud = content_fingerprint(
+            "person",
+            "",
+            &json!({ "sync-person": { "auth_status": "bound" } }),
+            "active",
+        );
+        let local_status = content_fingerprint(
+            "person",
+            "",
+            &json!({ "person": { "plugin:auth_status": "local" } }),
+            "active",
+        );
+        assert!(same_content(&bound, &bound_cloud));
+        assert!(!same_content(&bound, &local_status));
     }
 }

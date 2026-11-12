@@ -270,7 +270,7 @@ pub fn private_collection_row(person_node_id: &str, owner_name: &str) -> Value {
     };
     json!({
         "id": private_collection_id(person_node_id),
-        "node_type": crate::node_kinds::SYNC_COLLECTION,
+        "node_type": crate::node_kinds::WIRE_SYNC_COLLECTION,
         "content": content,
         "properties": {
             "sync-collection": { "owner_person_id": person_node_id },
@@ -345,11 +345,12 @@ pub async fn verify_private_collection(
                 && c.owner_person_id.as_deref() == Some(person_node_id) =>
         {
             let ty = c.node_type.as_deref().unwrap_or_default();
-            if ty != crate::node_kinds::COLLECTION && ty != crate::node_kinds::SYNC_COLLECTION {
+            if ty != crate::node_kinds::COLLECTION && ty != crate::node_kinds::WIRE_SYNC_COLLECTION
+            {
                 let v = c.version.ok_or_else(|| {
                     anyhow!("the private collection {id} has no readable version")
                 })?;
-                let patch = json!({ "node_type": crate::node_kinds::SYNC_COLLECTION });
+                let patch = json!({ "node_type": crate::node_kinds::WIRE_SYNC_COLLECTION });
                 match writer.update_node(jwt, &id, &patch, v, v + 1).await? {
                     WriteOutcome::Applied { .. } => {}
                     WriteOutcome::NotApplied => {

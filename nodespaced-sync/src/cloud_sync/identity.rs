@@ -2,9 +2,8 @@
 //! (never authorization). The explicit bind itself lives in `bind.rs`. The rest of
 //! this file is compiled for tests only: it is the retired local-person adoption
 //! scaffolding (stamp the profile onto the seeded person, flip the `auth_status`
-//! marker, adopt the cloud person on a conflict). `auth_status` is a field of
-//! `sync-person` (`properties["sync-person"].auth_status`), so every write here makes
-//! the person a `sync-person`; name and email stay in the `person` bucket.
+//! marker, adopt the cloud person on a conflict). `auth_status` is `plugin:auth_status`
+//! in the `person` bucket of a plain `person` (sync#992); name and email sit beside it.
 
 #[cfg(test)]
 use std::sync::Arc;
@@ -21,31 +20,14 @@ use tracing::warn;
 #[cfg(test)]
 use super::apply::apply_node_upsert;
 #[cfg(test)]
-use crate::sync_types::{AUTH_BOUND, AUTH_LOCAL, AUTH_STATUS_FIELD, SYNC_PERSON_TYPE};
-
-/// The `sync-person` bucket of `props`, created when absent; `None` when `props` is
-/// not an object or the bucket is not.
+const AUTH_LOCAL: &str = "local";
 #[cfg(test)]
-fn sync_person_bucket(
-    props: &mut serde_json::Value,
-) -> Option<&mut serde_json::Map<String, serde_json::Value>> {
-    props
-        .as_object_mut()
-        .map(|o| {
-            o.entry(SYNC_PERSON_TYPE)
-                .or_insert_with(|| serde_json::json!({}))
-        })
-        .and_then(|v| v.as_object_mut())
-}
+const AUTH_BOUND: &str = "bound";
 
-/// The `auth_status` a person carries in its `sync-person` bucket.
+/// The `auth_status` a person carries in `plugin:auth_status` (sync#992).
 #[cfg(test)]
 fn auth_status_of(person: &nodespace_core::Node) -> Option<&str> {
-    person
-        .properties
-        .get(SYNC_PERSON_TYPE)
-        .and_then(|b| b.get(AUTH_STATUS_FIELD))
-        .and_then(|v| v.as_str())
+    nodespace_sync::node_kinds::auth_status_of(&person.properties)
 }
 
 /// Decode the `sub` (subject = Supabase user uid) claim from a JWT without
@@ -132,20 +114,14 @@ pub async fn create_person_from_profile(
     ns: &Arc<NodeService>,
     jwt: &str,
 ) -> Option<nodespace_core::Node> {
-    if let Err(e) = crate::sync_types::ensure_schemas(ns).await {
-        warn!(error = %e, "identity bind: the sync-person schema is not there — will retry");
-        return None;
-    }
     let mut person_props = serde_json::Map::new();
     apply_profile_fields(&mut person_props, jwt);
-    let node = nodespace_core::Node::new(
-        SYNC_PERSON_TYPE.to_string(),
-        String::new(),
-        serde_json::json!({
-            "person": person_props,
-            SYNC_PERSON_TYPE: { AUTH_STATUS_FIELD: AUTH_LOCAL },
-        }),
-    );
+    let properties = nodespace_sync::node_kinds::with_auth_status(
+        &serde_json::json!({ "person": person_props }),
+        AUTH_LOCAL,
+    )
+    .ok()?;
+    let node = nodespace_core::Node::new("person".to_string(), String::new(), properties);
     let id = match ns.create_node(node).await {
         Ok(id) => id,
         Err(e) => {
@@ -176,10 +152,6 @@ pub async fn stamp_profile_onto_person(
     person: &nodespace_core::Node,
     jwt: &str,
 ) -> nodespace_core::Node {
-    if let Err(e) = crate::sync_types::ensure_schemas(ns).await {
-        warn!(person = %person.id, error = %e, "identity bind: the sync-person schema is not there — adopting as-is, will retry");
-        return person.clone();
-    }
     let Some(update) = stamped_profile_update(person, jwt) else {
         warn!(person = %person.id, "identity bind: person properties not an object — cannot stamp profile, adopting as-is");
         return person.clone();
@@ -230,10 +202,10 @@ fn stamped_profile_update(person: &nodespace_core::Node, jwt: &str) -> Option<No
         .map(|o| o.entry("person").or_insert_with(|| serde_json::json!({})))
         .and_then(|v| v.as_object_mut())?;
     apply_profile_fields(person_ns, jwt);
-    sync_person_bucket(&mut props)?.insert(AUTH_STATUS_FIELD.into(), serde_json::json!(AUTH_LOCAL));
+    let props = nodespace_sync::node_kinds::with_auth_status(&props, AUTH_LOCAL).ok()?;
     Some(NodeUpdate {
         properties: Some(props),
-        ..NodeUpdate::new().with_node_type(SYNC_PERSON_TYPE.to_string())
+        ..Default::default()
     })
 }
 
@@ -255,7 +227,7 @@ fn profile_fields_update(person: &nodespace_core::Node, jwt: &str) -> Option<Nod
     apply_profile_fields(person_ns, jwt);
     Some(NodeUpdate {
         properties: Some(props),
-        ..NodeUpdate::new().with_node_type(SYNC_PERSON_TYPE.to_string())
+        ..Default::default()
     })
 }
 
@@ -323,10 +295,6 @@ async fn mark_person_bound(
     sync_state: &Arc<Mutex<SyncStateManager>>,
     uid: &str,
 ) {
-    if let Err(e) = crate::sync_types::ensure_schemas(ns).await {
-        warn!(error = %e, "identity bind: the sync-person schema is not there — will retry");
-        return;
-    }
     match ns
         .update_node(&person.id, person.version, bound_marker_update(person))
         .await
@@ -358,18 +326,16 @@ async fn mark_person_bound(
 }
 
 /// The bound-marker write, built from a node's CURRENT properties: flip
-/// `auth_status` → `"bound"` inside its `sync-person` bucket and make the
-/// node a `sync-person`, leaving every other field as-is. Non-object properties are written back unchanged (the
-/// pre-existing tolerance).
+/// `plugin:auth_status` → `"bound"` in its `person` bucket, leaving every other field
+/// as-is. Non-object properties are written back unchanged (the pre-existing tolerance).
 #[cfg(test)]
 fn bound_marker_update(person: &nodespace_core::Node) -> NodeUpdate {
-    let mut props = person.properties.clone();
-    if let Some(bucket) = sync_person_bucket(&mut props) {
-        bucket.insert(AUTH_STATUS_FIELD.into(), serde_json::json!(AUTH_BOUND));
-    }
+    // Non-object properties are written back unchanged.
+    let props = nodespace_sync::node_kinds::with_auth_status(&person.properties, AUTH_BOUND)
+        .unwrap_or_else(|_| person.properties.clone());
     NodeUpdate {
         properties: Some(props),
-        ..NodeUpdate::new().with_node_type(SYNC_PERSON_TYPE.to_string())
+        ..Default::default()
     }
 }
 
@@ -432,7 +398,7 @@ mod tests {
     const SEED_ID: &str = "5eed0000-0000-4000-8000-000000000001";
     const CLOUD_ID: &str = "c10d0000-0000-4000-8000-000000000002";
 
-    /// A node service with the daemon's extensions and the Sync schemas (so `sync-person` is a known type),
+    /// A node service with the daemon's extensions,
     /// wrapped the way the pull path writes, over a fresh database. Core seeds one empty
     /// `person` into it.
     async fn typed_service(dir: &std::path::Path) -> Arc<NodeService> {
@@ -443,9 +409,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let ns = Arc::new(nodespace_sync::echo::replicated_apply_service(&ns));
-        crate::sync_types::ensure_schemas(&ns).await.unwrap();
-        ns
+        Arc::new(nodespace_sync::echo::replicated_apply_service(&ns))
     }
 
     /// 1a: when the Supabase account is already bound to a cloud PersonNode,
@@ -474,9 +438,9 @@ mod tests {
         // `auth_status` marker is this device's, written by the adoption.
         let seed = Node::new_with_id(
             SEED_ID.to_string(),
-            SYNC_PERSON_TYPE.into(),
+            "person".into(),
             String::new(),
-            serde_json::json!({ "sync-person": { "auth_status": "local" } }),
+            local_status(AUTH_LOCAL),
         );
         ns.create_node(seed).await.unwrap();
         let cloud = Node::new_with_id(
@@ -504,10 +468,10 @@ mod tests {
             Some("uid-michael"),
             "adoption records the account the person was bound for"
         );
-        // Adopted node is a sync-person carrying auth_status: "bound", with the cloud
+        // Adopted node is a person carrying auth_status: "bound", with the cloud
         // row's own fields kept, and no "local" person lingers.
         let adopted = adopted.unwrap();
-        assert_eq!(adopted.node_type, SYNC_PERSON_TYPE);
+        assert_eq!(adopted.node_type, "person");
         assert_eq!(auth_status_of(&adopted), Some("bound"));
         assert_eq!(adopted.properties["person"]["first_name"], "Michael");
         assert!(
@@ -636,7 +600,7 @@ mod tests {
         );
 
         let person = resolved.properties.get("person").unwrap();
-        assert_eq!(resolved.node_type, SYNC_PERSON_TYPE);
+        assert_eq!(resolved.node_type, "person");
         assert_eq!(
             auth_status_of(&resolved),
             Some("local"),
@@ -688,7 +652,7 @@ mod tests {
             .await
             .expect("a person is created from the profile");
         let person = created.properties.get("person").unwrap();
-        assert_eq!(created.node_type, SYNC_PERSON_TYPE);
+        assert_eq!(created.node_type, "person");
         assert_eq!(
             auth_status_of(&created),
             Some("local"),
@@ -822,8 +786,8 @@ mod tests {
             &seed.id,
             seed.version,
             NodeUpdate {
-                properties: Some(serde_json::json!({ "sync-person": { "auth_status": "bound" } })),
-                ..NodeUpdate::new().with_node_type(SYNC_PERSON_TYPE.to_string())
+                properties: Some(local_status(AUTH_BOUND)),
+                ..Default::default()
             },
         )
         .await
@@ -876,11 +840,14 @@ mod tests {
             &seed.id,
             seed.version,
             NodeUpdate {
-                properties: Some(serde_json::json!({
-                    "person": { "first_name": "Racer" },
-                    "sync-person": { "auth_status": "local" }
-                })),
-                ..NodeUpdate::new().with_node_type(SYNC_PERSON_TYPE.to_string())
+                properties: Some(
+                    nodespace_sync::node_kinds::with_auth_status(
+                        &serde_json::json!({ "person": { "first_name": "Racer" } }),
+                        AUTH_LOCAL,
+                    )
+                    .unwrap(),
+                ),
+                ..Default::default()
             },
         )
         .await
@@ -897,7 +864,7 @@ mod tests {
         assert_eq!(sync_state.lock().await.account_uid(), Some("uid-1"));
         let fresh = ns.get_node(&seed.id).await.unwrap().unwrap();
         let person = fresh.properties.get("person").unwrap();
-        assert_eq!(fresh.node_type, SYNC_PERSON_TYPE);
+        assert_eq!(fresh.node_type, "person");
         assert_eq!(auth_status_of(&fresh), Some("bound"));
         assert_eq!(
             person.get("first_name").and_then(|v| v.as_str()),
@@ -906,12 +873,27 @@ mod tests {
         );
     }
 
+    /// The properties of a person holding `status` as its `plugin:auth_status`.
+    fn local_status(status: &str) -> serde_json::Value {
+        nodespace_sync::node_kinds::with_auth_status(&serde_json::json!({}), status).unwrap()
+    }
+
+    /// A cloud row as the pull path hands it to the apply: the wire row read into the
+    /// node a device holds (`SupabaseNode::to_core_node`).
+    fn pulled(id: &str, node_type: &str, content: &str, properties: serde_json::Value) -> Node {
+        serde_json::from_value::<nodespace_sync::pull::supabase::SupabaseNode>(serde_json::json!({
+            "id": id, "node_type": node_type, "content": content,
+            "properties": properties, "version": 1
+        }))
+        .unwrap()
+        .to_core_node()
+    }
+
     /// A cloud person row carries `auth_status` under the `sync-person` bucket and the
-    /// name `person`. Applied onto the local `sync-person` it keeps the subtype, lands
-    /// the status, and an unusable status is cut instead of refusing the row or demoting
-    /// the node to `person`: the local value stays.
+    /// name `person`. Applied onto the local person it lands as `plugin:auth_status`, the
+    /// node stays a `person`, and an unusable status is dropped instead of refusing the row.
     #[tokio::test]
-    async fn a_pulled_person_row_lands_its_auth_status_on_the_local_sync_person() {
+    async fn a_pulled_person_row_lands_its_auth_status_on_the_local_person() {
         let dir = tempfile::tempdir().unwrap();
         let ns = typed_service(dir.path()).await;
         for p in ns.query_nodes_by_type("person", false).await.unwrap() {
@@ -919,21 +901,18 @@ mod tests {
         }
         let local = Node::new_with_id(
             CLOUD_ID.to_string(),
-            SYNC_PERSON_TYPE.to_string(),
+            "person".to_string(),
             String::new(),
-            serde_json::json!({ "sync-person": { "auth_status": "local" } }),
+            local_status(AUTH_LOCAL),
         );
         ns.create_node(local).await.unwrap();
 
-        // The "weird" status is cut, so the row carries no status to apply; the local
-        // `bound` survives only because core deep-merges the row's properties onto the
-        // node's (it is not restored by the apply path itself).
-        for (status, expected) in [("bound", Some("bound")), ("weird", Some("bound"))] {
+        for (status, expected) in [("bound", Some("bound")), ("weird", None)] {
             let current = ns.get_node(CLOUD_ID).await.unwrap().unwrap();
-            let cloud = Node::new_with_id(
-                CLOUD_ID.to_string(),
-                "person".to_string(),
-                String::new(),
+            let cloud = pulled(
+                CLOUD_ID,
+                "person",
+                "",
                 serde_json::json!({
                     "person": { "first_name": "Ada" },
                     "sync-person": { "auth_status": status }
@@ -943,23 +922,26 @@ mod tests {
                 .await
                 .unwrap();
             let after = ns.get_node(CLOUD_ID).await.unwrap().unwrap();
-            assert_eq!(after.node_type, SYNC_PERSON_TYPE, "{status}");
+            assert_eq!(after.node_type, "person", "{status}");
             assert_eq!(after.properties["person"]["first_name"], "Ada", "{status}");
-            assert_eq!(auth_status_of(&after), expected, "{status}");
+            assert!(after.properties.get("sync-person").is_none(), "{status}");
+            if let Some(expected) = expected {
+                assert_eq!(auth_status_of(&after), Some(expected), "{status}");
+            }
         }
     }
 
-    /// Another user's person arrives as a plain `person` row that may carry their
-    /// `sync-person` bucket. A device that holds it as a plain `person` takes the row
-    /// whole: the extra bucket does not make core refuse it, and the row stays a person.
+    /// Another user's person arrives as a plain `person` row that carries their
+    /// `sync-person` bucket. A device holds it as a `person` with the status under
+    /// `plugin:auth_status`: no bucket of the workspace's is left on the node.
     #[tokio::test]
     async fn a_pulled_person_row_with_a_sync_person_bucket_is_held_as_a_plain_person() {
         let dir = tempfile::tempdir().unwrap();
         let ns = typed_service(dir.path()).await;
-        let cloud = Node::new_with_id(
-            CLOUD_ID.to_string(),
-            "person".to_string(),
-            String::new(),
+        let cloud = pulled(
+            CLOUD_ID,
+            "person",
+            "",
             serde_json::json!({
                 "person": { "first_name": "Grace" },
                 "sync-person": { "auth_status": "bound" }
@@ -971,6 +953,8 @@ mod tests {
         let held = ns.get_node(CLOUD_ID).await.unwrap().unwrap();
         assert_eq!(held.node_type, "person");
         assert_eq!(held.properties["person"]["first_name"], "Grace");
+        assert_eq!(auth_status_of(&held), Some("bound"));
+        assert!(held.properties.get("sync-person").is_none());
     }
 
     /// The profile never overwrites a name the user set, fills the empty ones, and
@@ -1013,55 +997,59 @@ mod tests {
         );
     }
 
-    /// A plain `collection` cloud row with a valid owner and an unknown key, applied onto
-    /// a local `sync-collection`, keeps the type and the owner and drops the key.
+    /// A cloud collection row with a valid owner and an unknown key in the workspace's
+    /// bucket, applied onto a local `collection`, lands the owner as
+    /// `plugin:owner_person_id` and drops the key (the push puts the workspace's own
+    /// keys back before a write).
     #[tokio::test]
-    async fn a_plain_collection_row_with_an_owner_and_an_unknown_key_keeps_owner_and_type() {
+    async fn a_collection_row_with_an_owner_and_an_unknown_key_keeps_only_the_owner() {
         let dir = tempfile::tempdir().unwrap();
         let ns = typed_service(dir.path()).await;
         let local = Node::new_with_id(
             CLOUD_ID.to_string(),
-            "sync-collection".to_string(),
+            "collection".to_string(),
             "Old".to_string(),
             serde_json::json!({}),
         );
         ns.create_node(local).await.unwrap();
-        let cloud = Node::new_with_id(
-            CLOUD_ID.to_string(),
-            "collection".to_string(),
-            "New".to_string(),
-            serde_json::json!({ "sync-collection": { "owner_person_id": "p-1", "unknown": 1 } }),
-        );
-        apply_node_upsert(&ns, CLOUD_ID, &cloud, 10, None)
-            .await
-            .unwrap();
-        let after = ns.get_node(CLOUD_ID).await.unwrap().unwrap();
-        assert_eq!(after.node_type, "sync-collection");
-        assert_eq!(after.content, "New");
-        assert_eq!(
-            after.properties["sync-collection"]["owner_person_id"],
-            "p-1"
-        );
-        assert!(after.properties["sync-collection"].get("unknown").is_none());
+        for cloud_type in ["collection", "sync-collection"] {
+            let cloud = pulled(
+                CLOUD_ID,
+                cloud_type,
+                "New",
+                serde_json::json!({ "sync-collection": { "owner_person_id": "p-1", "unknown": 1 } }),
+            );
+            apply_node_upsert(&ns, CLOUD_ID, &cloud, 10, None)
+                .await
+                .unwrap();
+            let after = ns.get_node(CLOUD_ID).await.unwrap().unwrap();
+            assert_eq!(after.node_type, "collection", "{cloud_type}");
+            assert_eq!(after.content, "New");
+            assert_eq!(
+                nodespace_sync::node_kinds::owner_person_id_of(&after.properties),
+                Some("p-1")
+            );
+            assert!(after.properties.get("sync-collection").is_none());
+        }
     }
 
     /// The same for a person row: a valid `auth_status` and an extra key land as the
-    /// valid status only, and the local node stays a `sync-person`.
+    /// valid status only, and the local node stays a `person`.
     #[tokio::test]
     async fn a_person_row_with_a_valid_status_and_an_extra_key_keeps_status_and_type() {
         let dir = tempfile::tempdir().unwrap();
         let ns = typed_service(dir.path()).await;
         let local = Node::new_with_id(
             CLOUD_ID.to_string(),
-            SYNC_PERSON_TYPE.to_string(),
-            String::new(),
-            serde_json::json!({ "sync-person": { "auth_status": "local" } }),
-        );
-        ns.create_node(local).await.unwrap();
-        let cloud = Node::new_with_id(
-            CLOUD_ID.to_string(),
             "person".to_string(),
             String::new(),
+            local_status(AUTH_LOCAL),
+        );
+        ns.create_node(local).await.unwrap();
+        let cloud = pulled(
+            CLOUD_ID,
+            "person",
+            "",
             serde_json::json!({
                 "person": { "first_name": "Ada" },
                 "sync-person": { "auth_status": "bound", "extra": 1 }
@@ -1071,8 +1059,8 @@ mod tests {
             .await
             .unwrap();
         let after = ns.get_node(CLOUD_ID).await.unwrap().unwrap();
-        assert_eq!(after.node_type, SYNC_PERSON_TYPE);
+        assert_eq!(after.node_type, "person");
         assert_eq!(auth_status_of(&after), Some("bound"));
-        assert!(after.properties["sync-person"].get("extra").is_none());
+        assert!(after.properties.get("sync-person").is_none());
     }
 }

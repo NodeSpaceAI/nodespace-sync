@@ -1689,20 +1689,16 @@ async fn top_level_collections(ns: &Arc<NodeService>, known: &[String]) -> Vec<S
 /// collection row naming an owner that is not `own_person`.
 async fn foreign_private_collections(ns: &Arc<NodeService>, own_person: &str) -> Vec<String> {
     let mut out = Vec::new();
-    for kind in nodespace_sync::node_kinds::COLLECTION_KINDS {
-        let Ok(rows) = ns.query_nodes_by_type(kind, true).await else {
-            continue;
-        };
-        for node in rows {
-            let owner = node
-                .properties
-                .pointer("/sync-collection/owner_person_id")
-                .and_then(|o| o.as_str())
-                .map(str::trim)
-                .filter(|o| !o.is_empty());
-            if owner.is_some_and(|o| o != own_person) && !out.contains(&node.id) {
-                out.push(node.id);
-            }
+    let Ok(rows) = ns
+        .query_nodes_by_type(nodespace_sync::node_kinds::COLLECTION, true)
+        .await
+    else {
+        return out;
+    };
+    for node in rows {
+        let owner = nodespace_sync::node_kinds::owner_person_id_of(&node.properties);
+        if owner.is_some_and(|o| o != own_person) && !out.contains(&node.id) {
+            out.push(node.id);
         }
     }
     out
@@ -4903,12 +4899,12 @@ mod tests {
     }
 
     async fn private_row(ns: &Arc<NodeService>, id: &str, owner: &str) {
-        crate::sync_types::ensure_schemas(ns).await.unwrap();
         ns.create_node(Node::new_with_id(
             id.into(),
-            "sync-collection".into(),
+            "collection".into(),
             "AI chats".into(),
-            serde_json::json!({ "sync-collection": { "owner_person_id": owner } }),
+            nodespace_sync::node_kinds::with_owner_person_id(&serde_json::json!({}), owner)
+                .unwrap(),
         ))
         .await
         .unwrap();

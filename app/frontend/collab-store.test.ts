@@ -286,7 +286,7 @@ describe('isolation of a throwing contribution', () => {
   it('shows the lock only on collections, never on the default collection or other nodes', () => {
     const [lock] = extensions[0].treeItemActions!;
     expect(lock.when!({ nodeId: 'c-1', nodeType: 'collection' })).toBe(true);
-    expect(lock.when!({ nodeId: 'c-1', nodeType: 'sync-collection' })).toBe(true);
+    expect(lock.when!({ nodeId: 'c-1', nodeType: 'sync-collection' })).toBe(false);
     expect(lock.when!({ nodeId: 'n-1', nodeType: 'text' })).toBe(false);
     expect(lock.when!({ nodeId: 'c0000000-0000-0000-0000-000000000001', nodeType: 'collection' })).toBe(false);
   });

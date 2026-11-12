@@ -24,12 +24,17 @@ pub fn is_settings_node(id: &str) -> bool {
 /// so they are scaffolding, not workspace content: like core's seeded schemas they
 /// stay on the device, with everything filed beneath them, and nothing the cloud
 /// sends may overwrite them. A schema node's id is its type name.
-pub const EXTENSION_SCHEMA_IDS: [&str; 3] =
-    ["sync-database-settings", "sync-person", "sync-collection"];
+pub const EXTENSION_SCHEMA_IDS: [&str; 1] = ["sync-database-settings"];
 
-/// Is `id` the node of a schema the Sync extension registers?
+/// The schemas an earlier Sync registered for the person and the collection, before
+/// their state moved to `plugin:` keys on core's types (sync#992). A device that ran
+/// that version holds them until the daemon removes them at its first start, so they
+/// stay on the device until then.
+pub const LEGACY_EXTENSION_SCHEMA_IDS: [&str; 2] = ["sync-person", "sync-collection"];
+
+/// Is `id` the node of a schema the Sync extension registers, or registered?
 pub fn is_extension_schema_id(id: &str) -> bool {
-    EXTENSION_SCHEMA_IDS.contains(&id)
+    EXTENSION_SCHEMA_IDS.contains(&id) || LEGACY_EXTENSION_SCHEMA_IDS.contains(&id)
 }
 
 /// Is `content` the text core files under a schema node when it creates the schema

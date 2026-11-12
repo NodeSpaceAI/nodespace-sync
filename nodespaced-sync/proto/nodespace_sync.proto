@@ -452,7 +452,7 @@ message BindTenantResponse {
   string message = 4;
   // The workspace now bound; empty when unbound.
   string tenant_schema = 5;
-  // The person node recorded for this database (the sync-person); empty when unbound.
+  // The person node recorded for this database (the bound person); empty when unbound.
   string person_node_id = 6;
 }
 

@@ -49,6 +49,9 @@ pub fn node_row(node: &Node) -> Value {
     // — so no path can leak them (e.g. a PTY capture's raw transcript / session id).
     let mut properties = node.properties.clone();
     crate::local_only::strip_for_push(&node.node_type, &mut properties);
+    // Sync's `plugin:` keys on a person or collection go in the bucket the workspace
+    // reads them from (sync#992): the one place a local node becomes a cloud row.
+    let properties = crate::node_kinds::properties_to_wire(&properties).into_owned();
     json!({
         "id": node.id,
         "node_type": node.node_type,
