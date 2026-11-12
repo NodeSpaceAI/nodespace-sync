@@ -115,6 +115,7 @@ impl BindChoiceGate {
         self.0.lock().await.take().is_some()
     }
 
+    #[cfg(test)]
     pub(crate) async fn is_pending(&self) -> bool {
         self.0.lock().await.is_some()
     }
