@@ -184,11 +184,33 @@ async fn has_schema(ns: &Arc<NodeService>, name: &str) -> Result<bool, NodeServi
         .is_some_and(|n| n.node_type == SCHEMA_NODE_TYPE))
 }
 
+/// Does a schema other than `legacy` extend it (a user-defined subtype)? Its nodes are of
+/// a type that extends the legacy one, so deleting `legacy` would orphan them.
+async fn has_dependent_schema(
+    ns: &Arc<NodeService>,
+    legacy: &str,
+) -> Result<bool, NodeServiceError> {
+    for schema in ns.query_nodes_by_type(SCHEMA_NODE_TYPE, true).await? {
+        if schema.id == legacy {
+            continue;
+        }
+        if ns
+            .get_schema_node(&schema.id)
+            .await?
+            .is_some_and(|s| s.extends.as_deref() == Some(legacy))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Move a database that ran the subtype version to core's types: every `sync-collection`
 /// becomes a `collection` and every `sync-person` a `person`, each keeping the field of
 /// its subtype bucket as the `plugin:` key; then the two legacy schemas are removed.
 ///
-/// Called at the start of every session, for any database. Idempotent and resumable:
+/// Called when the daemon starts (for its default database) and at the start of every
+/// session (for the database the session syncs). Idempotent and resumable:
 /// each node is its own write, a converted node is not found again, and a schema is
 /// removed only when no node of its type is left (so a pass cut short, or a node that
 /// could not be converted, never leaves a node of a type with no schema). A database
@@ -221,7 +243,7 @@ pub async fn migrate_legacy_subtypes(
                 }
             }
         }
-        if remaining > 0 {
+        if remaining > 0 || has_dependent_schema(ns, legacy).await? {
             continue;
         }
         // Every node is converted, so the schema describes nothing: remove it, so the
@@ -768,6 +790,94 @@ mod tests {
         assert_eq!(report.failed, 0);
         assert_eq!(type_of(&ns, &odd.id).await, "collection");
         assert!(ns.get_node("sync-collection").await.unwrap().is_none());
+    }
+
+    /// A legacy schema is removed only when no node of its type is left: a node core
+    /// refuses to move keeps the schema (and stays a `sync-collection`), the pass reports
+    /// it as failed, a healthy sibling is still moved, and the next pass, once the node can
+    /// be moved, converts it and removes the schema.
+    #[tokio::test]
+    async fn a_legacy_schema_stays_while_a_node_cannot_be_moved() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = node_service(dir.path()).await;
+        let state = state_in(dir.path());
+        create_legacy_schemas(&ns).await;
+        // A collection with no name (written straight to the store: the node service
+        // refuses to create one): core refuses it once it is a `collection`.
+        let nameless = Node::new("sync-collection".into(), "".into(), json!({}));
+        let bad = ns.store().create_node(nameless, None, None).await.unwrap();
+        let good = create(&ns, "sync-collection", "Fine", json!({})).await;
+
+        let first = migrate_legacy_subtypes(&ns, &state).await.unwrap();
+        assert_eq!(first.failed, 1, "{first:?}");
+        assert_eq!(first.collections, 1);
+        assert_eq!(type_of(&ns, &bad.id).await, "sync-collection");
+        assert_eq!(type_of(&ns, &good.id).await, "collection");
+        assert!(
+            ns.get_node("sync-collection").await.unwrap().is_some(),
+            "the schema stays while a node of its type is left"
+        );
+
+        let now = ns.get_node(&bad.id).await.unwrap().unwrap();
+        ns.update_node(
+            &bad.id,
+            now.version,
+            NodeUpdate::new().with_content("Named".into()),
+        )
+        .await
+        .unwrap();
+        let second = migrate_legacy_subtypes(&ns, &state).await.unwrap();
+        assert_eq!(second.failed, 0, "{second:?}");
+        assert_eq!(type_of(&ns, &bad.id).await, "collection");
+        assert!(ns.get_node("sync-collection").await.unwrap().is_none());
+    }
+
+    /// A user-defined type that extends a legacy type keeps the schema it extends: its
+    /// nodes are not orphaned, and the legacy nodes themselves are still moved.
+    #[tokio::test]
+    async fn a_legacy_schema_a_user_type_extends_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = node_service(dir.path()).await;
+        let state = state_in(dir.path());
+        create_legacy_schemas(&ns).await;
+        nodespace_core::schema::handle_create_schema(
+            &ns,
+            json!({ "name": "team-space", "extends": "sync-collection", "fields": [] }),
+        )
+        .await
+        .unwrap();
+        let legacy = create(&ns, "sync-collection", "Old", json!({})).await;
+
+        let report = migrate_legacy_subtypes(&ns, &state).await.unwrap();
+
+        assert_eq!(report.failed, 0, "{report:?}");
+        assert_eq!(type_of(&ns, &legacy.id).await, "collection");
+        assert!(ns.get_node("sync-collection").await.unwrap().is_some());
+        assert!(ns.get_node("team-space").await.unwrap().is_some());
+        // The unrelated person schema, with nothing extending it, is removed.
+        assert!(ns.get_node("sync-person").await.unwrap().is_none());
+    }
+
+    /// The move needs no session: a database that is not bound and has no sign-in (what a
+    /// signed-out daemon holds at start) is moved the same way.
+    #[tokio::test]
+    async fn the_move_needs_no_bound_database_or_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = node_service(dir.path()).await;
+        assert!(crate::sync_settings::get_bound_tenant(&ns)
+            .await
+            .unwrap()
+            .is_none());
+        let state = state_in(dir.path());
+        let (me, team, mine, _) = legacy_database(&ns).await;
+        let report = migrate_legacy_subtypes(&ns, &state).await.unwrap();
+        assert_eq!(
+            (report.collections, report.persons, report.failed),
+            (2, 1, 0)
+        );
+        for id in [&me.id, &team.id, &mine.id] {
+            assert!(["person", "collection"].contains(&type_of(&ns, id).await.as_str()));
+        }
     }
 
     /// The move of a node the cloud already holds must not make it a push candidate: it

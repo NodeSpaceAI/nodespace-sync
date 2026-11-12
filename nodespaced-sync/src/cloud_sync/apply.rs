@@ -14475,7 +14475,7 @@ mod tests {
             }
         })
         .collect();
-        let pending = Arc::new(Mutex::new(Vec::new()));
+        let pending = Arc::new(Mutex::new(PendingEdges::default()));
         let cache: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
 
         let outcome = apply_node_upserts_batched(&ns, &pending, &cache, &page).await;

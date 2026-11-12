@@ -1028,6 +1028,13 @@ async fn run(
     // Unlike the per-database sync state, it survives a database being unbound or
     // dropped from the registry — which is what keeps sign-out able to destroy that
     // tenant's keychain item once nothing else names it.
+    // A database that ran the version with the Sync subtypes is moved to core's person and
+    // collection before anything reads it, signed in or not (sync#992): a signed-out
+    // device must not keep nodes of a type the app no longer shows.
+    if let Err(e) = sync_types::migrate_legacy_subtypes(&node_service, &sync_state).await {
+        warn!(error = %e, "could not move the default database off the Sync subtypes; the next start tries again");
+    }
+
     let tenant_ledger = cloud_sync::load_tenant_ledger(&state_root, &sync_config.user_id).await?;
 
     let cloud_sync = CloudSyncSvc::new(

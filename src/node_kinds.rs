@@ -152,6 +152,13 @@ pub fn owner_person_id_of(properties: &Value) -> Option<&str> {
         .map(str::trim)
 }
 
+/// Is `value` the mark of a retired bucket of the workspace's? `null`: the node held a core
+/// bucket already. `false`: the move had to add the empty core bucket (see
+/// [`retire_wire_buckets`]), which the digest must not count.
+fn is_retired(value: &Value) -> bool {
+    value.is_null() || *value == Value::Bool(false)
+}
+
 /// One field of Sync's per-node state and where the workspace keeps it.
 struct StateField {
     /// The core bucket the `plugin:` key lives in, on a device.
@@ -194,7 +201,7 @@ pub fn properties_to_wire(properties: &Value) -> Cow<'_, Value> {
             .and_then(Value::as_object)
             .is_some_and(|b| b.contains_key(f.plugin_key))
     };
-    let retired = |f: &StateField| properties.get(f.wire_bucket).is_some_and(Value::is_null);
+    let retired = |f: &StateField| properties.get(f.wire_bucket).is_some_and(is_retired);
     if !STATE_FIELDS.iter().any(|f| has_key(f) || retired(f)) {
         return Cow::Borrowed(properties);
     }
@@ -203,7 +210,7 @@ pub fn properties_to_wire(properties: &Value) -> Cow<'_, Value> {
         return Cow::Borrowed(properties);
     };
     for f in STATE_FIELDS.iter() {
-        if map.get(f.wire_bucket).is_some_and(Value::is_null) {
+        if map.get(f.wire_bucket).is_some_and(is_retired) {
             map.remove(f.wire_bucket);
         }
         if !has_key(f) {
@@ -247,15 +254,26 @@ pub fn retire_wire_buckets(existing: &Value, new: &mut Value) {
         return;
     };
     for f in STATE_FIELDS.iter() {
-        if existing.get(f.wire_bucket).is_some_and(|b| !b.is_null())
+        if existing.get(f.wire_bucket).is_some_and(|b| !is_retired(b))
             && !map.contains_key(f.wire_bucket)
         {
-            map.insert(f.wire_bucket.to_string(), Value::Null);
             // Core reads a property write with no object under the type's own name as a
             // flat write of fields, and would refuse the retired key as one: the core
             // bucket is there, empty when nothing else is (an empty bucket merges nothing).
-            map.entry(f.core_bucket.to_string())
-                .or_insert_with(|| Value::Object(Map::new()));
+            // When the move adds it, the mark is `false` instead of `null`, so the digest
+            // can leave that bucket out and the node digests as it did before the move.
+            let added = !map.contains_key(f.core_bucket);
+            if added {
+                map.insert(f.core_bucket.to_string(), Value::Object(Map::new()));
+            }
+            map.insert(
+                f.wire_bucket.to_string(),
+                if added {
+                    Value::Bool(false)
+                } else {
+                    Value::Null
+                },
+            );
         }
     }
 }
@@ -299,13 +317,25 @@ pub fn properties_from_wire(properties: &Value) -> Cow<'_, Value> {
 pub fn without_empty_subtype_buckets(properties: &Value) -> Cow<'_, Value> {
     let is_empty_bucket = |key: &str, value: &Value| {
         (key == WIRE_SYNC_PERSON || key == WIRE_SYNC_COLLECTION)
-            && (value.is_null() || value.as_object().is_some_and(|o| o.is_empty()))
+            && (is_retired(value) || value.as_object().is_some_and(|o| o.is_empty()))
+    };
+    // The core bucket a move added beside a `false` mark is not content, when empty.
+    let added_core_bucket = |key: &str, value: &Value| {
+        STATE_FIELDS.iter().any(|f| {
+            f.core_bucket == key
+                && value.as_object().is_some_and(Map::is_empty)
+                && properties.get(f.wire_bucket) == Some(&Value::Bool(false))
+        })
     };
     match properties.as_object() {
-        Some(map) if map.iter().any(|(k, v)| is_empty_bucket(k, v)) => {
+        Some(map)
+            if map
+                .iter()
+                .any(|(k, v)| is_empty_bucket(k, v) || added_core_bucket(k, v)) =>
+        {
             let kept: Map<String, Value> = map
                 .iter()
-                .filter(|(k, v)| !is_empty_bucket(k, v))
+                .filter(|(k, v)| !is_empty_bucket(k, v) && !added_core_bucket(k, v))
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect();
             Cow::Owned(Value::Object(kept))
@@ -487,5 +517,33 @@ mod tests {
             owner_person_id_of(&json!({ "collection": { PLUGIN_OWNER_PERSON_ID: "" } })),
             None
         );
+    }
+
+    /// The move off the subtypes digests as it did before: a node stored with only an
+    /// empty subtype bucket (digest of `{}` under the old rule) and one that also held an
+    /// empty core bucket (digest of `{"collection":{}}`) keep their digests when the
+    /// bucket is retired, though the write has to add the empty core bucket to the first.
+    #[test]
+    fn retiring_a_bucket_keeps_the_digest_of_the_node() {
+        use serde_json::json;
+        // What the old code made of each stored shape.
+        let old_only_sub =
+            without_empty_subtype_buckets(&json!({ "sync-collection": {} })).into_owned();
+        assert_eq!(old_only_sub, json!({}));
+        let old_with_core =
+            without_empty_subtype_buckets(&json!({ "collection": {}, "sync-collection": {} }))
+                .into_owned();
+        assert_eq!(old_with_core, json!({ "collection": {} }));
+        // What the move writes for each.
+        let mut a = json!({});
+        retire_wire_buckets(&json!({ "sync-collection": {} }), &mut a);
+        assert_eq!(a, json!({ "collection": {}, "sync-collection": false }));
+        let mut b = json!({ "collection": {} });
+        retire_wire_buckets(&json!({ "collection": {}, "sync-collection": {} }), &mut b);
+        assert_eq!(b, json!({ "collection": {}, "sync-collection": null }));
+        assert_eq!(*without_empty_subtype_buckets(&a), old_only_sub);
+        assert_eq!(*without_empty_subtype_buckets(&b), old_with_core);
+        // Never sent to the workspace.
+        assert_eq!(*properties_to_wire(&a), json!({ "collection": {} }));
     }
 }

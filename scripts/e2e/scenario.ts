@@ -844,9 +844,9 @@ await step("10t", "a workspace that answers typed_wire_level() = 1: a collection
   collO = (await dO.client.call("node", "CreateCollection", { name: "Typed coll O" })).collectionId as string;
   collM = (await dM.client.call("node", "CreateCollection", { name: "Typed coll M" })).collectionId as string;
   for (const c of [collO, collM]) await until(`collection ${c.slice(0, 8)} in the cloud`, async () => (await cloudType(c)) !== undefined, 60000, 1000);
-  for (const c of [collO, collM]) if ((await cloudType(c)) !== "sync-collection") throw new Error(`collection ${c.slice(0, 8)} reached the cloud as "${await cloudType(c)}", not sync-collection`);
-  for (const [d, c] of [[dO, collO], [dM, collM]] as [Daemon, string][]) if ((await localType(d, c)) !== "sync-collection") throw new Error(`${d.name} holds its own new collection as "${await localType(d, c)}"`);
-  for (const [d, c] of [[dM, collO], [dO, collM]] as [Daemon, string][]) await until(`${d.name} applies the other device's collection as sync-collection`, async () => (await localType(d, c)) === "sync-collection", 90000, 1000);
+  for (const c of [collO, collM]) if ((await cloudType(c)) !== "collection") throw new Error(`collection ${c.slice(0, 8)} reached the cloud as "${await cloudType(c)}", not collection`);
+  for (const [d, c] of [[dO, collO], [dM, collM]] as [Daemon, string][]) if ((await localType(d, c)) !== "collection") throw new Error(`${d.name} holds its own new collection as "${await localType(d, c)}"`);
+  for (const [d, c] of [[dM, collO], [dO, collM]] as [Daemon, string][]) await until(`${d.name} applies the other device's collection as collection`, async () => (await localType(d, c)) === "collection", 90000, 1000);
   const persons = await q(`select node_type, count(*)::int n from ${SCHEMA}.nodes where node_type in ('person', 'sync-person') group by 1`);
   if (persons.some((r: any) => r.node_type === "sync-person")) throw new Error(`a sync-person row reached the cloud: ${JSON.stringify(persons)}`);
   for (const [d, u] of [[dO, O], [dM, M]] as [Daemon, typeof O][]) {
@@ -854,7 +854,7 @@ await step("10t", "a workspace that answers typed_wire_level() = 1: a collection
     if ((await cloudType(p)) !== "person") throw new Error(`${d.name}'s person is "${await cloudType(p)}" in the cloud`);
     // M's seeded person is adopted into the workspace person after the session's normalize ran, so M's bound person is retyped at the next session start (checked in 10w).
     const here = await localType(d, p);
-    if (d === dO && here !== "sync-person") throw new Error(`${d.name}'s bound person is "${here}" on the device, not sync-person`);
+    if (here !== "person") throw new Error(`${d.name}'s person is "${here}" on the device, not person`);
     if (d === dM) mPersonAtJoin = here ?? "?";
   }
   {
@@ -867,7 +867,7 @@ await step("10u", "mixed old-name and new-name rows: a collection row written in
   if (!collO) throw new Blocked("step 10t did not run", "sync");
   mixedOld = crypto.randomUUID(); mixedNew = crypto.randomUUID();
   await q(`insert into ${SCHEMA}.nodes (id, node_type, content, properties, version, created_by) values ($1, 'collection', 'old-name row', '{}'::jsonb, 1, $3::uuid), ($2, 'sync-collection', 'new-name row', '{}'::jsonb, 1, $3::uuid)`, [mixedOld, mixedNew, O.id]);
-  for (const d of [dM, dO]) for (const c of [mixedOld, mixedNew]) await until(`${d.name} applies ${c.slice(0, 8)} as sync-collection`, async () => (await localType(d, c)) === "sync-collection", 90000, 1000);
+  for (const d of [dM, dO]) for (const c of [mixedOld, mixedNew]) await until(`${d.name} applies ${c.slice(0, 8)} as collection`, async () => (await localType(d, c)) === "collection", 90000, 1000);
   if ((await cloudType(mixedOld)) !== "collection" || (await cloudType(mixedNew)) !== "sync-collection") throw new Error("applying the rows changed their type in the cloud");
   const v0 = (await cloudNode(mixedOld)).version;
   const note = (await dO.client.call("node", "CreateNode", { nodeType: "text", content: "filed into the old-name collection" })).nodeId as string;
@@ -883,7 +883,7 @@ await step("10u", "mixed old-name and new-name rows: a collection row written in
     await tx.unsafe(`update ${SCHEMA}.nodes set node_type = 'collection', content = 'renamed by a legacy client', version = version + 1 where id = $1`, [mixedNew]);
   });
   if ((await cloudType(mixedNew)) !== "sync-collection") throw new Error(`the legacy-name update left "${await cloudType(mixedNew)}" stored`);
-  await until("the legacy client's rename on M, still sync-collection", async () => (await content(dM, mixedNew)) === "renamed by a legacy client" && (await localType(dM, mixedNew)) === "sync-collection", 90000, 1000);
+  await until("the legacy client's rename on M, still sync-collection", async () => (await content(dM, mixedNew)) === "renamed by a legacy client" && (await localType(dM, mixedNew)) === "collection", 90000, 1000);
   return `old-name row ${mixedOld.slice(0, 8)} (v${v0}) and new-name row ${mixedNew.slice(0, 8)} both sync-collection on O and M, cloud types untouched by the apply; edge into the old-name row synced; a 'collection'-named update kept the stored sync-collection`;
 });
 
@@ -897,11 +897,11 @@ await step("10v", "the probe finds no typed_wire_level() (a workspace without th
     if ((await cloudType(plainAtZero)) !== "collection") throw new Error(`a collection made while the workspace is untyped reached the cloud as "${await cloudType(plainAtZero)}"`);
     plainVersion = (await cloudNode(plainAtZero)).version;
     if ((await localType(dM, plainAtZero)) !== "collection") throw new Error(`it is "${await localType(dM, plainAtZero)}" on M, not plain collection`);
-    if ((await localType(dM, collM)) !== "sync-collection") throw new Error("M's existing typed collection changed type locally");
+    if ((await localType(dM, collM)) !== "collection") throw new Error("M's existing collection changed type locally");
     await dM.client.call("node", "UpdateNode", { nodeId: collM, content: "Typed coll M renamed at level 0" });
     await until("the rename in the cloud", async () => (await cloudNode(collM)).content === "Typed coll M renamed at level 0", 60000, 1000);
-    if ((await cloudType(collM)) !== "sync-collection") throw new Error(`the edit made at level 0 left "${await cloudType(collM)}" in the cloud`);
-    if ((await cloudType(collO)) !== "sync-collection") throw new Error("another collection's cloud type changed");
+    if ((await cloudType(collM)) !== "collection") throw new Error(`the edit made at level 0 left "${await cloudType(collM)}" in the cloud`);
+    if ((await cloudType(collO)) !== "collection") throw new Error("another collection's cloud type changed");
     const before = await chatSyncOf(dM);
     if (before.privateCollectionReady) throw new Error("the private collection reads as ready while the workspace is untyped");
     let refusal = "";
@@ -915,9 +915,9 @@ await step("10v", "the probe finds no typed_wire_level() (a workspace without th
 await step("10w", "chats are withheld while the workspace is at level 0 and sent once it is typed: with chat sync on, a chat made after the probe lost its answer stays on the device (a note beside it is sent), and once the probe answers again the retype of the plain collection and of M's person pushes nothing", "sync", async () => {
   if (!plainAtZero) throw new Blocked("step 10v did not run", "sync");
   await restartDevice(dM, M);
-  await until("the plain collection becomes sync-collection on M", async () => (await localType(dM, plainAtZero)) === "sync-collection", 90000, 1000);
+  await until("the plain collection is still a collection on M", async () => (await localType(dM, plainAtZero)) === "collection", 90000, 1000);
   const mPerson = await personOf(M.id);
-  await until("M's bound person becomes sync-person at the session start", async () => (await localType(dM, mPerson)) === "sync-person", 60000, 1000);
+  await until("M's person is still a person at the session start", async () => (await localType(dM, mPerson)) === "person", 60000, 1000);
   if ((await cloudType(mPerson)) !== "person") throw new Error(`M's person is "${await cloudType(mPerson)}" in the cloud after its retype`);
   await sleep(6000);
   const after = await cloudNode(plainAtZero);
