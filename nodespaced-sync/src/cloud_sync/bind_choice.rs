@@ -1,0 +1,290 @@
+//! Which local database a sign-in binds, and the person's answer when it needs one
+//! (ADR-106).
+//!
+//! A workspace starts from one local database, chosen once by its owner. Every other
+//! bind creates a new empty local database that fills from the workspace, and the
+//! person's earlier database is set aside: it stays registered and unbound, and is
+//! never read, pushed, merged or deleted.
+//!
+//! - The owner's first bind chooses between binding the database they have and
+//!   starting fresh.
+//! - Every other bind (a member, the owner on another device or after unbinding)
+//!   creates a new empty database, after a confirmation that names the workspace and
+//!   says the current database is kept.
+//!
+//! Nothing is created or bound before the answer. A sign-in that needs one parks here
+//! (its browser result in memory, nothing on disk), the status stream reports
+//! `AWAITING_BIND_CHOICE`, and `ConfirmBind` resumes it. Declining is `CancelSignIn`.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+use tokio::sync::{watch, Mutex};
+
+use super::grpc::SigninTask;
+use crate::auth::pkce::PkceOutcome;
+use crate::pb::sync_status_event::State as PbState;
+use crate::pb::SyncStatusEvent;
+
+/// The person's answer to the bind choice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BindChoice {
+    /// Owner's first bind only: bind the local database the owner has.
+    UseCurrent,
+    /// Create a new empty local database for the workspace.
+    StartFresh,
+}
+
+/// Which local database a sign-in binds.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum SigninTarget {
+    /// The database the sign-in started on: it is already bound to the workspace, or
+    /// (the owner's first bind, by choice) it is the database that becomes the workspace.
+    Current,
+    /// A registered database that is already bound to the workspace: a tenant binds to
+    /// at most one local database per machine, so the sign-in goes there.
+    Existing(String),
+    /// A new empty database is created, registered, bound and activated.
+    New,
+}
+
+/// What the sign-in does next.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Step {
+    Go(SigninTarget),
+    /// The person has to answer first. Nothing has been created or bound.
+    Ask {
+        owner_first_bind: bool,
+    },
+}
+
+/// Decide the database for a sign-in to `workspace`, given the binding of the database it
+/// started on (`current_schema`, empty when unbound), the OTHER registered database that
+/// already carries `workspace` (if any), whether this is the owner's first bind, and the
+/// person's answer so far.
+///
+/// A database that is not already bound to `workspace` is never bound as it is, except
+/// by the owner's explicit choice at the workspace's first bind.
+pub(crate) fn decide(
+    current_schema: &str,
+    workspace: &str,
+    existing: Option<String>,
+    owner_first_bind: bool,
+    choice: Option<BindChoice>,
+) -> Result<Step, &'static str> {
+    if current_schema == workspace {
+        return Ok(Step::Go(SigninTarget::Current));
+    }
+    if let Some(id) = existing {
+        return Ok(Step::Go(SigninTarget::Existing(id)));
+    }
+    // The database the owner has can become the workspace only when it is not already
+    // another workspace's.
+    let may_use_current = owner_first_bind && current_schema.is_empty();
+    match choice {
+        None => Ok(Step::Ask {
+            owner_first_bind: may_use_current,
+        }),
+        Some(BindChoice::StartFresh) => Ok(Step::Go(SigninTarget::New)),
+        Some(BindChoice::UseCurrent) if may_use_current => Ok(Step::Go(SigninTarget::Current)),
+        Some(BindChoice::UseCurrent) => {
+            Err("Only the owner's first bind of a workspace can bind the current database.")
+        }
+    }
+}
+
+/// How long a sign-in waits for the person's answer. Then it is dropped, with the token it
+/// holds, and the status goes back to what it was.
+pub(crate) const BIND_CHOICE_TTL: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+/// A sign-in waiting for the person's answer.
+pub(crate) struct Pending {
+    pub task: SigninTask,
+    pub outcome: PkceOutcome,
+    /// The status to go back to when the sign-in ends without binding (cancel, timeout).
+    pub prior: SyncStatusEvent,
+    /// The question, sent when the sign-in is parked.
+    prompt: SyncStatusEvent,
+    /// The attempt epoch the sign-in began in (see [`BindChoiceGate::begin_attempt`]).
+    epoch: u64,
+    generation: u64,
+}
+
+impl Pending {
+    pub(crate) fn new(
+        task: SigninTask,
+        outcome: PkceOutcome,
+        prior: SyncStatusEvent,
+        prompt: SyncStatusEvent,
+        epoch: u64,
+    ) -> Self {
+        Self {
+            task,
+            outcome,
+            prior,
+            prompt,
+            epoch,
+            generation: 0,
+        }
+    }
+
+    /// A second copy, to put back when an answer is refused before anything changed.
+    pub(crate) fn duplicate(&self) -> Self {
+        Self {
+            task: self.task.clone(),
+            outcome: self.outcome.clone(),
+            prior: self.prior.clone(),
+            prompt: self.prompt.clone(),
+            epoch: self.epoch,
+            generation: 0,
+        }
+    }
+}
+
+/// Put `prior` back, but only while the stream still shows the bind question: anything that
+/// moved it on since (a newer attempt, a result) owns the stream now.
+pub(crate) fn restore_prior(status_tx: &watch::Sender<SyncStatusEvent>, prior: SyncStatusEvent) {
+    if status_tx.borrow().state == PbState::AwaitingBindChoice as i32 {
+        let _ = status_tx.send(prior);
+    }
+}
+
+/// The one sign-in waiting for an answer. Cheap to clone; clones share the slot.
+///
+/// Every attempt takes an epoch when it begins ([`Self::begin_attempt`]), and every end of a
+/// wait (cancel, sign-out, a switch, a newer attempt) moves the epoch on. A sign-in is parked
+/// only while its own epoch is still the current one, under the slot's lock, so a sign-in
+/// that was cancelled or replaced while its answer was being worked on is dropped, with the
+/// token it holds, instead of being put back.
+#[derive(Clone, Default)]
+pub(crate) struct BindChoiceGate {
+    slot: Arc<Mutex<Option<Pending>>>,
+    next_generation: Arc<AtomicU64>,
+    epoch: Arc<AtomicU64>,
+}
+
+impl BindChoiceGate {
+    /// A new attempt begins: it is the newest, and every older one is superseded.
+    pub(crate) fn begin_attempt(&self) -> u64 {
+        self.epoch.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// Hold `pending`, announce its question and start its timeout, unless a newer attempt
+    /// began or the wait was ended since `pending` began. Then it is dropped (and, when
+    /// nothing else is parked and the stream still shows the question, the status goes back).
+    /// Returns whether it was parked.
+    pub(crate) async fn park(
+        &self,
+        mut pending: Pending,
+        status_tx: watch::Sender<SyncStatusEvent>,
+    ) -> bool {
+        let mut slot = self.slot.lock().await;
+        if pending.epoch != self.epoch.load(Ordering::SeqCst) {
+            if slot.is_none() {
+                restore_prior(&status_tx, pending.prior.clone());
+            }
+            return false;
+        }
+        let generation = self.next_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        pending.generation = generation;
+        let _ = status_tx.send(pending.prompt.clone());
+        *slot = Some(pending);
+        drop(slot);
+        let gate = self.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(BIND_CHOICE_TTL).await;
+            let mut slot = gate.slot.lock().await;
+            if slot.as_ref().is_some_and(|p| p.generation == generation) {
+                if let Some(expired) = slot.take() {
+                    gate.epoch.fetch_add(1, Ordering::SeqCst);
+                    restore_prior(&status_tx, expired.prior);
+                }
+            }
+        });
+        true
+    }
+
+    /// Take the parked sign-in to answer it. The wait it was in is over for everyone else.
+    pub(crate) async fn take(&self) -> Option<Pending> {
+        self.slot.lock().await.take()
+    }
+
+    /// End the wait (cancel, sign-out, a database switch, a newer attempt): drop a parked
+    /// sign-in and supersede any that is being answered right now. Gives back the status the
+    /// parked one was to restore, when one was waiting.
+    pub(crate) async fn clear(&self) -> Option<SyncStatusEvent> {
+        let mut slot = self.slot.lock().await;
+        self.epoch.fetch_add(1, Ordering::SeqCst);
+        slot.take().map(|p| p.prior)
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn is_pending(&self) -> bool {
+        self.slot.lock().await.is_some()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn go(t: SigninTarget) -> Result<Step, &'static str> {
+        Ok(Step::Go(t))
+    }
+
+    #[test]
+    fn a_database_already_bound_to_the_workspace_is_kept_without_a_question() {
+        assert_eq!(
+            decide("ws", "ws", None, false, None),
+            go(SigninTarget::Current)
+        );
+        assert_eq!(
+            decide("", "ws", Some("db2".into()), false, None),
+            go(SigninTarget::Existing("db2".into()))
+        );
+    }
+
+    #[test]
+    fn a_member_never_binds_an_unbound_database_as_it_is() {
+        // Unbound or bound elsewhere: a new database after the person's answer, never Current.
+        for cur in ["", "other"] {
+            assert_eq!(
+                decide(cur, "ws", None, false, None),
+                Ok(Step::Ask {
+                    owner_first_bind: false
+                })
+            );
+            assert_eq!(
+                decide(cur, "ws", None, false, Some(BindChoice::StartFresh)),
+                go(SigninTarget::New)
+            );
+            assert!(decide(cur, "ws", None, false, Some(BindChoice::UseCurrent)).is_err());
+        }
+    }
+
+    #[test]
+    fn the_owners_first_bind_offers_both_choices_only_for_an_unbound_database() {
+        assert_eq!(
+            decide("", "ws", None, true, None),
+            Ok(Step::Ask {
+                owner_first_bind: true
+            })
+        );
+        assert_eq!(
+            decide("", "ws", None, true, Some(BindChoice::UseCurrent)),
+            go(SigninTarget::Current)
+        );
+        assert_eq!(
+            decide("", "ws", None, true, Some(BindChoice::StartFresh)),
+            go(SigninTarget::New)
+        );
+        // A database bound to another workspace cannot become this one.
+        assert_eq!(
+            decide("other", "ws", None, true, None),
+            Ok(Step::Ask {
+                owner_first_bind: false
+            })
+        );
+        assert!(decide("other", "ws", None, true, Some(BindChoice::UseCurrent)).is_err());
+    }
+}

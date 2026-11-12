@@ -4,9 +4,11 @@
 //! Owns the `watch::Sender<SyncStatusEvent>` driving the `WatchSyncStatus`
 //! stream. `InitiateOAuth` starts a sign-in task: it runs the PKCE flow in the
 //! browser (the token is brokered by the cloud Worker), stores the resulting JWT
-//! and binds the workspace, then waits in the first-sync gate until
-//! `ConfirmFirstSync`; nothing syncs before that. Once the first sync is
-//! confirmed, the gate hands off to [`spawn_orchestrator`], which builds a
+//! and binds the workspace. Which local database it binds is the person's choice
+//! (ADR-106, `bind_choice.rs`): every bind except the owner's first creates a new empty
+//! database after `ConfirmBind`, and the owner's first bind of the database they have
+//! waits in the first-sync gate until `ConfirmFirstSync`; nothing of local content syncs
+//! before that. Once the first sync is confirmed, the gate hands off to [`spawn_orchestrator`], which builds a
 //! [`nodespace_sync::SupabaseSyncService`] on that JWT and bridges its status
 //! into the gRPC-facing watch channel.
 //!
@@ -33,29 +35,34 @@ use crate::pb::sync_status_event::Reason as PbReason;
 use crate::pb::sync_status_event::State as PbState;
 use crate::pb::{
     ActivateDatabaseRequest, ActivateDatabaseResponse, AddPersonRequest, AddPersonResponse,
-    BindTenantRequest, BindTenantResponse, CancelSignInRequest, CancelSignInResponse, ChatSyncInfo,
-    ClearSavedCopiesRequest, ClearSavedCopiesResponse, CollectionAdminState,
-    ConfirmFirstSyncRequest, ConfirmFirstSyncResponse, ConflictNotification,
-    DeleteSavedCopyRequest, DeleteSavedCopyResponse, GetChatSyncRequest,
-    GetCollectionAdminStateRequest, GetIdentityRequest, GetIdentityResponse, InitiateOAuthRequest,
-    InitiateOAuthResponse, LeaveCollectionRequest, LeaveWorkspaceRequest, ListMembersRequest,
-    ListMembersResponse, ListPeopleRequest, ListPeopleResponse, ListSavedCopiesRequest,
-    ListSavedCopiesResponse, ListTenantMembersRequest, ListTenantMembersResponse,
-    ListWorkspacesRequest, ListWorkspacesResponse, Member, MembershipAck,
-    OpenCollectionToEveryoneRequest, PersonEntry, RemoveFromWorkspaceRequest, RemoveMemberRequest,
-    RemovePersonRequest, RemovePersonResponse, SavedCopy, SetChatSyncRequest, SetMemberRequest,
-    SetPersonRoleRequest, SignOutRequest, SignOutResponse, SyncStatusEvent, TenantMember,
-    TriggerSyncRequest, TriggerSyncResponse, WatchConflictsRequest, WatchSyncStatusRequest,
-    WorkspaceInfo,
+    BindChoicePrompt, BindTenantRequest, BindTenantResponse, CancelSignInRequest,
+    CancelSignInResponse, ChatSyncInfo, ClearSavedCopiesRequest, ClearSavedCopiesResponse,
+    CollectionAdminState, ConfirmBindRequest, ConfirmBindResponse, ConfirmFirstSyncRequest,
+    ConfirmFirstSyncResponse, ConflictNotification, DeleteSavedCopyRequest,
+    DeleteSavedCopyResponse, GetChatSyncRequest, GetCollectionAdminStateRequest,
+    GetIdentityRequest, GetIdentityResponse, InitiateOAuthRequest, InitiateOAuthResponse,
+    LeaveCollectionRequest, LeaveWorkspaceRequest, ListMembersRequest, ListMembersResponse,
+    ListPeopleRequest, ListPeopleResponse, ListSavedCopiesRequest, ListSavedCopiesResponse,
+    ListTenantMembersRequest, ListTenantMembersResponse, ListWorkspacesRequest,
+    ListWorkspacesResponse, Member, MembershipAck, OpenCollectionToEveryoneRequest, PersonEntry,
+    RemoveFromWorkspaceRequest, RemoveMemberRequest, RemovePersonRequest, RemovePersonResponse,
+    SavedCopy, SetChatSyncRequest, SetMemberRequest, SetPersonRoleRequest, SignOutRequest,
+    SignOutResponse, SyncStatusEvent, TenantMember, TriggerSyncRequest, TriggerSyncResponse,
+    WatchConflictsRequest, WatchSyncStatusRequest, WorkspaceInfo,
 };
 use chrono::{Duration as ChronoDuration, Utc};
 use nodespace_sync::pull::membership::{
     fetch_my_tenant_memberships, select_tenant, TenantMembership, TenantSelection,
 };
 
-use super::bind::{bind_workspace, BindContext, BindResult};
+use super::bind::{bind_workspace, discover_workspace_kind, BindContext, BindResult};
+use super::bind_choice::{
+    decide, restore_prior, BindChoice, BindChoiceGate, Pending, SigninTarget, Step,
+};
 use super::first_sync::{ConfirmError, FirstSyncGate, Launch};
-use super::{CloudSyncSvc, SyncConfig};
+use super::CloudSyncSvc;
+#[cfg(test)]
+use super::SyncConfig;
 
 /// What the daemon says when a Saved copy is still the only copy of an unfinished delete.
 /// The app shows it as is.
@@ -236,7 +243,13 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
         &self,
         _req: Request<CancelSignInRequest>,
     ) -> Result<Response<CancelSignInResponse>, Status> {
-        let was_in_progress = self.signin.cancel(&self.status_tx).await;
+        let mut was_in_progress = self.signin.cancel(&self.status_tx).await;
+        // A sign-in waiting for the person's choice of database ends here too: nothing
+        // was created or bound, so only the status goes back to signed out.
+        if let Some(prior) = self.bind_choice.clear().await {
+            restore_prior(&self.status_tx, prior);
+            was_in_progress = true;
+        }
         info!(was_in_progress, "CancelSignIn");
         Ok(Response::new(CancelSignInResponse { was_in_progress }))
     }
@@ -805,6 +818,57 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
         }))
     }
 
+    async fn confirm_bind(
+        &self,
+        req: Request<ConfirmBindRequest>,
+    ) -> Result<Response<ConfirmBindResponse>, Status> {
+        let choice = match crate::pb::BindChoice::try_from(req.into_inner().choice) {
+            Ok(crate::pb::BindChoice::UseCurrent) => BindChoice::UseCurrent,
+            Ok(crate::pb::BindChoice::StartFresh) => BindChoice::StartFresh,
+            _ => {
+                return Err(Status::invalid_argument(
+                    "choice must be USE_CURRENT or START_FRESH",
+                ))
+            }
+        };
+        let Some(pending) = self.bind_choice.take().await else {
+            return Err(Status::failed_precondition(
+                "no sign-in is waiting for a choice of database",
+            ));
+        };
+        let status_tx = self.status_tx.clone();
+        let gate = self.bind_choice.clone();
+        let again = pending.duplicate();
+        // The bind runs in its own task: the app abandons a call at its deadline, which
+        // drops this handler, and a bind must not stop half way.
+        let done = tokio::spawn(async move {
+            let result = pending
+                .task
+                .complete_with(pending.outcome, Some(choice))
+                .await;
+            // An answer refused before anything changed puts the sign-in back, so the
+            // person can answer again.
+            if let Err(e) = &result {
+                if e.downcast_ref::<NothingChanged>().is_some() {
+                    gate.park(again, status_tx).await;
+                }
+            }
+            result
+        })
+        .await
+        .map_err(|e| Status::internal(format!("bind task ended: {e}")))?;
+        match done {
+            Ok(Completion::Bound(_)) => {
+                info!(?choice, "ConfirmBind: the workspace is bound");
+                Ok(Response::new(ConfirmBindResponse {}))
+            }
+            Ok(Completion::NeedsChoice { .. }) => Err(Status::internal(
+                "the bind asked again after the choice was given",
+            )),
+            Err(e) => Err(Status::failed_precondition(format!("{e:#}"))),
+        }
+    }
+
     async fn confirm_first_sync(
         &self,
         _req: Request<ConfirmFirstSyncRequest>,
@@ -877,10 +941,39 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
 }
 
 impl CloudSyncSvc {
-    /// `BindTenant`: bind the ACTIVE database to `tenant_schema` with the person's
-    /// own session, run `bind_identity` and report its typed outcome. An empty
-    /// schema unbinds. A bind pushes nothing; it ends in the first-sync confirmation.
+    /// `BindTenant`: unbind the ACTIVE database (an empty schema). Binding a workspace
+    /// happens only through the sign-in (ADR-106): a bind here would take a database the
+    /// person already has, with its content, into the workspace.
     async fn bind_workspace_rpc(
+        &self,
+        tenant_schema: String,
+        _person_node_id: String,
+    ) -> Result<Response<BindTenantResponse>, Status> {
+        if !tenant_schema.is_empty() {
+            return Err(Status::failed_precondition(
+                "A workspace is bound through sign-in. Nothing was changed.",
+            ));
+        }
+        let _transition = self.transition_lock.lock().await;
+        // A sign-in waiting for the person's choice ends with the unbind.
+        self.bind_choice.clear().await;
+        let db_id = self.active_or_default_db_id().await;
+        self.unbind_locked(&db_id).await.map_err(|e| {
+            let msg = format!("{e:#}");
+            if msg.contains("removal wipe incomplete") {
+                Status::failed_precondition(msg)
+            } else {
+                Status::internal(format!("unbind: {msg}"))
+            }
+        })?;
+        Ok(Response::new(BindTenantResponse::default()))
+    }
+
+    /// Test-only: bind the ACTIVE database to `tenant_schema` in place, as `BindTenant`
+    /// did before ADR-106, so the tests of the bind mechanics (seeds, consent,
+    /// readmission, the first-sync gate) can start from a bound database.
+    #[cfg(test)]
+    async fn bind_in_place_for_tests(
         &self,
         tenant_schema: String,
         person_node_id: String,
@@ -940,6 +1033,7 @@ impl CloudSyncSvc {
             journal: &journal,
             base_url: &self.config.base_url,
             anon_key: &self.config.anon_key,
+            fresh_database: false,
         };
         let hint = (!person_node_id.is_empty()).then_some(person_node_id.as_str());
         let result = match bind_workspace(&ctx, &token.access_token, &tenant_schema, hint).await {
@@ -1095,6 +1189,7 @@ fn browser_step_failed_event(e: &anyhow::Error) -> SyncStatusEvent {
 /// The daemon has ONE sign-in path: the Worker's PKCE flow on the host from
 /// `NODESPACED_SYNC_HOST`. The workspace is chosen in the browser; the `/token`
 /// response names it and [`SigninTask::complete`] binds that workspace and no other.
+#[derive(Clone)]
 pub(crate) struct SigninTask {
     manager: Arc<nodespace_daemon::DatabaseManager>,
     status_tx: tokio::sync::watch::Sender<SyncStatusEvent>,
@@ -1114,9 +1209,16 @@ pub(crate) struct SigninTask {
     /// Where a freshly bound database waits for the person's first-sync
     /// confirmation instead of starting to sync.
     first_sync: FirstSyncGate,
+    /// Where a sign-in that needs the person's choice of database waits for `ConfirmBind`.
+    bind_choice: BindChoiceGate,
     /// The slot `CancelSignIn` takes this attempt out of, and this attempt's id in it.
     signin: super::signin_cancel::SigninSlot,
     attempt_id: String,
+    /// The status the daemon reported before this attempt began, which a sign-in that ends
+    /// at the bind choice without binding goes back to. Unknown for a task not started by `run`.
+    prior: Option<SyncStatusEvent>,
+    /// The attempt epoch this sign-in began in (`BindChoiceGate::begin_attempt`).
+    epoch: u64,
     /// Fired by `CancelSignIn` (or a newer attempt): ends the browser step and
     /// drops the loopback listener.
     cancel: tokio_util::sync::CancellationToken,
@@ -1144,19 +1246,6 @@ fn activate_error_status(e: &anyhow::Error) -> Status {
     }
 }
 
-/// Which local database a sign-in binds (ADR-096 section 7, ADR-053).
-#[derive(Debug, PartialEq, Eq)]
-enum SigninTarget {
-    /// The database the sign-in started on: it is unbound, or bound to the chosen workspace.
-    Current,
-    /// A registered database that is already bound to the chosen workspace: a tenant
-    /// binds to at most one local database per machine, so the sign-in goes there.
-    Existing(String),
-    /// The active database is bound to another workspace and no database carries the
-    /// chosen one: a new empty database is created, registered, bound and activated.
-    New,
-}
-
 /// A database this sign-in created, so a failed bind can take it away again. It is empty
 /// by construction (nothing but core's seed was ever written to it).
 struct CreatedDatabase {
@@ -1164,21 +1253,29 @@ struct CreatedDatabase {
     path: std::path::PathBuf,
 }
 
-/// Which database a sign-in for `workspace` binds, given the binding of the database it
-/// started on (`current_schema`, empty when unbound) and the OTHER registered database
-/// that already carries `workspace`, if any.
-fn signin_target(current_schema: &str, workspace: &str, existing: Option<String>) -> SigninTarget {
-    if current_schema == workspace {
-        return SigninTarget::Current;
+/// A bind answer refused before anything changed (a refused choice, a discovery failure, a
+/// target that moved): the sign-in stays parked so the person can answer again.
+#[derive(Debug)]
+pub(crate) struct NothingChanged(String);
+
+impl std::fmt::Display for NothingChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
     }
-    if let Some(id) = existing {
-        return SigninTarget::Existing(id);
-    }
-    if current_schema.is_empty() {
-        SigninTarget::Current
-    } else {
-        SigninTarget::New
-    }
+}
+
+impl std::error::Error for NothingChanged {}
+
+/// How far a sign-in got.
+pub(crate) enum Completion {
+    /// The workspace is bound and its session is running or waiting for the first-sync confirmation.
+    Bound(String),
+    /// The person has to choose first; nothing was created, bound or pushed.
+    NeedsChoice {
+        task: Box<SigninTask>,
+        outcome: crate::auth::pkce::PkceOutcome,
+        prompt: BindChoicePrompt,
+    },
 }
 
 impl SigninTask {
@@ -1188,7 +1285,7 @@ impl SigninTask {
     /// The browser step can be cancelled; the bind after it cannot. The attempt
     /// takes itself out of the slot when the browser step ends, and an attempt
     /// that finds it was cancelled meanwhile drops whatever the step produced.
-    async fn run<F>(self, user_hint: String, open: F)
+    async fn run<F>(mut self, user_hint: String, open: F)
     where
         F: FnOnce(&str) -> anyhow::Result<()>,
     {
@@ -1202,7 +1299,9 @@ impl SigninTask {
             _ = self.cancel.cancelled() => None,
             result = pkce.run_with(open) => Some(result),
         };
-        let live = self.signin.finish(&self.attempt_id).await;
+        let prior = self.signin.finish_with_prior(&self.attempt_id).await;
+        let live = prior.is_some();
+        self.prior = prior;
         match browser {
             Some(result) if live => match result {
                 Ok(outcome) => {
@@ -1232,6 +1331,18 @@ impl SigninTask {
                         == Some(workspace)
             })
             .map(|l| l.entry.id.to_string())
+    }
+
+    /// The name the registry gives the database this sign-in started on.
+    async fn current_database_name(&self) -> String {
+        self.manager
+            .list()
+            .await
+            .databases
+            .into_iter()
+            .find(|l| l.entry.id.as_str() == self.db_id)
+            .map(|l| l.entry.name)
+            .unwrap_or_default()
     }
 
     /// Create and register a new empty database for `workspace`, next to the database
@@ -1304,7 +1415,14 @@ impl SigninTask {
         {
             Ok(id) => {
                 if let Err(e) = self.manager.remove(&id).await {
-                    warn!(error = %e, database = %created.id, "sign-in: could not unregister the discarded database");
+                    // The registry entry stays, so its files stay with it: deleting them
+                    // would leave an entry the next open turns into a fresh empty database.
+                    error!(
+                        error = %e,
+                        database = %created.id,
+                        path = %created.path.display(),
+                        "sign-in: could not unregister the discarded empty database; it and its files are left in place"
+                    );
                     return;
                 }
             }
@@ -1338,22 +1456,78 @@ impl SigninTask {
     }
 
     /// Bind the workspace the token response names, keep the session and ask for
-    /// the first-sync confirmation. Returns the bound workspace.
+    /// the first-sync confirmation where the bind publishes local content. Returns the
+    /// bound workspace; a sign-in that needs the person's choice of database parks
+    /// instead (see [`Self::complete_with`]) and also returns its workspace.
+    pub(crate) async fn complete(
+        self,
+        outcome: crate::auth::pkce::PkceOutcome,
+    ) -> anyhow::Result<String> {
+        let workspace = outcome.workspace.clone();
+        match self.complete_with(outcome, None).await? {
+            Completion::Bound(workspace) => Ok(workspace),
+            Completion::NeedsChoice {
+                task,
+                outcome,
+                prompt,
+            } => {
+                let gate = task.bind_choice.clone();
+                let status_tx = task.status_tx.clone();
+                let epoch = task.epoch;
+                let prior = task.prior.clone().unwrap_or_else(|| SyncStatusEvent {
+                    state: PbState::Disconnected as i32,
+                    ..Default::default()
+                });
+                let question = SyncStatusEvent {
+                    state: PbState::AwaitingBindChoice as i32,
+                    detail: format!("Choose how to bind {}", prompt.workspace_name),
+                    bind_choice: Some(prompt),
+                    ..Default::default()
+                };
+                // Parked only while no newer attempt began and the wait was not ended; the
+                // question is announced with it.
+                if gate
+                    .park(
+                        Pending::new(*task, outcome, prior, question, epoch),
+                        status_tx,
+                    )
+                    .await
+                {
+                    info!(
+                        "sign-in: waiting for the person's choice of database; nothing is created or bound"
+                    );
+                } else {
+                    info!("sign-in: a newer attempt or a cancel ended this one before its choice was asked");
+                }
+                Ok(workspace)
+            }
+        }
+    }
+
+    /// The body of [`Self::complete`], with the person's answer to the bind choice when
+    /// they have given one (ADR-106).
     ///
-    /// - The database is chosen first (`signin_target`): the sign-in's own when it is
-    ///   unbound or bound to the workspace, the one that already carries the workspace,
-    ///   or a new empty one. The daemon never rebinds a database behind the person's back.
+    /// - The database is chosen first (`decide`): the one already bound to the workspace,
+    ///   or a new empty one. The daemon never binds an unbound database as it is, except
+    ///   by the owner's explicit choice at the workspace's first bind, and never rebinds
+    ///   a database behind the person's back. Without an answer a sign-in that would
+    ///   create or choose a database stops before anything is created and returns
+    ///   [`Completion::NeedsChoice`].
+    /// - The person's earlier database is set aside: it stays registered and unbound,
+    ///   and this code never writes to it.
     /// - The bind itself (`bind.rs`): discovery with the person's own session, the
     ///   local bind (no landing collection), then `bind_identity`. A failing
     ///   outcome unbinds again, stores nothing and shows its exact text.
-    /// - Binding does not opt the database into pushing: the session waits for
-    ///   `ConfirmFirstSync`.
+    /// - Binding does not opt a database that holds local content into pushing: its
+    ///   session waits for `ConfirmFirstSync`. A database this sign-in created holds
+    ///   nothing to confirm.
     /// - The refresh token is persisted to the keychain item of that workspace
     ///   (`nodespace.<tenant schema>`), the access token stays in memory.
-    pub(crate) async fn complete(
+    pub(crate) async fn complete_with(
         mut self,
         outcome: crate::auth::pkce::PkceOutcome,
-    ) -> anyhow::Result<String> {
+        choice: Option<BindChoice>,
+    ) -> anyhow::Result<Completion> {
         let workspace = outcome.workspace.clone();
         // The browser wait can last minutes; everything below acts on the state as
         // it is NOW, under the same lock `activate` and `SignOut` hold.
@@ -1370,6 +1544,28 @@ impl SigninTask {
             });
             anyhow!(msg)
         };
+        // A refusal before anything changed. Asked with an answer in hand (`ConfirmBind`), it
+        // is only returned: the sign-in is put back and the status stays at the question.
+        // Otherwise it is shown like any refusal, on the live session when there is one.
+        let user_email_now = self.handles.user_email_tx.borrow().clone();
+        let unchanged = |status_tx: &tokio::sync::watch::Sender<SyncStatusEvent>,
+                         msg: String,
+                         with_session: bool| {
+            if choice.is_some() {
+                return anyhow::Error::new(NothingChanged(msg));
+            }
+            let _ = status_tx.send(SyncStatusEvent {
+                state: PbState::Error as i32,
+                detail: msg.clone(),
+                user_email: if with_session {
+                    user_email_now.clone()
+                } else {
+                    String::new()
+                },
+                ..Default::default()
+            });
+            anyhow!(msg)
+        };
 
         // The target must still be the database this attempt started on.
         let still_target = match self.active.lock().await.as_ref() {
@@ -1377,12 +1573,12 @@ impl SigninTask {
             None => self.db_id == self.default_db_id,
         };
         if !still_target {
-            return Err(refuse(
+            return Err(unchanged(
                 &self.status_tx,
                 "The active database changed while the browser sign-in was open. \
                  Nothing was changed; sign in again."
                     .into(),
-                PbReason::Unspecified,
+                false,
             ));
         }
         // Re-read the binding from the database itself, never from a snapshot.
@@ -1403,10 +1599,10 @@ impl SigninTask {
         {
             Ok(ns) => ns,
             Err(e) => {
-                return Err(refuse(
+                return Err(unchanged(
                     &self.status_tx,
                     format!("Could not open the database: {e:#}"),
-                    PbReason::Unspecified,
+                    false,
                 ))
             }
         };
@@ -1416,21 +1612,68 @@ impl SigninTask {
             match current_bound_schema(crate::sync_settings::get_bound_tenant(&db_ns).await) {
                 Ok(schema) => schema,
                 Err(e) => {
-                    return Err(refuse(
+                    return Err(unchanged(
                         &self.status_tx,
                         format!("Could not read the database's workspace binding: {e:#}"),
-                        PbReason::Unspecified,
+                        false,
                     ))
                 }
             };
 
-        // Which database carries this workspace on this device. The active database
-        // when it is unbound or already bound to the workspace; the database that
-        // already carries the workspace when there is one (a tenant binds to at most one
-        // local database per machine); otherwise a new empty database, because the
-        // daemon never rebinds a database behind the person's back.
+        // Which database this sign-in binds (ADR-106): the one already bound to the
+        // workspace on this device (a tenant binds to at most one local database per
+        // machine), or a new empty one. Discovery says whether this is the owner's first
+        // bind, the only bind that may publish a local database.
         let existing = self.database_bound_to(&workspace).await;
-        let target = signin_target(&cur_schema, &workspace, existing);
+        let kind = match discover_workspace_kind(
+            &self.config.base_url,
+            &self.config.anon_key,
+            &outcome.jwt,
+            &workspace,
+        )
+        .await
+        {
+            Ok(kind) => kind,
+            Err(e) => {
+                // Nothing was changed. Only a sign-in that started on an unbound database
+                // has no live session to leave alone.
+                if choice.is_none() && cur_schema.is_empty() {
+                    self.stop_session_after_failed_bind().await;
+                }
+                return Err(unchanged(
+                    &self.status_tx,
+                    format!("Could not bind workspace {workspace}: {e:#}"),
+                    !cur_schema.is_empty(),
+                ));
+            }
+        };
+        let step = match decide(
+            &cur_schema,
+            &workspace,
+            existing,
+            kind.owner_first_bind,
+            choice,
+        ) {
+            Ok(step) => step,
+            Err(msg) => {
+                return Err(unchanged(&self.status_tx, msg.to_string(), false));
+            }
+        };
+        let target = match step {
+            Step::Go(target) => target,
+            Step::Ask { owner_first_bind } => {
+                let prompt = BindChoicePrompt {
+                    workspace_name: kind.workspace_name.clone(),
+                    owner_first_bind,
+                    current_database_name: self.current_database_name().await,
+                };
+                return Ok(Completion::NeedsChoice {
+                    task: Box::new(self),
+                    outcome,
+                    prompt,
+                });
+            }
+        };
         let mut db_ns = db_ns;
         let mut created: Option<CreatedDatabase> = None;
         let mut outgoing: Option<(String, Arc<nodespace_core::NodeService>)> = None;
@@ -1482,6 +1725,7 @@ impl SigninTask {
                 journal: &journal,
                 base_url: &self.config.base_url,
                 anon_key: &self.config.anon_key,
+                fresh_database: created.is_some(),
             };
             bind_workspace(&ctx, &outcome.jwt, &workspace, None).await
         };
@@ -1504,6 +1748,10 @@ impl SigninTask {
                 self.discard_created(created.take()).await;
                 if outgoing.is_none() {
                     self.stop_session_after_failed_bind().await;
+                } else if cur_schema.is_empty() {
+                    // The sign-in started on an unbound database: no session runs anywhere,
+                    // and that database was not touched.
+                    self.first_sync.clear().await;
                 } else {
                     // The first workspace keeps syncing: the failure is reported on its
                     // signed-in session, not as a signed-out sign-in.
@@ -1525,11 +1773,15 @@ impl SigninTask {
             // session is cancelled BEFORE the new token lands, so it cannot persist it.
             self.first_sync.clear().await;
             self.registrar.begin_local_only(self.db_id.clone()).await;
-            if let Err(e) =
-                crate::sync_settings::set_auth_status(old_ns, crate::sync_settings::AUTH_LOCAL)
-                    .await
-            {
-                warn!(error = %e, "sign-in: reflecting auth_status=local on the outgoing database failed");
+            // Only a database that was bound had a session to leave. An unbound one is set
+            // aside as it is: nothing is written to it.
+            if !cur_schema.is_empty() {
+                if let Err(e) =
+                    crate::sync_settings::set_auth_status(old_ns, crate::sync_settings::AUTH_LOCAL)
+                        .await
+                {
+                    warn!(error = %e, "sign-in: reflecting auth_status=local on the outgoing database failed");
+                }
             }
         }
         if let Some(new) = &created {
@@ -1580,7 +1832,7 @@ impl SigninTask {
                 user_email,
             })
             .await;
-        Ok(workspace)
+        Ok(Completion::Bound(workspace))
     }
 }
 
@@ -1618,8 +1870,11 @@ impl CloudSyncSvc {
             default_db_id: self.default_db_id.clone(),
             states: self.states.clone(),
             first_sync: self.first_sync.clone(),
+            bind_choice: self.bind_choice.clone(),
             signin: self.signin.clone(),
             attempt_id: String::new(),
+            prior: None,
+            epoch: self.bind_choice.begin_attempt(),
             cancel: tokio_util::sync::CancellationToken::new(),
         })
     }
@@ -1635,6 +1890,12 @@ impl CloudSyncSvc {
     where
         F: FnOnce(&str) -> anyhow::Result<()> + Send + 'static,
     {
+        // A newer attempt replaces a sign-in waiting for the person's choice. The status goes
+        // back to what it was before registering, so the new attempt does not take the old
+        // question for the status to return to.
+        if let Some(prior) = self.bind_choice.clear().await {
+            restore_prior(&self.status_tx, prior);
+        }
         let mut task = self.begin_signin().await?;
         task.cancel = self.signin.register(&attempt_id, &self.status_tx).await;
         task.attempt_id = attempt_id;
@@ -1727,8 +1988,10 @@ impl CloudSyncSvc {
     /// [`Self::do_sign_out`]'s body. Assumes the transition lock is already held
     /// by the caller.
     async fn do_sign_out_locked(&self) {
-        // A first sync still waiting for confirmation ends with the session.
+        // A first sync still waiting for confirmation ends with the session, and so does a
+        // sign-in waiting for the person's choice of database.
         self.first_sync.clear().await;
+        self.bind_choice.clear().await;
         // The access token is captured before the wipe empties the store; the IdP
         // revoke below needs it and runs only after the local state is gone.
         let live = self.token_store.current().await;
@@ -2287,10 +2550,10 @@ mod tests {
     fn complete_refuses_the_sign_in_when_the_binding_cannot_be_read() {
         let all = include_str!("grpc.rs");
         // Production code only: the needles below must not be satisfied by this test itself.
-        let src = &all[..all.find("#[cfg(test)]").unwrap_or(all.len())];
+        let src = &all[..all.find("#[cfg(test)]\nmod tests").unwrap_or(all.len())];
         let from = src
-            .find("async fn complete(")
-            .expect("SigninTask::complete");
+            .find("async fn complete_with(")
+            .expect("SigninTask::complete_with");
         let body = &src[from..];
         let read = body
             .find("current_bound_schema(crate::sync_settings::get_bound_tenant(")
@@ -2299,7 +2562,7 @@ mod tests {
         let refused = arm
             .find("Could not read the database's workspace binding")
             .expect("a failed read refuses the sign-in");
-        assert!(refused < 400, "the refusal is the failed read's own arm");
+        assert!(refused < 600, "the refusal is the failed read's own arm");
     }
 
     #[test]
@@ -2358,6 +2621,7 @@ mod tests {
             "GetIdentity",
             "ListWorkspaces",
             "ConfirmFirstSync",
+            "ConfirmBind",
             "ListTenantMembers",
             "AddPerson",
             "RemovePerson",
@@ -4495,7 +4759,7 @@ mod tests {
             .await
             .unwrap();
         let bind = |schema: &'static str| {
-            CloudSyncServiceGrpc::bind_tenant(
+            bind_rpc(
                 &svc,
                 Request::new(BindTenantRequest {
                     tenant_schema: schema.into(),
@@ -4995,15 +5259,14 @@ mod tests {
 
     // ── browser sign-in against a fake Worker ───────────────────────
 
-    /// Drive a whole sign-in on `svc`'s sign-in target against `worker`: the fake
-    /// Worker plays the sign-in pages (it issues a code bound to `workspace` and
-    /// the browser redirects to the daemon's loopback). Returns the completion
-    /// result so a test can assert either outcome.
-    async fn browser_sign_in(
+    /// The browser step of a sign-in on `svc`'s sign-in target against `worker`: the fake
+    /// Worker plays the sign-in pages (it issues a code bound to `workspace` and the
+    /// browser redirects to the daemon's loopback).
+    async fn browser_step(
         svc: &CloudSyncSvc,
         worker: &Arc<crate::auth::fake_worker::FakeWorker>,
         workspace: &'static str,
-    ) -> anyhow::Result<String> {
+    ) -> anyhow::Result<(SigninTask, crate::auth::pkce::PkceOutcome)> {
         use crate::auth::fake_worker::{browser_redirect, parse_authorize};
         let task = svc.begin_signin().await.map_err(|s| anyhow!("{s}"))?;
         let w = worker.clone();
@@ -5021,7 +5284,105 @@ mod tests {
             Ok(())
         })
         .await?;
+        Ok((task, outcome))
+    }
+
+    /// Drive a sign-in up to the person's choice. Returns the completion result; a
+    /// sign-in that needs a choice is left parked on the service.
+    async fn browser_sign_in_unanswered(
+        svc: &CloudSyncSvc,
+        worker: &Arc<crate::auth::fake_worker::FakeWorker>,
+        workspace: &'static str,
+    ) -> anyhow::Result<String> {
+        let (task, outcome) = browser_step(svc, worker, workspace).await?;
         task.complete(outcome).await
+    }
+
+    /// A sign-in the way the tests of the bind mechanics (seeds, consent, readmission, the
+    /// first-sync gate) need it: a database that is unbound and that no other database
+    /// carries the workspace for is bound in place, through `BindTenant`, which shares
+    /// `bind_workspace` with the browser sign-in. Every other sign-in is the real flow.
+    /// The browser flow's own choice of database is covered by the ADR-106 tests.
+    async fn legacy_sign_in(
+        svc: &CloudSyncSvc,
+        worker: &Arc<crate::auth::fake_worker::FakeWorker>,
+        workspace: &'static str,
+    ) -> anyhow::Result<String> {
+        let current = active_database(svc)
+            .await
+            .unwrap_or_else(|| svc.default_db_id.clone());
+        let current_ns = registry_ns(svc, &current).await;
+        let unbound = crate::sync_settings::get_bound_tenant(&current_ns)
+            .await
+            .unwrap()
+            .is_none();
+        if !unbound || database_of(svc, workspace).await.is_some() {
+            return browser_sign_in(svc, worker, workspace).await;
+        }
+        let (task, outcome) = browser_step(svc, worker, workspace).await?;
+        drop(task);
+        let expires_in = crate::auth::refresh::sign_in_lifetime_secs(outcome.expires_in);
+        svc.token_store
+            .set(TokenEntry {
+                access_token: outcome.jwt.clone(),
+                refresh_token: outcome.refresh_token.clone(),
+                expires_at: Utc::now() + ChronoDuration::seconds(expires_in),
+            })
+            .await;
+        let _ = svc
+            .user_email_tx
+            .send(super::super::identity::jwt_email(&outcome.jwt).unwrap_or_default());
+        let _ = svc.workspace_tx.send(workspace.to_string());
+        let reply = bind_rpc(svc, bind_request(workspace, ""))
+            .await
+            .map_err(|s| anyhow!("{}", s.message()))?
+            .into_inner();
+        if !reply.message.is_empty() {
+            return Err(anyhow!(reply.message));
+        }
+        Ok(workspace.to_string())
+    }
+
+    /// Answer the choice a parked sign-in waits for, the way the `ConfirmBind` RPC does.
+    async fn answer_parked(svc: &CloudSyncSvc, choice: BindChoice) -> anyhow::Result<String> {
+        let pending = svc.bind_choice.take().await.expect("a sign-in is waiting");
+        match pending
+            .task
+            .complete_with(pending.outcome, Some(choice))
+            .await?
+        {
+            Completion::Bound(w) => Ok(w),
+            Completion::NeedsChoice { .. } => panic!("asked again after the answer"),
+        }
+    }
+
+    /// A whole sign-in in which the person gives the answer that carries the bind on:
+    /// the owner's first bind uses the database they have, everyone else gets a new one.
+    async fn browser_sign_in(
+        svc: &CloudSyncSvc,
+        worker: &Arc<crate::auth::fake_worker::FakeWorker>,
+        workspace: &'static str,
+    ) -> anyhow::Result<String> {
+        let workspace = browser_sign_in_unanswered(svc, worker, workspace).await?;
+        if !svc.bind_choice.is_pending().await {
+            return Ok(workspace);
+        }
+        let owner_first = matches!(
+            svc.status_tx.borrow().bind_choice,
+            Some(BindChoicePrompt {
+                owner_first_bind: true,
+                ..
+            })
+        );
+        answer_parked(
+            svc,
+            if owner_first {
+                BindChoice::UseCurrent
+            } else {
+                BindChoice::StartFresh
+            },
+        )
+        .await
     }
 
     // ── cancelling a sign-in in progress ────────────────────────────
@@ -5217,27 +5578,33 @@ mod tests {
         })
         .await
         .unwrap();
-        let ns = registry_ns(&svc, &svc.default_db_id).await;
-        let mut bound = false;
+        let mut waiting = false;
         for _ in 0..250 {
-            if crate::sync_settings::get_bound_tenant(&ns)
-                .await
-                .unwrap()
-                .is_some()
-            {
-                bound = true;
+            if svc.bind_choice.is_pending().await {
+                waiting = true;
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        assert!(bound, "the sign-in completed");
+        assert!(waiting, "the browser step finished and the choice is asked");
+        CloudSyncServiceGrpc::confirm_bind(
+            &svc,
+            Request::new(ConfirmBindRequest {
+                choice: crate::pb::BindChoice::StartFresh as i32,
+            }),
+        )
+        .await
+        .unwrap();
 
         assert!(!cancel(&svc).await, "nothing is in progress any more");
+        let bound_db = database_of(&svc, "tenant_acme").await.expect("bound");
+        let ns = registry_ns(&svc, &bound_db).await;
         let (schema, _) = crate::sync_settings::get_bound_tenant(&ns)
             .await
             .unwrap()
             .unwrap();
         assert_eq!(schema, "tenant_acme");
+        svc.deactivate_locked().await;
     }
 
     /// A sign-in the workspace refused in the browser (the person was removed, or no
@@ -5525,7 +5892,7 @@ mod tests {
             .unwrap()
             .is_none());
 
-        let workspace = browser_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
+        let workspace = legacy_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
         assert_eq!(workspace, "tenant_acme");
 
         // The database is bound to exactly the workspace the token response named.
@@ -5591,7 +5958,7 @@ mod tests {
         let (svc, _dir, _pg) = svc_for_worker(&worker, "").await;
         let default_ns = registry_ns(&svc, &svc.default_db_id).await;
 
-        browser_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
+        legacy_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
         assert_eq!(
             database_count(&svc).await,
             1,
@@ -5604,7 +5971,7 @@ mod tests {
         let note = write_local_note(&default_ns, "acme note").await;
         assert_eq!(note, "acme note");
 
-        browser_sign_in(&svc, &worker, "tenant_beta").await.unwrap();
+        legacy_sign_in(&svc, &worker, "tenant_beta").await.unwrap();
 
         assert_eq!(database_count(&svc).await, 2, "one new database");
         let beta_db = database_of(&svc, "tenant_beta")
@@ -5676,10 +6043,792 @@ mod tests {
                 "item for {schema}"
             );
         }
-        assert!(svc.first_sync.is_pending().await);
-        assert!(!crate::sync_settings::get_sync_enabled(&beta_ns)
+        // A database this sign-in created holds nothing to confirm (ADR-106).
+        assert!(!svc.first_sync.is_pending().await);
+        assert!(crate::sync_settings::get_sync_enabled(&beta_ns)
             .await
             .unwrap());
+        svc.deactivate_locked().await;
+    }
+
+    // ── ADR-106: a workspace starts from one local database, everyone else gets a copy ──
+
+    const BOUND_AS_OWNER: &str = r#"{"outcome":"bound","status":"active","role":"owner"}"#;
+
+    /// A discovery row for a person who already holds an identity in the workspace
+    /// (the owner on another device, or after unbinding).
+    fn bound_row(tenant: &str, name: &str, person: &str) -> serde_json::Value {
+        serde_json::json!({
+            "tenant": tenant, "display_name": name, "person_node_id": person,
+            "role": "owner", "status": "active", "source": "bound"
+        })
+    }
+
+    /// Every text node of a database as (id, content).
+    async fn text_nodes(ns: &Arc<NodeService>) -> Vec<(String, String)> {
+        let mut nodes: Vec<(String, String)> = ns
+            .query_nodes_by_type("text", false)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|n| (n.id, n.content))
+            .collect();
+        nodes.sort();
+        nodes
+    }
+
+    /// Everything a database holds that a bind must not change: every node of every type
+    /// (the settings node and the seeds included) and the settings' `auth_status`.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct Snapshot {
+        nodes: Vec<(String, String, String, String)>,
+        auth_status: String,
+    }
+
+    async fn snapshot(ns: &Arc<NodeService>) -> Snapshot {
+        let mut nodes: Vec<(String, String, String, String)> = ns
+            .query_nodes(nodespace_sync::built_in_policy::every_local_node())
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|n| (n.id, n.node_type, n.content, n.properties.to_string()))
+            .collect();
+        nodes.sort();
+        Snapshot {
+            nodes,
+            auth_status: crate::sync_settings::get_auth_status(ns)
+                .await
+                .unwrap()
+                .to_string(),
+        }
+    }
+
+    /// The database is still registered, unbound, and holds exactly what it held before
+    /// (every node of every type, and its `auth_status`), file included.
+    async fn assert_set_aside(svc: &CloudSyncSvc, db_id: &str, before: &Snapshot, why: &str) {
+        let listing = svc
+            .manager
+            .list()
+            .await
+            .databases
+            .into_iter()
+            .find(|l| l.entry.id.as_str() == db_id)
+            .unwrap_or_else(|| panic!("{why}: the database is no longer registered"));
+        assert!(listing.entry.path.exists(), "{why}: its file is gone");
+        assert_eq!(
+            crate::sync_settings::registry_bound_schema(&listing.entry.extensions),
+            None,
+            "{why}: it is bound"
+        );
+        let ns = registry_ns(svc, db_id).await;
+        assert!(
+            crate::sync_settings::get_bound_tenant(&ns)
+                .await
+                .unwrap()
+                .is_none(),
+            "{why}: it is bound"
+        );
+        let now = snapshot(&ns).await;
+        assert_eq!(now.auth_status, before.auth_status, "{why}: auth_status");
+        let lost: Vec<_> = before
+            .nodes
+            .iter()
+            .filter(|n| !now.nodes.contains(n))
+            .collect();
+        let added: Vec<_> = now
+            .nodes
+            .iter()
+            .filter(|n| !before.nodes.contains(n))
+            .collect();
+        assert!(
+            lost.is_empty() && added.is_empty(),
+            "{why}: its content changed; lost {lost:?}; added {added:?}"
+        );
+    }
+
+    /// Data safety: a person who joins never binds the database they have. Nothing is
+    /// created until they answer; then a new empty database is bound and activated, the
+    /// earlier one stays registered, unbound and untouched, and none of its content
+    /// reaches the workspace.
+    #[tokio::test]
+    async fn a_member_gets_a_new_empty_database_and_the_earlier_one_is_set_aside_untouched() {
+        let worker = Arc::new(crate::auth::fake_worker::FakeWorker::start().await);
+        let (svc, _dir, pg) = svc_for_worker(&worker, "").await;
+        let old_ns = registry_ns(&svc, &svc.default_db_id).await;
+        write_local_note(&old_ns, "private before joining").await;
+        let before = snapshot(&old_ns).await;
+        assert!(!before.nodes.is_empty());
+
+        // The browser step ends: the daemon asks, and nothing is created, bound or sent.
+        let workspace = browser_sign_in_unanswered(&svc, &worker, "tenant_acme")
+            .await
+            .unwrap();
+        assert_eq!(workspace, "tenant_acme");
+        assert!(svc.bind_choice.is_pending().await);
+        let event = svc.status_tx.borrow().clone();
+        assert_eq!(event.state, PbState::AwaitingBindChoice as i32);
+        let prompt = event.bind_choice.expect("the prompt");
+        assert_eq!(prompt.workspace_name, "Acme");
+        assert!(!prompt.owner_first_bind);
+        assert!(!prompt.current_database_name.is_empty());
+        assert_eq!(database_count(&svc).await, 1, "nothing was created");
+        assert_set_aside(&svc, &svc.default_db_id, &before, "while waiting").await;
+        assert!(
+            pg.rpc_calls("bind_identity").is_empty(),
+            "nothing was bound"
+        );
+        assert!(svc.token_store.current().await.is_none());
+
+        answer_parked(&svc, BindChoice::StartFresh).await.unwrap();
+
+        assert_eq!(database_count(&svc).await, 2);
+        let new_db = database_of(&svc, "tenant_acme").await.expect("bound copy");
+        assert_ne!(new_db, svc.default_db_id, "the earlier database was bound");
+        assert_set_aside(&svc, &svc.default_db_id, &before, "after the bind").await;
+        let new_ns = registry_ns(&svc, &new_db).await;
+        assert!(
+            text_nodes(&new_ns)
+                .await
+                .iter()
+                .all(|(_, c)| c != "private before joining"),
+            "the new database holds none of the earlier content"
+        );
+        assert_eq!(active_database(&svc).await, Some(new_db));
+        // A member's bind carries only the person discovery returned, never local fields.
+        let call = pg.rpc_calls("bind_identity").remove(0).json();
+        assert_eq!(call["p_person"], "person-acme");
+        assert!(call.get("p_person_fields").is_none(), "{call}");
+        // No first-sync push, gate or confirmation: the new database has nothing to confirm.
+        assert!(!svc.first_sync.is_pending().await);
+        assert!(crate::sync_settings::get_sync_enabled(&new_ns)
+            .await
+            .unwrap());
+        // Nothing of the set-aside database reaches the workspace.
+        let old_ids: Vec<String> = before.nodes.iter().map(|n| n.0.clone()).collect();
+        for w in pg.writes_other_than_bind() {
+            assert!(
+                !w.body.contains("private before joining")
+                    && !old_ids.iter().any(|id| w.body.contains(id.as_str())),
+                "a request carried the set-aside database's content: {} {}",
+                w.path,
+                w.body
+            );
+        }
+        svc.deactivate_locked().await;
+    }
+
+    /// The set-aside database can be switched to like any other: activating it works and
+    /// it stays unbound, so nothing syncs from it.
+    #[tokio::test]
+    async fn a_set_aside_database_can_be_switched_to_and_stays_unbound() {
+        let worker = Arc::new(crate::auth::fake_worker::FakeWorker::start().await);
+        let (svc, _dir, _pg) = svc_for_worker(&worker, "").await;
+        let old_ns = registry_ns(&svc, &svc.default_db_id).await;
+        write_local_note(&old_ns, "kept").await;
+        browser_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
+        assert_ne!(
+            active_database(&svc).await.as_deref(),
+            Some(svc.default_db_id.as_str())
+        );
+        let before = snapshot(&old_ns).await;
+
+        let (running, schema) = svc.activate(svc.default_db_id.clone()).await.unwrap();
+
+        assert!(!running, "an unbound database starts no session");
+        assert!(schema.is_empty());
+        assert_set_aside(&svc, &svc.default_db_id, &before, "after switching").await;
+        svc.deactivate_locked().await;
+    }
+
+    /// Declining (CancelSignIn) at the question changes nothing: no database is created,
+    /// nothing is bound, the earlier database is as it was.
+    #[tokio::test]
+    async fn declining_the_bind_choice_changes_nothing() {
+        let worker = Arc::new(crate::auth::fake_worker::FakeWorker::start().await);
+        let (svc, _dir, pg) = svc_for_worker(&worker, "").await;
+        let old_ns = registry_ns(&svc, &svc.default_db_id).await;
+        write_local_note(&old_ns, "mine").await;
+        let before = snapshot(&old_ns).await;
+        browser_sign_in_unanswered(&svc, &worker, "tenant_acme")
+            .await
+            .unwrap();
+        assert!(svc.bind_choice.is_pending().await);
+
+        assert!(cancel(&svc).await, "a sign-in was waiting");
+
+        assert!(!svc.bind_choice.is_pending().await);
+        assert_eq!(status_state(&svc), PbState::Disconnected as i32);
+        assert_eq!(database_count(&svc).await, 1);
+        assert_set_aside(&svc, &svc.default_db_id, &before, "after declining").await;
+        assert!(pg.rpc_calls("bind_identity").is_empty());
+        // There is nothing left to answer.
+        let err = CloudSyncServiceGrpc::confirm_bind(
+            &svc,
+            Request::new(ConfirmBindRequest {
+                choice: crate::pb::BindChoice::StartFresh as i32,
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+    }
+
+    /// The RPC refuses an unspecified answer and does not consume the waiting sign-in.
+    #[tokio::test]
+    async fn confirm_bind_refuses_an_unspecified_choice_and_keeps_waiting() {
+        let worker = Arc::new(crate::auth::fake_worker::FakeWorker::start().await);
+        let (svc, _dir, _pg) = svc_for_worker(&worker, "").await;
+        browser_sign_in_unanswered(&svc, &worker, "tenant_acme")
+            .await
+            .unwrap();
+
+        let err = CloudSyncServiceGrpc::confirm_bind(
+            &svc,
+            Request::new(ConfirmBindRequest { choice: 0 }),
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        assert!(svc.bind_choice.is_pending().await);
+        CloudSyncServiceGrpc::confirm_bind(
+            &svc,
+            Request::new(ConfirmBindRequest {
+                choice: crate::pb::BindChoice::StartFresh as i32,
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(database_of(&svc, "tenant_acme").await.is_some());
+        svc.deactivate_locked().await;
+    }
+
+    fn confirm_bind_request(choice: crate::pb::BindChoice) -> Request<ConfirmBindRequest> {
+        Request::new(ConfirmBindRequest {
+            choice: choice as i32,
+        })
+    }
+
+    /// Only the owner's first bind can bind the database the person has: a member who sends
+    /// that answer is refused, nothing changes, and the sign-in keeps waiting so the person
+    /// can answer again.
+    #[tokio::test]
+    async fn a_member_cannot_choose_to_bind_the_database_they_have_and_may_answer_again() {
+        let worker = Arc::new(crate::auth::fake_worker::FakeWorker::start().await);
+        let (svc, _dir, pg) = svc_for_worker(&worker, "").await;
+        let old_ns = registry_ns(&svc, &svc.default_db_id).await;
+        write_local_note(&old_ns, "mine").await;
+        let before = snapshot(&old_ns).await;
+        browser_sign_in_unanswered(&svc, &worker, "tenant_acme")
+            .await
+            .unwrap();
+
+        let err = CloudSyncServiceGrpc::confirm_bind(
+            &svc,
+            confirm_bind_request(crate::pb::BindChoice::UseCurrent),
+        )
+        .await
+        .unwrap_err();
+
+        assert!(err.message().contains("owner's first bind"), "{err}");
+        assert_eq!(database_count(&svc).await, 1);
+        assert_set_aside(&svc, &svc.default_db_id, &before, "after the refusal").await;
+        assert!(pg.rpc_calls("bind_identity").is_empty());
+        assert!(svc.bind_choice.is_pending().await, "still waiting");
+        assert_eq!(status_state(&svc), PbState::AwaitingBindChoice as i32);
+
+        // A transient discovery failure at the answer keeps it waiting too.
+        pg.rpc("my_tenant_memberships", "500 Internal Server Error", "{}");
+        let err = CloudSyncServiceGrpc::confirm_bind(
+            &svc,
+            confirm_bind_request(crate::pb::BindChoice::StartFresh),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.message().contains("Could not bind"), "{err}");
+        assert!(svc.bind_choice.is_pending().await, "still waiting");
+        assert_eq!(database_count(&svc).await, 1, "nothing was created");
+        pg.rpc(
+            "my_tenant_memberships",
+            "200 OK",
+            &serde_json::json!([entry_row("tenant_acme", "Acme", "person-acme")]).to_string(),
+        );
+
+        CloudSyncServiceGrpc::confirm_bind(
+            &svc,
+            confirm_bind_request(crate::pb::BindChoice::StartFresh),
+        )
+        .await
+        .unwrap();
+        assert!(database_of(&svc, "tenant_acme").await.is_some());
+        assert_set_aside(&svc, &svc.default_db_id, &before, "after the bind").await;
+        svc.deactivate_locked().await;
+    }
+
+    /// A transient discovery failure while another workspace is live must not end that
+    /// workspace's session: the failure is reported on the live session.
+    #[tokio::test]
+    async fn a_discovery_failure_while_a_workspace_is_live_leaves_its_session_running() {
+        let worker = Arc::new(crate::auth::fake_worker::FakeWorker::start().await);
+        let (svc, _dir, pg) = svc_for_worker(&worker, "").await;
+        legacy_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
+        assert_eq!(
+            active_database(&svc).await.as_deref(),
+            Some(svc.default_db_id.as_str())
+        );
+        pg.rpc("my_tenant_memberships", "500 Internal Server Error", "{}");
+
+        let err = browser_sign_in_unanswered(&svc, &worker, "tenant_beta")
+            .await
+            .expect_err("discovery failed");
+
+        assert!(err.to_string().contains("Could not bind"), "{err}");
+        assert_eq!(
+            active_database(&svc).await.as_deref(),
+            Some(svc.default_db_id.as_str()),
+            "the first workspace's session is still the active one"
+        );
+        let shown = svc.status_rx.borrow().clone();
+        assert_eq!(shown.state, PbState::Error as i32);
+        assert!(!shown.user_email.is_empty(), "shown on the live session");
+        assert!(!svc.bind_choice.is_pending().await);
+        svc.deactivate_locked().await;
+    }
+
+    /// Start a real sign-in (so the attempt is registered and remembers the status before it)
+    /// and wait until it is parked at the bind choice.
+    async fn start_until_parked(
+        svc: &CloudSyncSvc,
+        worker: &Arc<crate::auth::fake_worker::FakeWorker>,
+        workspace: &'static str,
+        attempt: &str,
+    ) {
+        use crate::auth::fake_worker::{browser_redirect, parse_authorize};
+        let w = worker.clone();
+        svc.start_signin(attempt.into(), String::new(), move |url| {
+            let a = parse_authorize(url);
+            let code = w.issue_code(&a.challenge, workspace);
+            tokio::spawn(async move {
+                browser_redirect(&a.redirect_uri, &format!("code={code}&state={}", a.state)).await;
+            });
+            Ok(())
+        })
+        .await
+        .unwrap();
+        for _ in 0..250 {
+            if svc.bind_choice.is_pending().await {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("the sign-in never reached the choice");
+    }
+
+    /// Cancelling at the question puts back the status the first workspace's session had, not a
+    /// signed-out one.
+    #[tokio::test]
+    async fn declining_the_choice_restores_the_first_workspaces_status() {
+        let worker = Arc::new(crate::auth::fake_worker::FakeWorker::start().await);
+        let (svc, _dir, _pg) = svc_for_worker(&worker, "").await;
+        legacy_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
+        let first_status = svc.status_tx.borrow().clone();
+        let first_db = active_database(&svc).await;
+        let first_ns = registry_ns(&svc, &svc.default_db_id).await;
+        let before = snapshot(&first_ns).await;
+
+        start_until_parked(&svc, &worker, "tenant_beta", "a1").await;
+        assert_eq!(status_state(&svc), PbState::AwaitingBindChoice as i32);
+        assert!(cancel(&svc).await);
+
+        assert_eq!(*svc.status_tx.borrow(), first_status);
+        assert_eq!(active_database(&svc).await, first_db);
+        assert_eq!(database_count(&svc).await, 1);
+        assert_eq!(
+            snapshot(&first_ns).await,
+            before,
+            "the first database is untouched"
+        );
+        svc.deactivate_locked().await;
+    }
+
+    /// The question times out: the sign-in and its token are dropped and the status goes back.
+    #[tokio::test]
+    async fn an_unanswered_bind_choice_expires_and_restores_the_status() {
+        let worker = Arc::new(crate::auth::fake_worker::FakeWorker::start().await);
+        let (svc, _dir, _pg) = svc_for_worker(&worker, "").await;
+        let before = svc.status_tx.borrow().clone();
+        start_until_parked(&svc, &worker, "tenant_acme", "a1").await;
+        assert_eq!(status_state(&svc), PbState::AwaitingBindChoice as i32);
+
+        tokio::time::pause();
+        tokio::time::advance(super::super::bind_choice::BIND_CHOICE_TTL + Duration::from_secs(1))
+            .await;
+        for _ in 0..50 {
+            if !svc.bind_choice.is_pending().await {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+
+        assert!(
+            !svc.bind_choice.is_pending().await,
+            "the sign-in was dropped"
+        );
+        assert_eq!(*svc.status_tx.borrow(), before);
+        assert_eq!(database_count(&svc).await, 1);
+        // Nothing is left to answer.
+        let err = CloudSyncServiceGrpc::confirm_bind(
+            &svc,
+            confirm_bind_request(crate::pb::BindChoice::StartFresh),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+    }
+
+    /// An attempt that finishes after a newer one began does not park over it.
+    #[tokio::test]
+    async fn an_older_attempt_does_not_park_over_a_newer_one() {
+        let worker = Arc::new(crate::auth::fake_worker::FakeWorker::start().await);
+        let (svc, _dir, _pg) = svc_for_worker(&worker, "").await;
+        let (task, outcome) = browser_step(&svc, &worker, "tenant_acme").await.unwrap();
+        // Attempt 2 begins (it takes the next epoch and announces itself on the status stream).
+        let _newer_task = svc.begin_signin().await.unwrap();
+        let _newer = svc.signin.register("a2", &svc.status_tx).await;
+
+        task.complete(outcome).await.unwrap();
+
+        assert!(
+            !svc.bind_choice.is_pending().await,
+            "the older attempt was dropped"
+        );
+        assert_eq!(status_state(&svc), PbState::Authenticating as i32);
+    }
+
+    fn moved_on_status() -> SyncStatusEvent {
+        SyncStatusEvent {
+            state: PbState::Connected as i32,
+            user_email: "someone@example.test".into(),
+            ..Default::default()
+        }
+    }
+
+    /// A new sign-in that replaces a parked one goes back to the status from before the old
+    /// question first, so a later cancel of the new attempt restores that, not the stale question.
+    #[tokio::test]
+    async fn a_new_sign_in_after_a_parked_one_does_not_remember_the_stale_question() {
+        let worker = Arc::new(crate::auth::fake_worker::FakeWorker::start().await);
+        let (svc, _dir, _pg) = svc_for_worker(&worker, "").await;
+        legacy_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
+        let first_status = svc.status_tx.borrow().clone();
+        start_until_parked(&svc, &worker, "tenant_beta", "a1").await;
+        assert_eq!(status_state(&svc), PbState::AwaitingBindChoice as i32);
+
+        // A second attempt starts and waits in its browser.
+        let port = start_waiting_signin(&svc, "a2").await;
+        assert!(
+            !svc.bind_choice.is_pending().await,
+            "the old question is gone"
+        );
+        assert!(cancel(&svc).await);
+
+        assert_eq!(
+            *svc.status_tx.borrow(),
+            first_status,
+            "not the stale question"
+        );
+        assert!(port_closes(port).await);
+        svc.deactivate_locked().await;
+    }
+
+    /// A cancel or sign-out that lands while an answer is being worked on wins: the re-park
+    /// of the refused answer is dropped with its token, and the status goes back.
+    #[tokio::test]
+    async fn a_cancel_or_sign_out_while_an_answer_is_worked_on_wins_over_the_re_park() {
+        for sign_out in [false, true] {
+            let worker = Arc::new(crate::auth::fake_worker::FakeWorker::start().await);
+            let (svc, _dir, _pg) = svc_for_worker(&worker, "").await;
+            let before = svc.status_tx.borrow().clone();
+            start_until_parked(&svc, &worker, "tenant_acme", "a1").await;
+            // `ConfirmBind` has taken the sign-in and keeps a copy to put back.
+            let taken = svc.bind_choice.take().await.expect("parked");
+            let again = taken.duplicate();
+
+            if sign_out {
+                svc.do_sign_out().await;
+            } else {
+                assert!(!cancel(&svc).await, "nothing is parked to cancel");
+            }
+            let parked = svc.bind_choice.park(again, svc.status_tx.clone()).await;
+
+            assert!(!parked, "sign_out={sign_out}: the re-park lost");
+            assert!(!svc.bind_choice.is_pending().await, "sign_out={sign_out}");
+            if !sign_out {
+                assert_eq!(
+                    *svc.status_tx.borrow(),
+                    before,
+                    "the stale question is gone"
+                );
+            } else {
+                assert_ne!(status_state(&svc), PbState::AwaitingBindChoice as i32);
+            }
+        }
+    }
+
+    /// An answer that was refused while a newer sign-in parked does not overwrite it.
+    #[tokio::test]
+    async fn a_re_park_does_not_overwrite_a_newer_sign_in_that_parked() {
+        let worker = Arc::new(crate::auth::fake_worker::FakeWorker::start().await);
+        let (svc, _dir, _pg) = svc_for_worker(&worker, "").await;
+        start_until_parked(&svc, &worker, "tenant_acme", "a1").await;
+        let taken = svc.bind_choice.take().await.expect("parked");
+        let again = taken.duplicate();
+        // Sign-in B starts and parks while A's answer is being worked on.
+        start_until_parked(&svc, &worker, "tenant_beta", "a2").await;
+
+        let parked = svc.bind_choice.park(again, svc.status_tx.clone()).await;
+
+        assert!(!parked);
+        let shown = svc
+            .status_tx
+            .borrow()
+            .bind_choice
+            .clone()
+            .expect("B's question");
+        assert_eq!(shown.workspace_name, "Beta", "B is still the one waiting");
+        assert!(svc.bind_choice.is_pending().await);
+        svc.deactivate_locked().await;
+    }
+
+    /// Expiry and cancel put the status back only while the stream still shows the question.
+    #[tokio::test]
+    async fn expiry_and_cancel_leave_a_status_that_moved_on_alone() {
+        let worker = Arc::new(crate::auth::fake_worker::FakeWorker::start().await);
+        let (svc, _dir, _pg) = svc_for_worker(&worker, "").await;
+        start_until_parked(&svc, &worker, "tenant_acme", "a1").await;
+        let _ = svc.status_tx.send(moved_on_status());
+        assert!(cancel(&svc).await);
+        assert_eq!(*svc.status_tx.borrow(), moved_on_status(), "cancel left it");
+
+        start_until_parked(&svc, &worker, "tenant_acme", "a2").await;
+        let _ = svc.status_tx.send(moved_on_status());
+        tokio::time::pause();
+        tokio::time::advance(super::super::bind_choice::BIND_CHOICE_TTL + Duration::from_secs(1))
+            .await;
+        for _ in 0..50 {
+            if !svc.bind_choice.is_pending().await {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(!svc.bind_choice.is_pending().await);
+        assert_eq!(*svc.status_tx.borrow(), moved_on_status(), "expiry left it");
+    }
+
+    /// The timer of an earlier park must not end a later park of the same sign-in: after a
+    /// re-park the wait runs a full ten minutes from the re-park.
+    #[tokio::test]
+    async fn an_old_timer_does_not_clear_a_re_parked_sign_in() {
+        let worker = Arc::new(crate::auth::fake_worker::FakeWorker::start().await);
+        let (svc, _dir, _pg) = svc_for_worker(&worker, "").await;
+        let before = svc.status_tx.borrow().clone();
+        start_until_parked(&svc, &worker, "tenant_acme", "a1").await;
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(6 * 60)).await;
+        let taken = svc.bind_choice.take().await.expect("parked");
+        assert!(svc.bind_choice.park(taken, svc.status_tx.clone()).await);
+        // Let the re-park's timer register its deadline at this instant (an advance moves the
+        // clock before it yields).
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+
+        // The first timer is due now (10 minutes after the first park).
+        tokio::time::advance(Duration::from_secs(5 * 60)).await;
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            svc.bind_choice.is_pending().await,
+            "the old timer did not clear it"
+        );
+        assert_eq!(status_state(&svc), PbState::AwaitingBindChoice as i32);
+
+        // The re-park's own timer ends it (ten minutes after the re-park, at minute 16).
+        tokio::time::advance(Duration::from_secs(5 * 60)).await;
+        for _ in 0..50 {
+            tokio::time::advance(Duration::from_secs(1)).await;
+            if !svc.bind_choice.is_pending().await {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(!svc.bind_choice.is_pending().await);
+        assert_eq!(*svc.status_tx.borrow(), before);
+    }
+
+    /// A bind that fails leaves nothing behind: the new database is removed and the
+    /// earlier one is untouched.
+    #[tokio::test]
+    async fn a_refused_member_bind_removes_the_new_database_and_leaves_the_earlier_one_untouched() {
+        let worker = Arc::new(crate::auth::fake_worker::FakeWorker::start().await);
+        let (svc, dir, pg) = svc_for_worker(&worker, "").await;
+        let old_ns = registry_ns(&svc, &svc.default_db_id).await;
+        write_local_note(&old_ns, "mine").await;
+        let before = snapshot(&old_ns).await;
+        pg.rpc("bind_identity", "200 OK", r#"{"outcome":"refused"}"#);
+        let names = |dir: &std::path::Path| -> Vec<String> {
+            let mut v: Vec<String> = std::fs::read_dir(dir)
+                .map(|d| {
+                    d.filter_map(|e| e.ok())
+                        .map(|e| e.file_name().to_string_lossy().to_string())
+                        .collect()
+                })
+                .unwrap_or_default();
+            v.sort();
+            v
+        };
+        let db_dir = dir.path().to_path_buf();
+        let state_dir = svc.handles().state_root.clone();
+        let files_before = (names(&db_dir), names(&state_dir));
+        browser_sign_in_unanswered(&svc, &worker, "tenant_acme")
+            .await
+            .unwrap();
+
+        let err = answer_parked(&svc, BindChoice::StartFresh)
+            .await
+            .expect_err("refused");
+        assert_eq!(
+            (names(&db_dir), names(&state_dir)),
+            files_before,
+            "the created database's file, -wal, -shm and sync state are gone"
+        );
+
+        assert!(err.to_string().contains("cannot join"), "{err}");
+        assert_eq!(database_count(&svc).await, 1, "the new database is gone");
+        assert_set_aside(&svc, &svc.default_db_id, &before, "after the failed bind").await;
+        assert_eq!(active_database(&svc).await, None);
+    }
+
+    /// The owner's first bind offers the choice. Binding the database they have publishes
+    /// its content after the existing first-sync confirmation, and creates no database.
+    #[tokio::test]
+    async fn the_owners_first_bind_can_bind_the_database_they_have_after_the_confirmation() {
+        let worker = Arc::new(crate::auth::fake_worker::FakeWorker::start().await);
+        let pg = postgrest_with(&[owner_row("tenant_acme", "Acme")], BOUND_AS_OWNER).await;
+        let (svc, _dir, _pg) = svc_for_worker_with(&worker, "", pg).await;
+        let ns = registry_ns(&svc, &svc.default_db_id).await;
+        write_local_note(&ns, "the first content").await;
+
+        browser_sign_in_unanswered(&svc, &worker, "tenant_acme")
+            .await
+            .unwrap();
+        let prompt = svc.status_tx.borrow().bind_choice.clone().expect("prompt");
+        assert!(prompt.owner_first_bind);
+        assert_eq!(database_count(&svc).await, 1);
+        assert!(crate::sync_settings::get_bound_tenant(&ns)
+            .await
+            .unwrap()
+            .is_none());
+
+        answer_parked(&svc, BindChoice::UseCurrent).await.unwrap();
+
+        assert_eq!(database_count(&svc).await, 1, "no database was created");
+        assert_eq!(
+            crate::sync_settings::get_bound_tenant(&ns)
+                .await
+                .unwrap()
+                .unwrap()
+                .0,
+            "tenant_acme"
+        );
+        // The content is published only after the existing confirmation.
+        assert!(svc.first_sync.is_pending().await);
+        assert!(!crate::sync_settings::get_sync_enabled(&ns).await.unwrap());
+        svc.deactivate_locked().await;
+    }
+
+    /// The owner who starts fresh gets a new empty database bound as the owner with its own
+    /// first person; the database they had is set aside untouched.
+    #[tokio::test]
+    async fn the_owner_who_starts_fresh_gets_a_new_database_and_the_previous_one_is_set_aside() {
+        let worker = Arc::new(crate::auth::fake_worker::FakeWorker::start().await);
+        let pg = postgrest_with(&[owner_row("tenant_acme", "Acme")], BOUND_AS_OWNER).await;
+        let (svc, _dir, pg) = svc_for_worker_with(&worker, "", pg).await;
+        let old_ns = registry_ns(&svc, &svc.default_db_id).await;
+        write_local_note(&old_ns, "the old database").await;
+        let before = snapshot(&old_ns).await;
+        let old_person = super::super::bind::first_local_person(&old_ns)
+            .await
+            .unwrap()
+            .unwrap()
+            .id;
+
+        browser_sign_in_unanswered(&svc, &worker, "tenant_acme")
+            .await
+            .unwrap();
+        answer_parked(&svc, BindChoice::StartFresh).await.unwrap();
+
+        assert_eq!(database_count(&svc).await, 2);
+        assert_set_aside(&svc, &svc.default_db_id, &before, "after starting fresh").await;
+        let new_db = database_of(&svc, "tenant_acme").await.unwrap();
+        let new_ns = registry_ns(&svc, &new_db).await;
+        let new_person = super::super::bind::first_local_person(&new_ns)
+            .await
+            .unwrap()
+            .unwrap()
+            .id;
+        let call = pg.rpc_calls("bind_identity").remove(0).json();
+        assert_eq!(call["p_person"], new_person, "the new database's person");
+        assert_ne!(call["p_person"], old_person);
+        assert!(
+            !svc.first_sync.is_pending().await,
+            "nothing local to confirm"
+        );
+        svc.deactivate_locked().await;
+    }
+
+    /// The owner on another device, or after unbinding, is treated as everyone else: a
+    /// new empty database, no choice to bind the one they have.
+    #[tokio::test]
+    async fn an_owner_who_binds_again_is_treated_as_everyone_else() {
+        let worker = Arc::new(crate::auth::fake_worker::FakeWorker::start().await);
+        let pg = postgrest_with(
+            &[bound_row("tenant_acme", "Acme", "person-owner")],
+            BOUND_AS_OWNER,
+        )
+        .await;
+        let (svc, _dir, pg) = svc_for_worker_with(&worker, "", pg).await;
+        let old_ns = registry_ns(&svc, &svc.default_db_id).await;
+        write_local_note(&old_ns, "second device notes").await;
+        let before = snapshot(&old_ns).await;
+
+        browser_sign_in_unanswered(&svc, &worker, "tenant_acme")
+            .await
+            .unwrap();
+        let prompt = svc.status_tx.borrow().bind_choice.clone().expect("prompt");
+        assert!(
+            !prompt.owner_first_bind,
+            "no choice to bind the old database"
+        );
+        assert!(answer_parked(&svc, BindChoice::UseCurrent).await.is_err());
+        // The refused answer consumed the parked sign-in; sign in again and take the new database.
+        browser_sign_in_unanswered(&svc, &worker, "tenant_acme")
+            .await
+            .unwrap();
+        answer_parked(&svc, BindChoice::StartFresh).await.unwrap();
+
+        assert_eq!(database_count(&svc).await, 2);
+        assert_set_aside(
+            &svc,
+            &svc.default_db_id,
+            &before,
+            "after the owner's rebind",
+        )
+        .await;
+        let call = pg.rpc_calls("bind_identity").remove(0).json();
+        assert_eq!(call["p_person"], "person-owner");
+        assert!(call.get("p_person_fields").is_none(), "{call}");
         svc.deactivate_locked().await;
     }
 
@@ -5690,13 +6839,13 @@ mod tests {
     async fn signing_in_to_a_workspace_that_has_a_database_goes_to_it_and_creates_none() {
         let worker = Arc::new(crate::auth::fake_worker::FakeWorker::start().await);
         let (svc, _dir, _pg) = svc_for_worker(&worker, "").await;
-        browser_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
-        browser_sign_in(&svc, &worker, "tenant_beta").await.unwrap();
+        legacy_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
+        legacy_sign_in(&svc, &worker, "tenant_beta").await.unwrap();
         let beta_db = database_of(&svc, "tenant_beta").await.unwrap();
         assert_eq!(database_count(&svc).await, 2);
 
         // Back to the first workspace, from the second one's database.
-        browser_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
+        legacy_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
         assert_eq!(database_count(&svc).await, 2, "nothing was created");
         // The boot database's bind record lives in the service's own shared sync state.
         assert!(svc.sync_state.lock().await.bound_person_id().is_some());
@@ -5724,7 +6873,7 @@ mod tests {
             .await
             .unwrap();
         svc.activate(unbound.id.to_string()).await.unwrap();
-        browser_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
+        legacy_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
         assert_eq!(database_count(&svc).await, 3);
         assert_eq!(
             active_database(&svc).await.as_deref(),
@@ -5745,7 +6894,7 @@ mod tests {
     ) {
         let worker = Arc::new(crate::auth::fake_worker::FakeWorker::start().await);
         let (svc, dir, pg) = svc_for_worker(&worker, "").await;
-        browser_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
+        legacy_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
         let before = svc.token_store.current().await.unwrap().access_token;
         // Files the discard must never touch: the first workspace's sync state under its
         // production name, and another database's.
@@ -5770,7 +6919,7 @@ mod tests {
         assert!(person_before.is_some());
         pg.rpc("bind_identity", "200 OK", r#"{"outcome":"refused"}"#);
 
-        let err = browser_sign_in(&svc, &worker, "tenant_beta")
+        let err = legacy_sign_in(&svc, &worker, "tenant_beta")
             .await
             .expect_err("the second bind is refused");
         assert!(err.to_string().contains("cannot join"), "{err}");
@@ -5858,13 +7007,13 @@ mod tests {
     async fn a_bind_with_no_answer_keeps_the_existing_database_bound_and_a_refusal_unbinds_it() {
         let worker = Arc::new(crate::auth::fake_worker::FakeWorker::start().await);
         let (svc, _dir, pg) = svc_for_worker(&worker, "").await;
-        browser_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
-        browser_sign_in(&svc, &worker, "tenant_beta").await.unwrap();
+        legacy_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
+        legacy_sign_in(&svc, &worker, "tenant_beta").await.unwrap();
         let beta_db = database_of(&svc, "tenant_beta").await.unwrap();
         assert_eq!(database_count(&svc).await, 2);
 
         // Back to acme's database, then a transient failure while returning to beta.
-        browser_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
+        legacy_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
         let beta_ns = registry_ns(&svc, &beta_db).await;
         // What the database carried before the failed attempt: a landing collection and
         // the person's consent to sync.
@@ -5875,7 +7024,7 @@ mod tests {
             .await
             .unwrap();
         pg.rpc("bind_identity", "503 Service Unavailable", "{}");
-        browser_sign_in(&svc, &worker, "tenant_beta")
+        legacy_sign_in(&svc, &worker, "tenant_beta")
             .await
             .expect_err("the bind got no answer");
         assert_eq!(database_count(&svc).await, 2);
@@ -5896,7 +7045,7 @@ mod tests {
 
         // The next sign-in goes to that database, not to a new one.
         pg.rpc("bind_identity", "200 OK", BOUND_AS_MEMBER);
-        browser_sign_in(&svc, &worker, "tenant_beta").await.unwrap();
+        legacy_sign_in(&svc, &worker, "tenant_beta").await.unwrap();
         assert_eq!(database_count(&svc).await, 2, "no duplicate was created");
         assert_eq!(
             database_of(&svc, "tenant_beta").await,
@@ -5904,9 +7053,9 @@ mod tests {
         );
 
         // A refusal the cloud does answer means the person cannot belong: unbound.
-        browser_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
+        legacy_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
         pg.rpc("bind_identity", "200 OK", r#"{"outcome":"refused"}"#);
-        browser_sign_in(&svc, &worker, "tenant_beta")
+        legacy_sign_in(&svc, &worker, "tenant_beta")
             .await
             .expect_err("refused");
         assert!(database_of(&svc, "tenant_beta").await.is_none());
@@ -5919,7 +7068,7 @@ mod tests {
     async fn cancel_sign_in_cancels_a_second_workspace_sign_in_and_leaves_the_first_alone() {
         let worker = Arc::new(crate::auth::fake_worker::FakeWorker::start().await);
         let (svc, _dir, _pg) = svc_for_worker(&worker, "").await;
-        browser_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
+        legacy_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
         let before = svc.status_tx.borrow().clone();
         let token = svc.token_store.current().await.unwrap().access_token;
         let databases = database_count(&svc).await;
@@ -5964,14 +7113,14 @@ mod tests {
         )
         .await;
         let (svc, _dir, pg) = svc_for_worker_with(&worker, "", pg).await;
-        browser_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
+        legacy_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
         pg.rpc(
             "bind_identity",
             "200 OK",
             r#"{"outcome":"bound","status":"active","role":"owner"}"#,
         );
 
-        browser_sign_in(&svc, &worker, "tenant_beta").await.unwrap();
+        legacy_sign_in(&svc, &worker, "tenant_beta").await.unwrap();
 
         let beta_db = database_of(&svc, "tenant_beta")
             .await
@@ -5997,8 +7146,8 @@ mod tests {
     async fn list_workspaces_names_the_local_database_of_each_workspace_and_the_active_one() {
         let worker = Arc::new(crate::auth::fake_worker::FakeWorker::start().await);
         let (svc, _dir, _pg) = svc_for_worker(&worker, "").await;
-        browser_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
-        browser_sign_in(&svc, &worker, "tenant_beta").await.unwrap();
+        legacy_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
+        legacy_sign_in(&svc, &worker, "tenant_beta").await.unwrap();
         let beta_db = database_of(&svc, "tenant_beta").await.unwrap();
 
         let rows =
@@ -6032,8 +7181,8 @@ mod tests {
     async fn switching_between_the_two_workspaces_activates_the_other_database() {
         let worker = Arc::new(crate::auth::fake_worker::FakeWorker::start().await);
         let (svc, _dir, _pg) = svc_for_worker(&worker, "").await;
-        browser_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
-        browser_sign_in(&svc, &worker, "tenant_beta").await.unwrap();
+        legacy_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
+        legacy_sign_in(&svc, &worker, "tenant_beta").await.unwrap();
         let beta_db = database_of(&svc, "tenant_beta").await.unwrap();
 
         let (synced, schema) = svc.activate(svc.default_db_id.clone()).await.unwrap();
@@ -6057,8 +7206,8 @@ mod tests {
     async fn switching_back_to_the_boot_database_keeps_its_one_sync_state() {
         let worker = Arc::new(crate::auth::fake_worker::FakeWorker::start().await);
         let (svc, _dir, _pg) = svc_for_worker(&worker, "").await;
-        browser_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
-        browser_sign_in(&svc, &worker, "tenant_beta").await.unwrap();
+        legacy_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
+        legacy_sign_in(&svc, &worker, "tenant_beta").await.unwrap();
         let beta_db = database_of(&svc, "tenant_beta").await.unwrap();
         let boot = svc.default_db_id.clone();
         let ns = registry_ns(&svc, &boot).await;
@@ -6095,8 +7244,8 @@ mod tests {
     async fn sign_out_revokes_this_device_only_and_clears_every_workspace_item() {
         let worker = Arc::new(crate::auth::fake_worker::FakeWorker::start().await);
         let (svc, _dir, pg) = svc_for_worker(&worker, "").await;
-        browser_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
-        browser_sign_in(&svc, &worker, "tenant_beta").await.unwrap();
+        legacy_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
+        legacy_sign_in(&svc, &worker, "tenant_beta").await.unwrap();
         let worker_calls = worker.token_requests().len();
 
         svc.do_sign_out().await;
@@ -6136,8 +7285,8 @@ mod tests {
     async fn sign_out_also_revokes_the_session_an_earlier_workspace_persisted() {
         let worker = Arc::new(crate::auth::fake_worker::FakeWorker::start().await);
         let (svc, _dir, pg) = svc_for_worker(&worker, "").await;
-        browser_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
-        browser_sign_in(&svc, &worker, "tenant_beta").await.unwrap();
+        legacy_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
+        legacy_sign_in(&svc, &worker, "tenant_beta").await.unwrap();
         // The first workspace's item holds its own session, distinct from the live one.
         crate::auth::session::save(
             &*svc.secrets.store_for("tenant_acme"),
@@ -6198,8 +7347,8 @@ mod tests {
     async fn sign_out_survives_another_session_the_idp_will_not_redeem() {
         let worker = Arc::new(crate::auth::fake_worker::FakeWorker::start().await);
         let (svc, _dir, pg) = svc_for_worker(&worker, "").await;
-        browser_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
-        browser_sign_in(&svc, &worker, "tenant_beta").await.unwrap();
+        legacy_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
+        legacy_sign_in(&svc, &worker, "tenant_beta").await.unwrap();
         persist_other_session(&svc, "tenant_acme", "gone-refresh");
         pg.route(
             "/auth/v1/token?grant_type=refresh_token",
@@ -6231,9 +7380,9 @@ mod tests {
     async fn sign_out_redeems_a_shared_refresh_token_once() {
         let worker = Arc::new(crate::auth::fake_worker::FakeWorker::start().await);
         let (svc, _dir, pg) = svc_for_worker(&worker, "").await;
-        browser_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
-        browser_sign_in(&svc, &worker, "tenant_beta").await.unwrap();
-        browser_sign_in(&svc, &worker, "tenant_demo").await.unwrap();
+        legacy_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
+        legacy_sign_in(&svc, &worker, "tenant_beta").await.unwrap();
+        legacy_sign_in(&svc, &worker, "tenant_demo").await.unwrap();
         persist_other_session(&svc, "tenant_acme", "dup-refresh");
         persist_other_session(&svc, "tenant_beta", "dup-refresh");
         pg.route(
@@ -6265,9 +7414,9 @@ mod tests {
     async fn sign_out_returns_within_the_revoke_bound_when_the_idp_hangs() {
         let worker = Arc::new(crate::auth::fake_worker::FakeWorker::start().await);
         let (svc, _dir, _pg) = svc_for_worker(&worker, "").await;
-        browser_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
-        browser_sign_in(&svc, &worker, "tenant_beta").await.unwrap();
-        browser_sign_in(&svc, &worker, "tenant_demo").await.unwrap();
+        legacy_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
+        legacy_sign_in(&svc, &worker, "tenant_beta").await.unwrap();
+        legacy_sign_in(&svc, &worker, "tenant_demo").await.unwrap();
         persist_other_session(&svc, "tenant_acme", "acme-refresh");
         persist_other_session(&svc, "tenant_beta", "beta-refresh");
         let hang = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -6300,7 +7449,7 @@ mod tests {
         for reachable in [true, false] {
             let worker = Arc::new(crate::auth::fake_worker::FakeWorker::start().await);
             let (svc, _dir, pg) = svc_for_worker(&worker, "").await;
-            browser_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
+            legacy_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
             // The fake answers every unknown path 404; an unreachable host refuses the
             // connection.
             let mut svc = svc;
@@ -6330,7 +7479,7 @@ mod tests {
     async fn sign_out_wipes_locally_even_when_the_call_is_cancelled_during_a_hung_revoke() {
         let worker = Arc::new(crate::auth::fake_worker::FakeWorker::start().await);
         let (svc, _dir, _pg) = svc_for_worker(&worker, "").await;
-        browser_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
+        legacy_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
         let hang = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = hang.local_addr().unwrap();
         let _hold = tokio::spawn(async move {
@@ -6363,9 +7512,9 @@ mod tests {
         let worker = Arc::new(crate::auth::fake_worker::FakeWorker::start().await);
         let (svc, _dir, _pg) = svc_for_worker(&worker, "").await;
         let acme_ns = registry_ns(&svc, &svc.default_db_id).await;
-        browser_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
+        legacy_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
         write_local_note(&acme_ns, "acme note").await;
-        browser_sign_in(&svc, &worker, "tenant_beta").await.unwrap();
+        legacy_sign_in(&svc, &worker, "tenant_beta").await.unwrap();
         let beta_db = database_of(&svc, "tenant_beta").await.unwrap();
         let beta_ns = registry_ns(&svc, &beta_db).await;
         write_local_note(&beta_ns, "beta note").await;
@@ -6383,9 +7532,7 @@ mod tests {
             .expect("a chat can be created");
 
         // The app's "Sign out and unbind": unbind the active database, then sign out.
-        CloudSyncServiceGrpc::bind_tenant(&svc, bind_request("", ""))
-            .await
-            .unwrap();
+        bind_rpc(&svc, bind_request("", "")).await.unwrap();
         // The unbind alone already returns the database to local.
         assert_eq!(
             crate::sync_settings::get_auth_status(&beta_ns)
@@ -6533,7 +7680,7 @@ mod tests {
             .expect("core seeds a person")
             .id;
 
-        browser_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
+        legacy_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
 
         // Discovery ran with the person's own session.
         let discovery = pg.rpc_calls("my_tenant_memberships");
@@ -6610,6 +7757,7 @@ mod tests {
         outcome.expires_in = Some(i64::MAX);
         let before = Utc::now();
         task.complete(outcome).await.unwrap();
+        answer_parked(&svc, BindChoice::StartFresh).await.unwrap();
         let expires_at = svc.token_store.current().await.unwrap().expires_at;
         let ceiling = before
             + ChronoDuration::seconds(crate::auth::refresh::MAX_EXPIRES_IN_SECS)
@@ -6640,7 +7788,7 @@ mod tests {
             .unwrap()
             .unwrap();
 
-        browser_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
+        legacy_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
         assert_eq!(
             svc.sync_state.lock().await.local_seed_person_id(),
             Some(seed.id.as_str())
@@ -6665,11 +7813,9 @@ mod tests {
             .await
             .unwrap();
 
-        CloudSyncServiceGrpc::bind_tenant(&svc, bind_request("", ""))
-            .await
-            .unwrap();
+        bind_rpc(&svc, bind_request("", "")).await.unwrap();
         svc.do_sign_out().await;
-        browser_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
+        legacy_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
 
         assert_eq!(
             svc.sync_state.lock().await.local_seed_person_id(),
@@ -6696,7 +7842,7 @@ mod tests {
             .unwrap()
             .unwrap();
 
-        browser_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
+        legacy_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
         assert_eq!(
             svc.sync_state.lock().await.local_seed_person_id(),
             Some(seed.id.as_str())
@@ -6718,11 +7864,9 @@ mod tests {
             .await
             .unwrap();
 
-        CloudSyncServiceGrpc::bind_tenant(&svc, bind_request("", ""))
-            .await
-            .unwrap();
+        bind_rpc(&svc, bind_request("", "")).await.unwrap();
         svc.do_sign_out().await;
-        browser_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
+        legacy_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
 
         let st = svc.sync_state.lock().await;
         assert_eq!(
@@ -6752,7 +7896,7 @@ mod tests {
             .unwrap()
             .unwrap();
 
-        browser_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
+        legacy_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
         assert_eq!(
             svc.sync_state.lock().await.local_seed_person_id(),
             Some(seed.id.as_str())
@@ -6768,11 +7912,9 @@ mod tests {
             .await
             .unwrap();
 
-        CloudSyncServiceGrpc::bind_tenant(&svc, bind_request("", ""))
-            .await
-            .unwrap();
+        bind_rpc(&svc, bind_request("", "")).await.unwrap();
         svc.do_sign_out().await;
-        browser_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
+        legacy_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
 
         let st = svc.sync_state.lock().await;
         assert_eq!(
@@ -6800,7 +7942,7 @@ mod tests {
             .unwrap()
             .unwrap();
 
-        browser_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
+        legacy_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
 
         let calls = pg.rpc_calls("bind_identity");
         assert_eq!(calls.len(), 1);
@@ -6853,7 +7995,7 @@ mod tests {
             st.clear_bind_record();
         }
 
-        browser_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
+        legacy_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
 
         let st = svc.sync_state.lock().await;
         assert_eq!(st.bound_person_id(), Some(local.id.as_str()));
@@ -6877,7 +8019,7 @@ mod tests {
             let worker = Arc::new(crate::auth::fake_worker::FakeWorker::start().await);
             let pg = postgrest_with(&[entry_row("tenant_acme", "Acme", "person-ws-1")], body).await;
             let (svc, _dir, _pg) = svc_for_worker_with(&worker, "", pg).await;
-            browser_sign_in(&svc, &worker, "tenant_acme")
+            legacy_sign_in(&svc, &worker, "tenant_acme")
                 .await
                 .unwrap_or_else(|e| panic!("{body}: {e}"));
             assert_eq!(
@@ -6902,7 +8044,7 @@ mod tests {
         )
         .await;
         let (svc, _dir, pg) = svc_for_worker_with(&worker, "", pg).await;
-        browser_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
+        legacy_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
         assert_eq!(
             pg.rpc_calls("bind_identity")[0].json(),
             serde_json::json!({"p_person": "person-ws-1"})
@@ -6964,7 +8106,7 @@ mod tests {
         )
         .await;
         let (svc, dir, pg) = svc_for_worker_with(&worker, "", pg).await;
-        browser_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
+        legacy_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
         let ns = registry_ns(&svc, &svc.default_db_id).await;
         crate::sync_settings::set_sync_enabled(&ns, true)
             .await
@@ -6983,7 +8125,7 @@ mod tests {
             svc.do_sign_out().await;
         }
         pg.rpc("bind_identity", "200 OK", outcome_body);
-        let result = browser_sign_in(&svc, &worker, "tenant_acme").await;
+        let result = legacy_sign_in(&svc, &worker, "tenant_acme").await;
         (svc, dir, result, (worker, pg))
     }
 
@@ -7108,7 +8250,7 @@ mod tests {
             for _ in 0..2 {
                 svc.deactivate_locked().await;
                 svc.do_sign_out().await;
-                browser_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
+                legacy_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
                 assert_eq!(
                     svc.sync_state.lock().await.workspace_terminal(),
                     Some(WorkspaceTerminal::Removed),
@@ -7259,7 +8401,7 @@ mod tests {
             .unwrap()
             .is_none());
 
-        browser_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
+        legacy_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
 
         let calls = pg.rpc_calls("bind_identity");
         assert_eq!(calls.len(), 1);
@@ -7299,7 +8441,7 @@ mod tests {
             .unwrap()
             .id;
 
-        browser_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
+        legacy_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
         // Everything local except the settings node, core's built-in items and the
         // member's own seeded person (the bind itself adds the Sync settings schema, so this is taken
         // after it).
@@ -7371,7 +8513,7 @@ mod tests {
         for i in 0..3 {
             write_local_note(&default_ns, &format!("note {i}")).await;
         }
-        browser_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
+        legacy_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
         let (_, stored) = crate::sync_settings::get_bound_tenant(&default_ns)
             .await
             .unwrap()
@@ -7432,7 +8574,7 @@ mod tests {
         let (svc, dir, pg) = svc_for_worker_with(&worker, "", pg).await;
         let default_ns = registry_ns(&svc, &svc.default_db_id).await;
         write_local_note(&default_ns, "mine").await;
-        browser_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
+        legacy_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
         // The person closes the prompt: nothing happens. The daemon stops.
         svc.deactivate_locked().await;
         let requests_before = pg.requests().len();
@@ -7513,7 +8655,7 @@ mod tests {
         let worker = Arc::new(crate::auth::fake_worker::FakeWorker::start().await);
         let (svc, dir, _pg) = svc_for_worker(&worker, "").await;
         let first_ns = registry_ns(&svc, &svc.default_db_id).await;
-        browser_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
+        legacy_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
 
         let second = svc
             .manager
@@ -7521,7 +8663,7 @@ mod tests {
             .await
             .unwrap();
         svc.activate(second.id.to_string()).await.unwrap();
-        browser_sign_in(&svc, &worker, "tenant_beta").await.unwrap();
+        legacy_sign_in(&svc, &worker, "tenant_beta").await.unwrap();
 
         // The first database: still acme, still its person, still unconfirmed.
         assert_eq!(
@@ -7591,6 +8733,41 @@ mod tests {
         (svc, dir, pg)
     }
 
+    /// `BindTenant` as the tests of the bind mechanics use it: an empty schema is the
+    /// real RPC (unbind), anything else binds the active database in place, which the RPC
+    /// itself refuses (ADR-106).
+    async fn bind_rpc(
+        svc: &CloudSyncSvc,
+        req: Request<BindTenantRequest>,
+    ) -> Result<Response<BindTenantResponse>, Status> {
+        if req.get_ref().tenant_schema.is_empty() {
+            return CloudSyncServiceGrpc::bind_tenant(svc, req).await;
+        }
+        let r = req.into_inner();
+        svc.bind_in_place_for_tests(r.tenant_schema, r.person_node_id)
+            .await
+    }
+
+    /// The RPC no longer binds a workspace: that is the sign-in's job, which asks first.
+    #[tokio::test]
+    async fn bind_tenant_refuses_to_bind_a_workspace_and_changes_nothing() {
+        let (svc, _dir, pg) = rpc_svc(
+            &[entry_row("tenant_acme", "Acme", "person-ws-1")],
+            MEMBER_BOUND,
+        )
+        .await;
+        let ns = registry_ns(&svc, &svc.default_db_id).await;
+        let err = CloudSyncServiceGrpc::bind_tenant(&svc, bind_request("tenant_acme", ""))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+        assert!(crate::sync_settings::get_bound_tenant(&ns)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(pg.rpc_calls("bind_identity").is_empty());
+    }
+
     fn bind_request(schema: &str, person: &str) -> Request<BindTenantRequest> {
         Request::new(BindTenantRequest {
             tenant_schema: schema.into(),
@@ -7605,7 +8782,7 @@ mod tests {
             MEMBER_BOUND,
         )
         .await;
-        let resp = CloudSyncServiceGrpc::bind_tenant(&svc, bind_request("tenant_acme", ""))
+        let resp = bind_rpc(&svc, bind_request("tenant_acme", ""))
             .await
             .unwrap()
             .into_inner();
@@ -7629,7 +8806,7 @@ mod tests {
             r#"{"outcome":"person_conflict","reason":"x"}"#,
         )
         .await;
-        let resp = CloudSyncServiceGrpc::bind_tenant(&svc, bind_request("tenant_acme", ""))
+        let resp = bind_rpc(&svc, bind_request("tenant_acme", ""))
             .await
             .unwrap()
             .into_inner();
@@ -7657,13 +8834,13 @@ mod tests {
             MEMBER_BOUND,
         )
         .await;
-        CloudSyncServiceGrpc::bind_tenant(&svc, bind_request("tenant_acme", ""))
+        bind_rpc(&svc, bind_request("tenant_acme", ""))
             .await
             .unwrap();
         assert!(svc.first_sync.is_pending().await);
 
         pg.rpc("bind_identity", "200 OK", r#"{"outcome":"refused"}"#);
-        let resp = CloudSyncServiceGrpc::bind_tenant(&svc, bind_request("tenant_acme", ""))
+        let resp = bind_rpc(&svc, bind_request("tenant_acme", ""))
             .await
             .unwrap()
             .into_inner();
@@ -7687,7 +8864,7 @@ mod tests {
             MEMBER_BOUND,
         )
         .await;
-        CloudSyncServiceGrpc::bind_tenant(&svc, bind_request("tenant_acme", ""))
+        bind_rpc(&svc, bind_request("tenant_acme", ""))
             .await
             .unwrap();
         {
@@ -7699,7 +8876,7 @@ mod tests {
         }
 
         pg.rpc("bind_identity", "200 OK", r#"{"outcome":"refused"}"#);
-        let resp = CloudSyncServiceGrpc::bind_tenant(&svc, bind_request("tenant_acme", ""))
+        let resp = bind_rpc(&svc, bind_request("tenant_acme", ""))
             .await
             .unwrap()
             .into_inner();
@@ -7732,7 +8909,7 @@ mod tests {
             MEMBER_BOUND,
         )
         .await;
-        CloudSyncServiceGrpc::bind_tenant(&svc, bind_request("tenant_acme", ""))
+        bind_rpc(&svc, bind_request("tenant_acme", ""))
             .await
             .unwrap();
         {
@@ -7743,7 +8920,7 @@ mod tests {
         }
 
         pg.rpc("bind_identity", "200 OK", r#"{"outcome":"refused"}"#);
-        let refused = CloudSyncServiceGrpc::bind_tenant(&svc, bind_request("tenant_acme", ""))
+        let refused = bind_rpc(&svc, bind_request("tenant_acme", ""))
             .await
             .expect("a refused bind is a reply, not a transport error")
             .into_inner();
@@ -7768,7 +8945,7 @@ mod tests {
             MEMBER_BOUND,
         )
         .await;
-        CloudSyncServiceGrpc::bind_tenant(&svc, bind_request("tenant_acme", ""))
+        bind_rpc(&svc, bind_request("tenant_acme", ""))
             .await
             .unwrap();
         let ns = registry_ns(&svc, &svc.default_db_id).await;
@@ -7788,9 +8965,7 @@ mod tests {
         .await
         .unwrap();
 
-        CloudSyncServiceGrpc::bind_tenant(&svc, bind_request("", ""))
-            .await
-            .unwrap();
+        bind_rpc(&svc, bind_request("", "")).await.unwrap();
 
         assert_eq!(
             ns.get_node(&seed).await.unwrap().unwrap().lifecycle_status,
@@ -7810,7 +8985,7 @@ mod tests {
             MEMBER_BOUND,
         )
         .await;
-        CloudSyncServiceGrpc::bind_tenant(&svc, bind_request("tenant_acme", ""))
+        bind_rpc(&svc, bind_request("tenant_acme", ""))
             .await
             .unwrap();
         CloudSyncServiceGrpc::confirm_first_sync(&svc, Request::new(ConfirmFirstSyncRequest {}))
@@ -7819,11 +8994,9 @@ mod tests {
         let ns = registry_ns(&svc, &svc.default_db_id).await;
         assert!(crate::sync_settings::get_sync_enabled(&ns).await.unwrap());
 
-        CloudSyncServiceGrpc::bind_tenant(&svc, bind_request("", ""))
-            .await
-            .unwrap();
+        bind_rpc(&svc, bind_request("", "")).await.unwrap();
         assert!(!crate::sync_settings::get_sync_enabled(&ns).await.unwrap());
-        CloudSyncServiceGrpc::bind_tenant(&svc, bind_request("tenant_beta", ""))
+        bind_rpc(&svc, bind_request("tenant_beta", ""))
             .await
             .unwrap();
         assert!(svc.first_sync.is_pending().await, "asked again for beta");
@@ -7842,11 +9015,11 @@ mod tests {
             MEMBER_BOUND,
         )
         .await;
-        CloudSyncServiceGrpc::bind_tenant(&svc, bind_request("tenant_acme", ""))
+        bind_rpc(&svc, bind_request("tenant_acme", ""))
             .await
             .unwrap();
         pg.rpc("bind_identity", "200 OK", r#"{"outcome":"refused"}"#);
-        CloudSyncServiceGrpc::bind_tenant(&svc, bind_request("tenant_acme", ""))
+        bind_rpc(&svc, bind_request("tenant_acme", ""))
             .await
             .unwrap();
         let active = svc.active.lock().await;
@@ -7862,7 +9035,7 @@ mod tests {
         let mut row = entry_row("tenant_acme", "Acme", "person-a");
         row["source"] = serde_json::json!("mystery");
         let (svc, _dir, pg) = rpc_svc(&[row], MEMBER_BOUND).await;
-        CloudSyncServiceGrpc::bind_tenant(&svc, bind_request("tenant_acme", ""))
+        bind_rpc(&svc, bind_request("tenant_acme", ""))
             .await
             .unwrap_err();
         assert!(pg.rpc_calls("bind_identity").is_empty());
@@ -7877,12 +9050,12 @@ mod tests {
             MEMBER_BOUND,
         )
         .await;
-        CloudSyncServiceGrpc::bind_tenant(&svc, bind_request("tenant_acme", ""))
+        bind_rpc(&svc, bind_request("tenant_acme", ""))
             .await
             .unwrap();
         assert!(svc.first_sync.is_pending().await);
         pg.rpc("bind_identity", "500 Internal Server Error", "{}");
-        CloudSyncServiceGrpc::bind_tenant(&svc, bind_request("tenant_acme", ""))
+        bind_rpc(&svc, bind_request("tenant_acme", ""))
             .await
             .unwrap_err();
         assert!(!svc.first_sync.is_pending().await);
@@ -7915,7 +9088,7 @@ mod tests {
         crate::sync_settings::set_sync_enabled(&ns, true)
             .await
             .unwrap();
-        CloudSyncServiceGrpc::bind_tenant(&svc, bind_request("tenant_acme", ""))
+        bind_rpc(&svc, bind_request("tenant_acme", ""))
             .await
             .unwrap();
         assert!(!crate::sync_settings::get_sync_enabled(&ns).await.unwrap());
@@ -7933,7 +9106,7 @@ mod tests {
         )
         .await;
         let ns = registry_ns(&svc, &svc.default_db_id).await;
-        CloudSyncServiceGrpc::bind_tenant(&svc, bind_request("tenant_acme", ""))
+        bind_rpc(&svc, bind_request("tenant_acme", ""))
             .await
             .unwrap();
         CloudSyncServiceGrpc::confirm_first_sync(&svc, Request::new(ConfirmFirstSyncRequest {}))
@@ -7942,7 +9115,7 @@ mod tests {
         assert!(crate::sync_settings::get_sync_enabled(&ns).await.unwrap());
 
         // The same account again keeps its consent.
-        CloudSyncServiceGrpc::bind_tenant(&svc, bind_request("tenant_acme", ""))
+        bind_rpc(&svc, bind_request("tenant_acme", ""))
             .await
             .unwrap();
         assert!(crate::sync_settings::get_sync_enabled(&ns).await.unwrap());
@@ -7955,7 +9128,7 @@ mod tests {
                 expires_at: Utc::now() + ChronoDuration::hours(1),
             })
             .await;
-        CloudSyncServiceGrpc::bind_tenant(&svc, bind_request("tenant_acme", ""))
+        bind_rpc(&svc, bind_request("tenant_acme", ""))
             .await
             .unwrap();
         assert!(!crate::sync_settings::get_sync_enabled(&ns).await.unwrap());
@@ -7968,7 +9141,7 @@ mod tests {
             .await
             .unwrap();
         svc.sync_state.lock().await.clear_workspace_binding();
-        CloudSyncServiceGrpc::bind_tenant(&svc, bind_request("tenant_acme", ""))
+        bind_rpc(&svc, bind_request("tenant_acme", ""))
             .await
             .unwrap();
         assert!(!crate::sync_settings::get_sync_enabled(&ns).await.unwrap());
@@ -7992,7 +9165,7 @@ mod tests {
         let asks = |svc: &CloudSyncSvc| {
             svc.status_rx.borrow().state == PbState::AwaitingFirstSyncConfirmation as i32
         };
-        browser_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
+        legacy_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
         assert!(svc.first_sync.is_pending().await, "the first bind asks");
         CloudSyncServiceGrpc::confirm_first_sync(&svc, Request::new(ConfirmFirstSyncRequest {}))
             .await
@@ -8004,7 +9177,7 @@ mod tests {
                 crate::sync_settings::get_sync_enabled(&ns).await.unwrap(),
                 "round {round}: the sign-out keeps the consent"
             );
-            browser_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
+            legacy_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
             assert!(
                 crate::sync_settings::get_sync_enabled(&ns).await.unwrap(),
                 "round {round}: the same account keeps its consent"
@@ -8024,7 +9197,7 @@ mod tests {
         ] {
             svc.do_sign_out().await;
             worker.set_access_token(&crate::auth::fake_worker::jwt(sub, email));
-            browser_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
+            legacy_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
             assert!(
                 !crate::sync_settings::get_sync_enabled(&ns).await.unwrap(),
                 "{sub}: another account than the last one is asked"
@@ -8040,11 +9213,9 @@ mod tests {
         }
 
         // "Sign out and unbind", then the same account: asked again.
-        CloudSyncServiceGrpc::bind_tenant(&svc, bind_request("", ""))
-            .await
-            .unwrap();
+        bind_rpc(&svc, bind_request("", "")).await.unwrap();
         svc.do_sign_out().await;
-        browser_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
+        legacy_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
         assert!(!crate::sync_settings::get_sync_enabled(&ns).await.unwrap());
         assert!(svc.first_sync.is_pending().await, "an unbind asks again");
         svc.deactivate_locked().await;
@@ -8060,7 +9231,7 @@ mod tests {
             MEMBER_BOUND,
         )
         .await;
-        CloudSyncServiceGrpc::bind_tenant(&svc, bind_request("tenant_acme", ""))
+        bind_rpc(&svc, bind_request("tenant_acme", ""))
             .await
             .unwrap();
         svc.session_registrar()
@@ -8085,7 +9256,7 @@ mod tests {
             MEMBER_BOUND,
         )
         .await;
-        CloudSyncServiceGrpc::bind_tenant(&svc, bind_request("tenant_acme", ""))
+        bind_rpc(&svc, bind_request("tenant_acme", ""))
             .await
             .unwrap();
         super::super::write_tenant_binding(&svc.manager, &svc.default_db_id, "", "", false)
@@ -8109,7 +9280,7 @@ mod tests {
             MEMBER_BOUND,
         )
         .await;
-        CloudSyncServiceGrpc::bind_tenant(&svc, bind_request("tenant_acme", ""))
+        bind_rpc(&svc, bind_request("tenant_acme", ""))
             .await
             .unwrap();
         svc.do_sign_out().await;
@@ -8133,10 +9304,10 @@ mod tests {
             MEMBER_BOUND,
         )
         .await;
-        CloudSyncServiceGrpc::bind_tenant(&svc, bind_request("tenant_acme", ""))
+        bind_rpc(&svc, bind_request("tenant_acme", ""))
             .await
             .unwrap();
-        let resp = CloudSyncServiceGrpc::bind_tenant(&svc, bind_request("", ""))
+        let resp = bind_rpc(&svc, bind_request("", ""))
             .await
             .unwrap()
             .into_inner();
@@ -8162,7 +9333,7 @@ mod tests {
         )
         .await;
         // A person other than discovery's is refused before bind_identity.
-        let err = CloudSyncServiceGrpc::bind_tenant(&svc, bind_request("tenant_acme", "person-x"))
+        let err = bind_rpc(&svc, bind_request("tenant_acme", "person-x"))
             .await
             .unwrap_err();
         assert_eq!(err.code(), tonic::Code::FailedPrecondition);
@@ -8176,7 +9347,7 @@ mod tests {
 
         // No session, no bind.
         svc.token_store.clear().await;
-        let err = CloudSyncServiceGrpc::bind_tenant(&svc, bind_request("tenant_acme", ""))
+        let err = bind_rpc(&svc, bind_request("tenant_acme", ""))
             .await
             .unwrap_err();
         assert_eq!(err.code(), tonic::Code::Unauthenticated);
@@ -8194,7 +9365,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        let resp = CloudSyncServiceGrpc::bind_tenant(&svc, bind_request("tenant_acme", &local.id))
+        let resp = bind_rpc(&svc, bind_request("tenant_acme", &local.id))
             .await
             .unwrap()
             .into_inner();
@@ -8210,7 +9381,7 @@ mod tests {
             r#"{"outcome":"bound","status":"active","role":"owner"}"#,
         )
         .await;
-        let err = CloudSyncServiceGrpc::bind_tenant(&svc, bind_request("tenant_acme", "nope"))
+        let err = bind_rpc(&svc, bind_request("tenant_acme", "nope"))
             .await
             .unwrap_err();
         assert_eq!(err.code(), tonic::Code::FailedPrecondition);
@@ -8238,7 +9409,7 @@ mod tests {
     async fn two_workspaces_get_two_keychain_items() {
         let worker = Arc::new(crate::auth::fake_worker::FakeWorker::start().await);
         let (svc, dir, _pg) = svc_for_worker(&worker, "").await;
-        browser_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
+        legacy_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
 
         let second = svc
             .manager
@@ -8246,7 +9417,7 @@ mod tests {
             .await
             .unwrap();
         svc.activate(second.id.to_string()).await.unwrap();
-        browser_sign_in(&svc, &worker, "tenant_beta").await.unwrap();
+        legacy_sign_in(&svc, &worker, "tenant_beta").await.unwrap();
 
         for schema in ["tenant_acme", "tenant_beta"] {
             assert!(
@@ -9603,7 +10774,7 @@ mod tests {
         }
 
         // The person signs in in the browser while that refresh is in flight.
-        browser_sign_in(&svc, &worker, "tenant_demo").await.unwrap();
+        legacy_sign_in(&svc, &worker, "tenant_demo").await.unwrap();
         let signed_in = svc.token_store.current().await.expect("signed in");
         assert_eq!(
             crate::auth::session::load(&*store, &svc.config.user_id)

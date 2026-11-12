@@ -55,7 +55,7 @@
     switchWorkspace
   } from './sync-api';
   import UnbindConfirm from './unbind-confirm.svelte';
-  import { REVIEW_FIRST_SYNC_EVENT } from './workspace-state';
+  import { REVIEW_BIND_CHOICE_EVENT, REVIEW_FIRST_SYNC_EVENT } from './workspace-state';
 
   let account = $state<AccountState>(initialAccountState);
   let workspaces = $state<Workspace[]>([]);
@@ -303,6 +303,17 @@
       <div class="mt-3 flex flex-wrap items-center gap-2">
         <Button variant="outline" size="sm" onclick={stopWaiting}>Cancel</Button>
         <span class="text-muted-foreground text-xs">Cancel ends this sign-in if it has not finished yet.</span>
+      </div>
+    {:else if view.kind === 'bind-choice-pending'}
+      <p class="text-foreground m-0 text-sm font-medium" role="status" data-testid="account-bind-choice">
+        Waiting for you to choose how to set up {view.workspaceName ? `"${view.workspaceName}"` : 'this workspace'}…
+      </p>
+      <p class="text-muted-foreground m-0 mt-1 text-sm leading-relaxed">
+        Nothing is created or shared until you choose. Your current database stays as it is.
+      </p>
+      <div class="mt-3 flex flex-wrap items-center gap-2">
+        <Button size="sm" onclick={() => window.dispatchEvent(new CustomEvent(REVIEW_BIND_CHOICE_EVENT))}>Choose</Button>
+        <Button variant="outline" size="sm" onclick={stopWaiting}>Cancel</Button>
       </div>
     {:else if view.kind === 'sign-in-failed'}
       <p class="text-destructive m-0 text-sm font-medium" role="alert" data-testid="account-sign-in-failed">

@@ -20,7 +20,7 @@ async function loadSection() {
 describe('the Sync frontend extension', () => {
   beforeEach(() => mockInvoke.mockReset());
 
-  it('registers one extension with the account section, the collaboration entry and the chrome (first-launch prompt, first-sync dialog, state notices)', () => {
+  it('registers one extension with the account section, the collaboration entry and the chrome (first-launch prompt, first-sync dialog, bind-choice dialog, state notices)', () => {
     expect(extensions).toHaveLength(1);
     expect(extensions[0].id).toBe(SYNC_EXTENSION_ID);
     expect(extensions[0].settingsSections?.map((s) => s.id)).toEqual(['sync']);
@@ -30,6 +30,7 @@ describe('the Sync frontend extension', () => {
       ['collection-roster', 'app-shell-modal'],
       ['first-launch-prompt', 'app-shell-modal'],
       ['first-sync-dialog', 'app-shell-modal'],
+      ['bind-choice-dialog', 'app-shell-modal'],
       ['state-notices', 'app-shell-overlay']
     ]);
   });

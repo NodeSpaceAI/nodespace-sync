@@ -130,6 +130,14 @@ service CloudSyncService {
   // next daemon start.
   rpc ConfirmFirstSync (ConfirmFirstSyncRequest) returns (ConfirmFirstSyncResponse);
 
+  // The person's answer to AWAITING_BIND_CHOICE (ADR-106). After the browser sign-in
+  // names a workspace, the daemon decides which local database the bind uses. Every
+  // bind except the owner's first creates a NEW EMPTY local database, and the daemon
+  // asks first, naming the workspace and saying the current database is kept and set
+  // aside; the owner's first bind also offers to bind the database they have.
+  // Nothing is created or bound before this call. Declining is CancelSignIn.
+  rpc ConfirmBind (ConfirmBindRequest) returns (ConfirmBindResponse);
+
   // Workspace people and roles (ADR-096 section 5, ADR-066). Thin callers over the
   // tenant-schema functions with the caller's own JWT: the database refuses plain
   // members (SQLSTATE 42501) and enforces the owner-only rules (a tenant admin
@@ -220,6 +228,10 @@ message SyncStatusEvent {
     // A workspace is bound and the person's identity is in place, but nothing
     // is pushed until ConfirmFirstSync. `first_sync` carries what to show.
     AWAITING_FIRST_SYNC_CONFIRMATION = 10;
+    // The browser sign-in named a workspace and the daemon waits for the person to
+    // choose how to bind it (ConfirmBind). Nothing was created, bound or pushed.
+    // `bind_choice` carries what to show.
+    AWAITING_BIND_CHOICE = 11;
   }
   State state = 1;
   // Free-form context, e.g. error message or current LIVE SELECT cursor. It is
@@ -232,6 +244,8 @@ message SyncStatusEvent {
   string user_email = 3;
   // Set only with AWAITING_FIRST_SYNC_CONFIRMATION.
   FirstSyncPrompt first_sync = 4;
+  // Set only with AWAITING_BIND_CHOICE.
+  BindChoicePrompt bind_choice = 7;
 
   // Why the state is what it is, for the states whose cause the app has to tell
   // apart. The wording of `detail` may change; this value is what the app acts on.
@@ -352,6 +366,32 @@ message FirstSyncPrompt {
   string workspace_name = 1;
   uint64 node_count = 2;
 }
+
+// What the bind choice shows (ADR-106). `owner_first_bind` is true only for the owner's
+// first bind of the workspace: the person may bind the local database they have
+// (its content becomes the workspace's first content) or start fresh. In every
+// other case the only option is a new empty database, and `current_database_name`
+// is the database that is kept and set aside.
+message BindChoicePrompt {
+  string workspace_name = 1;
+  bool owner_first_bind = 2;
+  string current_database_name = 3;
+}
+
+enum BindChoice {
+  BIND_CHOICE_UNSPECIFIED = 0;
+  // Owner's first bind only: bind the current local database; its content is offered
+  // to the workspace after the first-sync confirmation.
+  BIND_CHOICE_USE_CURRENT = 1;
+  // Create a new empty local database for the workspace and keep the current one,
+  // unbound and untouched.
+  BIND_CHOICE_START_FRESH = 2;
+}
+
+message ConfirmBindRequest {
+  BindChoice choice = 1;
+}
+message ConfirmBindResponse {}
 
 message ConfirmFirstSyncRequest {}
 message ConfirmFirstSyncResponse {}

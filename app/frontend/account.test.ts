@@ -206,6 +206,12 @@ describe('viewOfStatus', () => {
     ).toEqual({ kind: 'first-sync-pending', email: 'a@example.com', workspaceName: 'Acme' });
   });
 
+  it('the bind-choice wait names the workspace', () => {
+    expect(
+      viewOfStatus(status('AWAITING_BIND_CHOICE', { bind_choice: { workspace_name: 'Acme', owner_first_bind: false, current_database_name: 'Mine' } }))
+    ).toEqual({ kind: 'bind-choice-pending', workspaceName: 'Acme' });
+  });
+
   it('a state the plugin does not know is unavailable', () => {
     expect(viewOfStatus(status('UNKNOWN', { detail: 'x' }))).toEqual({ kind: 'unavailable', detail: 'x' });
   });
@@ -421,6 +427,35 @@ describe('a sign-in that failed on this side while a session is live', () => {
   it('is still the sign-in failure when nobody is signed in', () => {
     const started = onSignInStarted(onStatusRead(initialAccountState, status('AUTH_REQUIRED')));
     expect(viewOf(onSignInEnded(started, SIGN_IN_TIMED_OUT))).toEqual({ kind: 'sign-in-failed', message: SIGN_IN_TIMED_OUT });
+  });
+});
+
+describe('the bind-choice wait of a sign-in', () => {
+  const waiting = (extra: Partial<SyncStatus> = {}) => status('AWAITING_BIND_CHOICE', { bind_choice: { workspace_name: 'Acme', owner_first_bind: true, current_database_name: 'Mine' }, ...extra });
+
+  it('does not end the attempt, and shows the wait', () => {
+    const started = onSignInStarted(onStatusRead(initialAccountState, status('AUTH_REQUIRED')));
+    const state = onStatusEvent(started, waiting());
+    expect(state.attempt).toBe(true);
+    expect(viewOf(state)).toEqual({ kind: 'bind-choice-pending', workspaceName: 'Acme' });
+    // Even with an email stamped on the event, the wait is not the attempt's result.
+    expect(onStatusEvent(started, waiting({ user_email: 'me@example.com' })).attempt).toBe(true);
+  });
+
+  it('ends the attempt on the first event after it, so a cancel returns to signed out', () => {
+    const started = onSignInStarted(onStatusRead(initialAccountState, status('AUTH_REQUIRED')));
+    const waitingState = onStatusEvent(started, waiting());
+    const after = onStatusEvent(waitingState, status('DISCONNECTED'));
+    expect(after.attempt).toBe(false);
+    expect(viewOf(after)).toEqual({ kind: 'signed-out' });
+  });
+
+  it('on a live session also ends on the event after the wait', () => {
+    const live = (name: string, extra: Partial<SyncStatus> = {}) => status(name, { user_email: 'me@example.com', ...extra });
+    const started = onSignInStarted(onStatusRead(initialAccountState, live('CONNECTED')));
+    const waitingState = onStatusEvent(started, waiting({ user_email: 'me@example.com' }));
+    expect(waitingState.attempt).toBe(true);
+    expect(onStatusEvent(waitingState, live('CONNECTED')).attempt).toBe(false);
   });
 });
 

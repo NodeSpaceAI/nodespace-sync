@@ -68,14 +68,18 @@ impl SigninSlot {
     /// The browser step of attempt `id` ended (a code, a failure or a timeout).
     /// Returns whether the attempt is still the live one. `false` means it was
     /// cancelled or replaced meanwhile, and the task must drop its outcome.
+    #[cfg(test)]
     pub(crate) async fn finish(&self, id: &str) -> bool {
+        self.finish_with_prior(id).await.is_some()
+    }
+
+    /// As [`Self::finish`], and gives back the status the daemon reported before the
+    /// attempt announced itself, which a sign-in that ends later without binding restores.
+    pub(crate) async fn finish_with_prior(&self, id: &str) -> Option<SyncStatusEvent> {
         let mut slot = self.0.lock().await;
         match slot.as_ref() {
-            Some(a) if a.id == id => {
-                *slot = None;
-                true
-            }
-            _ => false,
+            Some(a) if a.id == id => slot.take().map(|a| a.prior),
+            _ => None,
         }
     }
 

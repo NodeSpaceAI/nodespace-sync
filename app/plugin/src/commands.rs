@@ -13,9 +13,9 @@ use crate::pb::cloud_sync_service_client::CloudSyncServiceClient;
 use crate::pb::conflict_notification::Cause;
 use crate::pb::sync_status_event::{Reason, State};
 use crate::pb::{
-    BindTenantRequest, CancelSignInRequest, ConfirmFirstSyncRequest, ConflictNotification,
-    InitiateOAuthRequest, SignOutRequest, SyncStatusEvent, WatchConflictsRequest,
-    WatchSyncStatusRequest,
+    BindChoice, BindTenantRequest, CancelSignInRequest, ConfirmBindRequest,
+    ConfirmFirstSyncRequest, ConflictNotification, InitiateOAuthRequest, SignOutRequest,
+    SyncStatusEvent, WatchConflictsRequest, WatchSyncStatusRequest,
 };
 
 /// The event the status subscription emits, one per change the daemon reports.
@@ -23,6 +23,8 @@ pub const STATUS_EVENT: &str = "sync:status";
 
 /// The event the conflict subscription emits, one per superseded local edit.
 pub const CONFLICT_EVENT: &str = "sync:conflict";
+/// Bound on the bind call: it creates a database, runs discovery and `bind_identity`.
+const BIND_TIMEOUT: Duration = Duration::from_secs(60);
 /// Bound on the first-sync confirmation call.
 const CONFIRM_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -65,6 +67,17 @@ pub struct SyncStatus {
     pub workspace: String,
     /// Present with `AWAITING_FIRST_SYNC_CONFIRMATION`: what the confirmation shows.
     pub first_sync: Option<FirstSyncPrompt>,
+    /// Present with `AWAITING_BIND_CHOICE`: what the choice of database shows.
+    pub bind_choice: Option<BindChoicePrompt>,
+}
+
+/// The bind choice's content (ADR-106): the workspace, whether this is the owner's first bind
+/// (which may bind the database they have), and the name of the database that is kept and set aside.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BindChoicePrompt {
+    pub workspace_name: String,
+    pub owner_first_bind: bool,
+    pub current_database_name: String,
 }
 
 /// The first-sync confirmation's content: the workspace and how many nodes the first push
@@ -96,6 +109,11 @@ impl From<SyncStatusEvent> for SyncStatus {
             first_sync: event.first_sync.map(|p| FirstSyncPrompt {
                 workspace_name: p.workspace_name,
                 node_count: p.node_count,
+            }),
+            bind_choice: event.bind_choice.map(|p| BindChoicePrompt {
+                workspace_name: p.workspace_name,
+                owner_first_bind: p.owner_first_bind,
+                current_database_name: p.current_database_name,
             }),
         }
     }
@@ -139,6 +157,7 @@ impl SyncStatus {
             user_email: String::new(),
             workspace: String::new(),
             first_sync: None,
+            bind_choice: None,
             reason: Reason::Unspecified as i32,
         }
         .into()
@@ -307,6 +326,33 @@ pub async fn confirm_first_sync<R: Runtime>(app: AppHandle<R>) -> Result<(), Str
         Ok(Ok(_)) => Ok(()),
         Ok(Err(status)) => Err(format!("ConfirmFirstSync failed: {}", status.message())),
         Err(_elapsed) => Err("ConfirmFirstSync timed out".to_string()),
+    }
+}
+
+/// The person's answer to the bind choice: `use_current` (the owner's first bind only: bind the
+/// database they have) or `start_fresh` (a new empty database; the current one is kept and set aside).
+/// Nothing is created before this call. Declining is `cancel_sign_in`. The state change arrives on
+/// `sync:status`.
+#[tauri::command]
+pub async fn confirm_bind<R: Runtime>(app: AppHandle<R>, choice: String) -> Result<(), String> {
+    let choice = match choice.as_str() {
+        "use_current" => BindChoice::UseCurrent,
+        "start_fresh" => BindChoice::StartFresh,
+        other => return Err(format!("unknown bind choice {other:?}")),
+    };
+    let channel = link(&app)?.channel().await;
+    let mut client = CloudSyncServiceClient::new(channel);
+    match tokio::time::timeout(
+        BIND_TIMEOUT,
+        client.confirm_bind(ConfirmBindRequest {
+            choice: choice as i32,
+        }),
+    )
+    .await
+    {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(status)) => Err(format!("ConfirmBind failed: {}", status.message())),
+        Err(_elapsed) => Err("ConfirmBind timed out".to_string()),
     }
 }
 

@@ -25,6 +25,17 @@ import {
   firstSyncOnReview,
   firstSyncOnStatus,
   firstSyncPromptOf,
+  bindChoiceDescription,
+  bindChoiceDialogOpen,
+  bindChoiceKeptNote,
+  bindChoiceOnConfirmEnded,
+  bindChoiceOnConfirmStarted,
+  bindChoiceOnDismiss,
+  bindChoiceOnReview,
+  bindChoiceOnStatus,
+  bindChoicePromptOf,
+  bindChoiceTitle,
+  initialBindChoice,
   initialFirstSync,
   initialToaster,
   nodeCountText,
@@ -257,5 +268,44 @@ describe('the conflict toast', () => {
 
   it('shows nothing before any event', () => {
     expect(toastLines(initialToaster)).toEqual([]);
+  });
+});
+
+describe('the bind choice (ADR-106)', () => {
+  const choice = (owner: boolean, name = 'Acme', current = 'My notes') =>
+    status('AWAITING_BIND_CHOICE', { bind_choice: { workspace_name: name, owner_first_bind: owner, current_database_name: current } });
+
+  it('reads the prompt only from a status that awaits the choice', () => {
+    expect(bindChoicePromptOf(choice(true))).toEqual({ workspaceName: 'Acme', ownerFirstBind: true, currentDatabaseName: 'My notes' });
+    expect(bindChoicePromptOf(status('CONNECTED'))).toBeNull();
+    expect(bindChoicePromptOf(null)).toBeNull();
+  });
+
+  it('names the workspace and says the current database is kept, for a member and for the owner', () => {
+    const member = bindChoicePromptOf(choice(false))!;
+    expect(bindChoiceDescription(member)).toContain('"Acme"');
+    expect(bindChoiceKeptNote(member)).toMatch(/^The database "My notes" is kept as it is\./);
+    expect(bindChoiceTitle(member)).toContain('new database');
+    const owner = bindChoicePromptOf(choice(true))!;
+    expect(bindChoiceKeptNote(owner)).toMatch(/^If you create a new database, the database "My notes" is kept as it is\./);
+    expect(bindChoiceTitle(owner)).toContain('Which database');
+    expect(bindChoiceKeptNote({ ...member, currentDatabaseName: '' })).toMatch(/^Your current database is kept/);
+  });
+
+  it('opens on the wait, closes on dismiss, reopens on review and resets when the daemon moves on', () => {
+    let s = bindChoiceOnStatus(initialBindChoice, choice(false));
+    expect(bindChoiceDialogOpen(s)).toBe(true);
+    s = bindChoiceOnDismiss(s);
+    expect(bindChoiceDialogOpen(s)).toBe(false);
+    s = bindChoiceOnReview(s);
+    expect(bindChoiceDialogOpen(s)).toBe(true);
+    s = bindChoiceOnConfirmStarted(s);
+    expect(bindChoiceOnDismiss(s)).toBe(s);
+    s = bindChoiceOnConfirmEnded(s, 'refused');
+    expect(s.error).toBe('refused');
+    expect(bindChoiceDialogOpen(s)).toBe(true);
+    s = bindChoiceOnConfirmEnded(bindChoiceOnConfirmStarted(s), null);
+    expect(bindChoiceDialogOpen(s)).toBe(false);
+    expect(bindChoiceOnStatus(s, status('SYNCING'))).toEqual(initialBindChoice);
   });
 });

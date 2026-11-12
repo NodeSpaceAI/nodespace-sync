@@ -19,6 +19,7 @@ const COMMANDS: &[&str] = &[
     "set_chat_sync",
     "switch_workspace",
     "confirm_first_sync",
+    "confirm_bind",
     "subscribe_conflicts",
     "uninstall_sync",
     "list_saved_copies",

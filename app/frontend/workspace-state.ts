@@ -100,6 +100,85 @@ export function firstSyncDialogOpen(state: FirstSyncState): boolean {
   return state.prompt !== null && !state.dismissed && !state.confirmed;
 }
 
+// ─── The bind choice (ADR-106) ───────────────────────────────────────────────────────────
+
+/** What the choice shows: from the daemon's status. */
+export type BindChoicePrompt = { workspaceName: string; ownerFirstBind: boolean; currentDatabaseName: string };
+
+/** The answers the daemon accepts (the plugin's `confirm_bind`). */
+export type BindChoice = 'use_current' | 'start_fresh';
+
+/** The prompt of a status that awaits the choice, or `null` for any other status. */
+export function bindChoicePromptOf(status: SyncStatus | null): BindChoicePrompt | null {
+  if (!status || status.state_name !== 'AWAITING_BIND_CHOICE') return null;
+  const choice = status.bind_choice;
+  return { workspaceName: choice?.workspace_name ?? '', ownerFirstBind: choice?.owner_first_bind ?? false, currentDatabaseName: choice?.current_database_name ?? '' };
+}
+
+const workspaceLabel = (prompt: BindChoicePrompt) => (prompt.workspaceName ? `the workspace "${prompt.workspaceName}"` : 'this workspace');
+/** The dialog's title. */
+export function bindChoiceTitle(prompt: BindChoicePrompt): string {
+  return prompt.ownerFirstBind ? 'Which database starts this workspace?' : 'Create a new database for this workspace?';
+}
+
+/** The sentence under the title. Names the workspace and says the current database is kept. */
+export function bindChoiceDescription(prompt: BindChoicePrompt): string {
+  if (prompt.ownerFirstBind) {
+    return `You can start ${workspaceLabel(prompt)} from the database on this computer, or from a new empty one. Nothing is shared until you confirm.`;
+  }
+  return `Joining ${workspaceLabel(prompt)} creates a new, empty database on this computer that fills from the workspace.`;
+}
+
+/** What happens to the current database when a new one is created. */
+export function bindChoiceKeptNote(prompt: BindChoicePrompt): string {
+  const which = prompt.currentDatabaseName ? `the database "${prompt.currentDatabaseName}"` : 'your current database';
+  const tail = 'It is not connected to the workspace, nothing in it is shared or merged, and you can switch to it from the database list at any time.';
+  if (prompt.ownerFirstBind) return `If you create a new database, ${which} is kept as it is. ${tail}`;
+  return `${which.charAt(0).toUpperCase()}${which.slice(1)} is kept as it is. ${tail}`;
+}
+
+/** The window event the account card dispatches to bring the choice back after Not now. */
+export const REVIEW_BIND_CHOICE_EVENT = 'nodespace-sync:review-bind-choice';
+
+export type BindChoiceState = {
+  prompt: BindChoicePrompt | null;
+  dismissed: boolean;
+  confirming: boolean;
+  /** The answer went through; the dialog stays closed until the daemon leaves the wait. */
+  confirmed: boolean;
+  error: string | null;
+};
+
+export const initialBindChoice: BindChoiceState = { prompt: null, dismissed: false, confirming: false, confirmed: false, error: null };
+
+/** A status event. Leaving the wait resets everything, so the next bind asks afresh. */
+export function bindChoiceOnStatus(state: BindChoiceState, status: SyncStatus | null): BindChoiceState {
+  const prompt = bindChoicePromptOf(status);
+  return prompt ? { ...state, prompt } : initialBindChoice;
+}
+
+/** Not now, Escape or the close button. Ignored while the answer is being sent. */
+export function bindChoiceOnDismiss(state: BindChoiceState): BindChoiceState {
+  return state.confirming ? state : { ...state, dismissed: true, error: null };
+}
+
+export function bindChoiceOnReview(state: BindChoiceState): BindChoiceState {
+  return state.prompt && !state.confirmed ? { ...state, dismissed: false, error: null } : state;
+}
+
+export function bindChoiceOnConfirmStarted(state: BindChoiceState): BindChoiceState {
+  return { ...state, confirming: true, error: null };
+}
+
+export function bindChoiceOnConfirmEnded(state: BindChoiceState, error: string | null): BindChoiceState {
+  if (state.prompt === null) return state;
+  return { ...state, confirming: false, confirmed: error === null, error };
+}
+
+export function bindChoiceDialogOpen(state: BindChoiceState): boolean {
+  return state.prompt !== null && !state.dismissed && !state.confirmed;
+}
+
 // ─── Removed and suspended ───────────────────────────────────────────────────────────────
 
 export type Notice = {
