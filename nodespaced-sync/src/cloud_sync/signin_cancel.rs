@@ -69,14 +69,23 @@ impl SigninSlot {
     /// Returns whether the attempt is still the live one. `false` means it was
     /// cancelled or replaced meanwhile, and the task must drop its outcome.
     pub(crate) async fn finish(&self, id: &str) -> bool {
+        self.finish_with_prior(id).await.is_some()
+    }
+
+    /// As [`Self::finish`], and gives back the status the daemon reported before the
+    /// attempt announced itself, which a sign-in that ends later without binding restores.
+    pub(crate) async fn finish_with_prior(&self, id: &str) -> Option<SyncStatusEvent> {
         let mut slot = self.0.lock().await;
         match slot.as_ref() {
-            Some(a) if a.id == id => {
-                *slot = None;
-                true
-            }
-            _ => false,
+            Some(a) if a.id == id => slot.take().map(|a| a.prior),
+            _ => None,
         }
+    }
+
+    /// Whether another attempt is in progress. An attempt that already took itself out of
+    /// the slot (`finish`) finds one here only when a newer attempt began after it.
+    pub(crate) async fn newer_attempt_in_progress(&self) -> bool {
+        self.0.lock().await.is_some()
     }
 
     /// Cancel the attempt in progress. Returns whether there was one. With none

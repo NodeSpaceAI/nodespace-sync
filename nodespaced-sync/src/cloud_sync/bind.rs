@@ -1098,4 +1098,36 @@ mod tests {
         assert_eq!(f["modified_at"], seeded.modified_at.to_rfc3339());
         assert!(f.get("id").is_none(), "the id travels as p_person");
     }
+
+    #[tokio::test]
+    async fn discovery_tells_the_owners_first_bind_from_everyone_else_and_fails_closed_on_an_unknown_source(
+    ) {
+        let kind = |source: serde_json::Value| async move {
+            let pg = FakePostgrest::start().await;
+            pg.rpc(
+                "my_tenant_memberships",
+                "200 OK",
+                &json!([{"tenant": "tenant_x", "display_name": "X", "person_node_id": "p",
+                         "role": "member", "status": "active", "source": source}])
+                .to_string(),
+            );
+            discover_workspace_kind(&pg.url, "anon", "jwt", "tenant_x").await
+        };
+        assert!(kind(json!("owner")).await.unwrap().owner_first_bind);
+        for joining in ["entry", "bound"] {
+            assert!(
+                !kind(json!(joining)).await.unwrap().owner_first_bind,
+                "{joining}"
+            );
+        }
+        for unknown in [json!("admin"), json!(""), json!(null)] {
+            assert!(kind(unknown.clone()).await.is_err(), "{unknown}");
+        }
+        // A workspace discovery does not offer is not bound.
+        let pg = FakePostgrest::start().await;
+        pg.rpc("my_tenant_memberships", "200 OK", "[]");
+        assert!(discover_workspace_kind(&pg.url, "anon", "jwt", "tenant_x")
+            .await
+            .is_err());
+    }
 }

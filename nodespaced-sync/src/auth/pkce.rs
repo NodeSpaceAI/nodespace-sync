@@ -63,6 +63,7 @@ pub struct Pkce {
     pub timeout: Duration,
 }
 
+#[derive(Clone)]
 pub struct PkceOutcome {
     pub jwt: String,
     /// Refresh token from the Worker `/token` response (the Supabase session's).

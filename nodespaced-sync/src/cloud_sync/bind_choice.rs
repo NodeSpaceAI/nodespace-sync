@@ -18,10 +18,11 @@
 
 use std::sync::Arc;
 
-use tokio::sync::Mutex;
+use tokio::sync::{watch, Mutex};
 
 use super::grpc::SigninTask;
 use crate::auth::pkce::PkceOutcome;
+use crate::pb::SyncStatusEvent;
 
 /// The person's answer to the bind choice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,34 +91,85 @@ pub(crate) fn decide(
     }
 }
 
+/// How long a sign-in waits for the person's answer. Then it is dropped, with the token it
+/// holds, and the status goes back to what it was.
+pub(crate) const BIND_CHOICE_TTL: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
 /// A sign-in waiting for the person's answer.
 pub(crate) struct Pending {
     pub task: SigninTask,
     pub outcome: PkceOutcome,
+    /// The status to go back to when the sign-in ends without binding (cancel, timeout).
+    pub prior: SyncStatusEvent,
+    generation: u64,
+}
+
+impl Pending {
+    pub(crate) fn new(task: SigninTask, outcome: PkceOutcome, prior: SyncStatusEvent) -> Self {
+        Self {
+            task,
+            outcome,
+            prior,
+            generation: 0,
+        }
+    }
+
+    /// A second copy, to put back when an answer is refused before anything changed.
+    pub(crate) fn duplicate(&self) -> Self {
+        Self {
+            task: self.task.clone(),
+            outcome: self.outcome.clone(),
+            prior: self.prior.clone(),
+            generation: 0,
+        }
+    }
 }
 
 /// The one sign-in waiting for an answer. Cheap to clone; clones share the slot.
 #[derive(Clone, Default)]
-pub(crate) struct BindChoiceGate(Arc<Mutex<Option<Pending>>>);
+pub(crate) struct BindChoiceGate {
+    slot: Arc<Mutex<Option<Pending>>>,
+    next_generation: Arc<std::sync::atomic::AtomicU64>,
+}
 
 impl BindChoiceGate {
-    pub(crate) async fn park(&self, pending: Pending) {
-        *self.0.lock().await = Some(pending);
+    /// Hold `pending` and start its timeout. A newer park replaces an older one.
+    pub(crate) async fn park(
+        &self,
+        mut pending: Pending,
+        status_tx: watch::Sender<SyncStatusEvent>,
+    ) {
+        let generation = self
+            .next_generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        pending.generation = generation;
+        *self.slot.lock().await = Some(pending);
+        let gate = self.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(BIND_CHOICE_TTL).await;
+            let mut slot = gate.slot.lock().await;
+            if slot.as_ref().is_some_and(|p| p.generation == generation) {
+                if let Some(expired) = slot.take() {
+                    let _ = status_tx.send(expired.prior);
+                }
+            }
+        });
     }
 
     pub(crate) async fn take(&self) -> Option<Pending> {
-        self.0.lock().await.take()
+        self.slot.lock().await.take()
     }
 
     /// Forget a parked sign-in (cancel, sign-out, a database switch, a newer attempt).
-    /// Returns whether one was waiting.
-    pub(crate) async fn clear(&self) -> bool {
-        self.0.lock().await.take().is_some()
+    /// Gives back the status it was to restore, when one was waiting.
+    pub(crate) async fn clear(&self) -> Option<SyncStatusEvent> {
+        self.slot.lock().await.take().map(|p| p.prior)
     }
 
     #[cfg(test)]
     pub(crate) async fn is_pending(&self) -> bool {
-        self.0.lock().await.is_some()
+        self.slot.lock().await.is_some()
     }
 }
 
