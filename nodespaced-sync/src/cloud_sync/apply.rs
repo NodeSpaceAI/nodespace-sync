@@ -26,7 +26,17 @@ use tracing::{debug, error, info, warn};
 /// access, or was deleted) would otherwise sit buffered for the daemon's lifetime.
 /// Bounded well above any realistic in-flight backlog; on overflow the oldest is
 /// dropped with a warning rather than growing without limit.
-const MAX_PENDING_EDGES: usize = 50_000;
+pub(super) const MAX_PENDING_EDGES: usize = 50_000;
+
+/// How many edges buffers have dropped at the cap, ever (process-wide). A catch-up
+/// compares it before and after to learn whether an edge it held back may have been
+/// dropped rather than attached.
+static EDGES_DROPPED_FROM_FULL_BUFFER: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+pub(super) fn edges_dropped_from_full_buffer() -> u64 {
+    EDGES_DROPPED_FROM_FULL_BUFFER.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 /// Safety cap on the unresolved-mention buffer (see [`PendingMentions`]), for the
 /// same reason as [`MAX_PENDING_EDGES`]: a link to a note that never arrives (outside
@@ -777,6 +787,7 @@ fn buffer_edge(buf: &mut Vec<PendingEdge>, edge: PendingEdge) {
     buf.retain(|held| held.link_key() != edge.link_key());
     if buf.len() >= MAX_PENDING_EDGES {
         buf.remove(0);
+        EDGES_DROPPED_FROM_FULL_BUFFER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         warn!(
             cap = MAX_PENDING_EDGES,
             "apply: pending-edge buffer full — dropped the oldest orphan"
@@ -831,6 +842,8 @@ fn buffer_edges(buf: &mut Vec<PendingEdge>, edges: Vec<PendingEdge>, replace: bo
         let from_buf = excess.min(buf.len());
         buf.drain(..from_buf);
         fresh.drain(..(excess - from_buf));
+        EDGES_DROPPED_FROM_FULL_BUFFER
+            .fetch_add(excess as u64, std::sync::atomic::Ordering::Relaxed);
         warn!(
             cap = MAX_PENDING_EDGES,
             dropped = excess,
