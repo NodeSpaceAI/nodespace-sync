@@ -35,7 +35,7 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use nodespace_core::{DomainEvent, EventEnvelope, RelationshipEvent};
 use serde_json::{json, Value};
-use tokio::sync::{broadcast, watch, Mutex, Notify};
+use tokio::sync::{broadcast, mpsc, watch, Mutex, Notify};
 
 use crate::error::NodeSyncState;
 use crate::state::SyncStateManager;
@@ -1657,7 +1657,12 @@ impl LostLwwDebounce {
 }
 
 pub struct SupabasePushConsumer<F, Fut> {
-    rx: broadcast::Receiver<EventEnvelope>,
+    /// The domain-event broadcast, until `run` hands it to the intake pump.
+    rx: Option<broadcast::Receiver<EventEnvelope>>,
+    /// Events the intake pump took off the broadcast, in order. The consumer reads
+    /// only from here, so a slow push never lets the broadcast buffer overrun.
+    queue: mpsc::UnboundedReceiver<EventEnvelope>,
+    queue_tx: Option<mpsc::UnboundedSender<EventEnvelope>>,
     echo: Arc<EchoGuard>,
     /// Server commit-timestamp cache, authoritative over the replicated
     /// client `modified_at` for the LWW tie-break — see `resolve_update_conflict`.
@@ -1754,8 +1759,11 @@ where
             push_failed,
             built_in_gate,
         } = params;
+        let (queue_tx, queue) = mpsc::unbounded_channel();
         Self {
-            rx,
+            rx: Some(rx),
+            queue,
+            queue_tx: Some(queue_tx),
             echo,
             cloud_time,
             writer,
@@ -1834,15 +1842,22 @@ where
     /// logged and the loop continues — the reconnect/reconciliation path is
     /// responsible for ensuring nothing is permanently dropped.
     ///
-    /// Residual risk: when the consumer lags behind the broadcast, the skipped events
-    /// are gone, and a skipped local delete is neither parked in the pending-delete
-    /// outbox nor visible to the reconciliation sweep (it walks the local snapshot), so
-    /// its cloud row stays live. The per-node sync marks cannot stand in for a record
-    /// of what the cloud holds: they are not pruned when a note goes away (a pull that
-    /// removes a note, a restored database), so diffing them against the local store
-    /// would re-send deletes for notes other members still use.
+    /// A dedicated intake task moves events off the broadcast into an unbounded queue
+    /// the moment they arrive, so a push that is slow or stuck (an offline network, a
+    /// long retry) cannot make the 4096-slot broadcast buffer overrun while the
+    /// consumer is busy. Nothing the consumer is handling can skip a local delete.
+    ///
+    /// Residual risk: the intake task itself can only lag if it is starved while more
+    /// than the buffer's capacity of events is emitted, and then the skipped events
+    /// are gone. A skipped delete is not in the pending-delete outbox and the
+    /// reconciliation sweep walks the local snapshot, so its cloud row stays live. The
+    /// per-node sync marks cannot stand in for a record of what the cloud holds: they
+    /// are not pruned when a note goes away (a pull that removes a note, a restored
+    /// database), so diffing them against the local store would re-send deletes for
+    /// notes other members still use. The intake logs a lag at error level.
     pub async fn run(mut self) {
         info!("supabase push consumer started");
+        let pump = self.start_intake();
         loop {
             // Block for the first event of the next burst (or shutdown).
             let first = tokio::select! {
@@ -1850,17 +1865,13 @@ where
                 _ = self.cancel.cancelled() => {
                     info!("supabase push consumer: cancelled");
                     // Deletes still queued for this consumer were never handled.
-                    let queued = self.drain_queued();
+                    let queued = self.drain_queued(pump).await;
                     self.park_unhandled_deletes(&queued).await;
                     return;
                 }
-                event = self.rx.recv() => match event {
-                    Ok(ev) => ev,
-                    Err(broadcast::error::RecvError::Lagged(n)) => {
-                        warn!(missed = n, "supabase push: lagged behind broadcast — the reconciliation sweep recovers missed upserts, but a missed delete is not recovered (the sweep walks the local snapshot)");
-                        continue;
-                    }
-                    Err(broadcast::error::RecvError::Closed) => {
+                event = self.queue.recv() => match event {
+                    Some(ev) => ev,
+                    None => {
                         info!("supabase push consumer: broadcast closed, stopping");
                         return;
                     }
@@ -1874,15 +1885,8 @@ where
             // collapses that write amplification. There is no artificial delay, so a
             // single spaced edit keeps its current push latency.
             let mut batch = vec![first];
-            loop {
-                match self.rx.try_recv() {
-                    Ok(ev) => batch.push(ev),
-                    Err(broadcast::error::TryRecvError::Empty) => break,
-                    Err(broadcast::error::TryRecvError::Lagged(n)) => {
-                        warn!(missed = n, "supabase push: lagged behind broadcast — the reconciliation sweep recovers missed upserts, but a missed delete is not recovered (the sweep walks the local snapshot)");
-                    }
-                    Err(broadcast::error::TryRecvError::Closed) => break,
-                }
+            while let Ok(ev) = self.queue.try_recv() {
+                batch.push(ev);
             }
 
             // Consent gate: with sync disabled (signed in, not yet opted in)
@@ -1925,7 +1929,7 @@ where
                     info!("supabase push consumer: cancelled mid-burst");
                     let mut unhandled = vec![env];
                     unhandled.extend(pending);
-                    unhandled.extend(self.drain_queued());
+                    unhandled.extend(self.drain_queued(pump).await);
                     self.park_unhandled_deletes(&unhandled).await;
                     return;
                 }
@@ -1937,24 +1941,55 @@ where
         }
     }
 
-    /// Every event still queued for this consumer. A lag (the buffer overran) skips the
-    /// missed events and goes on with the ones after them; only an empty or closed
-    /// channel ends the drain.
-    fn drain_queued(&mut self) -> Vec<EventEnvelope> {
-        let mut queued = Vec::new();
-        loop {
-            match self.rx.try_recv() {
-                Ok(ev) => queued.push(ev),
-                Err(broadcast::error::TryRecvError::Lagged(n)) => {
-                    warn!(missed = n, "supabase push: lagged while draining on shutdown — a missed delete is not recovered");
-                }
-                Err(
-                    broadcast::error::TryRecvError::Empty | broadcast::error::TryRecvError::Closed,
-                ) => {
-                    return queued;
+    /// Start the intake task: it moves every broadcast event into the queue the
+    /// consumer reads, in order, and on cancel takes what is still buffered before it
+    /// ends. The handle is joined by [`Self::drain_queued`].
+    fn start_intake(&mut self) -> tokio::task::JoinHandle<()> {
+        let mut rx = self.rx.take().expect("the intake starts once");
+        let tx = self.queue_tx.take().expect("the intake starts once");
+        let cancel = self.cancel.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => break,
+                    event = rx.recv() => match event {
+                        Ok(ev) => {
+                            if tx.send(ev).is_err() {
+                                return;
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(n)) => {
+                            error!(missed = n, "supabase push: the intake lagged behind the broadcast — the reconciliation sweep recovers missed upserts, but a missed delete is not recovered (the sweep walks the local snapshot)");
+                        }
+                        Err(broadcast::error::RecvError::Closed) => return,
+                    },
                 }
             }
+            // Cancelled: hand over what is still buffered so the consumer can park it.
+            loop {
+                match rx.try_recv() {
+                    Ok(ev) => {
+                        let _ = tx.send(ev);
+                    }
+                    Err(broadcast::error::TryRecvError::Lagged(n)) => {
+                        error!(missed = n, "supabase push: the intake lagged while draining on shutdown — a missed delete is not recovered");
+                    }
+                    Err(_) => return,
+                }
+            }
+        })
+    }
+
+    /// Every event not yet handled, once the intake has handed over what the broadcast
+    /// still held (it ends when the consumer is cancelled).
+    async fn drain_queued(&mut self, pump: tokio::task::JoinHandle<()>) -> Vec<EventEnvelope> {
+        let _ = pump.await;
+        let mut queued = Vec::new();
+        while let Ok(ev) = self.queue.try_recv() {
+            queued.push(ev);
         }
+        queued
     }
 
     /// Park the cloud delete of every local `NodeDeleted` in `events`, which this
@@ -6528,6 +6563,52 @@ mod tests {
             owed.contains(&"gone-19".to_string()) && owed.contains(&"gone-4".to_string()),
             "the deletes after the gap are owed: {owed:?}"
         );
+    }
+
+    /// A push that is stuck while more events are emitted than the broadcast holds must
+    /// not skip the deletes among them: every one is sent or owed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_stuck_push_does_not_let_the_broadcast_overrun_and_skip_deletes() {
+        let dir = tempfile::tempdir().unwrap();
+        let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let gate = release.clone();
+        let script: Arc<crate::push::test_server::Script> = Arc::new(move |nth, _| {
+            // The first request (the handler's) is held until the test lets it go.
+            if nth == 1 {
+                for _ in 0..400 {
+                    if gate.load(std::sync::atomic::Ordering::SeqCst) {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            }
+            (200, "[]".to_string())
+        });
+        let (base, seen, state, _path) = delete_harness(script, dir.path()).await;
+        let cancel = CancellationToken::new();
+        let (tx, consumer) = consumer_with_queue(&base, state.clone(), cancel.clone());
+        let task = tokio::spawn(consumer.run());
+        tx.send(env_delete("first")).unwrap();
+        // Let the consumer reach its (held) request, then emit far more than the 16 slots.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        for i in 0..60 {
+            tx.send(env_delete(&format!("late-{i}"))).unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        release.store(true, std::sync::atomic::Ordering::SeqCst);
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        cancel.cancel();
+        task.await.unwrap();
+
+        let owed = state.lock().await.pending_deletes().to_vec();
+        let sent = seen.lock().unwrap().join("\n");
+        for i in 0..60 {
+            let id = format!("late-{i}");
+            assert!(
+                owed.contains(&id) || sent.contains(&id),
+                "{id} was neither sent nor owed (owed {owed:?}, sent {sent})"
+            );
+        }
     }
 
     /// A delete of a built-in item or of the member's local seeded person is not parked
