@@ -101,6 +101,7 @@ impl Outcome {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn to_pb(self) -> crate::pb::BindOutcome {
         use crate::pb::BindOutcome as Pb;
         match self {

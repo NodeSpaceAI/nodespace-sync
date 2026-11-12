@@ -68,6 +68,7 @@ impl SigninSlot {
     /// The browser step of attempt `id` ended (a code, a failure or a timeout).
     /// Returns whether the attempt is still the live one. `false` means it was
     /// cancelled or replaced meanwhile, and the task must drop its outcome.
+    #[cfg(test)]
     pub(crate) async fn finish(&self, id: &str) -> bool {
         self.finish_with_prior(id).await.is_some()
     }

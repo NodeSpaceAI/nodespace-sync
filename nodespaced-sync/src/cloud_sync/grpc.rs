@@ -58,7 +58,9 @@ use nodespace_sync::pull::membership::{
 use super::bind::{bind_workspace, discover_workspace_kind, BindContext, BindResult};
 use super::bind_choice::{decide, BindChoice, BindChoiceGate, Pending, SigninTarget, Step};
 use super::first_sync::{ConfirmError, FirstSyncGate, Launch};
-use super::{CloudSyncSvc, SyncConfig};
+use super::CloudSyncSvc;
+#[cfg(test)]
+use super::SyncConfig;
 
 /// What the daemon says when a Saved copy is still the only copy of an unfinished delete.
 /// The app shows it as is.
