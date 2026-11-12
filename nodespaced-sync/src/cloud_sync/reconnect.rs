@@ -184,7 +184,7 @@ use super::apply::{
     apply_change, apply_cold_rel_sweep_batched, apply_node_upserts_batched, buffer_holds_any,
     buffered_edge_endpoints, cold_rel_cursor_advance, is_node_delete, link_of,
     reconcile_mentions_sweep, ColdRelSweep, EdgeCache, EdgeLink, LiveEdges, OrderCache,
-    PageApplyOutcome, UNRESOLVED_RETRY_AFTER,
+    PageApplyOutcome, PendingEdges, UNRESOLVED_RETRY_AFTER,
 };
 use super::status::{check_workspace_status, WorkspaceStatus};
 use super::SyncConfig;
@@ -602,7 +602,7 @@ async fn without_owed_deletes(
 pub(super) async fn apply_gained_row(
     ns: &Arc<NodeService>,
     sync_state: &Arc<Mutex<SyncStateManager>>,
-    pending_edges: &Arc<Mutex<Vec<super::apply::PendingEdge>>>,
+    pending_edges: &Arc<Mutex<PendingEdges>>,
     order_cache: &OrderCache,
     change: &RemoteApply,
 ) -> bool {
@@ -870,6 +870,9 @@ pub async fn run_reconnect_replay(
             // The sweep's batch max and the buffered links, when the only thing that held
             // the cursor below it was edges waiting for their nodes (see below).
             let mut held_by_buffered: Option<(u64, Vec<EdgeLink>)> = None;
+            // Edges dropped from a full buffer from here on: one of them may have been a
+            // held-back link, which then no longer shows in the buffer yet never attached.
+            let dropped_before = live.pending_edges.lock().await.dropped();
             // Set only by a sweep that answered and applied every edge it carried.
             let mut edges_complete = false;
             live.note_pulled(applies.iter().filter_map(|c| c.sync_seq()).max(), None);
@@ -1028,8 +1031,9 @@ pub async fn run_reconnect_replay(
             if let Some((rel_max, links)) = held_by_buffered {
                 if !buffer_holds_any(&live.pending_edges, &links).await {
                     sync_state.lock().await.set_rel_cursor(rel_max);
-                    // Every held-back edge attached: the sweep is complete after all.
-                    edges_complete = true;
+                    // Every held-back edge attached: the sweep is complete after all —
+                    // unless the buffer dropped an edge meanwhile, which may be one of them.
+                    edges_complete = live.pending_edges.lock().await.dropped() == dropped_before;
                 }
             }
             // Mentions reconciliation sweep. The node replay reconciles each node's
@@ -1308,10 +1312,10 @@ pub async fn reconcile_membership(
     // — so the membership-only diff never drops it and the cursor catch-up
     // (upsert-only) never re-pulls the now-hidden rows. Probe which of the candidate
     // collections (known ∪ current) are still RLS-visible and treat inaccessible-
-    // but-still-member collections as lost. The probe is fail-safe: on transport
-    // failure OR a suspicious wholesale invisibility (a transient RLS/JWT hiccup
-    // hiding everything), fall back to the membership-only diff so it can never
-    // mass-drop on a blip.
+    // but-still-member collections as lost. The probe is fail-safe: on a suspicious
+    // wholesale invisibility (a transient RLS/JWT hiccup hiding everything) the diff falls back to the membership-only diff so
+    // it can never mass-drop on a blip, and a probe transport/HTTP failure keeps every
+    // loss pending until the next clean probe (gains still apply).
     let candidate: Vec<String> = known
         .iter()
         .chain(current.iter())
@@ -1344,6 +1348,7 @@ pub async fn reconcile_membership(
     } else {
         Vec::new()
     };
+    let mut probe_ok = false;
     let mut delta = match fetch_accessible_collections(
         &http,
         &config.base_url,
@@ -1355,6 +1360,7 @@ pub async fn reconcile_membership(
     .await
     {
         Ok(accessible) => {
+            probe_ok = true;
             let members_accessible: Vec<String> = accessible
                 .iter()
                 .filter(|a| candidate.contains(a))
@@ -1375,10 +1381,23 @@ pub async fn reconcile_membership(
             }
         }
         Err(e) => {
-            warn!(error = %e, "membership reconcile: accessibility probe failed — using membership-only diff");
-            diff_membership(&known, &current)
+            // No evidence of access either way: a collection missing from `current`
+            // may be a sub-collection whose own edge is gone yet still reachable
+            // through its parent, which only the probe can tell. Keep every loss
+            // until the next clean probe; gains are additive and still apply.
+            if sync_state.lock().await.note_collection_probe(true) {
+                warn!(error = %e, "membership reconcile: accessibility probe failed — keeping every loss until the next clean probe");
+            } else {
+                debug!(error = %e, "membership reconcile: accessibility probe still failing — keeping every loss");
+            }
+            let mut d = diff_membership(&known, &current);
+            d.lost.clear();
+            d
         }
     };
+    if probe_ok {
+        sync_state.lock().await.note_collection_probe(false);
+    }
     if hold_losses {
         delta.lost.clear();
     }
@@ -1483,7 +1502,7 @@ pub async fn reconcile_membership(
                 let n = applies.len();
                 let mut all_applied = true;
                 let mut skipped_deletes = 0usize;
-                let pending_edges = Arc::new(Mutex::new(Vec::new()));
+                let pending_edges = Arc::new(Mutex::new(PendingEdges::default()));
                 // Persistent — see the analogous seeding in `run_reconnect_replay`.
                 let order_cache: OrderCache = Arc::new(Mutex::new(
                     EdgeCache::persistent(sync_state)
@@ -3938,6 +3957,53 @@ mod tests {
         assert!(!edges_complete_after_replay(cycle).await);
     }
 
+    async fn held_back_edge_replay(live: &LiveEdges) -> bool {
+        let (ns, sync_state, config, _dir, _requests) =
+            replay_fixture("[]".into(), child_row(), parent_edge_row()).await;
+        sync_state.lock().await.set_rel_cursor(1);
+        let (tx, _rx) = watch::channel(String::new());
+        run_reconnect_replay(
+            &config,
+            "jwt",
+            &ns,
+            &sync_state,
+            CycleToken::mint(),
+            &tx,
+            live,
+        )
+        .await
+        .expect("the node replay answered")
+        .edges_complete
+    }
+
+    /// Held-back edges that later attach (their node is fetched by id) make the
+    /// sweep complete after all.
+    #[tokio::test]
+    async fn held_back_edges_that_later_attach_report_the_edges_complete() {
+        let live = LiveEdges::empty();
+        assert!(held_back_edge_replay(&live).await);
+        assert!(live.pending_edges.lock().await.is_empty());
+    }
+
+    /// An edge dropped from a full buffer while a sweep held edges back may be one of
+    /// them: the held edges no longer show in the buffer, but the sweep is not complete.
+    #[tokio::test]
+    async fn an_edge_dropped_from_a_full_buffer_does_not_report_the_edges_complete() {
+        let live = LiveEdges::empty();
+        {
+            let mut buf = live.pending_edges.lock().await;
+            for i in 0..super::super::apply::MAX_PENDING_EDGES {
+                buf.push(super::super::apply::PendingEdge::HasChild {
+                    child: format!("00000000-0000-4000-8000-{i:012x}"),
+                    parent: REPLAY_SIBLING.into(),
+                    edge_at: None,
+                    order: None,
+                });
+            }
+        }
+        assert!(!held_back_edge_replay(&live).await);
+    }
+
     /// Re-pulling rows an earlier cycle already saw is nothing new, so a held node
     /// cursor does not chain follow-up cycles.
     #[tokio::test]
@@ -5027,18 +5093,16 @@ mod tests {
         }
     }
 
-    /// A failed probe falls back to the membership diff: with membership unchanged
-    /// nothing is dropped, and the foreign private row is not pruned on no evidence.
+    /// A failed probe keeps every loss: membership no longer lists collection 1 (it
+    /// may be a sub-collection whose own edge is gone but still reachable through its
+    /// parent), the probe answers 500 and cannot tell, so nothing is dropped and the
+    /// known set is unchanged. The foreign private row is not pruned either.
     #[tokio::test]
     async fn a_failed_probe_drops_and_prunes_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let (ns, st) = filed_fixture(dir.path(), &[1, 2], &[(1, &[1])]).await;
         st.lock().await.set_bound_person_id(ME, "uid-me");
         private_row(&ns, OTHERS_PRIVATE, OTHER).await;
-        // Membership no longer lists collection 1, and the probe answers 500: the
-        // probe-based rules (loss by hidden row, the new rule, the prune) have no
-        // evidence and do nothing; only the membership-only fallback acts, on
-        // collection 1 alone. Collection 2, still a member, and the foreign row stay.
         let cloud =
             spawn_membership_cloud_full("active", 500, typed(&[1, 2]), colls(&[2]), vec![], vec![])
                 .await;
@@ -5047,9 +5111,54 @@ mod tests {
 
         assert!(ns.get_node(OTHERS_PRIVATE).await.unwrap().is_some());
         assert!(ns.get_node(&coll(2)).await.unwrap().is_some());
-        // The membership-only fallback (unchanged) still acts on the removal itself.
+        assert!(
+            ns.get_node(&coll(1)).await.unwrap().is_some(),
+            "a loss waits for a clean probe, it is not dropped on no evidence"
+        );
+        assert_eq!(st.lock().await.known_collections(), colls(&[1, 2]));
+        assert!(
+            st.lock().await.collection_probe_failing(),
+            "the failed probe opened a failure streak"
+        );
+    }
+
+    /// The kept loss is still pending: the next clean probe (collection 1 hidden,
+    /// not a member any more) drops it.
+    #[tokio::test]
+    async fn a_loss_kept_through_a_failed_probe_drops_on_the_next_clean_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, st) = filed_fixture(dir.path(), &[1, 2], &[(1, &[1])]).await;
+        let failing =
+            spawn_membership_cloud_full("active", 500, typed(&[1, 2]), colls(&[2]), vec![], vec![])
+                .await;
+        reconcile_against(failing, &ns, &st).await;
+        assert!(ns.get_node(&coll(1)).await.unwrap().is_some());
+        assert!(st.lock().await.collection_probe_failing());
+
+        let clean = spawn_membership_cloud(typed(&[2]), colls(&[2]), vec![], vec![]).await;
+        reconcile_against(clean, &ns, &st).await;
+        assert!(
+            !st.lock().await.collection_probe_failing(),
+            "a clean probe ends the failure streak"
+        );
+
         assert!(ns.get_node(&coll(1)).await.unwrap().is_none());
         assert_eq!(st.lock().await.known_collections(), colls(&[2]));
+    }
+
+    /// A failed probe still applies gains: they are additive.
+    #[tokio::test]
+    async fn a_failed_probe_still_applies_a_gain() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, st) = filed_fixture(dir.path(), &[1], &[]).await;
+        let cloud =
+            spawn_membership_cloud_full("active", 500, typed(&[1]), colls(&[1, 7]), vec![], vec![])
+                .await;
+
+        reconcile_against(cloud, &ns, &st).await;
+
+        assert!(st.lock().await.known_collections().contains(&coll(7)));
+        assert!(ns.get_node(&coll(1)).await.unwrap().is_some());
     }
 
     /// Everything the new rule and the prune delete is applied as the sync service:

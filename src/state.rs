@@ -337,6 +337,9 @@ pub struct SyncStateManager {
     /// The `pushed_edits` table is to be emptied on the next [`Self::save`] (the
     /// workspace data was reset).
     pushed_clear_pending: bool,
+    /// The membership reconcile's accessibility probe failed on its last run (a failure
+    /// streak is open). In-memory only; see [`Self::note_collection_probe`].
+    collection_probe_failing: bool,
     /// Serialises "write a node's content, then record its sync point" between the
     /// pull apply and a forced replace-with-cloud: see [`Self::apply_gate`].
     /// In-memory only.
@@ -489,6 +492,7 @@ impl SyncStateManager {
             edges_removed: HashSet::new(),
             pushed_ids,
             pushed_clear_pending: false,
+            collection_probe_failing: false,
             apply_gate: Arc::new(tokio::sync::Mutex::new(())),
             pull_gap_open: false,
             pull_gap_generation: 0,
@@ -1198,6 +1202,20 @@ impl SyncStateManager {
         collections.sort();
         collections.dedup();
         self.state.known_collections = collections;
+    }
+
+    /// Record how the membership reconcile's accessibility probe went. Returns true
+    /// exactly when a failure opens a new streak (so it is logged once per streak); a
+    /// clean probe ends the streak.
+    pub fn note_collection_probe(&mut self, failed: bool) -> bool {
+        let opened = failed && !self.collection_probe_failing;
+        self.collection_probe_failing = failed;
+        opened
+    }
+
+    /// Whether the last accessibility probe failed (a failure streak is open).
+    pub fn collection_probe_failing(&self) -> bool {
+        self.collection_probe_failing
     }
 
     /// The suspect wholesale loss the membership reconcile is waiting to corroborate.
@@ -3011,6 +3029,28 @@ mod tests {
         assert!(mgr.reset_cursors_if_db_changed("epoch-B"));
         assert!(mgr.edge_endpoints(&membership).is_none());
         assert!(mgr.pending_member_removals().is_empty());
+    }
+
+    /// A probe-failure streak is reported once, by the failure that opens it; a clean
+    /// probe ends it, and the next failure opens a new one. The state is per manager
+    /// (per workspace) and not persisted.
+    #[test]
+    fn a_probe_failure_streak_opens_once_and_ends_on_a_clean_probe() {
+        let dir = tempdir().unwrap();
+        let mut mgr = SyncStateManager::load(dir.path().join("sync_state.json")).unwrap();
+        assert!(
+            mgr.note_collection_probe(true),
+            "the first failure opens it"
+        );
+        assert!(!mgr.note_collection_probe(true), "the streak goes on");
+        assert!(!mgr.note_collection_probe(false), "a clean probe ends it");
+        assert!(!mgr.collection_probe_failing());
+        assert!(mgr.note_collection_probe(true), "a new streak opens");
+        let mut other = SyncStateManager::load(dir.path().join("other.json")).unwrap();
+        assert!(
+            other.note_collection_probe(true),
+            "another workspace has its own"
+        );
     }
 
     /// The suspect wholesale loss the reconcile is counting survives a restart, so a

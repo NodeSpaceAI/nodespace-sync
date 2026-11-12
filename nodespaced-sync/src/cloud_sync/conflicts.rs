@@ -2154,7 +2154,7 @@ mod tests {
         let apply = Arc::new(DaemonApply {
             ns: ns.clone(),
             sync_state: r.sync_state.clone(),
-            pending_edges: Arc::new(Mutex::new(Vec::new())),
+            pending_edges: Arc::new(Mutex::new(Default::default())),
             order_cache: Arc::new(Mutex::new(EdgeCache::default())),
             gap_catch_up: Arc::new(tokio::sync::Notify::new()),
         });
@@ -2250,7 +2250,7 @@ mod tests {
         let apply = Arc::new(DaemonApply {
             ns: ns.clone(),
             sync_state: r.sync_state.clone(),
-            pending_edges: Arc::new(Mutex::new(Vec::new())),
+            pending_edges: Arc::new(Mutex::new(Default::default())),
             order_cache: Arc::new(Mutex::new(EdgeCache::default())),
             gap_catch_up: Arc::new(tokio::sync::Notify::new()),
         });
