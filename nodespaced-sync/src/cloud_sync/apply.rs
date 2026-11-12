@@ -28,16 +28,6 @@ use tracing::{debug, error, info, warn};
 /// dropped with a warning rather than growing without limit.
 pub(super) const MAX_PENDING_EDGES: usize = 50_000;
 
-/// How many edges buffers have dropped at the cap, ever (process-wide). A catch-up
-/// compares it before and after to learn whether an edge it held back may have been
-/// dropped rather than attached.
-static EDGES_DROPPED_FROM_FULL_BUFFER: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
-
-pub(super) fn edges_dropped_from_full_buffer() -> u64 {
-    EDGES_DROPPED_FROM_FULL_BUFFER.load(std::sync::atomic::Ordering::Relaxed)
-}
-
 /// Safety cap on the unresolved-mention buffer (see [`PendingMentions`]), for the
 /// same reason as [`MAX_PENDING_EDGES`]: a link to a note that never arrives (outside
 /// this user's access, deleted) must not be remembered without limit. A link dropped
@@ -716,7 +706,7 @@ pub(super) fn link_of(change: &RemoteApply) -> Option<EdgeLink> {
 
 /// Whether the buffer still holds any of `links` (see [`link_of`]).
 pub(super) async fn buffer_holds_any(
-    pending_edges: &Arc<Mutex<Vec<PendingEdge>>>,
+    pending_edges: &Arc<Mutex<PendingEdges>>,
     links: &[EdgeLink],
 ) -> bool {
     let wanted: HashSet<(bool, &str, &str)> = links
@@ -733,7 +723,7 @@ pub(super) async fn buffer_holds_any(
 /// Every node the buffered edges name, each once: the nodes a catch-up can fetch to
 /// let the edges apply.
 pub(super) async fn buffered_edge_endpoints(
-    pending_edges: &Arc<Mutex<Vec<PendingEdge>>>,
+    pending_edges: &Arc<Mutex<PendingEdges>>,
 ) -> Vec<String> {
     let buf = pending_edges.lock().await;
     let mut seen = HashSet::new();
@@ -755,7 +745,7 @@ pub(super) async fn buffered_edge_endpoints(
 /// Drop the buffered edge for `link`, if any: the cloud has since deleted that edge, so
 /// the landing of its missing endpoint must not create it. Reports whether one was held.
 async fn purge_buffered_link(
-    pending_edges: &Arc<Mutex<Vec<PendingEdge>>>,
+    pending_edges: &Arc<Mutex<PendingEdges>>,
     link: (bool, &str, &str),
 ) -> bool {
     let mut buf = pending_edges.lock().await;
@@ -767,10 +757,7 @@ async fn purge_buffered_link(
 /// Drop every buffered `member_of` edge whose deterministic cloud id is `edge_id`: a
 /// delete that carries only the edge id names a buffered edge by this id, which no cache
 /// of applied edges holds because the edge never applied.
-async fn purge_buffered_member_of_by_id(
-    pending_edges: &Arc<Mutex<Vec<PendingEdge>>>,
-    edge_id: &str,
-) {
+async fn purge_buffered_member_of_by_id(pending_edges: &Arc<Mutex<PendingEdges>>, edge_id: &str) {
     pending_edges.lock().await.retain(|held| match held {
         PendingEdge::MemberOf { member, collection } => {
             nodespace_sync::push::postgrest::member_of_edge_id(collection, member) != edge_id
@@ -779,15 +766,46 @@ async fn purge_buffered_member_of_by_id(
     });
 }
 
+/// The buffer of edges waiting for their nodes, with how many it has dropped at the
+/// cap. The count lives with the buffer, under its mutex, so a catch-up can tell
+/// whether an edge it held back may have been dropped rather than attached, without
+/// another buffer's drops (or another test's) being able to change the answer.
+/// Derefs to the plain list.
+#[derive(Default)]
+pub struct PendingEdges {
+    edges: Vec<PendingEdge>,
+    dropped: u64,
+}
+
+impl PendingEdges {
+    /// Edges dropped from this buffer at the cap, ever.
+    pub fn dropped(&self) -> u64 {
+        self.dropped
+    }
+}
+
+impl std::ops::Deref for PendingEdges {
+    type Target = Vec<PendingEdge>;
+    fn deref(&self) -> &Vec<PendingEdge> {
+        &self.edges
+    }
+}
+
+impl std::ops::DerefMut for PendingEdges {
+    fn deref_mut(&mut self) -> &mut Vec<PendingEdge> {
+        &mut self.edges
+    }
+}
+
 /// Put `edge` into the buffer. The same link is held once: a catch-up that pulls an
 /// edge again (its cursor is held while the edge cannot apply) replaces the entry
 /// instead of adding another, so repeated catch-ups never grow the buffer.
-fn buffer_edge(buf: &mut Vec<PendingEdge>, edge: PendingEdge) {
+fn buffer_edge(buf: &mut PendingEdges, edge: PendingEdge) {
     // One pass, no allocation: this runs once per buffered edge, under the buffer lock.
     buf.retain(|held| held.link_key() != edge.link_key());
     if buf.len() >= MAX_PENDING_EDGES {
-        buf.remove(0);
-        EDGES_DROPPED_FROM_FULL_BUFFER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        buf.edges.remove(0);
+        buf.dropped += 1;
         warn!(
             cap = MAX_PENDING_EDGES,
             "apply: pending-edge buffer full — dropped the oldest orphan"
@@ -802,7 +820,7 @@ fn buffer_edge(buf: &mut Vec<PendingEdge>, edge: PendingEdge) {
 /// held entry stays (a retry that failed again must not undo an edge buffered while
 /// it ran). With `replace` a re-pulled link moves to the back; at the cap the oldest
 /// entries go first, with a warning.
-fn buffer_edges(buf: &mut Vec<PendingEdge>, edges: Vec<PendingEdge>, replace: bool) {
+fn buffer_edges(buf: &mut PendingEdges, edges: Vec<PendingEdge>, replace: bool) {
     if edges.is_empty() {
         return;
     }
@@ -842,8 +860,7 @@ fn buffer_edges(buf: &mut Vec<PendingEdge>, edges: Vec<PendingEdge>, replace: bo
         let from_buf = excess.min(buf.len());
         buf.drain(..from_buf);
         fresh.drain(..(excess - from_buf));
-        EDGES_DROPPED_FROM_FULL_BUFFER
-            .fetch_add(excess as u64, std::sync::atomic::Ordering::Relaxed);
+        buf.dropped += excess as u64;
         warn!(
             cap = MAX_PENDING_EDGES,
             dropped = excess,
@@ -860,7 +877,7 @@ fn buffer_edges(buf: &mut Vec<PendingEdge>, edges: Vec<PendingEdge>, replace: bo
 /// siblings whose orders only the other path knows (it would land at the end).
 #[derive(Clone)]
 pub struct LiveEdges {
-    pub pending_edges: Arc<Mutex<Vec<PendingEdge>>>,
+    pub pending_edges: Arc<Mutex<PendingEdges>>,
     pub order_cache: OrderCache,
     /// Nodes a catch-up asked the cloud for by id (to let buffered edges apply) and
     /// that did not land, with when: deleted, not readable by this person, or late.
@@ -895,7 +912,7 @@ pub(super) async fn note_cloud_order(cache: &OrderCache, parent: &str, child: &s
 
 impl LiveEdges {
     /// The live path's state, shared with the catch-up cycles.
-    pub fn new(pending_edges: Arc<Mutex<Vec<PendingEdge>>>, order_cache: OrderCache) -> Self {
+    pub fn new(pending_edges: Arc<Mutex<PendingEdges>>, order_cache: OrderCache) -> Self {
         Self {
             pending_edges,
             order_cache,
@@ -933,7 +950,7 @@ impl LiveEdges {
     #[cfg(test)]
     pub fn empty() -> Self {
         Self::new(
-            Arc::new(Mutex::new(Vec::new())),
+            Arc::new(Mutex::new(PendingEdges::default())),
             Arc::new(Mutex::new(EdgeCache::default())),
         )
     }
@@ -1603,7 +1620,7 @@ pub struct DaemonApply {
     /// invisible under its parent (e.g. a date-page line typed in the other window
     /// that never appears here). Buffered as `(child, parent)` and retried when
     /// the missing node lands. Replaces the never-implemented T10 sweep.
-    pub pending_edges: Arc<Mutex<Vec<PendingEdge>>>,
+    pub pending_edges: Arc<Mutex<PendingEdges>>,
     /// Authoritative cloud sibling order for has_child edges (S2).
     pub order_cache: OrderCache,
     /// Raised when the realtime subscription is fully restored after an
@@ -2063,7 +2080,7 @@ fn first_report_of(key: &str) -> bool {
 /// carry no `sync_seq`, and an edge can legitimately race ahead of its node rows).
 pub async fn apply_change(
     ns: &Arc<NodeService>,
-    pending_edges: &Arc<Mutex<Vec<PendingEdge>>>,
+    pending_edges: &Arc<Mutex<PendingEdges>>,
     order_cache: &OrderCache,
     change: RemoteApply,
 ) -> Result<Applied, ()> {
@@ -2496,7 +2513,7 @@ pub fn cold_rel_cursor_advance(outcome: &ColdRelSweep, rel_max: Option<u64>) -> 
 /// (the rel sweep holds one).
 pub async fn apply_cold_rel_sweep_batched(
     ns: &Arc<NodeService>,
-    pending_edges: &Arc<Mutex<Vec<PendingEdge>>>,
+    pending_edges: &Arc<Mutex<PendingEdges>>,
     order_cache: &OrderCache,
     rel_applies: &[RemoteApply],
 ) -> ColdRelSweep {
@@ -3217,7 +3234,7 @@ async fn apply_has_child(
 /// re-buffered forever.
 async fn drain_pending_edges(
     ns: &Arc<NodeService>,
-    pending_edges: &Arc<Mutex<Vec<PendingEdge>>>,
+    pending_edges: &Arc<Mutex<PendingEdges>>,
     order_cache: &OrderCache,
     node_id: &str,
 ) {
@@ -3234,7 +3251,7 @@ async fn drain_pending_edges(
 /// one pass over the buffer, however many nodes the page brought.
 async fn drain_pending_edges_for(
     ns: &Arc<NodeService>,
-    pending_edges: &Arc<Mutex<Vec<PendingEdge>>>,
+    pending_edges: &Arc<Mutex<PendingEdges>>,
     order_cache: &OrderCache,
     landed: &HashSet<String>,
 ) {
@@ -3254,7 +3271,7 @@ async fn drain_pending_edges_for(
                 rest.push(edge);
             }
         }
-        *buf = rest;
+        **buf = rest;
         ready
     };
     // Edges still not applicable go back together once the pass is done, keeping any
@@ -4068,7 +4085,7 @@ async fn derive_content_title(
 /// advancing the caught-up watermark and stopping on the first failure.
 async fn apply_page_per_row(
     ns: &Arc<NodeService>,
-    pending_edges: &Arc<Mutex<Vec<PendingEdge>>>,
+    pending_edges: &Arc<Mutex<PendingEdges>>,
     order_cache: &OrderCache,
     page: &[RemoteApply],
 ) -> PageApplyOutcome {
@@ -4138,7 +4155,7 @@ async fn apply_page_per_row(
 ///   attach once the page has committed.
 pub async fn apply_node_upserts_batched(
     ns: &Arc<NodeService>,
-    pending_edges: &Arc<Mutex<Vec<PendingEdge>>>,
+    pending_edges: &Arc<Mutex<PendingEdges>>,
     order_cache: &OrderCache,
     page: &[RemoteApply],
 ) -> PageApplyOutcome {
@@ -4629,7 +4646,7 @@ mod tests {
     #[tokio::test]
     async fn a_buffered_edge_keeps_its_order_when_the_cache_forgot_it() {
         let (ns, _dir) = test_ns().await;
-        let pe = Arc::new(Mutex::new(Vec::new()));
+        let pe = Arc::new(Mutex::new(PendingEdges::default()));
         let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
         let (p, a, b) = (
             "00000000-0000-4000-8000-0000000a0011",
@@ -4760,7 +4777,7 @@ mod tests {
             DaemonApply {
                 ns,
                 sync_state: Arc::new(Mutex::new(state)),
-                pending_edges: Arc::new(Mutex::new(Vec::new())),
+                pending_edges: Arc::new(Mutex::new(PendingEdges::default())),
                 order_cache: Arc::new(Mutex::new(EdgeCache::default())),
                 gap_catch_up: Arc::new(Notify::new()),
             },
@@ -5446,7 +5463,7 @@ mod tests {
             "2099-01-02T00:00:00Z",
             10,
         )];
-        let pe = Arc::new(Mutex::new(Vec::new()));
+        let pe = Arc::new(Mutex::new(PendingEdges::default()));
         let out = with_task_journal(journal.clone(), async {
             with_task_sync_state(state, async {
                 apply_node_upserts_batched(&apply.ns, &pe, &apply.order_cache, &page).await
@@ -5522,7 +5539,7 @@ mod tests {
                 "2000-01-01T00:00:00Z",
                 10,
             )];
-            let pe = Arc::new(Mutex::new(Vec::new()));
+            let pe = Arc::new(Mutex::new(PendingEdges::default()));
             let out = with_task_sync_state(state, async {
                 apply_node_upserts_batched(&apply.ns, &pe, &apply.order_cache, &page).await
             })
@@ -5782,7 +5799,7 @@ mod tests {
     async fn journal_gained_collection_replay_row_is_not_journaled() {
         let (apply, dir) = daemon_apply(0).await;
         bind_now(&apply).await;
-        let pe = Arc::new(Mutex::new(Vec::new()));
+        let pe = Arc::new(Mutex::new(PendingEdges::default()));
         let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
         // Exactly what the gained loop does per row.
         assert!(
@@ -5909,7 +5926,7 @@ mod tests {
     }
 
     async fn rv2_gain(apply: &DaemonApply, change: RemoteApply) {
-        let pe = Arc::new(Mutex::new(Vec::new()));
+        let pe = Arc::new(Mutex::new(PendingEdges::default()));
         let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
         assert!(
             super::super::reconnect::apply_gained_row(
@@ -6326,7 +6343,7 @@ mod tests {
                 .map_err(|e| e.to_string())
                 .unwrap(),
         ));
-        let pending_edges = Arc::new(Mutex::new(Vec::new()));
+        let pending_edges = Arc::new(Mutex::new(PendingEdges::default()));
         let order_cache: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
 
         // Both endpoints already landed (the node replay runs before the edge
@@ -6425,7 +6442,7 @@ mod tests {
                 .map_err(|e| e.to_string())
                 .unwrap(),
         ));
-        let pending_edges = Arc::new(Mutex::new(Vec::new()));
+        let pending_edges = Arc::new(Mutex::new(PendingEdges::default()));
         let order_cache: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
         let coll = "00000000-0000-4000-8000-000000b00001";
         let member = "00000000-0000-4000-8000-000000b00010";
@@ -6523,7 +6540,7 @@ mod tests {
                 .map_err(|e| e.to_string())
                 .unwrap(),
         ));
-        let pending_edges = Arc::new(Mutex::new(Vec::new()));
+        let pending_edges = Arc::new(Mutex::new(PendingEdges::default()));
         let order_cache: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
 
         // Collection present, member node NOT yet applied.
@@ -6630,7 +6647,7 @@ mod tests {
             ));
             let order_cache: OrderCache =
                 Arc::new(Mutex::new(EdgeCache::persistent(&sync_state).await));
-            let pending_edges = Arc::new(Mutex::new(Vec::new()));
+            let pending_edges = Arc::new(Mutex::new(PendingEdges::default()));
 
             let applied = apply_change(
                 &ns,
@@ -6664,7 +6681,7 @@ mod tests {
         let sync_state_2 = Arc::new(Mutex::new(SyncStateManager::load(state_path).unwrap()));
         let order_cache_2: OrderCache =
             Arc::new(Mutex::new(EdgeCache::persistent(&sync_state_2).await));
-        let pending_edges_2 = Arc::new(Mutex::new(Vec::new()));
+        let pending_edges_2 = Arc::new(Mutex::new(PendingEdges::default()));
 
         apply_change(
             &ns,
@@ -6751,7 +6768,7 @@ mod tests {
                 .map_err(|e| e.to_string())
                 .unwrap(),
         ));
-        let pending_edges = Arc::new(Mutex::new(Vec::new()));
+        let pending_edges = Arc::new(Mutex::new(PendingEdges::default()));
         let order_cache: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
 
         // A collection, a root parent, and a child filed UNDER the parent — the child
@@ -6844,7 +6861,7 @@ mod tests {
                 .map_err(|e| e.to_string())
                 .unwrap(),
         ));
-        let pending_edges = Arc::new(Mutex::new(Vec::new()));
+        let pending_edges = Arc::new(Mutex::new(PendingEdges::default()));
         let order_cache: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
 
         // Two collections with A already a member of B. Filing B member_of A would
@@ -7014,7 +7031,7 @@ mod tests {
     #[tokio::test]
     async fn batched_apply_cold_creates_all_and_reports_watermark() {
         let (ns, _dir) = test_ns().await;
-        let pe = Arc::new(Mutex::new(Vec::new()));
+        let pe = Arc::new(Mutex::new(PendingEdges::default()));
         let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
         let page = vec![
             upsert(
@@ -7086,7 +7103,7 @@ mod tests {
     #[tokio::test]
     async fn batched_apply_updates_behind_and_skips_local_newer() {
         let (ns, _dir) = test_ns().await;
-        let pe = Arc::new(Mutex::new(Vec::new()));
+        let pe = Arc::new(Mutex::new(PendingEdges::default()));
         let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
         // Both seeded at version 1 with a "now" modified_at.
         ns.create_node(Node::new_with_id(
@@ -7365,7 +7382,7 @@ mod tests {
             "2099-01-01T00:00:00Z",
             9,
         )];
-        let pe = Arc::new(Mutex::new(Vec::new()));
+        let pe = Arc::new(Mutex::new(PendingEdges::default()));
 
         let out = with_task_journal(journal.clone(), async {
             apply_node_upserts_batched(&apply.ns, &pe, &apply.order_cache, &page).await
@@ -8070,7 +8087,7 @@ mod tests {
     #[tokio::test]
     async fn the_batched_replay_applies_a_newer_cloud_text_over_a_moved_row() {
         let (ns, _dir) = test_ns().await;
-        let pe = Arc::new(Mutex::new(Vec::new()));
+        let pe = Arc::new(Mutex::new(PendingEdges::default()));
         let state = Arc::new(Mutex::new(
             SyncStateManager::load(_dir.path().join("sync_state.json")).unwrap(),
         ));
@@ -8116,7 +8133,7 @@ mod tests {
     #[tokio::test]
     async fn batched_apply_reports_the_declined_rows_and_not_the_echo() {
         let (ns, _dir) = test_ns().await;
-        let pe = Arc::new(Mutex::new(Vec::new()));
+        let pe = Arc::new(Mutex::new(PendingEdges::default()));
         let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
         for (id, content) in [
             ("00000000-0000-4000-8000-000000b0001a", "old"),
@@ -8222,7 +8239,7 @@ mod tests {
     #[tokio::test]
     async fn batched_apply_update_clears_child_title() {
         let (ns, _dir) = test_ns().await;
-        let pe = Arc::new(Mutex::new(Vec::new()));
+        let pe = Arc::new(Mutex::new(PendingEdges::default()));
         let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
         ns.create_node(Node::new_with_id(
             "00000000-0000-4000-8000-000000b0000c".into(),
@@ -8284,7 +8301,7 @@ mod tests {
     #[tokio::test]
     async fn batched_apply_mixed_page_create_update_skip_tombstone() {
         let (ns, _dir) = test_ns().await;
-        let pe = Arc::new(Mutex::new(Vec::new()));
+        let pe = Arc::new(Mutex::new(PendingEdges::default()));
         let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
         ns.create_node(Node::new_with_id(
             "00000000-0000-4000-8000-000000b0000f".into(),
@@ -8355,7 +8372,7 @@ mod tests {
     #[tokio::test]
     async fn batched_apply_falls_back_on_non_upsert_change() {
         let (ns, _dir) = test_ns().await;
-        let pe = Arc::new(Mutex::new(Vec::new()));
+        let pe = Arc::new(Mutex::new(PendingEdges::default()));
         let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
         let page = vec![
             upsert(
@@ -8407,7 +8424,7 @@ mod tests {
     #[tokio::test]
     async fn cold_rel_sweep_batches_has_child_in_cloud_order() {
         let (ns, _dir) = test_ns().await;
-        let pe = Arc::new(Mutex::new(Vec::new()));
+        let pe = Arc::new(Mutex::new(PendingEdges::default()));
         let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
         for id in [
             "00000000-0000-4000-8000-000000b0000b",
@@ -8488,7 +8505,7 @@ mod tests {
     #[tokio::test]
     async fn cold_rel_sweep_bails_when_has_child_lacks_order() {
         let (ns, _dir) = test_ns().await;
-        let pe = Arc::new(Mutex::new(Vec::new()));
+        let pe = Arc::new(Mutex::new(PendingEdges::default()));
         let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
         for id in [
             "00000000-0000-4000-8000-000000b0000b",
@@ -8523,7 +8540,7 @@ mod tests {
     #[tokio::test]
     async fn cold_rel_sweep_batches_member_of() {
         let (ns, _dir) = test_ns().await;
-        let pe = Arc::new(Mutex::new(Vec::new()));
+        let pe = Arc::new(Mutex::new(PendingEdges::default()));
         let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
         ns.create_node(Node::new_with_id(
             "00000000-0000-4000-8000-000000b00001".into(),
@@ -8572,7 +8589,7 @@ mod tests {
     #[tokio::test]
     async fn a_pull_does_not_put_back_a_membership_whose_removal_is_still_owed() {
         let (ns, dir) = test_ns().await;
-        let pe = Arc::new(Mutex::new(Vec::new()));
+        let pe = Arc::new(Mutex::new(PendingEdges::default()));
         let state = Arc::new(Mutex::new(
             SyncStateManager::load(dir.path().join("state.json")).unwrap(),
         ));
@@ -8643,7 +8660,7 @@ mod tests {
     #[tokio::test]
     async fn a_live_member_of_edge_before_its_member_is_buffered_and_lands_later() {
         let (ns, _dir) = test_ns().await;
-        let pe = Arc::new(Mutex::new(Vec::new()));
+        let pe = Arc::new(Mutex::new(PendingEdges::default()));
         let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
         let coll = "00000000-0000-4000-8000-000000b00001";
         let member = "00000000-0000-4000-8000-000000b00011";
@@ -8709,7 +8726,7 @@ mod tests {
         let member_id = nodespace_sync::push::postgrest::member_of_edge_id(coll, member);
         for shape in 0..3 {
             let (ns, _dir) = test_ns().await;
-            let pe = Arc::new(Mutex::new(Vec::new()));
+            let pe = Arc::new(Mutex::new(PendingEdges::default()));
             let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
             for (id, ty) in [(coll, "collection"), (parent, "text")] {
                 ns.create_node(Node::new_with_id(
@@ -8884,7 +8901,7 @@ mod tests {
     #[tokio::test]
     async fn a_member_of_delete_with_the_full_record_forgets_the_recorded_endpoints() {
         let (ns, dir) = test_ns().await;
-        let pe = Arc::new(Mutex::new(Vec::new()));
+        let pe = Arc::new(Mutex::new(PendingEdges::default()));
         let state = Arc::new(Mutex::new(
             SyncStateManager::load(dir.path().join("state.json")).unwrap(),
         ));
@@ -8943,7 +8960,7 @@ mod tests {
     #[tokio::test]
     async fn cold_rel_sweep_defers_member_of_with_missing_endpoint() {
         let (ns, _dir) = test_ns().await;
-        let pe = Arc::new(Mutex::new(Vec::new()));
+        let pe = Arc::new(Mutex::new(PendingEdges::default()));
         let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
         ns.create_node(Node::new_with_id(
             "00000000-0000-4000-8000-000000b00001".into(),
@@ -9051,7 +9068,7 @@ mod tests {
     #[tokio::test]
     async fn cold_rel_sweep_deferred_cursor_holds_before_deferred_edge() {
         let (ns, _dir) = test_ns().await;
-        let pe = Arc::new(Mutex::new(Vec::new()));
+        let pe = Arc::new(Mutex::new(PendingEdges::default()));
         let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
         ns.create_node(Node::new_with_id(
             "00000000-0000-4000-8000-000000b00001".into(),
@@ -9129,7 +9146,7 @@ mod tests {
     #[tokio::test]
     async fn drain_drops_permanently_rejected_member_of() {
         let (ns, _dir) = test_ns().await;
-        let pe = Arc::new(Mutex::new(Vec::new()));
+        let pe = Arc::new(Mutex::new(PendingEdges::default()));
         let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
         ns.create_node(Node::new_with_id(
             "00000000-0000-4000-8000-000000b00001".into(),
@@ -9193,7 +9210,7 @@ mod tests {
     #[tokio::test]
     async fn a_drained_member_of_edge_is_recorded_as_a_cloud_edge() {
         let (ns, _dir) = test_ns().await;
-        let pe = Arc::new(Mutex::new(Vec::new()));
+        let pe = Arc::new(Mutex::new(PendingEdges::default()));
         let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
         let coll = "00000000-0000-4000-8000-000000b00001";
         let member = "00000000-0000-4000-8000-000000b00010";
@@ -9229,7 +9246,7 @@ mod tests {
     #[tokio::test]
     async fn cold_rel_sweep_member_of_non_root_bails_to_per_row() {
         let (ns, _dir) = test_ns().await;
-        let pe = Arc::new(Mutex::new(Vec::new()));
+        let pe = Arc::new(Mutex::new(PendingEdges::default()));
         let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
         ns.create_node(Node::new_with_id(
             "00000000-0000-4000-8000-000000b00001".into(),
@@ -9554,7 +9571,7 @@ mod tests {
     async fn a_mention_into_a_note_that_lands_later_appears_on_the_live_path() {
         let dir = tempfile::tempdir().unwrap();
         let ns = sync_ns(dir.path()).await;
-        let pe = Arc::new(Mutex::new(Vec::new()));
+        let pe = Arc::new(Mutex::new(PendingEdges::default()));
         let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
         let content = format!("See [Target](nodespace://{TGT_ID}) for details");
 
@@ -9588,7 +9605,7 @@ mod tests {
     async fn a_mention_into_a_note_on_a_later_page_appears_on_the_batched_path() {
         let dir = tempfile::tempdir().unwrap();
         let ns = sync_ns(dir.path()).await;
-        let pe = Arc::new(Mutex::new(Vec::new()));
+        let pe = Arc::new(Mutex::new(PendingEdges::default()));
         let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
         let content = format!("See [Target](nodespace://{TGT_ID}) for details");
 
@@ -9654,7 +9671,7 @@ mod tests {
     async fn a_pulled_mention_edge_is_made_when_both_nodes_and_the_marker_are_here() {
         let dir = tempfile::tempdir().unwrap();
         let ns = sync_ns(dir.path()).await;
-        let pe = Arc::new(Mutex::new(Vec::new()));
+        let pe = Arc::new(Mutex::new(PendingEdges::default()));
         let oc = fresh_cache();
         source_with_marker_and_no_edge(&ns).await;
         plain_target(&ns).await;
@@ -9679,7 +9696,7 @@ mod tests {
     async fn a_pulled_mention_edge_waits_for_its_target() {
         let dir = tempfile::tempdir().unwrap();
         let ns = sync_ns(dir.path()).await;
-        let pe = Arc::new(Mutex::new(Vec::new()));
+        let pe = Arc::new(Mutex::new(PendingEdges::default()));
         let oc = fresh_cache();
         source_with_marker_and_no_edge(&ns).await;
 
@@ -9706,7 +9723,7 @@ mod tests {
     async fn a_pulled_mention_edge_waits_for_its_source() {
         let dir = tempfile::tempdir().unwrap();
         let ns = sync_ns(dir.path()).await;
-        let pe = Arc::new(Mutex::new(Vec::new()));
+        let pe = Arc::new(Mutex::new(PendingEdges::default()));
         let oc = fresh_cache();
         plain_target(&ns).await;
 
@@ -9733,7 +9750,7 @@ mod tests {
     async fn content_wins_over_a_pulled_mention_edge() {
         let dir = tempfile::tempdir().unwrap();
         let ns = sync_ns(dir.path()).await;
-        let pe = Arc::new(Mutex::new(Vec::new()));
+        let pe = Arc::new(Mutex::new(PendingEdges::default()));
         let oc = fresh_cache();
         ns.create_node(Node::new_with_id(
             SRC_ID.into(),
@@ -9769,7 +9786,7 @@ mod tests {
     async fn a_pulled_mention_edge_is_not_made_for_a_removed_endpoint() {
         let dir = tempfile::tempdir().unwrap();
         let ns = sync_ns(dir.path()).await;
-        let pe = Arc::new(Mutex::new(Vec::new()));
+        let pe = Arc::new(Mutex::new(PendingEdges::default()));
         let oc = fresh_cache();
         source_with_marker_and_no_edge(&ns).await;
         plain_target(&ns).await;
@@ -9804,7 +9821,7 @@ mod tests {
     async fn a_mention_edge_delete_by_id_resolves_through_the_recorded_endpoints() {
         let dir = tempfile::tempdir().unwrap();
         let ns = sync_ns(dir.path()).await;
-        let pe = Arc::new(Mutex::new(Vec::new()));
+        let pe = Arc::new(Mutex::new(PendingEdges::default()));
         let oc = fresh_cache();
         source_with_marker_and_no_edge(&ns).await;
         plain_target(&ns).await;
@@ -9837,7 +9854,7 @@ mod tests {
     async fn a_mention_edge_delete_row_removes_the_local_edge() {
         let dir = tempfile::tempdir().unwrap();
         let ns = sync_ns(dir.path()).await;
-        let pe = Arc::new(Mutex::new(Vec::new()));
+        let pe = Arc::new(Mutex::new(PendingEdges::default()));
         let oc = fresh_cache();
         source_with_marker_and_no_edge(&ns).await;
         plain_target(&ns).await;
@@ -9861,7 +9878,7 @@ mod tests {
     async fn a_mention_edge_delete_leaves_the_edge_while_the_marker_is_held() {
         let dir = tempfile::tempdir().unwrap();
         let ns = sync_ns(dir.path()).await;
-        let pe = Arc::new(Mutex::new(Vec::new()));
+        let pe = Arc::new(Mutex::new(PendingEdges::default()));
         let oc = fresh_cache();
         source_with_marker_and_no_edge(&ns).await;
         plain_target(&ns).await;
@@ -9897,7 +9914,7 @@ mod tests {
     async fn a_waiting_mention_is_not_made_after_its_source_dropped_the_link() {
         let dir = tempfile::tempdir().unwrap();
         let ns = sync_ns(dir.path()).await;
-        let pe = Arc::new(Mutex::new(Vec::new()));
+        let pe = Arc::new(Mutex::new(PendingEdges::default()));
         let oc = fresh_cache();
         let content = format!("See [Target](nodespace://{TGT_ID}) for details");
 
@@ -9927,7 +9944,7 @@ mod tests {
     async fn a_waiting_mention_of_a_deleted_source_is_forgotten() {
         let dir = tempfile::tempdir().unwrap();
         let ns = sync_ns(dir.path()).await;
-        let pe = Arc::new(Mutex::new(Vec::new()));
+        let pe = Arc::new(Mutex::new(PendingEdges::default()));
         let oc = fresh_cache();
         let two = format!("[a](nodespace://{TGT_ID}) [b](nodespace://{TGT2_ID})");
 
@@ -9953,7 +9970,7 @@ mod tests {
     async fn several_sources_waiting_on_one_target_are_all_linked() {
         let dir = tempfile::tempdir().unwrap();
         let ns = sync_ns(dir.path()).await;
-        let pe = Arc::new(Mutex::new(Vec::new()));
+        let pe = Arc::new(Mutex::new(PendingEdges::default()));
         let oc = fresh_cache();
         let content = format!("See [Target](nodespace://{TGT_ID})");
 
@@ -9976,7 +9993,7 @@ mod tests {
     async fn one_source_with_several_missing_targets_gets_each_link_as_it_lands() {
         let dir = tempfile::tempdir().unwrap();
         let ns = sync_ns(dir.path()).await;
-        let pe = Arc::new(Mutex::new(Vec::new()));
+        let pe = Arc::new(Mutex::new(PendingEdges::default()));
         let oc = fresh_cache();
         let two = format!("[a](nodespace://{TGT_ID}) [b](nodespace://{TGT2_ID})");
 
@@ -10006,7 +10023,7 @@ mod tests {
     async fn a_link_to_a_withheld_chat_is_not_registered() {
         let dir = tempfile::tempdir().unwrap();
         let ns = sync_ns(dir.path()).await;
-        let pe = Arc::new(Mutex::new(Vec::new()));
+        let pe = Arc::new(Mutex::new(PendingEdges::default()));
         let gate = ChatGate::by_type_only();
         gate.note_chat(TGT_ID);
         let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default().with_chat_gate(gate)));
@@ -10035,7 +10052,7 @@ mod tests {
     async fn a_retained_local_row_keeps_its_mention_when_the_older_cloud_text_has_none() {
         let dir = tempfile::tempdir().unwrap();
         let ns = sync_ns(dir.path()).await;
-        let pe = Arc::new(Mutex::new(Vec::new()));
+        let pe = Arc::new(Mutex::new(PendingEdges::default()));
         let oc = fresh_cache();
         ns.create_node(Node::new_with_id(
             TGT_ID.into(),
@@ -10178,7 +10195,7 @@ mod tests {
     async fn convergence_never_rejects_duplicate_upsert() {
         let dir = tempfile::tempdir().unwrap();
         let ns = sync_ns(dir.path()).await;
-        let pending_edges = Arc::new(Mutex::new(Vec::new()));
+        let pending_edges = Arc::new(Mutex::new(PendingEdges::default()));
         let order_cache: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
 
         let first = apply_change(
@@ -10238,7 +10255,7 @@ mod tests {
     async fn applied_duplicate_is_marked() {
         let dir = tempfile::tempdir().unwrap();
         let ns = sync_ns(dir.path()).await;
-        let pending_edges = Arc::new(Mutex::new(Vec::new()));
+        let pending_edges = Arc::new(Mutex::new(PendingEdges::default()));
         let order_cache: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
 
         // An existing local person, then a colliding one arrives via pull.
@@ -10277,7 +10294,7 @@ mod tests {
     async fn non_colliding_or_empty_value_sets_no_marker() {
         let dir = tempfile::tempdir().unwrap();
         let ns = sync_ns(dir.path()).await;
-        let pending_edges = Arc::new(Mutex::new(Vec::new()));
+        let pending_edges = Arc::new(Mutex::new(PendingEdges::default()));
         let order_cache: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
 
         ns.create_node(Node::new_with_id(
@@ -10402,7 +10419,7 @@ mod tests {
     #[tokio::test]
     async fn batched_apply_marks_converged_duplicate() {
         let (ns, _dir) = test_ns().await;
-        let pe = Arc::new(Mutex::new(Vec::new()));
+        let pe = Arc::new(Mutex::new(PendingEdges::default()));
         let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
 
         let mut first = person_upsert(
@@ -10531,7 +10548,7 @@ mod tests {
     async fn a_pull_never_writes_or_deletes_the_settings_node() {
         use nodespace_sync::device_local::SETTINGS_NODE_ID;
         let (ns, _dir) = bound_settings_ns().await;
-        let pe = Arc::new(Mutex::new(Vec::new()));
+        let pe = Arc::new(Mutex::new(PendingEdges::default()));
         let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
         let before = ns.get_node(SETTINGS_NODE_ID).await.unwrap().unwrap();
 
@@ -10565,7 +10582,7 @@ mod tests {
     #[tokio::test]
     async fn a_pull_never_replaces_the_extensions_own_schema_or_its_text() {
         let (ns, _dir) = bound_settings_ns().await;
-        let pe = Arc::new(Mutex::new(Vec::new()));
+        let pe = Arc::new(Mutex::new(PendingEdges::default()));
         let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
         let schema_id = nodespace_sync::device_local::EXTENSION_SCHEMA_IDS[0];
         let schema = ns.get_node(schema_id).await.unwrap().unwrap();
@@ -10656,7 +10673,7 @@ mod tests {
     async fn a_batched_replay_skips_the_settings_node_and_applies_the_rest() {
         use nodespace_sync::device_local::SETTINGS_NODE_ID;
         let (ns, _dir) = bound_settings_ns().await;
-        let pe = Arc::new(Mutex::new(Vec::new()));
+        let pe = Arc::new(Mutex::new(PendingEdges::default()));
         let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
         let before = ns.get_node(SETTINGS_NODE_ID).await.unwrap().unwrap();
         let ordinary = "00000000-0000-4000-8000-0000000d0002";
@@ -10690,7 +10707,7 @@ mod tests {
     async fn a_pull_never_adds_or_removes_an_edge_on_the_settings_node() {
         use nodespace_sync::device_local::SETTINGS_NODE_ID;
         let (ns, _dir) = bound_settings_ns().await;
-        let pe = Arc::new(Mutex::new(Vec::new()));
+        let pe = Arc::new(Mutex::new(PendingEdges::default()));
         let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
         let owner = ns.get_local_person().await.unwrap().expect("an owner").id;
         let parent = "00000000-0000-4000-8000-0000000d0003";
@@ -10781,7 +10798,7 @@ mod tests {
     async fn tombstone_apply_journals_delete_wins() {
         let (ns, dir) = test_ns().await;
         let journal = test_journal(dir.path());
-        let pe = Arc::new(Mutex::new(Vec::new()));
+        let pe = Arc::new(Mutex::new(PendingEdges::default()));
         let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
         local_text(&ns, JID, "my unsent edit").await;
 
@@ -11576,7 +11593,7 @@ mod tests {
     async fn batched_tombstone_journals_delete_wins() {
         let (ns, dir) = test_ns().await;
         let journal = test_journal(dir.path());
-        let pe = Arc::new(Mutex::new(Vec::new()));
+        let pe = Arc::new(Mutex::new(PendingEdges::default()));
         let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
         local_text(&ns, JID, "my unsent edit").await;
 
@@ -11598,7 +11615,7 @@ mod tests {
     async fn tombstone_over_an_empty_node_journals_nothing() {
         let (ns, dir) = test_ns().await;
         let journal = test_journal(dir.path());
-        let pe = Arc::new(Mutex::new(Vec::new()));
+        let pe = Arc::new(Mutex::new(PendingEdges::default()));
         let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
         ns.create_node(Node::new_with_id(
             JID.into(),
@@ -11626,7 +11643,7 @@ mod tests {
     async fn version_tie_with_a_later_cloud_write_journals_occ() {
         let (ns, dir) = test_ns().await;
         let journal = test_journal(dir.path());
-        let pe = Arc::new(Mutex::new(Vec::new()));
+        let pe = Arc::new(Mutex::new(PendingEdges::default()));
         let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
         local_text(&ns, JID, "mine").await;
         let local_v = ns.get_node(JID).await.unwrap().unwrap().version;
@@ -11657,7 +11674,7 @@ mod tests {
     async fn version_tie_with_a_later_local_write_journals_nothing() {
         let (ns, dir) = test_ns().await;
         let journal = test_journal(dir.path());
-        let pe = Arc::new(Mutex::new(Vec::new()));
+        let pe = Arc::new(Mutex::new(PendingEdges::default()));
         let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
         local_text(&ns, JID, "mine").await;
         let local_v = ns.get_node(JID).await.unwrap().unwrap().version;
@@ -11683,7 +11700,7 @@ mod tests {
     async fn batched_version_tie_journals_occ() {
         let (ns, dir) = test_ns().await;
         let journal = test_journal(dir.path());
-        let pe = Arc::new(Mutex::new(Vec::new()));
+        let pe = Arc::new(Mutex::new(PendingEdges::default()));
         let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
         local_text(&ns, JID, "mine").await;
         let local_v = ns.get_node(JID).await.unwrap().unwrap().version;
@@ -11797,7 +11814,7 @@ mod tests {
             ConflictJournal::DEFAULT_MAX_BYTES,
             nodespace_sync::conflict_journal::notice_channel(),
         ));
-        let pe = Arc::new(Mutex::new(Vec::new()));
+        let pe = Arc::new(Mutex::new(PendingEdges::default()));
         let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
         local_text(&ns, JID, "my unsent edit").await;
 
@@ -11854,7 +11871,7 @@ mod tests {
         for batched in [false, true] {
             let (ns, dir) = test_ns().await;
             let journal = test_journal(dir.path());
-            let pe = Arc::new(Mutex::new(Vec::new()));
+            let pe = Arc::new(Mutex::new(PendingEdges::default()));
             let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
             let (root, child, grandchild) = tree(&ns).await;
 
@@ -11886,7 +11903,7 @@ mod tests {
     async fn hard_delete_journals_the_whole_cascaded_subtree() {
         let (ns, dir) = test_ns().await;
         let journal = test_journal(dir.path());
-        let pe = Arc::new(Mutex::new(Vec::new()));
+        let pe = Arc::new(Mutex::new(PendingEdges::default()));
         let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
         let (root, child, grandchild) = tree(&ns).await;
 
@@ -11917,7 +11934,7 @@ mod tests {
             ConflictJournal::DEFAULT_MAX_BYTES,
             nodespace_sync::conflict_journal::notice_channel(),
         ));
-        let pe = Arc::new(Mutex::new(Vec::new()));
+        let pe = Arc::new(Mutex::new(PendingEdges::default()));
         let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
         local_text(&ns, JID, "my unsent edit").await;
 
@@ -12155,7 +12172,7 @@ mod tests {
     #[tokio::test]
     async fn tombstone_is_held_back_when_a_descendant_cannot_be_journaled() {
         let (ns, dir) = test_ns().await;
-        let pe = Arc::new(Mutex::new(Vec::new()));
+        let pe = Arc::new(Mutex::new(PendingEdges::default()));
         let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
         let (root, child, grandchild) = tree(&ns).await;
         // The second append (the first descendant) cannot rotate onto a non-empty `.1`.
@@ -12182,7 +12199,7 @@ mod tests {
     #[tokio::test]
     async fn batched_tombstone_is_held_back_when_a_descendant_cannot_be_journaled() {
         let (ns, dir) = test_ns().await;
-        let pe = Arc::new(Mutex::new(Vec::new()));
+        let pe = Arc::new(Mutex::new(PendingEdges::default()));
         let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
         let (root, child, grandchild) = tree(&ns).await;
         let journal = Arc::new(ConflictJournal::at(
@@ -12288,7 +12305,7 @@ mod tests {
     async fn a_replayed_tombstone_over_an_unreadable_node_halts_the_page() {
         const LATER: &str = "00000000-0000-4000-8000-000000b00017";
         let (ns, dir) = test_ns().await;
-        let pe = Arc::new(Mutex::new(Vec::new()));
+        let pe = Arc::new(Mutex::new(PendingEdges::default()));
         let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
         local_text(&ns, JID, "my unsent edit").await;
         let created = make_unreadable(dir.path(), JID);
@@ -12323,7 +12340,7 @@ mod tests {
     async fn tombstone_with_write_in_window(batched: bool, write: Write) -> Vec<SupersededEdit> {
         let (ns, dir) = test_ns().await;
         let journal = test_journal(dir.path());
-        let pe = Arc::new(Mutex::new(Vec::new()));
+        let pe = Arc::new(Mutex::new(PendingEdges::default()));
         let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
         let (root, child, _grandchild) = tree(&ns).await;
         let ns2 = ns.clone();
@@ -12443,7 +12460,7 @@ mod tests {
         for mode in ["row", "hard", "batched"] {
             let (ns, dir) = test_ns().await;
             let journal = test_journal(dir.path());
-            let pe = Arc::new(Mutex::new(Vec::new()));
+            let pe = Arc::new(Mutex::new(PendingEdges::default()));
             let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
             let (root, child, _g) = tree(&ns).await;
             let original = ns.get_node(&child).await.unwrap().unwrap();
@@ -12516,7 +12533,7 @@ mod tests {
         for mode in ["row", "hard", "batched"] {
             let (ns, dir) = test_ns().await;
             let journal = test_journal(dir.path());
-            let pe = Arc::new(Mutex::new(Vec::new()));
+            let pe = Arc::new(Mutex::new(PendingEdges::default()));
             let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
             let (root, _child, grandchild) = tree(&ns).await;
             let (ns2, root2) = (ns.clone(), root.clone());
@@ -12583,7 +12600,7 @@ mod tests {
         for batched in [false, true] {
             let (ns, dir) = test_ns().await;
             let journal = test_journal(dir.path());
-            let pe = Arc::new(Mutex::new(Vec::new()));
+            let pe = Arc::new(Mutex::new(PendingEdges::default()));
             let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
             let (root, child, grandchild) = tree(&ns).await;
             let body = r#"{"code":"42501","message":"cannot delete a node you cannot access","hint":"access_refused"}"#;
@@ -12616,7 +12633,7 @@ mod tests {
         for batched in [false, true] {
             let (ns, dir) = test_ns().await;
             let journal = test_journal(dir.path());
-            let pe = Arc::new(Mutex::new(Vec::new()));
+            let pe = Arc::new(Mutex::new(PendingEdges::default()));
             let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
             let (root, child, _g) = tree(&ns).await;
             let v = ns.get_node(&child).await.unwrap().unwrap().version;
@@ -12855,7 +12872,7 @@ mod tests {
             1,
             nodespace_sync::conflict_journal::notice_channel(),
         ));
-        let pe = Arc::new(Mutex::new(Vec::new()));
+        let pe = Arc::new(Mutex::new(PendingEdges::default()));
         let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
         let (root, child, _g) = tree(&ns).await;
         let v = ns.get_node(&child).await.unwrap().unwrap().version;
@@ -13130,7 +13147,7 @@ mod tests {
     #[tokio::test]
     async fn the_pull_ignores_every_cloud_change_to_a_chat() {
         let (ns, _dir) = test_ns().await;
-        let pe = Arc::new(Mutex::new(Vec::new()));
+        let pe = Arc::new(Mutex::new(PendingEdges::default()));
         let setting = nodespace_sync::chat_policy::ChatSyncSetting::unknown();
         let oc = cache_with_setting(&ns, setting.clone());
 
@@ -13252,7 +13269,7 @@ mod tests {
     #[tokio::test]
     async fn an_edge_of_an_ignored_remote_chat_is_ignored() {
         let (ns, _dir) = test_ns().await;
-        let pe = Arc::new(Mutex::new(Vec::new()));
+        let pe = Arc::new(Mutex::new(PendingEdges::default()));
         let oc = cache_with_setting(&ns, nodespace_sync::chat_policy::ChatSyncSetting::unknown());
         ns.create_node(Node::new_with_id(
             LOCAL_PAGE.into(),
@@ -13300,7 +13317,7 @@ mod tests {
     #[tokio::test]
     async fn the_batched_replay_paths_skip_chats() {
         let (ns, _dir) = test_ns().await;
-        let pe = Arc::new(Mutex::new(Vec::new()));
+        let pe = Arc::new(Mutex::new(PendingEdges::default()));
         let oc = cache_with_setting(&ns, nodespace_sync::chat_policy::ChatSyncSetting::unknown());
 
         let page = vec![
@@ -13392,7 +13409,7 @@ mod tests {
     #[tokio::test]
     async fn the_pull_leaves_a_local_chats_descendants_and_edges_alone() {
         let (ns, _dir) = test_ns().await;
-        let pe = Arc::new(Mutex::new(Vec::new()));
+        let pe = Arc::new(Mutex::new(PendingEdges::default()));
         let setting = nodespace_sync::chat_policy::ChatSyncSetting::unknown();
         let oc = cache_with_setting(&ns, setting.clone());
         let under = "cccccccc-0000-0000-0000-0000000000c1";
@@ -13463,7 +13480,7 @@ mod tests {
     async fn a_row_the_cloud_files_under_a_chat_follows_the_chat() {
         for cold in [false, true] {
             let (ns, _dir) = test_ns().await;
-            let pe = Arc::new(Mutex::new(Vec::new()));
+            let pe = Arc::new(Mutex::new(PendingEdges::default()));
             let oc =
                 cache_with_setting(&ns, nodespace_sync::chat_policy::ChatSyncSetting::unknown());
             ns.create_node(Node::new_with_id(
@@ -13521,7 +13538,7 @@ mod tests {
     #[tokio::test]
     async fn a_row_the_cloud_moves_out_of_a_chat_is_applied_again() {
         let (ns, _dir) = test_ns().await;
-        let pe = Arc::new(Mutex::new(Vec::new()));
+        let pe = Arc::new(Mutex::new(PendingEdges::default()));
         let oc = cache_with_setting(&ns, nodespace_sync::chat_policy::ChatSyncSetting::unknown());
         ns.create_node(Node::new_with_id(
             CLOUD_CHAT.into(),
@@ -13577,7 +13594,7 @@ mod tests {
     async fn the_delete_of_a_moves_old_chat_edge_does_not_repin_the_row() {
         for cold in [false, true] {
             let (ns, _dir) = test_ns().await;
-            let pe = Arc::new(Mutex::new(Vec::new()));
+            let pe = Arc::new(Mutex::new(PendingEdges::default()));
             let oc =
                 cache_with_setting(&ns, nodespace_sync::chat_policy::ChatSyncSetting::unknown());
             for (id, ty, props) in [
@@ -13630,7 +13647,7 @@ mod tests {
     #[tokio::test]
     async fn a_cloud_row_retyping_a_local_chat_is_ignored() {
         let (ns, _dir) = test_ns().await;
-        let pe = Arc::new(Mutex::new(Vec::new()));
+        let pe = Arc::new(Mutex::new(PendingEdges::default()));
         let oc = cache_with_setting(&ns, nodespace_sync::chat_policy::ChatSyncSetting::unknown());
         ns.create_node(Node::new_with_id(
             CLOUD_CHAT.into(),
@@ -13675,7 +13692,7 @@ mod tests {
     async fn a_cloud_delete_of_a_page_moves_a_local_chat_to_the_root() {
         for how in ["tombstone", "hard delete", "batched tombstone"] {
             let (ns, _dir) = test_ns().await;
-            let pe = Arc::new(Mutex::new(Vec::new()));
+            let pe = Arc::new(Mutex::new(PendingEdges::default()));
             let oc =
                 cache_with_setting(&ns, nodespace_sync::chat_policy::ChatSyncSetting::unknown());
             ns.create_node(Node::new_with_id(
@@ -13764,7 +13781,7 @@ mod tests {
         for batched in [false, true] {
             let (ns, dir) = test_ns().await;
             let journal = test_journal(dir.path());
-            let pe = Arc::new(Mutex::new(Vec::new()));
+            let pe = Arc::new(Mutex::new(PendingEdges::default()));
             let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
             let (root, child, grandchild) = tree(&ns).await;
             let (ns2, root2) = (ns.clone(), root.clone());
@@ -13829,7 +13846,7 @@ mod tests {
         for batched in [false, true] {
             let (ns, dir) = test_ns().await;
             let journal = test_journal(dir.path());
-            let pe = Arc::new(Mutex::new(Vec::new()));
+            let pe = Arc::new(Mutex::new(PendingEdges::default()));
             let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
             let body = r#"{"code":"42501","message":"cannot delete a node you cannot access","hint":"access_refused"}"#;
             let (addr, _rx) = mock_postgrest(http_response("403 Forbidden", body)).await;
@@ -13868,7 +13885,7 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let (ns, dir) = test_ns().await;
         let journal = test_journal(dir.path());
-        let pe = Arc::new(Mutex::new(Vec::new()));
+        let pe = Arc::new(Mutex::new(PendingEdges::default()));
         let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -14043,7 +14060,7 @@ mod tests {
         let (ns, _dir) = test_ns().await;
         let id = "2026-10-10";
         stored_date_with_local_note(&ns, id).await;
-        let pe = Arc::new(Mutex::new(Vec::new()));
+        let pe = Arc::new(Mutex::new(PendingEdges::default()));
         let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
         let page = vec![RemoteApply::NodeUpsert {
             node: Box::new(
@@ -14158,11 +14175,12 @@ mod tests {
     /// link that was buffered while it ran.
     #[test]
     fn a_failed_retry_does_not_replace_a_newer_buffered_edge() {
-        let mut buf = vec![has_child_edge(
+        let mut buf = PendingEdges::default();
+        buf.push(has_child_edge(
             EDGE_CHILD,
             EDGE_A,
             Some("2099-01-01T00:00:00Z"),
-        )];
+        ));
         buffer_edges(
             &mut buf,
             vec![
@@ -14181,9 +14199,11 @@ mod tests {
     /// At the cap the oldest entries go, in one step, and the newest are kept.
     #[test]
     fn a_full_buffer_drops_the_oldest_entries() {
-        let mut buf: Vec<PendingEdge> = (0..MAX_PENDING_EDGES)
-            .map(|i| has_child_edge(&format!("child-{i}"), EDGE_A, None))
-            .collect();
+        let mut buf = PendingEdges::default();
+        buf.extend(
+            (0..MAX_PENDING_EDGES).map(|i| has_child_edge(&format!("child-{i}"), EDGE_A, None)),
+        );
+        assert_eq!(buf.dropped(), 0);
         buffer_edges(
             &mut buf,
             vec![
@@ -14193,6 +14213,7 @@ mod tests {
             true,
         );
         assert_eq!(buf.len(), MAX_PENDING_EDGES);
+        assert_eq!(buf.dropped(), 2, "the buffer counts what it dropped");
         assert!(matches!(&buf[0], PendingEdge::HasChild { child, .. } if child == "child-2"));
         assert!(
             matches!(buf.last(), Some(PendingEdge::HasChild { child, .. }) if child == "new-2")
@@ -14202,7 +14223,8 @@ mod tests {
     /// A batch larger than the cap keeps its newest entries and the buffer stays within it.
     #[test]
     fn a_batch_larger_than_the_cap_keeps_the_newest() {
-        let mut buf = vec![has_child_edge("old", EDGE_A, None)];
+        let mut buf = PendingEdges::default();
+        buf.push(has_child_edge("old", EDGE_A, None));
         let edges: Vec<PendingEdge> = (0..MAX_PENDING_EDGES + 5)
             .map(|i| has_child_edge(&format!("child-{i}"), EDGE_A, None))
             .collect();
@@ -14387,7 +14409,7 @@ mod tests {
     #[tokio::test]
     async fn the_pull_applies_a_typed_collection_and_skips_only_one_with_an_owner() {
         let (ns, _dir) = typed_ns().await;
-        let pe = Arc::new(Mutex::new(Vec::new()));
+        let pe = Arc::new(Mutex::new(PendingEdges::default()));
         let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
         let upsert = |id: &str, props: serde_json::Value| RemoteApply::NodeUpsert {
             node: Box::new(
@@ -14565,7 +14587,7 @@ mod tests {
                 }
             })
             .collect();
-            let pending = Arc::new(Mutex::new(Vec::new()));
+            let pending = Arc::new(Mutex::new(PendingEdges::default()));
             let cache: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
 
             let outcome = apply_node_upserts_batched(&ns, &pending, &cache, &page).await;

@@ -653,7 +653,7 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
         let apply = DaemonApply {
             ns: sync_service_local.clone(),
             sync_state: handles.sync_state.clone(),
-            pending_edges: Arc::new(Mutex::new(Vec::new())),
+            pending_edges: Arc::new(Mutex::new(Default::default())),
             order_cache,
             gap_catch_up: gap_catch_up.clone(),
         };
@@ -8114,7 +8114,7 @@ mod tests {
         let apply = DaemonApply {
             ns: ns.clone(),
             sync_state: sync_state.clone(),
-            pending_edges: Arc::new(Mutex::new(Vec::new())),
+            pending_edges: Arc::new(Mutex::new(Default::default())),
             order_cache: Arc::new(Mutex::new(EdgeCache::default())),
             gap_catch_up: Arc::new(Notify::new()),
         };

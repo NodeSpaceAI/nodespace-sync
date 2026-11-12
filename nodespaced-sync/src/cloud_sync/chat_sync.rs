@@ -771,7 +771,7 @@ pub(super) async fn apply_chat_rows(
     if rows.is_empty() {
         return Ok(0);
     }
-    let pending_edges = Arc::new(Mutex::new(Vec::new()));
+    let pending_edges = Arc::new(Mutex::new(Default::default()));
     let order_cache: OrderCache = Arc::new(Mutex::new(
         EdgeCache::persistent(sync_state)
             .await
@@ -1788,7 +1788,7 @@ mod tests {
                 "collection": {"restrictedToMembers": true},
                 "sync-collection": {"owner_person_id": PERSON}
             });
-            let pending = Arc::new(Mutex::new(Vec::new()));
+            let pending = Arc::new(Mutex::new(Default::default()));
             let cache: OrderCache = Arc::new(Mutex::new(
                 EdgeCache::persistent(&f.task.sync_state)
                     .await
@@ -1890,7 +1890,7 @@ mod tests {
                 ),
             }
         };
-        let pending = Arc::new(Mutex::new(Vec::new()));
+        let pending = Arc::new(Mutex::new(Default::default()));
         let cache: OrderCache = Arc::new(Mutex::new(
             EdgeCache::persistent(&f.task.sync_state)
                 .await
