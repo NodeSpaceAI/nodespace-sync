@@ -48,7 +48,7 @@ describe('the levels', () => {
 
   it('treats the collection node types as collections and nothing else', () => {
     expect(isCollectionNodeType('collection')).toBe(true);
-    expect(isCollectionNodeType('sync-collection')).toBe(true);
+    expect(isCollectionNodeType('sync-collection')).toBe(false);
     expect(isCollectionNodeType('text')).toBe(false);
     expect(isCollectionNodeType('person')).toBe(false);
   });

@@ -75,14 +75,18 @@ impl SupabaseNode {
     /// Convert into a Core-shaped [`Node`]. `mentions`/`mentioned_in` are
     /// computed by `NodeService` from the relationship table, not the node row,
     /// so they're left empty (same as the SurrealDB path).
+    ///
+    /// The node is the way a device holds the row (sync#992): the workspace's
+    /// `sync-person` / `sync-collection` is the core type, and the field of its bucket
+    /// is the `plugin:` key of the core type's bucket.
     pub fn to_core_node(&self) -> Node {
         // TEXT id columns: `nodes.id` IS the local id (date page `2026-06-08`,
         // core-schema slug, or UUID) — no `__sym_id` restore (ADR-037).
-        let properties = self.properties.clone();
+        let properties = crate::node_kinds::properties_from_wire(&self.properties).into_owned();
         let id = self.id.clone();
         Node {
             id,
-            node_type: self.node_type.clone(),
+            node_type: crate::node_kinds::base_kind(&self.node_type).to_string(),
             content: self.content.clone(),
             version: self.version,
             created_at: self.created_at,
@@ -828,6 +832,41 @@ mod tests {
         )
         .touches_device_local_state());
         assert!(!RemoteApply::RelDeleteById { id: "e1".into() }.touches_device_local_state());
+    }
+
+    /// A row of the workspace is read into the node a device holds (sync#992): its
+    /// subtype name is the core type, and the field of its subtype bucket is the
+    /// `plugin:` key of the core bucket.
+    #[test]
+    fn a_workspace_row_is_read_as_the_core_type_with_plugin_keys() {
+        let node = |node_type: &str, props: Value| {
+            serde_json::from_value::<SupabaseNode>(json!({
+                "id": "n1", "node_type": node_type, "content": "c", "version": 1, "properties": props
+            }))
+            .unwrap()
+            .to_core_node()
+        };
+        let coll = node(
+            "sync-collection",
+            json!({ "collection": { "description": "d" }, "sync-collection": { "owner_person_id": "p-1", "k": 1 } }),
+        );
+        assert_eq!(coll.node_type, "collection");
+        assert_eq!(
+            coll.properties,
+            json!({ "collection": { "description": "d", "plugin:owner_person_id": "p-1" } })
+        );
+        let person = node(
+            "person",
+            json!({ "sync-person": { "auth_status": "bound" } }),
+        );
+        assert_eq!(person.node_type, "person");
+        assert_eq!(
+            person.properties,
+            json!({ "person": { "plugin:auth_status": "bound" } })
+        );
+        let text = node("text", json!({ "text": { "x": 1 } }));
+        assert_eq!(text.node_type, "text");
+        assert_eq!(text.properties, json!({ "text": { "x": 1 } }));
     }
 
     #[test]

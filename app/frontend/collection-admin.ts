@@ -33,8 +33,8 @@ export type CollectionAdminState = {
 // `collection_admin_state`) and words the refusals that still arrive. There is no restriction
 // toggle: a collection is restricted by having members, and opened again by "Open to everyone".
 
-/** The node types the sidebar tree shows as collections: core's, and the Sync subtype once it exists. */
-export const COLLECTION_NODE_TYPES: readonly string[] = ['collection', 'sync-collection'];
+/** The node types the sidebar tree shows as collections: core's only (a collection keeps its core type once bound, ADR-105). */
+export const COLLECTION_NODE_TYPES: readonly string[] = ['collection'];
 export const isCollectionNodeType = (nodeType: string) => COLLECTION_NODE_TYPES.includes(nodeType);
 
 /** The level names the person sees, on the permission each maps to (the order is the roster's). */

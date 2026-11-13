@@ -126,28 +126,29 @@ The daemon composes core through `DaemonExtensions` (`nodespaced-sync/src/sync_s
 - The settings node and its `has_role` edge never leave the device: `nodespace_sync::device_local`
   defines the rule, and every push and pull path asks it.
 
-### The Sync subtypes (ADR-083)
+### Person and collection state is `plugin:` keys on core's types (ADR-105)
 
-`sync-collection` (extends `collection`, declares `owner_person_id`) and `sync-person` (extends `person`, no
-field) are registered next to the settings subtype (`nodespaced-sync/src/sync_types.rs`; kind predicates in
-`src/node_kinds.rs`). Their schemas are device-local like the settings schema. They are used only in a database
-bound to a workspace, and only once the workspace reports `typed_wire_level() >= 1`
-(`src/typed_wire.rs`; probed at the start of every session, closed until it answers, so a workspace without the
-schema keeps working exactly as before):
+A person is a `person` and a collection is a `collection`, bound or not; binding retypes nothing. Sync's
+per-node state is stored under the `plugin:` prefix in the core type's own bucket, undeclared:
+`plugin:auth_status` (`local`/`bound`) on a person and `plugin:owner_person_id` on a collection
+(`src/node_kinds.rs`: the key names, `with_auth_status`/`with_owner_person_id`, which refuse a value outside the
+vocabulary, and the readers). The `sync-person`/`sync-collection` schemas, behaviours, `normalize`,
+`RetypeBeforePush` and `local_type_for_cloud` are gone (`nodespaced-sync/src/sync_types.rs` keeps only the
+`member_of` edge field and the one-time move below).
 
-- `sync_types::normalize` (session start) retypes every `collection` to `sync-collection` and the bound person to
-  `sync-person`; contacts, the seeded person, the retired default collection and built-in items stay as they are.
-  It is idempotent and resumable. The retype changes only the type name: a node the cloud already holds and that
-  has nothing to push is recorded as converged at the version the retype lands on, and the content fingerprint
-  treats a subtype as its base type, so a retype alone is never pushed and never reads as a local edit.
-- A collection made under the plain name is retyped right before its first push (`RetypeBeforePush`, in the live
-  resolver and the sweep).
-- A cloud row typed `collection` is applied as `sync-collection` once the database holds the subtype
-  (`local_type_for_cloud`, single-row and batched apply).
-- On the wire a person is always `person`; a collection is `sync-collection` only for a workspace at level 1 or
-  above, `collection` otherwise (`TypedWire::conform_row`, applied by every `PostgrestWriter` write).
-- Undo on a database: `NodeUpdate::new().with_node_type("collection")` (or `"person"`) per node. A device that
-  holds subtype nodes cannot go back to a version without them; reset its database from the workspace instead.
+- The workspace's tenant schema still reads the owner as `properties.sync-collection.owner_person_id` (its access
+  rules key on it) and names the kinds `sync-person`/`sync-collection`. `node_kinds::properties_to_wire` /
+  `properties_from_wire` convert at the device boundary and are the only code that names those: `node_row`
+  (every push row), `TypedWire::conform_row`/`conform_patch`, `SupabaseNode::to_core_node` (every pull) and the
+  content fingerprint. Delete them when the workspace accepts the `plugin:` keys.
+- `sync_types::migrate_legacy_subtypes` (session start, any database) moves a database that ran the subtype
+  version: each `sync-collection`/`sync-person` node becomes `collection`/`person` with the `plugin:` key, a node
+  the cloud holds with nothing to push is recorded as converged, and the two legacy schemas are deleted once no
+  node of their type is left. Until then the legacy schema ids stay device-local
+  (`device_local::LEGACY_EXTENSION_SCHEMA_IDS`).
+- On the wire a person is `person`; a collection is `collection` (the daemon's own rows) and `sync-collection`
+  only where a path builds the cloud row itself (the private chat collection) and the workspace is at
+  `typed_wire_level() >= 1` (`src/typed_wire.rs`).
 
 ## Getting Started as an Agent
 

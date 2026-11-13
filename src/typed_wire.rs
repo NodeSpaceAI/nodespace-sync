@@ -1,24 +1,20 @@
 //! The cloud's typed-wire capability and the node type names that go on the wire
 //! (ADR-083).
 //!
-//! The Sync subtypes `sync-person` and `sync-collection` are written to the cloud
-//! only when the workspace reports `typed_wire_level() >= 1` (the tenant schema
-//! that accepts the type family). A cloud that has not applied that migration
-//! would treat a `sync-collection` row as an ordinary, editable node, so this
-//! daemon fails closed: it never retypes a local node and never puts a `sync-*`
-//! name on the wire until the probe has answered with at least
-//! [`REQUIRED_LEVEL`].
+//! A device holds a person as `person` and a collection as `collection` (sync#992,
+//! ADR-105), and sends them under those names. The workspace's subtype names
+//! `sync-person` and `sync-collection` are written only by the paths that build a
+//! cloud row themselves (the private chat collection), and only when the workspace
+//! reports `typed_wire_level() >= 1` (the tenant schema that accepts the type family):
+//! a cloud that has not applied that migration would treat a `sync-collection` row as
+//! an ordinary, editable node, so this daemon fails closed until the probe has
+//! answered with at least [`REQUIRED_LEVEL`].
 //!
-//! The wire names are decided in one place, [`TypedWire::wire_type`]:
-//!
-//! - a person is always `person` on the wire, whatever it is called locally (the
-//!   bound person is `sync-person` on this device only);
-//! - a collection is `sync-collection` on the wire when the cloud is typed-capable
-//!   and `collection` otherwise.
-//!
-//! Every writer that sends a node row passes it through [`TypedWire::conform_row`],
-//! so a path that builds its own row cannot put a `sync-*` name on the wire for a
-//! cloud that is not ready for it.
+//! The wire names are decided in one place, [`TypedWire::wire_type`]: a person is
+//! always `person` on the wire, and a `sync-collection` is `collection` unless the
+//! cloud is typed-capable. Every writer that sends a node row passes it through
+//! [`TypedWire::conform_row`], which also writes Sync's `plugin:` keys in the bucket
+//! the workspace reads them from ([`crate::node_kinds::properties_to_wire`]).
 
 use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
@@ -28,7 +24,7 @@ use std::time::Duration;
 use serde_json::Value;
 use tracing::{debug, info};
 
-use crate::node_kinds::{COLLECTION, PERSON, SYNC_COLLECTION, SYNC_PERSON};
+use crate::node_kinds::{COLLECTION, PERSON, WIRE_SYNC_COLLECTION, WIRE_SYNC_PERSON};
 
 /// The lowest `typed_wire_level()` at which the cloud accepts the type family.
 pub const REQUIRED_LEVEL: i64 = 1;
@@ -122,8 +118,8 @@ impl TypedWire {
     /// The type name `local` goes by on the wire.
     pub fn wire_type<'a>(&self, local: &'a str) -> &'a str {
         match local {
-            SYNC_PERSON => PERSON,
-            SYNC_COLLECTION if !self.is_typed() => COLLECTION,
+            WIRE_SYNC_PERSON => PERSON,
+            WIRE_SYNC_COLLECTION if !self.is_typed() => COLLECTION,
             other => other,
         }
     }
@@ -134,29 +130,39 @@ impl TypedWire {
     /// downgrade a row the cloud already holds under the subtype name (it may be a
     /// private collection, or another device may have typed it).
     pub fn conform_patch<'a>(&self, patch: &'a Value) -> Cow<'a, Value> {
-        if patch.get("node_type").and_then(Value::as_str) == Some(SYNC_COLLECTION)
+        if patch.get("node_type").and_then(Value::as_str) == Some(WIRE_SYNC_COLLECTION)
             && !self.is_typed()
         {
             let mut owned = patch.clone();
             if let Some(map) = owned.as_object_mut() {
                 map.remove("node_type");
             }
-            return Cow::Owned(owned);
+            return Cow::Owned(self.conform_row(&owned).into_owned());
         }
         self.conform_row(patch)
     }
 
-    /// `row` with its `node_type` set to the wire name; borrowed when it already is.
+    /// `row` as the workspace reads it: its `node_type` set to the wire name, and its
+    /// properties carrying Sync's per-node state in the workspace's bucket
+    /// ([`crate::node_kinds::properties_to_wire`]). Borrowed when nothing changes.
     pub fn conform_row<'a>(&self, row: &'a Value) -> Cow<'a, Value> {
-        let Some(local) = row.get("node_type").and_then(Value::as_str) else {
-            return Cow::Borrowed(row);
-        };
-        let wire = self.wire_type(local);
-        if wire == local {
+        let local = row.get("node_type").and_then(Value::as_str);
+        let wire = local.map(|l| self.wire_type(l));
+        let type_changes = local.zip(wire).is_some_and(|(l, w)| l != w);
+        let properties = row
+            .get("properties")
+            .map(crate::node_kinds::properties_to_wire);
+        let properties_change = matches!(properties, Some(Cow::Owned(_)));
+        if !type_changes && !properties_change {
             return Cow::Borrowed(row);
         }
         let mut owned = row.clone();
-        owned["node_type"] = Value::String(wire.to_string());
+        if let Some(wire) = wire.filter(|_| type_changes) {
+            owned["node_type"] = Value::String(wire.to_string());
+        }
+        if let Some(Cow::Owned(props)) = properties {
+            owned["properties"] = props;
+        }
         Cow::Owned(owned)
     }
 }
@@ -355,5 +361,46 @@ mod tests {
         assert!(!wire.is_typed());
         wire.record(&Probe::Level(0), "t");
         assert!(!wire.is_typed());
+    }
+
+    /// Sync's `plugin:` keys leave in the bucket the workspace reads, for a row and for a
+    /// patch, whatever the capability says; a row without them is left as it is.
+    #[test]
+    fn a_row_and_a_patch_carry_the_plugin_keys_in_the_workspaces_bucket() {
+        for wire in [TypedWire::default(), TypedWire::with_level(1)] {
+            let row = json!({
+                "id": "c", "node_type": "collection", "content": "x",
+                "properties": { "collection": { "plugin:owner_person_id": "p-1" } }
+            });
+            let out = wire.conform_row(&row);
+            assert_eq!(out["node_type"], "collection");
+            assert_eq!(
+                out["properties"],
+                json!({ "sync-collection": { "owner_person_id": "p-1" } })
+            );
+            assert!(row["properties"]["collection"]["plugin:owner_person_id"] == "p-1");
+            let patch = json!({
+                "node_type": "person",
+                "properties": { "person": { "plugin:auth_status": "bound" } }
+            });
+            assert_eq!(
+                wire.conform_patch(&patch)["properties"],
+                json!({ "sync-person": { "auth_status": "bound" } })
+            );
+            let plain = json!({ "node_type": "collection", "properties": { "collection": {} } });
+            assert!(matches!(wire.conform_row(&plain), Cow::Borrowed(_)));
+        }
+        // A patch that is not to rename a subtype down still converts its properties.
+        let closed = TypedWire::default();
+        let patch = json!({
+            "node_type": "sync-collection",
+            "properties": { "collection": { "plugin:owner_person_id": "p-1" } }
+        });
+        let out = closed.conform_patch(&patch);
+        assert!(out.get("node_type").is_none());
+        assert_eq!(
+            out["properties"]["sync-collection"]["owner_person_id"],
+            "p-1"
+        );
     }
 }

@@ -1917,7 +1917,7 @@ fn is_private_collection_change(gate: &ChatGate, change: &RemoteApply) -> bool {
 async fn withheld_from_pull(order_cache: &OrderCache, change: &RemoteApply) -> bool {
     let gate = order_cache.lock().await.chat_gate.clone();
     // The member's private collection and the edges on it stay in the cloud, whatever the
-    // setting says: the local store does not hold the sync-collection type, and the
+    // setting says: the private collection is never pulled to a device, and the
     // owner's chats are filed into the collection there (ADR-085 §2).
     if is_private_collection_change(&gate, change) {
         return true;
@@ -3534,133 +3534,42 @@ async fn apply_node_upsert_inner(
     let reconciled_props = |existing_props: Option<&serde_json::Value>| {
         let mut p = core.properties.clone();
         nodespace_sync::local_only::reconcile_for_pull(&core.node_type, &mut p, existing_props);
-        p
-    };
-    // The type this device holds the row under: a cloud `collection` is applied up to
-    // `sync-collection` once the database holds the subtype, and a bound person stays
-    // `sync-person`. Without it every pull would retype a normalized node back down.
-    let existing_node = ns.get_node(id).await.ok().flatten();
-    // If the type cannot be settled (a node squatting a subtype's name keeps its schema
-    // from being created), the row is held under its base type and the failure logged:
-    // one such device state must not halt the pull.
-    let local_type = match crate::sync_types::local_type_for_cloud(
-        ns,
-        &core.node_type,
-        existing_node.as_ref().map(|n| n.node_type.as_str()),
-    )
-    .await
-    {
-        Ok(t) => t,
-        Err(e) => match base_type_of(&core.node_type) {
-            Some(base) => {
-                warn!(node_id = %id, cloud_type = %core.node_type, error = %e, "apply: could not settle the row's local type — applying it under {base}");
-                base.to_string()
-            }
-            None => return Err(e),
-        },
-    };
-    // A row that fails its subtype's validation is retried in two steps, each logged:
-    // first as the same subtype with its bucket cut down to the one field the subtype
-    // has and that is valid (a collection's owner, a person's `auth_status`; for a plain
-    // cloud row of the base type too, so it never demotes the local subtype; the owner
-    // of a private collection stays verbatim, so a later local edit pushes it back and
-    // never strips it, and the writer puts the cut-off keys of either bucket back before
-    // a PATCH); then, if even that is refused, under
-    // the base type, which has no such bucket at all. A cloud row whose owner itself is
-    // unusable can only be held under the base type; the cloud refuses any write that
-    // clears or changes an owner (`enforce_private_collection_owner`), so a push of that
-    // row is refused there rather than opening the collection.
-    let props_for = |stage: usize, existing_props: Option<&serde_json::Value>| {
-        let mut p = reconciled_props(existing_props);
-        match stage {
-            1 => crate::sync_types::cut_subtype_bucket(&local_type, &mut p),
-            2 => {
-                if let Some(map) = p.as_object_mut() {
-                    for subtype in [
-                        crate::sync_types::SYNC_COLLECTION_TYPE,
-                        crate::sync_types::SYNC_PERSON_TYPE,
-                    ] {
-                        map.remove(subtype);
-                    }
-                }
-            }
-            _ => {}
+        // A node an earlier version held in the workspace's subtype bucket carries that
+        // bucket still (core's property merge cannot remove a key): retire it, so it
+        // never disagrees with the `plugin:` key this row sets.
+        if let Some(existing) = existing_props {
+            nodespace_sync::node_kinds::retire_wire_buckets(existing, &mut p);
         }
         p
     };
-    let update = |ty: &str, stage: usize, existing_props: Option<&serde_json::Value>| NodeUpdate {
+    // The row is applied under its core type: a person is a `person` and a collection a
+    // `collection` (`SupabaseNode::to_core_node` already read the workspace's subtype
+    // name and bucket as the core type and the `plugin:` key; sync#992).
+    let existing_node = ns.get_node(id).await.ok().flatten();
+    let update = |existing_props: Option<&serde_json::Value>| NodeUpdate {
         content: Some(core.content.clone()),
-        properties: Some(props_for(stage, existing_props)),
-        node_type: Some(ty.to_string()),
+        properties: Some(reconciled_props(existing_props)),
+        node_type: Some(core.node_type.clone()),
         lifecycle_status: Some(core.lifecycle_status.clone()),
         ..Default::default()
     };
-    let reconciled_node = |ty: &str, stage: usize, existing_props: Option<&serde_json::Value>| {
+    let reconciled_node = |existing_props: Option<&serde_json::Value>| {
         let mut n = core.clone();
-        n.node_type = ty.to_string();
-        n.properties = props_for(stage, existing_props);
+        n.properties = reconciled_props(existing_props);
         n
     };
-    // The attempts for a row of `local_type`: (type, stage).
-    let attempts = |local_type: &str| -> Vec<(String, usize)> {
-        match (base_type_of(local_type), base_type_of(&core.node_type)) {
-            (Some(base), Some(_)) => vec![
-                (local_type.to_string(), 0),
-                (local_type.to_string(), 1),
-                (base.to_string(), 2),
-            ],
-            // The cloud's subtype row, held under its base type.
-            (None, Some(_)) => vec![(local_type.to_string(), 2)],
-            // A plain cloud row applied up to the subtype: the subtype is tried with the
-            // bucket cut down to its valid fields before the base type, the way back
-            // if the subtype refuses what the row carries (a `person` row whose
-            // `auth_status` is unusable must not demote the local `sync-person`).
-            (Some(base), None) => vec![
-                (local_type.to_string(), 0),
-                (local_type.to_string(), 1),
-                (base.to_string(), 2),
-            ],
-            _ => vec![(local_type.to_string(), 0)],
-        }
-    };
     let write_update = |ver: i64, existing_props: Option<serde_json::Value>| {
-        let attempts = attempts(&local_type);
         let update = &update;
         async move {
-            let mut last = None;
-            for (ty, stage) in attempts {
-                match ns
-                    .update_node(id, ver, update(&ty, stage, existing_props.as_ref()))
-                    .await
-                {
-                    Err(NodeServiceError::ValidationFailed(why)) => {
-                        warn!(node_id = %id, apply_type = %ty, stage, error = %why, "apply: the cloud row fails its subtype's validation — retrying with less");
-                        last = Some(NodeServiceError::ValidationFailed(why));
-                    }
-                    other => return other,
-                }
-            }
-            Err(last.expect("at least one attempt"))
+            ns.update_node(id, ver, update(existing_props.as_ref()))
+                .await
         }
     };
     let write_create = |existing_props: Option<serde_json::Value>| {
-        let attempts = attempts(&local_type);
         let reconciled_node = &reconciled_node;
         async move {
-            let mut last = None;
-            for (ty, stage) in attempts {
-                match ns
-                    .create_node(reconciled_node(&ty, stage, existing_props.as_ref()))
-                    .await
-                {
-                    Err(NodeServiceError::ValidationFailed(why)) => {
-                        warn!(node_id = %id, apply_type = %ty, stage, error = %why, "apply: the cloud row fails its subtype's validation — retrying with less");
-                        last = Some(NodeServiceError::ValidationFailed(why));
-                    }
-                    other => return other,
-                }
-            }
-            Err(last.expect("at least one attempt"))
+            ns.create_node(reconciled_node(existing_props.as_ref()))
+                .await
         }
     };
     match existing_node {
@@ -3922,15 +3831,6 @@ async fn set_possible_duplicate_marker(ns: &Arc<NodeService>, id: &str, node_typ
         Err(e) => {
             debug!(node_id = %id, error = %e, "possible-duplicate: marker write failed (sync unaffected)")
         }
-    }
-}
-
-/// The base type a Sync subtype extends, when `ty` is one.
-fn base_type_of(ty: &str) -> Option<&'static str> {
-    match ty {
-        crate::sync_types::SYNC_COLLECTION_TYPE => Some(nodespace_sync::node_kinds::COLLECTION),
-        crate::sync_types::SYNC_PERSON_TYPE => Some(nodespace_sync::node_kinds::PERSON),
-        _ => None,
     }
 }
 
@@ -4341,21 +4241,6 @@ pub async fn apply_node_upserts_batched(
             continue;
         }
         let mut core = node.to_core_node();
-        // The type this device holds the row under (a cloud `collection` is applied up to
-        // `sync-collection`; see `local_type_for_cloud`).
-        match crate::sync_types::local_type_for_cloud(
-            ns,
-            &core.node_type,
-            existing.get(&id).map(|e| e.node_type.as_str()),
-        )
-        .await
-        {
-            Ok(local_type) => core.node_type = local_type,
-            Err(e) => {
-                warn!(node_id = %id, error = %e, "batched apply: could not settle the row's local type — falling back to per-row");
-                return apply_page_per_row(ns, pending_edges, order_cache, page).await;
-            }
-        }
         match existing.get(&id) {
             Some(ex) => {
                 // A virtual (not stored) date row is "row absent" for the gate, so
@@ -14277,77 +14162,74 @@ mod tests {
         row.to_core_node()
     }
 
-    /// A cloud row typed `collection` is applied as `sync-collection` in a database
-    /// that holds the subtype: for a node already there and for a new one. Nothing
-    /// would otherwise stop each pull from retyping a normalized node back down.
+    /// A cloud collection row, under either name of the workspace, is applied as a
+    /// `collection`: for a node already there and for a new one, and no schema of a
+    /// subtype is created. Nothing retypes a collection up or down on a pull.
     #[tokio::test]
-    async fn apply_up_cloud_collection_row_applies_as_sync_collection() {
+    async fn cloud_collection_rows_apply_as_collections_under_either_name() {
         let (ns, _dir) = typed_ns().await;
-        crate::sync_types::ensure_schemas(&ns).await.unwrap();
-        let existing = ns
-            .create_node(Node::new(
-                "sync-collection".into(),
-                "Old".into(),
-                serde_json::json!({}),
-            ))
-            .await
-            .unwrap();
-        // A row the cloud still holds under the plain name, newer than the local one.
-        let core = cloud_row(
-            &existing,
-            "collection",
-            5,
-            "Renamed",
-            serde_json::json!({ "collection": { "description": "theirs" } }),
-        );
-        let applied = apply_node_upsert(&ns, &existing, &core, 5, None)
-            .await
-            .unwrap();
-        assert!(matches!(applied, UpsertApplied::Written(_)), "{applied:?}");
-        let n = ns.get_node(&existing).await.unwrap().unwrap();
-        assert_eq!(n.node_type, "sync-collection", "not retyped back down");
-        assert_eq!(n.content, "Renamed");
-        assert_eq!(n.properties["collection"]["description"], "theirs");
+        for cloud_type in ["collection", "sync-collection"] {
+            let existing = ns
+                .create_node(Node::new(
+                    "collection".into(),
+                    "Old".into(),
+                    serde_json::json!({}),
+                ))
+                .await
+                .unwrap();
+            let core = cloud_row(
+                &existing,
+                cloud_type,
+                5,
+                "Renamed",
+                serde_json::json!({ "collection": { "description": "theirs" } }),
+            );
+            let applied = apply_node_upsert(&ns, &existing, &core, 5, None)
+                .await
+                .unwrap();
+            assert!(matches!(applied, UpsertApplied::Written(_)), "{applied:?}");
+            let n = ns.get_node(&existing).await.unwrap().unwrap();
+            assert_eq!(n.node_type, "collection", "{cloud_type}");
+            assert_eq!(n.content, "Renamed");
+            assert_eq!(n.properties["collection"]["description"], "theirs");
 
-        // A plain local collection the cloud row updates is applied up too.
-        let plain = ns
-            .create_node(Node::new(
-                "collection".into(),
-                "Plain".into(),
-                serde_json::json!({}),
-            ))
-            .await
-            .unwrap();
-        let core = cloud_row(&plain, "collection", 5, "Plain 2", serde_json::json!({}));
-        apply_node_upsert(&ns, &plain, &core, 5, None)
-            .await
-            .unwrap();
-        assert_eq!(
-            ns.get_node(&plain).await.unwrap().unwrap().node_type,
-            "sync-collection"
-        );
-
-        // A collection this device does not hold yet is created under the subtype.
-        let core = cloud_row(NEW_COLL, "collection", 1, "Fresh", serde_json::json!({}));
-        apply_node_upsert(&ns, NEW_COLL, &core, 1, None)
-            .await
-            .unwrap();
-        let n = ns.get_node(NEW_COLL).await.unwrap().unwrap();
-        assert_eq!(n.node_type, "sync-collection");
-        assert_eq!(n.content, "Fresh");
+            let fresh = if cloud_type == "collection" {
+                NEW_COLL
+            } else {
+                PLAIN_COLL
+            }
+            .to_string();
+            let core = cloud_row(&fresh, cloud_type, 1, "Fresh", serde_json::json!({}));
+            apply_node_upsert(&ns, &fresh, &core, 1, None)
+                .await
+                .unwrap();
+            let n = ns.get_node(&fresh).await.unwrap().unwrap();
+            assert_eq!(n.node_type, "collection", "{cloud_type}");
+            assert_eq!(n.content, "Fresh");
+        }
+        for schema in ["sync-collection", "sync-person"] {
+            assert!(
+                ns.get_node(schema).await.unwrap().is_none(),
+                "no {schema} schema"
+            );
+        }
     }
 
-    /// The bound person is `sync-person` here and `person` in the cloud: a pulled
-    /// person row leaves it a `sync-person`, and any other person a `person`.
+    /// The bound person is a `person` here and `person` in the cloud: a pulled person row
+    /// leaves it a `person` and carries the status as `plugin:auth_status`, and any other
+    /// person is a `person` too.
     #[tokio::test]
-    async fn apply_keeps_bound_person_sync_person_on_person_row() {
+    async fn apply_keeps_the_bound_person_a_person_on_a_person_row() {
         let (ns, _dir) = typed_ns().await;
-        crate::sync_types::ensure_schemas(&ns).await.unwrap();
         let bound = ns
             .create_node(Node::new(
-                "sync-person".into(),
+                "person".into(),
                 String::new(),
-                serde_json::json!({ "first_name": "Ada" }),
+                nodespace_sync::node_kinds::with_auth_status(
+                    &serde_json::json!({ "person": { "first_name": "Ada" } }),
+                    "bound",
+                )
+                .unwrap(),
             ))
             .await
             .unwrap();
@@ -14365,24 +14247,30 @@ mod tests {
                 "person",
                 9,
                 "",
-                serde_json::json!({ "person": { "first_name": "Renamed" } }),
+                serde_json::json!({
+                    "person": { "first_name": "Renamed" },
+                    "sync-person": { "auth_status": "bound" }
+                }),
             );
             let applied = apply_node_upsert(&ns, id, &core, 9, None).await.unwrap();
             assert!(matches!(applied, UpsertApplied::Written(_)), "{applied:?}");
         }
-        let b = ns.get_node(&bound).await.unwrap().unwrap();
-        assert_eq!(b.node_type, "sync-person");
-        assert_eq!(b.properties["person"]["first_name"], "Renamed");
-        assert_eq!(
-            ns.get_node(&other).await.unwrap().unwrap().node_type,
-            "person"
-        );
+        for id in [&bound, &other] {
+            let n = ns.get_node(id).await.unwrap().unwrap();
+            assert_eq!(n.node_type, "person");
+            assert_eq!(n.properties["person"]["first_name"], "Renamed");
+            assert_eq!(
+                nodespace_sync::node_kinds::auth_status_of(&n.properties),
+                Some("bound")
+            );
+        }
     }
 
-    /// A cloud row already typed `sync-collection` reaches a device that never created
-    /// the subtype: the schemas are created first, so the row is held, not refused.
+    /// A cloud row already typed `sync-collection` reaches a device that never held the
+    /// subtype: it is held as a `collection` with the owner under `plugin:owner_person_id`,
+    /// and no schema is created.
     #[tokio::test]
-    async fn apply_of_sync_collection_row_on_fresh_database_creates_schema_first() {
+    async fn apply_of_a_sync_collection_row_on_a_fresh_database_creates_no_schema() {
         let (ns, _dir) = typed_ns().await;
         assert!(ns.get_node("sync-collection").await.unwrap().is_none());
         let core = cloud_row(
@@ -14397,13 +14285,17 @@ mod tests {
             .unwrap();
         assert!(matches!(applied, UpsertApplied::Written(_)), "{applied:?}");
         let n = ns.get_node(TYPED_COLL).await.unwrap().unwrap();
-        assert_eq!(n.node_type, "sync-collection");
-        assert_eq!(n.properties["sync-collection"]["owner_person_id"], "p-1");
-        assert!(ns.get_node("sync-collection").await.unwrap().is_some());
+        assert_eq!(n.node_type, "collection");
+        assert_eq!(
+            nodespace_sync::node_kinds::owner_person_id_of(&n.properties),
+            Some("p-1")
+        );
+        assert!(n.properties.get("sync-collection").is_none());
+        assert!(ns.get_node("sync-collection").await.unwrap().is_none());
     }
 
-    /// A collection typed `sync-collection` without an owner marker (the empty bucket every
-    /// typed collection carries, or a null owner) is an ordinary shared collection: the pull
+    /// A collection row typed `sync-collection` without an owner marker (the empty bucket the
+    /// workspace may carry, or a null owner) is an ordinary shared collection: the pull
     /// applies it. One with any non-null `owner_person_id`, a blank one included (the cloud
     /// judges it private), is never applied here.
     #[tokio::test]
@@ -14478,45 +14370,43 @@ mod tests {
         assert!(ns.get_node("sync-collection").await.unwrap().is_none());
     }
 
-    /// A collection retyped here after it was synced is still "only what was last
-    /// synced": a peer's newer edit of it, arriving afterwards at the version the retype
-    /// landed on, is applied, not held back as a local edit and pushed over.
+    /// A collection the device moved to the `plugin:` key after it was synced is still
+    /// "only what was last synced": the digest recorded under the workspace's bucket
+    /// equals the digest of the local node, so a peer's newer edit arriving afterwards is
+    /// applied, not held back as a local edit and pushed over.
     #[tokio::test]
-    async fn a_peers_edit_applies_over_a_row_that_was_only_retyped() {
+    async fn a_peers_edit_applies_over_a_row_that_holds_only_what_was_last_synced() {
         let (ns, _dir) = typed_ns().await;
-        crate::sync_types::ensure_schemas(&ns).await.unwrap();
         let id = ns
             .create_node(Node::new(
                 "collection".into(),
                 "Team".into(),
-                serde_json::json!({}),
+                nodespace_sync::node_kinds::with_owner_person_id(&serde_json::json!({}), "p-1")
+                    .unwrap(),
             ))
             .await
             .unwrap();
-        let synced = ns.get_node(&id).await.unwrap().unwrap();
-        // What the device last synced of it, recorded before the retype.
+        let held = ns.get_node(&id).await.unwrap().unwrap();
+        // What the device last synced of it, as the previous version recorded it: the
+        // subtype's name and its owner in the subtype's bucket.
         let base = base_of(
-            &nodespace_sync::merge::fingerprint_of_node(&synced),
-            synced.version as u64,
+            &nodespace_sync::merge::content_fingerprint(
+                "sync-collection",
+                "Team",
+                &serde_json::json!({ "sync-collection": { "owner_person_id": "p-1" } }),
+                "active",
+            ),
+            held.version as u64,
         );
-        let current = ns.get_node(&id).await.unwrap().unwrap();
-        ns.update_node(
-            &id,
-            current.version,
-            NodeUpdate::new().with_node_type("sync-collection".to_string()),
-        )
-        .await
-        .unwrap();
-        let retyped = ns.get_node(&id).await.unwrap().unwrap();
-        // The peer renamed it at the version the retype landed on, an instant later.
+        // The peer renamed it at the version the device holds, an instant later.
         let mut core = cloud_row(
             &id,
-            "collection",
-            retyped.version,
+            "sync-collection",
+            held.version,
             "Team, renamed",
-            serde_json::json!({ "collection": {} }),
+            serde_json::json!({ "sync-collection": { "owner_person_id": "p-1" } }),
         );
-        core.modified_at = retyped.modified_at + chrono::Duration::seconds(1);
+        core.modified_at = held.modified_at + chrono::Duration::seconds(1);
 
         let applied = apply_node_upsert(&ns, &id, &core, core.version, Some(&base))
             .await
@@ -14525,98 +14415,90 @@ mod tests {
         assert!(matches!(applied, UpsertApplied::Written(_)), "{applied:?}");
         let n = ns.get_node(&id).await.unwrap().unwrap();
         assert_eq!(n.content, "Team, renamed");
-        assert_eq!(n.node_type, "sync-collection");
+        assert_eq!(n.node_type, "collection");
     }
 
-    /// The batched path of a cold pull applies up as the single-row path does: a page
-    /// of cloud collections, new and existing, lands as `sync-collection` in a
-    /// database that holds the subtype and as `collection` in one that does not.
+    /// The batched path of a cold pull applies as the single-row path does: a page of
+    /// cloud collections under either name, new and existing, lands as `collection`.
     #[tokio::test]
-    async fn batched_apply_applies_cloud_collections_up_to_the_subtype() {
-        for typed in [true, false] {
-            let (ns, _dir) = typed_ns().await;
-            if typed {
-                crate::sync_types::ensure_schemas(&ns).await.unwrap();
-            }
-            let existing = ns
-                .create_node(Node::new(
-                    if typed {
-                        "sync-collection"
-                    } else {
-                        "collection"
-                    }
-                    .into(),
-                    "Old".into(),
-                    serde_json::json!({}),
-                ))
-                .await
-                .unwrap();
-            let page: Vec<RemoteApply> = [
-                cloud_row(
-                    &existing,
-                    "collection",
-                    7,
-                    "Existing, renamed",
-                    serde_json::json!({}),
-                ),
-                cloud_row(
-                    NEW_COLL,
-                    "collection",
-                    1,
-                    "Brand new",
-                    serde_json::json!({}),
-                ),
-            ]
-            .into_iter()
-            .enumerate()
-            .map(|(i, mut core)| {
-                core.modified_at = chrono::Utc::now() + chrono::Duration::seconds(10);
-                RemoteApply::NodeUpsert {
-                    node: Box::new(
-                        serde_json::from_value(serde_json::json!({
-                            "id": core.id,
-                            "node_type": core.node_type,
-                            "properties": core.properties,
-                            "content": core.content,
-                            "version": core.version,
-                            "modified_at": core.modified_at.to_rfc3339(),
-                            "sync_seq": i as i64 + 1,
-                        }))
-                        .unwrap(),
-                    ),
-                }
-            })
-            .collect();
-            let pending = Arc::new(Mutex::new(PendingEdges::default()));
-            let cache: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
-
-            let outcome = apply_node_upserts_batched(&ns, &pending, &cache, &page).await;
-
-            assert!(!outcome.halted, "typed={typed}");
-            let want = if typed {
+    async fn batched_apply_applies_cloud_collections_as_collections() {
+        let (ns, _dir) = typed_ns().await;
+        let existing = ns
+            .create_node(Node::new(
+                "collection".into(),
+                "Old".into(),
+                serde_json::json!({}),
+            ))
+            .await
+            .unwrap();
+        let page: Vec<RemoteApply> = [
+            cloud_row(
+                &existing,
+                "sync-collection",
+                7,
+                "Existing, renamed",
+                serde_json::json!({}),
+            ),
+            cloud_row(
+                NEW_COLL,
+                "collection",
+                1,
+                "Brand new",
+                serde_json::json!({}),
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, mut core)| {
+            core.modified_at = chrono::Utc::now() + chrono::Duration::seconds(10);
+            // The wire row, as the cloud sends it (the type name and bucket of the
+            // workspace): the apply reads it into a node as the pull path does.
+            let wire_type = if core.id == existing {
                 "sync-collection"
             } else {
                 "collection"
             };
-            for id in [existing.as_str(), NEW_COLL] {
-                let n = ns.get_node(id).await.unwrap().unwrap();
-                assert_eq!(n.node_type, want, "typed={typed} {id}");
+            let wire_props = serde_json::json!({ "sync-collection": {} });
+            RemoteApply::NodeUpsert {
+                node: Box::new(
+                    serde_json::from_value(serde_json::json!({
+                        "id": core.id,
+                        "node_type": wire_type,
+                        "properties": wire_props,
+                        "content": core.content,
+                        "version": core.version,
+                        "modified_at": core.modified_at.to_rfc3339(),
+                        "sync_seq": i as i64 + 1,
+                    }))
+                    .unwrap(),
+                ),
             }
-            assert_eq!(
-                ns.get_node(&existing).await.unwrap().unwrap().content,
-                "Existing, renamed"
-            );
+        })
+        .collect();
+        let pending = Arc::new(Mutex::new(PendingEdges::default()));
+        let cache: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
+
+        let outcome = apply_node_upserts_batched(&ns, &pending, &cache, &page).await;
+
+        assert!(!outcome.halted);
+        for id in [existing.as_str(), NEW_COLL] {
+            let n = ns.get_node(id).await.unwrap().unwrap();
+            assert_eq!(n.node_type, "collection", "{id}");
+            assert!(n.properties.get("sync-collection").is_none(), "{id}");
         }
+        assert_eq!(
+            ns.get_node(&existing).await.unwrap().unwrap().content,
+            "Existing, renamed"
+        );
     }
 
-    /// One cloud row that fails its subtype's validation does not halt the pull: it is
-    /// applied with its bucket cut down, for a new row and for an existing one, and a valid
-    /// sibling row is applied as before.
+    /// A cloud row whose workspace bucket holds an owner that is not a name, or a field
+    /// Sync does not know, does not halt the pull: it is applied as a `collection` with
+    /// only what is usable (no owner for an unusable one), for a new row and for an
+    /// existing one, and a valid sibling row is applied as before.
     #[tokio::test]
-    async fn an_invalid_sync_collection_row_is_cut_down_and_applied() {
+    async fn an_unusable_owner_or_unknown_field_is_dropped_and_the_row_applies() {
         let (ns, _dir) = typed_ns().await;
-        crate::sync_types::ensure_schemas(&ns).await.unwrap();
-        // An owner that is not a name, and a bucket field the subtype does not have.
         let bad_owner = serde_json::json!({ "sync-collection": { "owner_person_id": "  " } });
         let bad_field = serde_json::json!({ "sync-collection": { "restrictedToMembers": true } });
 
@@ -14625,35 +14507,32 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(applied, UpsertApplied::Written(_)), "{applied:?}");
-        // An unusable owner cannot be kept; the bucket is cut away and the row is held
-        // as a valid subtype without it (the cloud refuses any write that changes an owner).
         let n = ns.get_node(TYPED_COLL).await.unwrap().unwrap();
-        assert_eq!(n.node_type, "sync-collection");
-        assert!(
-            n.properties["sync-collection"]
-                .get("owner_person_id")
-                .is_none(),
-            "{n:?}"
+        assert_eq!(n.node_type, "collection");
+        assert_eq!(
+            nodespace_sync::node_kinds::owner_person_id_of(&n.properties),
+            None
         );
+        assert!(n.properties.get("sync-collection").is_none(), "{n:?}");
         assert_eq!(n.content, "Bad");
 
         let existing = ns
             .create_node(Node::new(
-                "sync-collection".into(),
+                "collection".into(),
                 "Old".into(),
                 serde_json::json!({}),
             ))
             .await
             .unwrap();
-        let core = cloud_row(&existing, "sync-collection", 5, "Worse", bad_field);
+        let core = cloud_row(&existing, "collection", 5, "Worse", bad_field);
         let applied = apply_node_upsert(&ns, &existing, &core, 5, None)
             .await
             .unwrap();
         assert!(matches!(applied, UpsertApplied::Written(_)), "{applied:?}");
-        // No owner to keep: the bucket is cut away and the row stays a valid subtype.
         let n = ns.get_node(&existing).await.unwrap().unwrap();
-        assert_eq!(n.node_type, "sync-collection");
+        assert_eq!(n.node_type, "collection");
         assert_eq!(n.content, "Worse");
+        assert!(n.properties.get("sync-collection").is_none(), "{n:?}");
 
         let ok = cloud_row(
             NEW_COLL,
@@ -14665,20 +14544,21 @@ mod tests {
         apply_node_upsert(&ns, NEW_COLL, &ok, 1, None)
             .await
             .unwrap();
+        let n = ns.get_node(NEW_COLL).await.unwrap().unwrap();
+        assert_eq!(n.node_type, "collection");
         assert_eq!(
-            ns.get_node(NEW_COLL).await.unwrap().unwrap().node_type,
-            "sync-collection"
+            nodespace_sync::node_kinds::owner_person_id_of(&n.properties),
+            Some("p-1")
         );
     }
 
-    /// A private collection whose owner is valid but whose bucket holds an invalid
-    /// sibling key keeps its owner locally (the subtype bucket is cut down, not dropped),
-    /// so a following local rename pushes properties that still name the owner and can
-    /// never strip it in the cloud.
+    /// A private collection whose owner is valid but whose bucket holds a field Sync does
+    /// not know keeps its owner locally, so a following local rename pushes a row that
+    /// still names the owner (in the workspace's bucket) and can never strip it in the
+    /// cloud.
     #[tokio::test]
-    async fn an_invalid_key_beside_a_valid_owner_keeps_the_owner() {
+    async fn an_unknown_field_beside_a_valid_owner_keeps_the_owner() {
         let (ns, _dir) = typed_ns().await;
-        crate::sync_types::ensure_schemas(&ns).await.unwrap();
         let props = serde_json::json!({
             "sync-collection": { "owner_person_id": "p-1", "restrictedToMembers": true }
         });
@@ -14687,10 +14567,10 @@ mod tests {
             .await
             .unwrap();
         let n = ns.get_node(TYPED_COLL).await.unwrap().unwrap();
-        assert_eq!(n.node_type, "sync-collection");
+        assert_eq!(n.node_type, "collection");
         assert_eq!(
-            n.properties["sync-collection"],
-            serde_json::json!({ "owner_person_id": "p-1" })
+            n.properties["collection"][nodespace_sync::node_kinds::PLUGIN_OWNER_PERSON_ID],
+            "p-1"
         );
 
         // A local rename, then the row as it would be pushed.
@@ -14704,45 +14584,19 @@ mod tests {
         let renamed = ns.get_node(TYPED_COLL).await.unwrap().unwrap();
         let row = nodespace_sync::migration::push::node_row(&renamed);
         assert_eq!(row["content"], "Renamed");
+        assert_eq!(row["node_type"], "collection");
         assert_eq!(
             row["properties"]["sync-collection"]["owner_person_id"],
             "p-1"
         );
+        assert!(!row["properties"].to_string().contains("plugin:"));
     }
 
-    /// A node squatting a subtype's name keeps its schema from being created. A cloud
-    /// subtype row is then held under its base type and the pull goes on.
-    #[tokio::test]
-    async fn a_squatter_on_a_subtypes_name_does_not_halt_the_apply() {
-        let (ns, _dir) = typed_ns().await;
-        let squatter = Node {
-            id: "sync-collection".to_string(),
-            ..Node::new("text".into(), "squatter".into(), serde_json::json!({}))
-        };
-        ns.store().create_node(squatter, None, None).await.unwrap();
-        let core = cloud_row(
-            TYPED_COLL,
-            "sync-collection",
-            1,
-            "Held",
-            serde_json::json!({ "sync-collection": { "owner_person_id": "p-1" } }),
-        );
-        let applied = apply_node_upsert(&ns, TYPED_COLL, &core, 1, None)
-            .await
-            .unwrap();
-        assert!(matches!(applied, UpsertApplied::Written(_)), "{applied:?}");
-        let n = ns.get_node(TYPED_COLL).await.unwrap().unwrap();
-        assert_eq!(n.node_type, "collection");
-        assert_eq!(n.content, "Held");
-    }
-
-    /// The keys cut off a row are kept by the cloud (the writer puts them back, for a
-    /// `sync-collection` bucket and for a `sync-person` bucket alike), and
+    /// The keys cut off a row are kept by the cloud (the writer puts them back), and
     /// nothing is held on this side: a later cloud row, valid or changed, applies.
     #[tokio::test]
     async fn a_cut_down_row_takes_the_next_cloud_update() {
         let (ns, _dir) = typed_ns().await;
-        crate::sync_types::ensure_schemas(&ns).await.unwrap();
         let props = serde_json::json!({
             "sync-collection": { "owner_person_id": "p-1", "newer_key": 7 }
         });
@@ -14752,15 +14606,8 @@ mod tests {
             .await
             .unwrap();
         let held = ns.get_node(TYPED_COLL).await.unwrap().unwrap();
-        assert!(held.properties["sync-collection"]
-            .get("newer_key")
-            .is_none());
-
-        // The same row again (a re-delivery) changes nothing.
-        let applied = apply_node_upsert(&ns, TYPED_COLL, &first, 1, Some(&base))
-            .await
-            .unwrap();
-        assert!(!matches!(applied, UpsertApplied::Written(_)), "{applied:?}");
+        assert!(held.properties.get("sync-collection").is_none());
+        assert!(!held.properties.to_string().contains("newer_key"));
 
         // A changed cloud row applies.
         let second = cloud_row(TYPED_COLL, "sync-collection", 2, "Renamed", props);
@@ -14774,42 +14621,121 @@ mod tests {
         );
     }
 
-    /// A plain `collection` cloud row applied to a local `sync-collection` that the
-    /// subtype refuses (a bucket with a key it does not have) keeps the local subtype
-    /// with the bucket cut down to its valid fields, instead of halting the pull or
-    /// demoting the collection to `collection`.
+    /// A node still typed `sync-collection` when a pull reaches it (a device whose move off
+    /// the subtypes has not run) is written as a `collection` with the old bucket retired,
+    /// so the bucket never disagrees with the `plugin:` key the row sets: the row pushed
+    /// afterwards names the new owner only.
     #[tokio::test]
-    async fn a_plain_cloud_row_the_subtype_refuses_is_cut_down_and_stays_the_subtype() {
+    async fn a_pull_retires_the_old_subtype_bucket_a_node_still_holds() {
         let (ns, _dir) = typed_ns().await;
-        crate::sync_types::ensure_schemas(&ns).await.unwrap();
-        let existing = ns
-            .create_node(Node::new(
+        nodespace_core::schema::handle_create_schema(
+            &ns,
+            serde_json::json!({
+                "name": "sync-collection",
+                "extends": "collection",
+                "fields": [{ "name": "owner_person_id", "type": "text", "protection": "user", "indexed": false }]
+            }),
+        )
+        .await
+        .unwrap();
+        let id = ns
+            .create_node(Node::new_with_id(
+                TYPED_COLL.into(),
                 "sync-collection".into(),
-                "Old".into(),
-                serde_json::json!({}),
+                "Mine".into(),
+                serde_json::json!({ "sync-collection": { "owner_person_id": "old-owner" } }),
             ))
             .await
             .unwrap();
         let core = cloud_row(
-            &existing,
-            "collection",
+            &id,
+            "sync-collection",
             5,
-            "Plain",
-            serde_json::json!({ "sync-collection": { "unknown": 1 } }),
+            "Mine",
+            serde_json::json!({ "sync-collection": { "owner_person_id": "new-owner" } }),
         );
-        let applied = apply_node_upsert(&ns, &existing, &core, 5, None)
-            .await
-            .unwrap();
-        assert!(matches!(applied, UpsertApplied::Written(_)), "{applied:?}");
-        let n = ns.get_node(&existing).await.unwrap().unwrap();
-        assert_eq!(n.node_type, "sync-collection");
-        assert_eq!(n.content, "Plain");
+        apply_node_upsert(&ns, &id, &core, 5, None).await.unwrap();
+        let n = ns.get_node(&id).await.unwrap().unwrap();
+        assert_eq!(n.node_type, "collection");
+        assert_eq!(
+            nodespace_sync::node_kinds::owner_person_id_of(&n.properties),
+            Some("new-owner")
+        );
         assert!(
-            n.properties
-                .get("sync-collection")
-                .is_none_or(|b| b.get("unknown").is_none()),
+            n.properties["sync-collection"].is_null(),
             "{:?}",
             n.properties
         );
+        let row = nodespace_sync::migration::push::node_row(&n);
+        assert_eq!(
+            row["properties"],
+            serde_json::json!({ "sync-collection": { "owner_person_id": "new-owner" } })
+        );
+    }
+
+    /// After the pull applies cloud rows of both names and the push builds the rows a
+    /// bound database sends, no node of the database has a Sync subtype name, and the
+    /// rows sent carry none of Sync's `plugin:` keys (sync#992).
+    #[tokio::test]
+    async fn no_node_has_a_sync_subtype_name_after_pull_and_push() {
+        let (ns, _dir) = typed_ns().await;
+        crate::sync_settings::set_bound_tenant(&ns, "tenant_test", "")
+            .await
+            .unwrap();
+        for (id, ty, props) in [
+            (
+                NEW_COLL,
+                "sync-collection",
+                serde_json::json!({ "sync-collection": { "owner_person_id": "p-1" } }),
+            ),
+            (TYPED_COLL, "collection", serde_json::json!({})),
+            (
+                PLAIN_COLL,
+                "person",
+                serde_json::json!({ "sync-person": { "auth_status": "bound" } }),
+            ),
+        ] {
+            let content = if ty == "person" { "" } else { "Row" };
+            let core = cloud_row(id, ty, 1, content, props);
+            apply_node_upsert(&ns, id, &core, 1, None).await.unwrap();
+        }
+        // A local node of each kind, as the person's own device makes them.
+        let mine = ns
+            .create_node(Node::new(
+                "collection".into(),
+                "Mine".into(),
+                nodespace_sync::node_kinds::with_owner_person_id(&serde_json::json!({}), "p-1")
+                    .unwrap(),
+            ))
+            .await
+            .unwrap();
+
+        let mut seen = Vec::new();
+        for ty in ["collection", "person", "sync-collection", "sync-person"] {
+            for n in ns.query_nodes_by_type(ty, true).await.unwrap() {
+                seen.push((ty.to_string(), n));
+            }
+        }
+        for (ty, n) in &seen {
+            assert!(
+                ty == "collection" || ty == "person",
+                "{} is a {ty}: no Sync subtype exists",
+                n.id
+            );
+            assert_eq!(&n.node_type, ty);
+        }
+        assert!(seen.iter().any(|(_, n)| n.id == mine));
+        for id in [NEW_COLL, TYPED_COLL, PLAIN_COLL, mine.as_str()] {
+            let n = ns.get_node(id).await.unwrap().unwrap();
+            let row = nodespace_sync::migration::push::node_row(&n);
+            assert!(
+                row["node_type"] == "collection" || row["node_type"] == "person",
+                "{row}"
+            );
+            assert!(!row["properties"].to_string().contains("plugin:"), "{row}");
+        }
+        for schema in ["sync-collection", "sync-person"] {
+            assert!(ns.get_node(schema).await.unwrap().is_none());
+        }
     }
 }
