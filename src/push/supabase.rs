@@ -1656,6 +1656,55 @@ impl LostLwwDebounce {
     }
 }
 
+/// Queue depths at which the intake logs once per upward crossing.
+const QUEUE_DEPTH_WARN_LEVELS: [usize; 2] = [10_000, 100_000];
+
+/// The most events one burst takes from the queue. A burst after a long stall would
+/// otherwise build one huge batch before coalescing; the rest stay queued, in order,
+/// for the next burst.
+const MAX_BURST_EVENTS: usize = 4096;
+
+/// How many events sit in the intake queue, for depth visibility. The intake counts
+/// each event in, the consumer counts each one out.
+#[derive(Debug, Default)]
+struct QueueDepth(std::sync::atomic::AtomicUsize);
+
+impl QueueDepth {
+    /// Count one event in. Returns the warn level this event just reached, if any.
+    /// The depth moves up one at a time, so it equals a level exactly once per upward
+    /// crossing; falling back below a level re-arms it.
+    fn pushed(&self) -> Option<usize> {
+        let depth = self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        QUEUE_DEPTH_WARN_LEVELS.into_iter().find(|l| *l == depth)
+    }
+
+    /// Count `n` events out.
+    fn taken(&self, n: usize) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let _ = self
+            .0
+            .fetch_update(Relaxed, Relaxed, |d| Some(d.saturating_sub(n)));
+    }
+}
+
+/// Collect one burst: `first` plus whatever is already queued, up to `cap` events,
+/// in queue order. Anything beyond the cap stays queued for the next burst, so a
+/// chunk boundary never reorders events: chunks are handled one after another.
+fn take_burst(
+    queue: &mut mpsc::UnboundedReceiver<EventEnvelope>,
+    first: EventEnvelope,
+    cap: usize,
+) -> Vec<EventEnvelope> {
+    let mut batch = vec![first];
+    while batch.len() < cap {
+        match queue.try_recv() {
+            Ok(ev) => batch.push(ev),
+            Err(_) => break,
+        }
+    }
+    batch
+}
+
 pub struct SupabasePushConsumer<F, Fut> {
     /// The domain-event broadcast, until `run` hands it to the intake pump.
     rx: Option<broadcast::Receiver<EventEnvelope>>,
@@ -1663,6 +1712,7 @@ pub struct SupabasePushConsumer<F, Fut> {
     /// only from here, so a slow push never lets the broadcast buffer overrun.
     queue: mpsc::UnboundedReceiver<EventEnvelope>,
     queue_tx: Option<mpsc::UnboundedSender<EventEnvelope>>,
+    queue_depth: Arc<QueueDepth>,
     echo: Arc<EchoGuard>,
     /// Server commit-timestamp cache, authoritative over the replicated
     /// client `modified_at` for the LWW tie-break — see `resolve_update_conflict`.
@@ -1764,6 +1814,7 @@ where
             rx: Some(rx),
             queue,
             queue_tx: Some(queue_tx),
+            queue_depth: Arc::new(QueueDepth::default()),
             echo,
             cloud_time,
             writer,
@@ -1870,7 +1921,10 @@ where
                     return;
                 }
                 event = self.queue.recv() => match event {
-                    Some(ev) => ev,
+                    Some(ev) => {
+                        self.queue_depth.taken(1);
+                        ev
+                    }
                     None => {
                         info!("supabase push consumer: broadcast closed, stopping");
                         return;
@@ -1884,10 +1938,9 @@ where
             // broadcast buffer while the previous push is in flight; draining it here
             // collapses that write amplification. There is no artificial delay, so a
             // single spaced edit keeps its current push latency.
-            let mut batch = vec![first];
-            while let Ok(ev) = self.queue.try_recv() {
-                batch.push(ev);
-            }
+            // One burst is capped; the rest stays queued, in order, for the next one.
+            let batch = take_burst(&mut self.queue, first, MAX_BURST_EVENTS);
+            self.queue_depth.taken(batch.len() - 1);
 
             // Consent gate: with sync disabled (signed in, not yet opted in)
             // nothing may leave the device. Drop the burst — the nodes stay
@@ -1948,13 +2001,23 @@ where
         let mut rx = self.rx.take().expect("the intake starts once");
         let tx = self.queue_tx.take().expect("the intake starts once");
         let cancel = self.cancel.clone();
+        let depth = self.queue_depth.clone();
         tokio::spawn(async move {
+            let count_in = |depth: &QueueDepth| {
+                if let Some(level) = depth.pushed() {
+                    warn!(
+                        level,
+                        "supabase push: the intake queue reached {level} events"
+                    );
+                }
+            };
             loop {
                 tokio::select! {
                     biased;
                     _ = cancel.cancelled() => break,
                     event = rx.recv() => match event {
                         Ok(ev) => {
+                            count_in(&depth);
                             if tx.send(ev).is_err() {
                                 return;
                             }
@@ -1970,6 +2033,7 @@ where
             loop {
                 match rx.try_recv() {
                     Ok(ev) => {
+                        count_in(&depth);
                         let _ = tx.send(ev);
                     }
                     Err(broadcast::error::TryRecvError::Lagged(n)) => {
@@ -1989,6 +2053,7 @@ where
         while let Ok(ev) = self.queue.try_recv() {
             queued.push(ev);
         }
+        self.queue_depth.taken(queued.len());
         queued
     }
 
@@ -3699,6 +3764,60 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    /// The intake logs at 10k and 100k once per upward crossing, and re-arms after
+    /// the depth falls back below the level.
+    #[test]
+    fn queue_depth_reports_each_level_once_per_crossing() {
+        let d = QueueDepth::default();
+        let mut hits = Vec::new();
+        for _ in 0..100_000 {
+            if let Some(l) = d.pushed() {
+                hits.push(l);
+            }
+        }
+        assert_eq!(hits, vec![10_000, 100_000], "once each, no flood");
+        assert_eq!(d.pushed(), None, "above the level, no repeat");
+        // Fall back below 10k, then climb again: re-armed.
+        d.taken(100_001 - 9_999);
+        assert_eq!(d.pushed(), Some(10_000), "re-armed after falling below");
+        assert_eq!(d.pushed(), None);
+    }
+
+    /// A burst is capped, the remainder stays queued, and a create/delete pair for one
+    /// node split across the chunk boundary is still handled create first, delete second.
+    #[test]
+    fn take_burst_caps_and_keeps_order_across_chunks() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        for e in [
+            env_upsert("a"),
+            env_upsert("n"),
+            env_delete("n"),
+            env_upsert("b"),
+            env_upsert("c"),
+        ] {
+            tx.send(e).unwrap();
+        }
+        let mut handled = Vec::new();
+        let mut sizes = Vec::new();
+        while let Ok(first) = rx.try_recv() {
+            let chunk = take_burst(&mut rx, first, 2);
+            sizes.push(chunk.len());
+            handled.extend(shape(coalesce_push_batch(chunk)));
+        }
+        assert_eq!(sizes, vec![2, 2, 1], "each burst capped at 2");
+        assert_eq!(
+            handled,
+            vec![
+                ("a".to_string(), true),
+                ("n".to_string(), true),
+                ("n".to_string(), false),
+                ("b".to_string(), true),
+                ("c".to_string(), true),
+            ],
+            "create of n is handled before its delete across the boundary"
+        );
     }
 
     /// A rapid-edit burst on one node collapses to a single latest-state push.
