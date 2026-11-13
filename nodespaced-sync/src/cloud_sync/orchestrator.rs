@@ -7499,8 +7499,8 @@ mod tests {
         }
     }
 
-    /// A collection made here, never pushed, goes out as a `collection` under any level,
-    /// with its owner in the bucket the workspace reads (`sync-collection.owner_person_id`)
+    /// A collection made here, never pushed, goes out as `sync-collection` to a typed
+    /// workspace and as `collection` to any other, with its owner in the bucket the workspace reads (`sync-collection.owner_person_id`)
     /// and no `plugin:` key; locally it stays a `collection` and no schema is created.
     #[tokio::test]
     async fn a_collection_goes_out_under_its_core_name_with_its_owner_in_the_workspaces_bucket() {
@@ -7544,7 +7544,15 @@ mod tests {
                 .unwrap_or_else(|| panic!("the collection is pushed: {requests:?}"));
             let body: serde_json::Value = serde_json::from_str(&insert.2).unwrap();
             assert_eq!(local.node_type, "collection", "level {level}");
-            assert_eq!(body["p_node"]["node_type"], "collection", "level {level}");
+            assert_eq!(
+                body["p_node"]["node_type"],
+                if level == 1 {
+                    "sync-collection"
+                } else {
+                    "collection"
+                },
+                "level {level}"
+            );
             assert_eq!(
                 body["p_node"]["properties"]["sync-collection"]["owner_person_id"], "p-1",
                 "level {level}"
