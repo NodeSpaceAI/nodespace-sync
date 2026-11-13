@@ -124,12 +124,16 @@ impl TypedWire {
     }
 
     /// A PATCH body for an existing cloud row. Like [`Self::conform_row`], except that a
-    /// `sync-collection` is never renamed down: while the workspace is not known to
-    /// accept the type family the `node_type` is left out, so a content edit cannot
-    /// downgrade a row the cloud already holds under the subtype name (it may be a
-    /// private collection, or another device may have typed it).
+    /// collection is never renamed down (a device names it `collection`, the chat
+    /// collection `sync-collection`): while the workspace is not known to accept the
+    /// type family the `node_type` is left out, so a content edit cannot downgrade a
+    /// row the cloud already holds under the subtype name (it may be a private
+    /// collection, or another device may have typed it).
     pub fn conform_patch<'a>(&self, patch: &'a Value) -> Cow<'a, Value> {
-        if patch.get("node_type").and_then(Value::as_str) == Some(WIRE_SYNC_COLLECTION)
+        if patch
+            .get("node_type")
+            .and_then(Value::as_str)
+            .is_some_and(crate::node_kinds::is_collection)
             && !self.is_typed()
         {
             let mut owned = patch.clone();
@@ -281,10 +285,10 @@ mod tests {
         );
     }
 
-    /// A content patch of a `sync-collection` never carries a downgraded name: below
-    /// level one the `node_type` is left out, so the cloud row keeps its type.
+    /// A content patch of a collection, under either name, never carries a downgraded
+    /// name: below level one the `node_type` is left out, so the cloud row keeps its type.
     #[test]
-    fn a_patch_of_a_sync_collection_never_downgrades_the_cloud_row() {
+    fn a_patch_of_a_collection_never_downgrades_the_cloud_row() {
         let patch = json!({ "node_type": "sync-collection", "content": "T2" });
         let closed = TypedWire::default().conform_patch(&patch).into_owned();
         assert!(closed.get("node_type").is_none(), "{closed}");
@@ -292,10 +296,12 @@ mod tests {
         let open = TypedWire::with_level(1).conform_patch(&patch);
         assert_eq!(open["node_type"], "sync-collection");
         let plain = json!({ "node_type": "collection", "content": "P" });
-        assert_eq!(
-            TypedWire::default().conform_patch(&plain)["node_type"],
-            "collection"
-        );
+        // A device patches under `collection`: below level one that must not name a type
+        // either, or it could rename a row the cloud holds as `sync-collection` down.
+        assert!(TypedWire::default()
+            .conform_patch(&plain)
+            .get("node_type")
+            .is_none());
         assert_eq!(
             TypedWire::with_level(1).conform_patch(&plain)["node_type"],
             "sync-collection"

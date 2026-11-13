@@ -844,7 +844,7 @@ await step("10t", "a workspace that answers typed_wire_level() = 1: a collection
   collO = (await dO.client.call("node", "CreateCollection", { name: "Typed coll O" })).collectionId as string;
   collM = (await dM.client.call("node", "CreateCollection", { name: "Typed coll M" })).collectionId as string;
   for (const c of [collO, collM]) await until(`collection ${c.slice(0, 8)} in the cloud`, async () => (await cloudType(c)) !== undefined, 60000, 1000);
-  for (const c of [collO, collM]) if ((await cloudType(c)) !== "collection") throw new Error(`collection ${c.slice(0, 8)} reached the cloud as "${await cloudType(c)}", not collection`);
+  for (const c of [collO, collM]) if ((await cloudType(c)) !== "sync-collection") throw new Error(`collection ${c.slice(0, 8)} reached the cloud as "${await cloudType(c)}", not sync-collection`);
   for (const [d, c] of [[dO, collO], [dM, collM]] as [Daemon, string][]) if ((await localType(d, c)) !== "collection") throw new Error(`${d.name} holds its own new collection as "${await localType(d, c)}"`);
   for (const [d, c] of [[dM, collO], [dO, collM]] as [Daemon, string][]) await until(`${d.name} applies the other device's collection as collection`, async () => (await localType(d, c)) === "collection", 90000, 1000);
   const persons = await q(`select node_type, count(*)::int n from ${SCHEMA}.nodes where node_type in ('person', 'sync-person') group by 1`);
@@ -860,7 +860,7 @@ await step("10t", "a workspace that answers typed_wire_level() = 1: a collection
   {
     if ((await cloudType(privateCollection)) !== "sync-collection") throw new Error(`M's private collection is "${await cloudType(privateCollection)}" in the cloud`);
   }
-  return `plain-name creates on O and M arrive as sync-collection on the cloud and on the other device; O's bound person is sync-person on the device and both are plain 'person' in the cloud (no sync-person row there; M's is '${mPersonAtJoin}' until its next session start); M's private collection is sync-collection in the cloud (a device never holds it)`;
+  return `device-side collections created on O and M arrive as sync-collection on the cloud and as collection on the other device; O's bound person is sync-person on the device and both are plain 'person' in the cloud (no sync-person row there; M's is '${mPersonAtJoin}' until its next session start); M's private collection is sync-collection in the cloud (a device never holds it)`;
 });
 
 await step("10u", "mixed old-name and new-name rows: a collection row written into the cloud as 'collection' and one as 'sync-collection' are both applied as sync-collection on both devices, a note filed into the old-name row arrives, and a legacy client's update that names the old type cannot take the typed name away", "cloud+sync", async () => {
@@ -900,8 +900,8 @@ await step("10v", "the probe finds no typed_wire_level() (a workspace without th
     if ((await localType(dM, collM)) !== "collection") throw new Error("M's existing collection changed type locally");
     await dM.client.call("node", "UpdateNode", { nodeId: collM, content: "Typed coll M renamed at level 0" });
     await until("the rename in the cloud", async () => (await cloudNode(collM)).content === "Typed coll M renamed at level 0", 60000, 1000);
-    if ((await cloudType(collM)) !== "collection") throw new Error(`the edit made at level 0 left "${await cloudType(collM)}" in the cloud`);
-    if ((await cloudType(collO)) !== "collection") throw new Error("another collection's cloud type changed");
+    if ((await cloudType(collM)) !== "sync-collection") throw new Error(`the edit made at level 0 left "${await cloudType(collM)}" in the cloud, not sync-collection`);
+    if ((await cloudType(collO)) !== "sync-collection") throw new Error("another collection's cloud type changed");
     const before = await chatSyncOf(dM);
     if (before.privateCollectionReady) throw new Error("the private collection reads as ready while the workspace is untyped");
     let refusal = "";
