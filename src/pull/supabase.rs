@@ -727,6 +727,30 @@ mod tests {
         map_change(&c).unwrap().unwrap()
     }
 
+    /// A pulled collection row becomes a device `collection` whichever of the two wire
+    /// names it carries.
+    #[test]
+    fn both_collection_wire_names_are_pulled_as_a_device_collection() {
+        for wire_name in ["sync-collection", "collection"] {
+            let c = change(
+                "nodes",
+                "INSERT",
+                json!({ "id": "n1", "node_type": wire_name, "content": "", "version": 1,
+                        "properties": { "sync-collection": { "owner_person_id": "p-1" } } }),
+                Value::Null,
+            );
+            let RemoteApply::NodeUpsert { node } = c else {
+                panic!("not an upsert");
+            };
+            let core = node.to_core_node();
+            assert_eq!(core.node_type, "collection", "{wire_name}");
+            assert_eq!(
+                core.properties["collection"]["plugin:owner_person_id"], "p-1",
+                "{wire_name}"
+            );
+        }
+    }
+
     /// Only a `sync-collection` group with a non-null `owner_person_id` makes a row a
     /// private collection, as in the cloud: the empty group every typed collection
     /// carries does not, nor does a missing or null owner; the member's own collection

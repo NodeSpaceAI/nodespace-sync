@@ -3192,11 +3192,12 @@ mod tests {
         }
     }
 
-    /// A `sync-collection` is sent under its own name only to a workspace that
-    /// reports the type family; to any other it is sent as `collection`, on every
-    /// write path of the writer. A plain `collection` is never renamed.
+    /// A collection, under either name, is sent as `sync-collection` only to a workspace
+    /// that reports the type family; to any other it is sent as `collection`, on every
+    /// write path of the writer. The PATCH names no type below level one.
     #[tokio::test]
-    async fn a_sync_collection_is_never_sent_to_a_workspace_below_level_one() {
+    async fn a_collection_is_sent_as_sync_collection_only_to_a_workspace_that_reports_the_type_family(
+    ) {
         use crate::push::test_server;
 
         for (level, expect) in [(0, "collection"), (1, "sync-collection")] {
@@ -3254,7 +3255,7 @@ mod tests {
                     Some(expect.to_string()),
                     Some(expect.to_string()),
                     patch_type,
-                    Some("collection".to_string())
+                    Some(expect.to_string())
                 ],
                 "level {level}"
             );

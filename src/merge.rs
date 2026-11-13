@@ -541,6 +541,17 @@ mod tests {
         );
     }
 
+    /// A collection digests the same under both wire names, so a row pushed as
+    /// `sync-collection` and pulled back as `collection` is not a content change.
+    #[test]
+    fn the_digest_is_the_same_under_both_collection_wire_names() {
+        let props = json!({ "collection": { "description": "d" }, "sync-collection": { "owner_person_id": "p" } });
+        assert_eq!(
+            content_fingerprint("sync-collection", "T", &props, "active"),
+            content_fingerprint("collection", "T", &props, "active")
+        );
+    }
+
     /// A collection's owner as `plugin:owner_person_id` (how a device holds it) digests the
     /// same as the owner in the workspace's `sync-collection` bucket (how the cloud and an
     /// earlier version hold it), and so does a person's status: moving a database between
