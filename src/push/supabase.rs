@@ -25,7 +25,7 @@
 //! duplicate). Only `has_child` edges are pushed; `mentions`/custom types violate
 //! the tenant schema's `relationship_type` CHECK and are skipped.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::marker::PhantomData;
 use std::sync::Arc;
@@ -679,6 +679,58 @@ pub async fn retry_pending_deletes_settling_edges(
     (cleared, edges_failed)
 }
 
+/// The most lost deletes parked in one pass; the rest follow on the next.
+const LOST_DELETES_PER_PASS: usize = 5000;
+
+/// Park in the outbox the deletes this device lost: notes the cloud was seen to hold
+/// that the local store no longer has (`present` is every id it holds), and that owe
+/// nothing already. The push consumer reads the domain-event broadcast, and an event the
+/// broadcast skipped never reaches it, so a delete made here can leave the cloud row live
+/// for everyone (and the note comes back on the next foreign edit). The outbox drain then
+/// sends each one like any other delete: a note that exists again locally is dropped
+/// unsent, a chat's delete is withheld while chat sync is off, a delete the database
+/// refuses brings the cloud's note back, and one for a row already gone is a no-op.
+///
+/// Returns how many ids were parked. It parks nothing when the record cannot be trusted
+/// (see [`SyncStateManager::lost_deletes`]); a refusal is logged, never guessed past.
+pub async fn park_lost_deletes(
+    state: &Arc<Mutex<SyncStateManager>>,
+    present: &HashSet<String>,
+) -> usize {
+    let mut st = state.lock().await;
+    let lost = match st.lost_deletes(present) {
+        Ok(lost) => lost,
+        Err(crate::state::LostDeletesRefused::DatabaseNotTied) => {
+            debug!("lost deletes: not read, no session has tied the state to this database yet");
+            return 0;
+        }
+        Err(crate::state::LostDeletesRefused::MostOfTheRecord { lost, recorded }) => {
+            error!(
+                lost,
+                recorded,
+                "lost deletes: most of the record is missing from the local store — treated as a restored or replaced database, nothing is deleted in the cloud"
+            );
+            return 0;
+        }
+    };
+    if lost.is_empty() {
+        return 0;
+    }
+    let parked = lost.len().min(LOST_DELETES_PER_PASS);
+    for id in &lost[..parked] {
+        st.mark_pending_delete(id);
+    }
+    if let Err(e) = st.save() {
+        warn!(error = %e, "lost deletes: could not persist the parked deletes");
+    }
+    warn!(
+        parked,
+        left = lost.len() - parked,
+        "lost deletes: notes the cloud holds that this device no longer has — their deletes are parked for the outbox drain"
+    );
+    parked
+}
+
 /// Delete in the cloud the recorded mention edges of the deleted note `node_id` (see
 /// `SupabasePushConsumer::delete_mention_edges_of_deleted_note`), in batches, and forget
 /// the ones the cloud answered for. The first failed request is returned and stops the
@@ -808,7 +860,13 @@ async fn drain_pending_deletes_collecting(
     if cleared.is_empty() && skipped_present.is_empty() {
         return (0, Vec::new(), tombstoned);
     }
+    // The ids the cloud settled (or that are never sent): not the skipped ones, whose note
+    // exists again and stays a note the cloud holds.
+    let settled = cleared.clone();
     let mut st = state.lock().await;
+    for node_id in &settled {
+        st.forget_synced_id(node_id);
+    }
     // The skip decision is old by now (it preceded the network calls above). Decided again
     // under the lock that a new park takes: if the person deleted the re-created note in
     // the meantime and that delete failed, its park was a no-op against this very entry,
@@ -1900,12 +1958,13 @@ where
     ///
     /// Residual risk: the intake task itself can only lag if it is starved while more
     /// than the buffer's capacity of events is emitted, and then the skipped events
-    /// are gone. A skipped delete is not in the pending-delete outbox and the
-    /// reconciliation sweep walks the local snapshot, so its cloud row stays live. The
-    /// per-node sync marks cannot stand in for a record of what the cloud holds: they
-    /// are not pruned when a note goes away (a pull that removes a note, a restored
-    /// database), so diffing them against the local store would re-send deletes for
-    /// notes other members still use. The intake logs a lag at error level.
+    /// are gone (it logs a lag at error level). A skipped delete is not in the
+    /// pending-delete outbox and the reconciliation sweep walks the local snapshot, so
+    /// nothing in the event path can find it. The sweep recovers it from the record of
+    /// synced ids (`SyncStateManager::lost_deletes`, parked by [`park_lost_deletes`]):
+    /// a note the cloud was seen to hold that the store no longer has. That record is
+    /// separate from the per-node sync marks, which are not pruned when a note goes
+    /// away, and is dropped when the database is not the one recorded.
     pub async fn run(mut self) {
         info!("supabase push consumer started");
         let pump = self.start_intake();
@@ -3010,6 +3069,9 @@ where
                 node_id,
                 "supabase push skip delete: L1 origin tag = sync-service"
             );
+            // The pull took this note away (a cloud delete, a lost collection): it is not a
+            // delete this device owes, so it leaves the record a lost delete is read from.
+            self.forget_synced_id(&node_id).await;
             return Ok(());
         }
         // The person deleted this note here: the text this device pushed for it is
@@ -3031,6 +3093,7 @@ where
             // not ours to remove) are both terminal: nothing is owed to the cloud.
             Ok((WriteOutcome::Applied { .. }, row)) => {
                 debug!(node_id, "supabase push: deleted");
+                self.forget_synced_id(&node_id).await;
                 if let (Some(row), Some(state)) = (&row, &self.sync_state) {
                     journal_unseen_cloud_text(self.conflicts.as_ref(), state, &node_id, row).await;
                 }
@@ -3040,6 +3103,7 @@ where
             }
             Ok((WriteOutcome::NotApplied, _)) => {
                 debug!(node_id, "supabase push delete: absent / RLS-rejected");
+                self.forget_synced_id(&node_id).await;
                 self.clear_delete_retry(&node_id).await;
                 self.handle_delete_not_applied(&node_id).await;
                 // Only a note the cloud holds as deleted loses its edges: a refused
@@ -3060,6 +3124,7 @@ where
                     node_id,
                     "supabase push delete: withheld, an AI chat stays on the device"
                 );
+                self.forget_synced_id(&node_id).await;
             }
             // An admitted chat's delete is owed: the workspace has not reported the type
             // family yet, so it is queued and drained once it has.
@@ -3076,6 +3141,7 @@ where
                     node_id,
                     "supabase push delete: withheld, a built-in item stays on the device"
                 );
+                self.forget_synced_id(&node_id).await;
             }
             // The store could not be read at the writer's check: owed, so queued.
             Err(e) if e.downcast_ref::<BuiltInNotClassified>().is_some() => {
@@ -3174,6 +3240,14 @@ where
     /// Only writes the state file when the id was actually parked — a delete that
     /// succeeded first time (the overwhelmingly common case, and the one a bulk
     /// cascade repeats thousands of times) must not cost an fsync.
+    /// The delete of `node_id` is settled (the cloud answered, or it is never sent): it no
+    /// longer counts as held by the cloud, so its absence here is not a lost delete.
+    async fn forget_synced_id(&self, node_id: &str) {
+        if let Some(state) = &self.sync_state {
+            state.lock().await.forget_synced_id(node_id);
+        }
+    }
+
     async fn clear_delete_retry(&self, node_id: &str) {
         let Some(state) = &self.sync_state else {
             return;
@@ -10670,6 +10744,98 @@ mod tests {
             "only the gone note's delete is sent: {seen:?}"
         );
         assert!(seen[0].contains("gone-1"), "{seen:?}");
+    }
+
+    /// The record of what the cloud holds loses a note when the cloud has settled its
+    /// delete, and keeps the one whose owed delete was dropped because the note is back.
+    #[tokio::test]
+    async fn the_drain_forgets_a_settled_delete_but_keeps_a_note_that_exists_again() {
+        use crate::built_in_policy::test_support::put;
+        use crate::chat_policy::test_support::local_store;
+        let (_ldir, ns) = local_store().await;
+        let back = put(&ns, "text", "new note", None, json!({})).await;
+        let dir = tempfile::tempdir().unwrap();
+        let (base, _seen, state, _path) = delete_harness(any_delete_script(), dir.path()).await;
+        let mut consumer = test_consumer_with_state(
+            &base,
+            no_fetch as fn(String) -> GateFut,
+            Some(state.clone()),
+        );
+        consumer.writer = consumer
+            .writer
+            .clone()
+            .with_built_in_gate(BuiltInGate::new(ns));
+        {
+            let mut st = state.lock().await;
+            st.record_synced_id(&back);
+            st.record_synced_id("gone-1");
+            st.mark_pending_delete(&back);
+            st.mark_pending_delete("gone-1");
+        }
+
+        retry_pending_deletes(&consumer.writer, "jwt", &state).await;
+
+        let st = state.lock().await;
+        assert!(
+            !st.has_synced_id("gone-1"),
+            "the settled delete leaves the record"
+        );
+        assert!(
+            st.has_synced_id(&back),
+            "a note that exists again stays recorded"
+        );
+    }
+
+    /// A delete the push consumer sends, and a removal the pull made, both take the note
+    /// out of the record: its absence is not a delete this device lost. A delete that could
+    /// not be sent is owed through the outbox and keeps its record.
+    #[tokio::test]
+    async fn a_delete_settled_or_made_by_the_pull_leaves_the_record_and_a_failed_one_keeps_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let script: Arc<crate::push::test_server::Script> = Arc::new(|_, path| {
+            if path.contains("down-1") {
+                (503, "{}".to_string())
+            } else {
+                (200, r#"[{"id":"x","version":4}]"#.to_string())
+            }
+        });
+        let (base, _seen, state, _path) = delete_harness(script, dir.path()).await;
+        let consumer = test_consumer_with_state(
+            &base,
+            no_fetch as fn(String) -> GateFut,
+            Some(state.clone()),
+        );
+        {
+            let mut st = state.lock().await;
+            for id in ["sent-1", "pulled-1", "down-1"] {
+                st.record_synced_id(id);
+            }
+        }
+
+        consumer.handle_event(env_delete("sent-1")).await.unwrap();
+        consumer
+            .handle_event(EventEnvelope {
+                event: DomainEvent::NodeDeleted {
+                    id: "pulled-1".to_string(),
+                    node_type: "text".to_string(),
+                },
+                metadata: nodespace_core::EventMetadata {
+                    source_client_id: Some(crate::echo::SYNC_SERVICE_CLIENT_ID.to_string()),
+                    playbook_context: None,
+                },
+            })
+            .await
+            .unwrap();
+        consumer.handle_event(env_delete("down-1")).await.unwrap();
+
+        let st = state.lock().await;
+        assert!(!st.has_synced_id("sent-1"), "a delete the cloud took");
+        assert!(!st.has_synced_id("pulled-1"), "a removal the pull made");
+        assert!(
+            st.has_synced_id("down-1"),
+            "a delete that could not be sent"
+        );
+        assert_eq!(st.pending_deletes(), ["down-1"]);
     }
 
     /// An owed delete whose store cannot answer is neither dropped nor sent blind.

@@ -2481,6 +2481,19 @@ impl PushSweepContext {
                     .filter(|n| !listed.contains(&n.id)),
             );
         }
+        // A delete the push consumer never saw (the event broadcast skipped it) leaves the
+        // cloud row live, and the note is gone from this snapshot, so nothing above can
+        // find it. The record of what the cloud was seen to hold can: an id it lists that
+        // the store no longer has is parked in the outbox, which the next drain sends
+        // through the same chat, built-in and access checks as any delete.
+        {
+            let present: HashSet<String> = all.iter().map(|n| n.id.clone()).collect();
+            if nodespace_sync::push::supabase::park_lost_deletes(&self.sync_state, &present).await
+                > 0
+            {
+                retry = true;
+            }
+        }
         // A member's local seeded person is never pushed (the member binds the
         // workspace person node instead), so it is not a candidate either.
         let seed = self
@@ -12227,6 +12240,92 @@ mod tests {
         ctx.push_unsynced_once("jwt", &cancel).await.unwrap();
         assert!(state.lock().await.pending_deletes().is_empty());
         assert!(!ctx.push_unsynced_once("jwt", &cancel).await.unwrap());
+    }
+
+    /// A delete the push consumer never saw (the broadcast skipped it) leaves the cloud
+    /// row live and the note is gone from the local snapshot. The record of what the cloud
+    /// was seen to hold finds it: the sweep parks the delete, the next drain sends it, and
+    /// the record forgets the note once the cloud has answered.
+    #[tokio::test]
+    async fn a_note_gone_here_that_the_cloud_holds_has_its_delete_sent() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, kept) = local_node_with_edits(dir.path(), &[]).await;
+        let lost = uuid::Uuid::new_v4().to_string();
+        let script: Arc<CloudScript> = Arc::new(|method, _path| match method {
+            "POST" => (201, String::new()),
+            "PATCH" => (
+                200,
+                r#"[{"id":"x","version":3,"is_deleted":true}]"#.to_string(),
+            ),
+            _ => (200, "[]".to_string()),
+        });
+        let (base, seen) = spawn_scripted_cloud(script).await;
+        let (ctx, state) = scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        {
+            let mut st = state.lock().await;
+            st.begin_db_stamp(None, "stamp-1");
+            st.commit_db_stamp();
+            st.record_synced_id(&kept);
+            st.record_synced_id(&lost);
+            st.save().unwrap();
+        }
+        let cancel = CancellationToken::new();
+        assert!(
+            ctx.push_unsynced_once("jwt", &cancel).await.unwrap(),
+            "a parked delete asks for another pass to send it"
+        );
+        assert_eq!(
+            state.lock().await.pending_deletes(),
+            std::slice::from_ref(&lost)
+        );
+        ctx.push_unsynced_once("jwt", &cancel).await.unwrap();
+        let sent: Vec<String> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(m, p, _)| m == "PATCH" && p.contains("/nodes"))
+            .map(|(_, p, _)| p.clone())
+            .collect();
+        assert!(
+            sent.iter().any(|p| p.contains(&format!("id=eq.{lost}"))),
+            "the lost delete reached the cloud: {sent:?}"
+        );
+        assert!(
+            !sent.iter().any(|p| p.contains(&format!("id=eq.{kept}"))),
+            "a note still here is never deleted"
+        );
+        let st = state.lock().await;
+        assert!(st.pending_deletes().is_empty());
+        assert!(
+            !st.has_synced_id(&lost),
+            "the answered delete leaves the record"
+        );
+        assert!(st.has_synced_id(&kept));
+    }
+
+    /// The record is only read for a database a session has tied the state to: without a
+    /// committed stamp it might describe another database.
+    #[tokio::test]
+    async fn a_state_not_tied_to_the_database_owes_no_lost_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, _kept) = local_node_with_edits(dir.path(), &[]).await;
+        let lost = uuid::Uuid::new_v4().to_string();
+        let script: Arc<CloudScript> = Arc::new(|method, _path| match method {
+            "POST" => (201, String::new()),
+            _ => (200, "[]".to_string()),
+        });
+        let (base, seen) = spawn_scripted_cloud(script).await;
+        let (ctx, state) = scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        {
+            let mut st = state.lock().await;
+            st.record_synced_id(&lost);
+            st.save().unwrap();
+        }
+        let cancel = CancellationToken::new();
+        ctx.push_unsynced_once("jwt", &cancel).await.unwrap();
+        ctx.push_unsynced_once("jwt", &cancel).await.unwrap();
+        assert!(state.lock().await.pending_deletes().is_empty());
+        assert!(!seen.lock().unwrap().iter().any(|(m, _, _)| m == "PATCH"));
     }
 
     /// A tuned run loop over a fresh sweep context, for the schedule tests.

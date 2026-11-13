@@ -284,6 +284,24 @@ pub enum WorkspaceTerminal {
     Removed,
 }
 
+/// More lost ids than this, and more than half of the record, is read as a database that
+/// is not the one recorded rather than as deletes (see [`SyncStateManager::lost_deletes`]).
+pub const MASS_LOSS_FLOOR: usize = 100;
+
+/// Why [`SyncStateManager::lost_deletes`] answered nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LostDeletesRefused {
+    /// No session has tied this state to the database yet.
+    DatabaseNotTied,
+    /// The answer would be most of the record.
+    MostOfTheRecord {
+        /// Ids recorded as held that the store lacks.
+        lost: usize,
+        /// Ids in the record.
+        recorded: usize,
+    },
+}
+
 /// A catch-up request the cloud failed to answer (a throttle, an outage, a timeout, an unreadable answer).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CloudRefusal {
@@ -315,6 +333,17 @@ pub struct SyncStateManager {
     dirty: HashSet<String>,
     /// Node ids removed since the last flush — deleted from the table on `save`.
     removed: HashSet<String>,
+    /// The ids of the notes this device has seen the cloud hold live: recorded when a push
+    /// is confirmed or a pulled row lands, dropped when the note is deleted (the cloud has
+    /// settled the delete), when the pull removes it here, and wholesale when the database
+    /// is not the one the state describes. A recorded id that is gone from the local store
+    /// and owed nothing is a delete this device lost (see [`Self::lost_deletes`]).
+    /// Mirrored to the `synced_ids` table like the per-node marks.
+    synced_ids: HashSet<String>,
+    /// Ids recorded since the last flush — inserted into the table on `save`.
+    synced_ids_dirty: HashSet<String>,
+    /// Ids dropped since the last flush — deleted from the table on `save`.
+    synced_ids_removed: HashSet<String>,
     /// Deterministic cloud has_child edge id → local `(parent, child)`
     /// endpoints, loaded from the `has_child_edge_endpoints` table at startup
     /// and mirrored back to it on `save()`. Durable so a `RelDeleteById`
@@ -458,6 +487,7 @@ impl SyncStateManager {
         let nodes = read_node_table(&conn)?;
         let edge_endpoints = read_edge_table(&conn)?;
         let pushed_ids = read_pushed_ids(&conn)?;
+        let synced_ids = read_synced_ids(&conn)?;
 
         let state = if file_path.exists() {
             let raw = std::fs::read_to_string(&file_path)
@@ -486,6 +516,9 @@ impl SyncStateManager {
             nodes,
             dirty: HashSet::new(),
             removed: HashSet::new(),
+            synced_ids,
+            synced_ids_dirty: HashSet::new(),
+            synced_ids_removed: HashSet::new(),
             edges_by_node: index_edges_by_node(&edge_endpoints),
             edge_endpoints,
             edges_dirty: HashSet::new(),
@@ -557,7 +590,11 @@ impl SyncStateManager {
     /// Flush dirty upserts and pending deletes to the per-node table in one
     /// transaction. No-op when nothing changed since the last flush.
     fn flush_node_table(&mut self) -> Result<(), anyhow::Error> {
-        if self.dirty.is_empty() && self.removed.is_empty() {
+        if self.dirty.is_empty()
+            && self.removed.is_empty()
+            && self.synced_ids_dirty.is_empty()
+            && self.synced_ids_removed.is_empty()
+        {
             return Ok(());
         }
 
@@ -565,6 +602,18 @@ impl SyncStateManager {
             .conn
             .transaction()
             .context("failed to begin node-state transaction")?;
+
+        for id in &self.synced_ids_removed {
+            tx.execute("DELETE FROM synced_ids WHERE node_id = ?1", params![id])
+                .context("failed to delete a synced id")?;
+        }
+        for id in &self.synced_ids_dirty {
+            tx.execute(
+                "INSERT OR IGNORE INTO synced_ids (node_id) VALUES (?1)",
+                params![id],
+            )
+            .context("failed to record a synced id")?;
+        }
 
         for id in &self.removed {
             tx.execute(
@@ -616,6 +665,8 @@ impl SyncStateManager {
             .context("failed to commit node-state transaction")?;
         self.dirty.clear();
         self.removed.clear();
+        self.synced_ids_dirty.clear();
+        self.synced_ids_removed.clear();
         Ok(())
     }
 
@@ -1070,7 +1121,8 @@ impl SyncStateManager {
             || !self.state.pending_member_removals.is_empty()
             || !self.state.held_hard_deletes.is_empty()
             || !self.state.held_node_refetches.is_empty()
-            || !self.state.pending_deletes.is_empty();
+            || !self.state.pending_deletes.is_empty()
+            || !self.synced_ids.is_empty();
         self.state.last_sync_cursor = None;
         self.state.last_rel_cursor = None;
         self.state.pending_member_removals.clear();
@@ -1081,6 +1133,9 @@ impl SyncStateManager {
         // A delete queued for the old database would tombstone, for everyone, a note the
         // restored database holds again.
         self.state.pending_deletes.clear();
+        // The record of what the old database held: a restored database that kept it would
+        // read every note it lacks as a delete made here and tombstone it for everyone.
+        self.forget_all_synced_ids();
         for id in membership {
             self.unindex_edge(&id);
             self.edge_endpoints.remove(&id);
@@ -1328,6 +1383,7 @@ impl SyncStateManager {
         self.state.known_collections.clear();
         self.state.suspect_collection_loss = None;
         self.state.pending_deletes.clear();
+        self.forget_all_synced_ids();
         self.state.pending_member_removals.clear();
         self.state.held_hard_deletes.clear();
         self.state.held_node_refetches.clear();
@@ -1410,6 +1466,81 @@ impl SyncStateManager {
     /// Node ids still owed a cloud delete, oldest first.
     pub fn pending_deletes(&self) -> &[String] {
         &self.state.pending_deletes
+    }
+
+    // ── Synced ids: the record a lost local delete is recovered from ───────────
+
+    /// Record that the cloud holds `node_id` live and this device has it too. Called
+    /// wherever a sync mark is confirmed (a push ack, a pull that landed). Held in memory
+    /// until the next flush.
+    pub fn record_synced_id(&mut self, node_id: &str) {
+        if self.synced_ids.insert(node_id.to_owned()) {
+            self.synced_ids_removed.remove(node_id);
+            self.synced_ids_dirty.insert(node_id.to_owned());
+        }
+    }
+
+    /// Drop `node_id` from the record: the cloud has settled its delete, or the pull took
+    /// the note away here, so a missing note is no longer a delete owed.
+    pub fn forget_synced_id(&mut self, node_id: &str) {
+        if self.synced_ids.remove(node_id) {
+            self.synced_ids_dirty.remove(node_id);
+            self.synced_ids_removed.insert(node_id.to_owned());
+        }
+    }
+
+    /// Drop the whole record (the database it described is gone).
+    fn forget_all_synced_ids(&mut self) {
+        for id in self.synced_ids.drain() {
+            self.synced_ids_removed.insert(id);
+        }
+        self.synced_ids_dirty.clear();
+    }
+
+    /// Has the cloud been seen to hold `node_id` live (see [`Self::record_synced_id`])?
+    pub fn has_synced_id(&self, node_id: &str) -> bool {
+        self.synced_ids.contains(node_id)
+    }
+
+    /// How many ids the record holds.
+    pub fn synced_id_count(&self) -> usize {
+        self.synced_ids.len()
+    }
+
+    /// The deletes this device lost: ids recorded as held by the cloud that are gone from
+    /// the local store (`present` is every id the store holds) and are not already in the
+    /// outbox. Sorted, so a pass is deterministic.
+    ///
+    /// This is a recovery for a delete event that never reached the push consumer (the
+    /// broadcast skipped it), and it is only as good as the record. It answers nothing
+    /// (`Err`) when it cannot be trusted:
+    /// - before a session has tied the state to the database it runs against (no committed
+    ///   stamp, see [`Self::begin_db_stamp`]): the record might describe another database;
+    /// - when the answer would be most of the record (more than `MASS_LOSS_FLOOR` ids and
+    ///   more than half of it): that is a restored, replaced or emptied database the stamp
+    ///   did not tell apart, not a person's deletes.
+    pub fn lost_deletes(
+        &self,
+        present: &HashSet<String>,
+    ) -> Result<Vec<String>, LostDeletesRefused> {
+        if self.state.db_stamp.is_none() {
+            return Err(LostDeletesRefused::DatabaseNotTied);
+        }
+        let owed: HashSet<&String> = self.state.pending_deletes.iter().collect();
+        let mut lost: Vec<String> = self
+            .synced_ids
+            .iter()
+            .filter(|id| !present.contains(*id) && !owed.contains(*id))
+            .cloned()
+            .collect();
+        if lost.len() > MASS_LOSS_FLOOR && lost.len() * 2 > self.synced_ids.len() {
+            return Err(LostDeletesRefused::MostOfTheRecord {
+                lost: lost.len(),
+                recorded: self.synced_ids.len(),
+            });
+        }
+        lost.sort();
+        Ok(lost)
     }
 
     /// Park a cloud hard delete of `node_id` whose local removal was held back, for a
@@ -1510,6 +1641,7 @@ impl SyncStateManager {
             entry.last_synced_cloud_version = cloud_version;
         }
         self.mark_dirty(node_id);
+        self.record_synced_id(node_id);
     }
 
     /// [`Self::mark_synced`] for a pull that WROTE the local row: `mark_version` is the
@@ -2270,6 +2402,9 @@ fn open_node_table(db_path: &Path) -> Result<Connection, anyhow::Error> {
             parent_id TEXT NOT NULL,
             child_id  TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS synced_ids (
+            node_id TEXT PRIMARY KEY
+        );
         CREATE TABLE IF NOT EXISTS pushed_edits (
             node_id       TEXT PRIMARY KEY,
             content       TEXT NOT NULL,
@@ -2339,6 +2474,21 @@ fn read_pushed_ids(conn: &Connection) -> Result<HashSet<String>, anyhow::Error> 
     let mut ids = HashSet::new();
     for row in rows {
         ids.insert(row.context("failed to read pushed_edits row")?);
+    }
+    Ok(ids)
+}
+
+/// The ids recorded as held by the cloud (called once at startup).
+fn read_synced_ids(conn: &Connection) -> Result<HashSet<String>, anyhow::Error> {
+    let mut stmt = conn
+        .prepare("SELECT node_id FROM synced_ids")
+        .context("failed to prepare synced_ids read")?;
+    let rows = stmt
+        .query_map([], |row| row.get::<_, String>(0))
+        .context("failed to query synced_ids")?;
+    let mut ids = HashSet::new();
+    for row in rows {
+        ids.insert(row.context("failed to read synced_ids row")?);
     }
     Ok(ids)
 }
@@ -4012,6 +4162,143 @@ mod tests {
 
     /// A held cloud hard delete is the only record that the node must still go:
     /// idempotent, durable across a restart, and dropped with the workspace data.
+    #[test]
+    fn a_synced_id_is_recorded_on_a_confirmed_mark_forgotten_and_survives_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.json");
+        let mut mgr = SyncStateManager::load(path.clone()).unwrap();
+        mgr.mark_synced("pushed", 3);
+        mgr.mark_synced_landed("pulled", 5, 6);
+        mgr.mark_synced("deleted", 1);
+        mgr.forget_synced_id("deleted");
+        mgr.forget_synced_id("never-recorded");
+        mgr.save().unwrap();
+        assert_eq!(mgr.synced_id_count(), 2);
+
+        let back = SyncStateManager::load(path.clone()).unwrap();
+        assert!(back.has_synced_id("pushed") && back.has_synced_id("pulled"));
+        assert!(
+            !back.has_synced_id("deleted"),
+            "a forgotten id stays forgotten"
+        );
+
+        // A forget after a flush reaches the table, and a record after a forget is kept.
+        let mut mgr = back;
+        mgr.forget_synced_id("pushed");
+        mgr.record_synced_id("deleted");
+        mgr.save().unwrap();
+        let back = SyncStateManager::load(path).unwrap();
+        assert!(!back.has_synced_id("pushed") && back.has_synced_id("deleted"));
+    }
+
+    fn tied(mgr: &mut SyncStateManager) {
+        mgr.begin_db_stamp(None, "stamp-1");
+        mgr.commit_db_stamp();
+    }
+
+    fn id_set(list: &[&str]) -> HashSet<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn lost_deletes_are_the_recorded_ids_the_store_lacks_that_owe_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut mgr = SyncStateManager::load(dir.path().join("s.json")).unwrap();
+        tied(&mut mgr);
+        for id in ["here", "lost-b", "lost-a", "owed"] {
+            mgr.record_synced_id(id);
+        }
+        mgr.mark_pending_delete("owed");
+        assert_eq!(
+            mgr.lost_deletes(&id_set(&["here", "unrecorded"])),
+            Ok(vec!["lost-a".to_string(), "lost-b".to_string()]),
+            "sorted; a note still here, one already owed and one never recorded are not lost"
+        );
+    }
+
+    #[test]
+    fn lost_deletes_answers_nothing_for_a_state_no_session_tied_to_the_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut mgr = SyncStateManager::load(dir.path().join("s.json")).unwrap();
+        mgr.record_synced_id("lost");
+        assert_eq!(
+            mgr.lost_deletes(&id_set(&[])),
+            Err(LostDeletesRefused::DatabaseNotTied)
+        );
+        tied(&mut mgr);
+        assert_eq!(mgr.lost_deletes(&id_set(&[])), Ok(vec!["lost".to_string()]));
+    }
+
+    #[test]
+    fn lost_deletes_refuses_when_most_of_the_record_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut mgr = SyncStateManager::load(dir.path().join("s.json")).unwrap();
+        tied(&mut mgr);
+        let all: Vec<String> = (0..300).map(|i| format!("n{i}")).collect();
+        for id in &all {
+            mgr.record_synced_id(id);
+        }
+        // 200 of 300 gone: over the floor and over half.
+        let present: HashSet<String> = all[..100].iter().cloned().collect();
+        assert_eq!(
+            mgr.lost_deletes(&present),
+            Err(LostDeletesRefused::MostOfTheRecord {
+                lost: 200,
+                recorded: 300
+            })
+        );
+        // 120 of 300 gone: over the floor but not most of the record.
+        let present: HashSet<String> = all[..180].iter().cloned().collect();
+        assert_eq!(mgr.lost_deletes(&present).unwrap().len(), 120);
+        // Nearly all of a small record gone is a handful of deletes, not a replaced database.
+        let mut small = SyncStateManager::load(dir.path().join("t.json")).unwrap();
+        tied(&mut small);
+        small.record_synced_id("only");
+        assert_eq!(
+            small.lost_deletes(&id_set(&[])),
+            Ok(vec!["only".to_string()])
+        );
+    }
+
+    #[test]
+    fn a_database_that_is_not_the_recorded_one_clears_the_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.json");
+        let mut mgr = SyncStateManager::load(path.clone()).unwrap();
+        assert!(!mgr.begin_db_stamp(None, "stamp-1"));
+        mgr.commit_db_stamp();
+        mgr.record_synced_id("a");
+        mgr.save().unwrap();
+
+        // The next session finds another stamp in the database: restored or rebuilt.
+        let mut mgr = SyncStateManager::load(path.clone()).unwrap();
+        assert!(mgr.begin_db_stamp(Some("another"), "stamp-2"));
+        mgr.commit_db_stamp();
+        assert!(!mgr.has_synced_id("a"));
+        mgr.save().unwrap();
+        assert_eq!(SyncStateManager::load(path).unwrap().synced_id_count(), 0);
+    }
+
+    #[test]
+    fn a_changed_database_epoch_and_a_workspace_reset_clear_the_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut mgr = SyncStateManager::load(dir.path().join("s.json")).unwrap();
+        mgr.reset_cursors_if_db_changed("epoch-1");
+        mgr.record_synced_id("a");
+        assert!(
+            mgr.reset_cursors_if_db_changed("epoch-2"),
+            "dropping the record is worth logging"
+        );
+        assert_eq!(mgr.synced_id_count(), 0);
+
+        mgr.record_synced_id("b");
+        mgr.reset_workspace_data();
+        assert_eq!(mgr.synced_id_count(), 0);
+        mgr.record_synced_id("c");
+        mgr.clear_workspace_binding();
+        assert_eq!(mgr.synced_id_count(), 0);
+    }
+
     #[test]
     fn held_hard_deletes_are_deduped_released_persisted_and_reset() {
         let dir = tempfile::tempdir().unwrap();
