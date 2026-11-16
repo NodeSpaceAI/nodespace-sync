@@ -241,6 +241,7 @@ pub fn spawn_orchestrator(
 async fn tie_state_to_database(
     node_service: &Arc<NodeService>,
     sync_state: &Arc<Mutex<SyncStateManager>>,
+    journal: &ConflictJournal,
 ) {
     let in_database = match crate::sync_settings::get_db_stamp(node_service).await {
         Ok(stamp) => stamp,
@@ -250,9 +251,10 @@ async fn tie_state_to_database(
         }
     };
     let fresh = uuid::Uuid::new_v4().to_string();
-    {
+    let forgot_history = {
         let mut st = sync_state.lock().await;
-        if st.begin_db_stamp(in_database.as_deref(), &fresh) {
+        let forgot = st.begin_db_stamp(in_database.as_deref(), &fresh);
+        if forgot {
             warn!(
                 "sync state: the database is not the one this state recorded (restored from a backup, \
                  rebuilt or overwritten) — cursors, the membership base and the owed removals and deletes \
@@ -264,6 +266,14 @@ async fn tie_state_to_database(
             warn!(error = %e, "sync state: could not save the database stamp check — not renewed this session");
             return;
         }
+        forgot
+    };
+    if forgot_history {
+        // The held removals went with the old database's history (a removal held for it
+        // would delete a note the restored one holds again), so nothing waits on the
+        // protection of their journaled text any more. After the save: a state that
+        // could not be saved still lists them, and their protection must stay.
+        journal.release_held();
     }
     if let Err(e) = crate::sync_settings::set_db_stamp(node_service, &fresh).await {
         warn!(error = %e, "sync state: could not write the database stamp — the old one stands");
@@ -322,7 +332,7 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
 
     // Before anything reads the sync state's record of what the database holds: is this
     // the database the state describes?
-    tie_state_to_database(&node_service, &handles.sync_state).await;
+    tie_state_to_database(&node_service, &handles.sync_state, &journal).await;
 
     // Sign-out signal (S6): the connected phase selects on this to tear the
     // live connection down when the user signs out.
@@ -15190,7 +15200,7 @@ mod tests {
         let edge = nodespace_sync::push::postgrest::member_of_edge_id(COLL, MEMBER);
 
         // The first session stamps both and learns a membership.
-        tie_state_to_database(&ns, &st).await;
+        tie_state_to_database(&ns, &st, &test_journal(dir.path())).await;
         st.lock().await.record_edge_endpoints(&edge, COLL, MEMBER);
         let backup_stamp = crate::sync_settings::get_db_stamp(&ns)
             .await
@@ -15198,7 +15208,7 @@ mod tests {
             .unwrap();
 
         // The next session of the same database keeps the base and renews the stamp.
-        tie_state_to_database(&ns, &st).await;
+        tie_state_to_database(&ns, &st, &test_journal(dir.path())).await;
         assert!(st.lock().await.edge_endpoints(&edge).is_some());
         let renewed = crate::sync_settings::get_db_stamp(&ns)
             .await
@@ -15210,10 +15220,51 @@ mod tests {
         crate::sync_settings::set_db_stamp(&ns, &backup_stamp)
             .await
             .unwrap();
-        tie_state_to_database(&ns, &st).await;
+        tie_state_to_database(&ns, &st, &test_journal(dir.path())).await;
         assert!(
             st.lock().await.edge_endpoints(&edge).is_none(),
             "the base of the replaced database is forgotten"
+        );
+    }
+
+    /// A removal held for the database a restore replaced goes with that database's
+    /// history, and so does the protection of its journaled text: a held group kept for a
+    /// list that no longer exists would stay protected forever. The same database
+    /// restarted keeps both.
+    #[tokio::test]
+    async fn a_restored_database_releases_the_held_journal_groups_of_the_history_it_forgot() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, _own) = local_node_with_edits(dir.path(), &[]).await;
+        let st = Arc::new(Mutex::new(
+            SyncStateManager::load(dir.path().join("state.json")).unwrap(),
+        ));
+        let journal = test_journal(dir.path());
+
+        tie_state_to_database(&ns, &st, &journal).await;
+        let backup_stamp = crate::sync_settings::get_db_stamp(&ns)
+            .await
+            .unwrap()
+            .unwrap();
+        // A removal held by the tenant's access check, its text only in the journal.
+        st.lock().await.hold_tombstone("note-1");
+        journal.protect("group-1", ["note-1".to_string()]).unwrap();
+        journal.hold("group-1").unwrap();
+
+        // The next session of the same database keeps the held removal and its group.
+        tie_state_to_database(&ns, &st, &journal).await;
+        assert_eq!(st.lock().await.held_tombstones(), ["note-1"]);
+        assert!(journal.is_held("group-1"), "the same database keeps it");
+
+        // A restore: the held list is forgotten, so the group must not outlive it.
+        crate::sync_settings::set_db_stamp(&ns, &backup_stamp)
+            .await
+            .unwrap();
+        tie_state_to_database(&ns, &st, &journal).await;
+        assert!(st.lock().await.held_tombstones().is_empty());
+        assert!(!journal.is_held("group-1"), "the hold is lifted");
+        assert!(
+            journal.protected_in("group-1").is_empty(),
+            "and so is the protection"
         );
     }
 

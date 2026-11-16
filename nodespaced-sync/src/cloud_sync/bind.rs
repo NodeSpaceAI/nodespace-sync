@@ -439,7 +439,7 @@ async fn plan(
 /// this one's cursor. The account and a removed or suspended state stay, as the removal
 /// rules need them; only an explicit unbind ends those. With such a marker set the map
 /// and cursors stay too, because a later removal wipe is driven by the map.
-async fn roll_back(ctx: &BindContext<'_>) {
+pub(super) async fn roll_back(ctx: &BindContext<'_>) {
     let unbound = match super::write_tenant_binding(ctx.manager, ctx.db_id, "", "", false).await {
         Ok(_) => true,
         Err(e) => {
@@ -453,11 +453,17 @@ async fn roll_back(ctx: &BindContext<'_>) {
     // succeeded: if that write failed the database is still bound to the new workspace,
     // and wiping its map and queued deletes would let locally deleted notes come back.
     // A suspended or removed marker keeps the map: a removal wipe is driven by it.
-    if unbound && st.workspace_terminal().is_none() {
+    let reset = unbound && st.workspace_terminal().is_none();
+    if reset {
         st.reset_workspace_data();
     }
-    if let Err(e) = st.save() {
-        warn!(error = %e, "bind: could not persist the cleared bind record");
+    match st.save() {
+        // The reset dropped the held removals, so nothing waits on the protection of
+        // their journaled text any more (only once the reset is persisted: a state that
+        // could not be saved still lists them).
+        Ok(()) if reset => ctx.journal.release_held(),
+        Ok(()) => {}
+        Err(e) => warn!(error = %e, "bind: could not persist the cleared bind record"),
     }
 }
 

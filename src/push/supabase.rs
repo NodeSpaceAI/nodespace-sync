@@ -2079,6 +2079,10 @@ where
                     unhandled.extend(pending);
                     unhandled.extend(self.drain_queued(pump).await);
                     self.park_unhandled_deletes(&unhandled).await;
+                    // The burst being handled leaves with the consumer: counted out like
+                    // the events still queued, or the count the lost-delete recovery
+                    // waits on stays above zero after the consumer has stopped.
+                    self.queue_depth.taken(burst_len);
                     return;
                 }
                 if let Err(e) = self.handle_event(env).await {
@@ -11120,6 +11124,93 @@ mod tests {
         assert_eq!(pending.load(std::sync::atomic::Ordering::SeqCst), 0);
         cancel.cancel();
         let _ = handle.await;
+    }
+
+    /// A consumer cancelled in the middle of a burst counts that burst out together with
+    /// the events it hands over: the count the lost-delete recovery waits on must not stay
+    /// above zero once the consumer has stopped, or the recovery reads it as busy until
+    /// the next consumer starts.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn a_consumer_cancelled_mid_burst_leaves_no_event_counted_as_pending() {
+        let dir = tempfile::tempdir().unwrap();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<&'static str>();
+        let first_gate = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let second_gate = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        struct Release(Vec<Arc<std::sync::atomic::AtomicBool>>);
+        impl Drop for Release {
+            fn drop(&mut self) {
+                for g in &self.0 {
+                    g.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+        }
+        let _release_on_exit = Release(vec![first_gate.clone(), second_gate.clone()]);
+        let (g1, g2) = (first_gate.clone(), second_gate.clone());
+        // The first burst is the delete of d-0 alone; the second is d-1 and d-2, and the
+        // consumer is cancelled while d-1 is in flight.
+        let script: Arc<crate::push::test_server::Script> = Arc::new(move |_, path| {
+            let (name, gate) = if path.contains("d-0") {
+                ("d-0", Some(g1.clone()))
+            } else if path.contains("d-1") {
+                ("d-1", Some(g2.clone()))
+            } else {
+                ("other", None)
+            };
+            if let Some(gate) = gate {
+                let _ = entered_tx.send(name);
+                while !gate.load(std::sync::atomic::Ordering::SeqCst) {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            }
+            (200, r#"[{"id":"x","version":4}]"#.to_string())
+        });
+        let (base, _seen, state, _path) = delete_harness(script, dir.path()).await;
+        let cancel = CancellationToken::new();
+        let (tx, consumer) = consumer_with_queue(&base, state.clone(), cancel.clone());
+        let pending = state.lock().await.intake_pending_handle();
+        let handle = tokio::spawn(consumer.run());
+
+        let wait_for = |want: &'static str| {
+            let entered = entered_rx.recv_timeout(std::time::Duration::from_secs(20));
+            assert_eq!(entered, Ok(want));
+        };
+        tx.send(env_delete("d-0")).unwrap();
+        // d-0 is in flight at the cloud; d-1 and d-2 queue behind it, all three pending.
+        tokio::task::block_in_place(|| wait_for("d-0"));
+        tx.send(env_delete("d-1")).unwrap();
+        tx.send(env_delete("d-2")).unwrap();
+        for _ in 0..400 {
+            if pending.load(std::sync::atomic::Ordering::SeqCst) == 3 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(pending.load(std::sync::atomic::Ordering::SeqCst), 3);
+
+        // d-0 is done; the next burst (d-1 and d-2) starts and d-1 is in flight.
+        first_gate.store(true, std::sync::atomic::Ordering::SeqCst);
+        tokio::task::block_in_place(|| wait_for("d-1"));
+        cancel.cancel();
+        second_gate.store(true, std::sync::atomic::Ordering::SeqCst);
+        tokio::time::timeout(std::time::Duration::from_secs(20), handle)
+            .await
+            .expect("the consumer stops")
+            .unwrap();
+
+        assert!(
+            state
+                .lock()
+                .await
+                .pending_deletes()
+                .iter()
+                .any(|id| id == "d-2"),
+            "the cancel branch ran: the unhandled delete of d-2 is parked"
+        );
+        assert_eq!(
+            pending.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "nothing is left counted as pending once the consumer has stopped"
+        );
     }
 
     /// An owed delete whose store cannot answer is neither dropped nor sent blind.
