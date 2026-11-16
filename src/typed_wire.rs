@@ -16,8 +16,8 @@
 
 use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use tracing::{debug, info};
@@ -43,6 +43,20 @@ pub enum WireShape {
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// How long an answer of [`PLUGIN_LEVEL`] or more is trusted for a write that names a
+/// private collection's owner in the place only such a workspace reads. An older answer
+/// is asked for again first, and when the workspace cannot be asked the write is sent in
+/// the legacy shape: a workspace taken back to level 1 (or one this session has lost
+/// touch with) would otherwise read a collection with a `plugin:` owner and no legacy one
+/// as open to every member. The other writes carry no owner and do not wait for it.
+pub const ANSWER_TTL: Duration = Duration::from_secs(60);
+
+/// The least time between two probes made because a write was refused as a refusal of
+/// this person's standing while the legacy shape was in use (the workspace may have moved
+/// on since the last answer). Short against the minimum gap after which a repeated
+/// refusal drops a node, so the refusal that would drop it is always preceded by a probe.
+pub const REPROBE_GAP: Duration = Duration::from_secs(5);
+
 /// What one capability probe found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Probe {
@@ -55,10 +69,26 @@ pub enum Probe {
     Unreachable(String),
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Inner {
     level: AtomicI64,
     notice_given: AtomicBool,
+    /// When the workspace last answered (a level, or that it has no such function); `None`
+    /// before any answer. A probe that could not be answered does not count.
+    answered_at: Mutex<Option<Instant>>,
+    /// When a probe was last made because a write was refused ([`REPROBE_GAP`]).
+    last_reprobe: Mutex<Option<Instant>>,
+}
+
+impl Default for Inner {
+    fn default() -> Self {
+        Self {
+            level: AtomicI64::new(0),
+            notice_given: AtomicBool::new(false),
+            answered_at: Mutex::new(None),
+            last_reprobe: Mutex::new(None),
+        }
+    }
 }
 
 /// The capability of the workspace this session is connected to, shared by every
@@ -82,6 +112,42 @@ impl TypedWire {
 
     pub fn set_level(&self, level: i64) {
         self.0.level.store(level, Ordering::SeqCst);
+        if let Ok(mut at) = self.0.answered_at.lock() {
+            *at = Some(Instant::now());
+        }
+    }
+
+    /// Is the last answer older than the time it is trusted for a write that names an
+    /// owner ([`ANSWER_TTL`])? True when there has been none.
+    pub fn answer_is_stale(&self) -> bool {
+        self.0
+            .answered_at
+            .lock()
+            .map(|at| at.is_none_or(|t| t.elapsed() >= ANSWER_TTL))
+            .unwrap_or(true)
+    }
+
+    /// Make the last answer look `by` older than it is (tests: a stale answer without
+    /// waiting for one).
+    #[doc(hidden)]
+    pub fn backdate_answer(&self, by: Duration) {
+        if let Ok(mut at) = self.0.answered_at.lock() {
+            *at = at.map(|t| t.checked_sub(by).unwrap_or(t));
+        }
+    }
+
+    /// May a probe be made now because a write was refused ([`REPROBE_GAP`])? Says yes
+    /// at most once per gap, and records that it did.
+    pub fn claim_reprobe(&self) -> bool {
+        let Ok(mut last) = self.0.last_reprobe.lock() else {
+            return false;
+        };
+        if last.is_none_or(|t| t.elapsed() >= REPROBE_GAP) {
+            *last = Some(Instant::now());
+            true
+        } else {
+            false
+        }
     }
 
     /// Does the cloud accept the `sync-*` names?
@@ -139,10 +205,15 @@ impl TypedWire {
 
     /// The type name `local` goes by on the wire.
     pub fn wire_type<'a>(&self, local: &'a str) -> &'a str {
+        self.wire_type_as(self.shape(), local)
+    }
+
+    /// [`Self::wire_type`] for a shape the caller has already settled on.
+    pub fn wire_type_as<'a>(&self, shape: WireShape, local: &'a str) -> &'a str {
         match local {
             PERSON | WIRE_SYNC_PERSON => PERSON,
             // The shape a device holds: a collection is `collection` on the wire too.
-            COLLECTION | WIRE_SYNC_COLLECTION if self.shape() == WireShape::Plugin => COLLECTION,
+            COLLECTION | WIRE_SYNC_COLLECTION if shape == WireShape::Plugin => COLLECTION,
             COLLECTION | WIRE_SYNC_COLLECTION if self.is_typed() => WIRE_SYNC_COLLECTION,
             WIRE_SYNC_COLLECTION => COLLECTION,
             other => other,
@@ -154,8 +225,8 @@ impl TypedWire {
     /// [`WireShape::Plugin`] the `plugin:` keys in the type's own bucket, with no bucket
     /// of the subtypes left (a live one becomes the key, a retired mark is dropped:
     /// [`crate::node_kinds::properties_from_wire`]). Borrowed when nothing changes.
-    fn properties_on_wire<'a>(&self, properties: &'a Value) -> Cow<'a, Value> {
-        match self.shape() {
+    fn properties_on_wire<'a>(shape: WireShape, properties: &'a Value) -> Cow<'a, Value> {
+        match shape {
             WireShape::Legacy => crate::node_kinds::properties_to_wire(properties),
             WireShape::Plugin => crate::node_kinds::properties_from_wire(properties),
         }
@@ -168,7 +239,12 @@ impl TypedWire {
     /// removed, and its value becomes the `sync.permission` when that is missing. Borrowed
     /// when nothing changes.
     pub fn conform_edge<'a>(&self, edge: &'a Value) -> Cow<'a, Value> {
-        if self.shape() != WireShape::Plugin
+        self.conform_edge_as(self.shape(), edge)
+    }
+
+    /// [`Self::conform_edge`] for a shape the caller has already settled on.
+    pub fn conform_edge_as<'a>(&self, shape: WireShape, edge: &'a Value) -> Cow<'a, Value> {
+        if shape != WireShape::Plugin
             || edge.get("relationship_type").and_then(Value::as_str) != Some("member_of")
             || edge
                 .get("properties")
@@ -206,6 +282,11 @@ impl TypedWire {
     /// row the cloud already holds under the subtype name (it may be a private
     /// collection, or another device may have typed it).
     pub fn conform_patch<'a>(&self, patch: &'a Value) -> Cow<'a, Value> {
+        self.conform_patch_as(self.shape(), patch)
+    }
+
+    /// [`Self::conform_patch`] for a shape the caller has already settled on.
+    pub fn conform_patch_as<'a>(&self, shape: WireShape, patch: &'a Value) -> Cow<'a, Value> {
         if patch
             .get("node_type")
             .and_then(Value::as_str)
@@ -216,19 +297,26 @@ impl TypedWire {
             if let Some(map) = owned.as_object_mut() {
                 map.remove("node_type");
             }
-            return Cow::Owned(self.conform_row(&owned).into_owned());
+            return Cow::Owned(self.conform_row_as(shape, &owned).into_owned());
         }
-        self.conform_row(patch)
+        self.conform_row_as(shape, patch)
     }
 
     /// `row` as the workspace reads it: its `node_type` set to the wire name, and its
     /// properties carrying Sync's per-node state in the workspace's bucket
     /// ([`crate::node_kinds::properties_to_wire`]). Borrowed when nothing changes.
     pub fn conform_row<'a>(&self, row: &'a Value) -> Cow<'a, Value> {
+        self.conform_row_as(self.shape(), row)
+    }
+
+    /// [`Self::conform_row`] for a shape the caller has already settled on.
+    pub fn conform_row_as<'a>(&self, shape: WireShape, row: &'a Value) -> Cow<'a, Value> {
         let local = row.get("node_type").and_then(Value::as_str);
-        let wire = local.map(|l| self.wire_type(l));
+        let wire = local.map(|l| self.wire_type_as(shape, l));
         let type_changes = local.zip(wire).is_some_and(|(l, w)| l != w);
-        let properties = row.get("properties").map(|p| self.properties_on_wire(p));
+        let properties = row
+            .get("properties")
+            .map(|p| Self::properties_on_wire(shape, p));
         let properties_change = matches!(properties, Some(Cow::Owned(_)));
         if !type_changes && !properties_change {
             return Cow::Borrowed(row);
@@ -735,5 +823,77 @@ mod tests {
         assert!(matches!(plugin.conform_edge(&child), Cow::Borrowed(_)));
         let bare = json!({ "relationship_type": "member_of" });
         assert!(matches!(plugin.conform_edge(&bare), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn an_answer_is_stale_until_one_is_given_and_after_the_time_it_is_trusted() {
+        let wire = TypedWire::default();
+        assert!(wire.answer_is_stale(), "no answer yet");
+        wire.record(&Probe::Level(PLUGIN_LEVEL), "t");
+        assert!(!wire.answer_is_stale());
+        wire.backdate_answer(ANSWER_TTL);
+        assert!(wire.answer_is_stale());
+        // A probe that could not be answered does not make the old answer fresh.
+        wire.record(&Probe::Unreachable("down".into()), "t");
+        assert!(wire.answer_is_stale());
+        assert_eq!(wire.level(), PLUGIN_LEVEL, "and does not change it either");
+        // An answer that the function is absent is an answer.
+        wire.record(&Probe::Absent, "t");
+        assert!(!wire.answer_is_stale());
+        wire.backdate_answer(ANSWER_TTL);
+        wire.record(&Probe::Level(1), "t");
+        assert!(!wire.answer_is_stale());
+        assert!(!TypedWire::with_level(PLUGIN_LEVEL).answer_is_stale());
+    }
+
+    #[test]
+    fn a_probe_for_a_refused_write_is_claimed_once_per_gap() {
+        let wire = TypedWire::with_level(1);
+        assert!(wire.claim_reprobe());
+        assert!(
+            !wire.claim_reprobe(),
+            "a second refusal inside the gap does not probe"
+        );
+        // The gap is shared by every clone of the handle: one per session, not per writer.
+        let other = wire.clone();
+        assert!(!other.claim_reprobe());
+        // The gap is short against the time after which a repeated refusal drops a node.
+        assert!(REPROBE_GAP < crate::conflict_handling::RLS_REPEAT_MIN_GAP);
+    }
+
+    /// A caller that has settled the shape gets that shape whatever the handle says now.
+    #[test]
+    fn a_row_a_patch_and_an_edge_follow_the_shape_the_caller_settled_on() {
+        let wire = TypedWire::with_level(PLUGIN_LEVEL);
+        let device = device_private_collection();
+        let legacy = wire.conform_row_as(WireShape::Legacy, &device).into_owned();
+        assert_eq!(legacy["node_type"], "sync-collection");
+        assert_eq!(
+            legacy["properties"]["sync-collection"]["owner_person_id"],
+            "p-1"
+        );
+        assert!(!legacy.to_string().contains("plugin:owner_person_id"));
+        let patch = wire
+            .conform_patch_as(WireShape::Legacy, &device)
+            .into_owned();
+        assert!(!patch.to_string().contains("plugin:owner_person_id"));
+        let edge = json!({ "relationship_type": "member_of",
+            "properties": { "permission": "modify", "sync": { "permission": "modify" } } });
+        assert!(matches!(
+            wire.conform_edge_as(WireShape::Legacy, &edge),
+            Cow::Borrowed(_)
+        ));
+        assert!(matches!(
+            wire.conform_edge_as(WireShape::Plugin, &edge),
+            Cow::Owned(_)
+        ));
+        assert_eq!(
+            wire.wire_type_as(WireShape::Legacy, "collection"),
+            "sync-collection"
+        );
+        assert_eq!(
+            wire.wire_type_as(WireShape::Plugin, "collection"),
+            "collection"
+        );
     }
 }
