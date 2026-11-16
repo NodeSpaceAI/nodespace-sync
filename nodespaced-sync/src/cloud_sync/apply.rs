@@ -1411,10 +1411,24 @@ fn protect_held_tombstone(root_id: &str, journaled: &Journaled) -> bool {
     }
 }
 
-/// The tombstone completed: its records may rotate out like any other.
-fn release_tombstone(root_id: &str) {
+/// The tombstone completed, or its held entry was released without completing (the cloud
+/// row is live again or gone): its records may rotate out like any other.
+pub(super) fn release_tombstone(root_id: &str) {
     if let Some(j) = current_journal() {
         j.release(&format!("tombstone:{root_id}"));
+    }
+}
+
+/// The tenant refused a node of the cascade and the removal is held: part of the subtree
+/// may already be deleted, and the journal holds the only copy of its text. Mark the
+/// protection taken before the first delete as HELD, so it is exempt from the age limit
+/// and from eviction for as long as the removal is held, and renew its age. Called on
+/// every refusal, so each retry renews it; [`release_tombstone`] lifts it.
+fn hold_tombstone_protection(root_id: &str) {
+    if let Some(j) = current_journal() {
+        if let Err(e) = j.hold(&format!("tombstone:{root_id}")) {
+            error!(node_id = %root_id, error = %e, "apply: the held removal's journal protection could not be marked held — it expires after 30 days");
+        }
     }
 }
 
@@ -1540,6 +1554,7 @@ async fn drop_local_subtree_journaled(
             journaled.keys().cloned().chain([id.clone()]),
         )
         .await;
+        hold_tombstone_protection(id);
         warn!(node_id = %id, "apply: {what} held — the tenant's access check refused a node in the subtree; the catch-up goes on and the removal is retried at each catch-up");
         return Ok(LocalDrop::Held);
     }
@@ -4548,6 +4563,7 @@ pub async fn apply_node_upserts_batched(
                 journaled.keys().cloned().chain([id.clone()]),
             )
             .await;
+            hold_tombstone_protection(&id);
             warn!(node_id = %id, "batched apply: tombstone held — the tenant's access check refused a node in the subtree; the page goes on and the removal is retried at each catch-up");
             held_tombstones.push(id);
             continue;
@@ -12638,6 +12654,38 @@ mod tests {
         ns.set_subtree_access_gate(Arc::new(signed_in_gate(format!("http://{addr}")).await));
     }
 
+    /// A tenant that refuses the access check until the returned flag is set and lets it
+    /// through after that (the scalar count 0). Unlike [`refusing_gate`] it answers every
+    /// check, so a test can refuse a removal over and over and then grant access.
+    async fn switchable_gate(ns: &Arc<NodeService>) -> Arc<std::sync::atomic::AtomicBool> {
+        use crate::cloud_sync::subtree_gate::test_support::{http_response, signed_in_gate};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let allow = Arc::new(AtomicBool::new(false));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let flag = allow.clone();
+        tokio::spawn(async move {
+            let body = r#"{"code":"42501","message":"cannot delete a node you cannot access","hint":"access_refused"}"#;
+            let refused = http_response("403 Forbidden", body);
+            let allowed = http_response("200 OK", "0");
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let resp = if flag.load(Ordering::SeqCst) {
+                    allowed.clone()
+                } else {
+                    refused.clone()
+                };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let _ = sock.read(&mut buf).await;
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        ns.set_subtree_access_gate(Arc::new(signed_in_gate(format!("http://{addr}")).await));
+        allow
+    }
+
     /// A tombstone whose delete the access gate refuses (the gated path, no bypass) is
     /// held, not applied: the subtree stays, the row is settled for the cursor (it does
     /// not halt the page) and the id is reported for a retry. Per-row and batched.
@@ -12673,6 +12721,14 @@ mod tests {
             for id in [&root, &child, &grandchild] {
                 assert!(ns.get_node(id).await.unwrap().is_some(), "{id} kept");
             }
+            // The cascade's journal protection is held with the removal (exempt from the
+            // age limit and from eviction), in both paths.
+            let group = format!("tombstone:{root}");
+            assert!(
+                !journal.protected_in(&group).is_empty(),
+                "batched={batched}"
+            );
+            assert!(journal.is_held(&group), "batched={batched}: marked held");
         }
     }
 
@@ -12819,7 +12875,10 @@ mod tests {
             }
         };
 
-        // The tenant refuses again: held, nothing deleted, not done.
+        // The tenant refuses again: held, nothing deleted, not done. The journal
+        // protection of the cascade is held with it (the text of what was deleted would
+        // otherwise age out), and lasts as long as the removal is held.
+        let group = format!("tombstone:{root}");
         let refused = Ok(vec![tombstone(&root, 4, 10)]);
         assert!(!with_task_journal(journal.clone(), retry(refused)).await);
         kept().await;
@@ -12827,6 +12886,8 @@ mod tests {
             apply.sync_state.lock().await.held_tombstones(),
             std::slice::from_ref(&root)
         );
+        assert!(!journal.protected_in(&group).is_empty(), "protected");
+        assert!(journal.is_held(&group), "and marked held");
 
         // The cloud cannot be asked: held.
         let offline = Err(anyhow::anyhow!("offline"));
@@ -12853,13 +12914,182 @@ mod tests {
             "root text",
             "the live row is the replay's to apply, not the retry's"
         );
+        assert!(
+            journal.protected_in(&group).is_empty() && !journal.is_held(&group),
+            "a held entry released without completing releases its protection too"
+        );
 
         // The cloud no longer returns the row (swept, or hidden from this person): nothing
-        // left to apply, and nothing deleted.
+        // left to apply, and nothing deleted; the protection goes with the held entry.
         apply.sync_state.lock().await.hold_tombstone(&root);
-        assert!(with_task_journal(journal, retry(Ok(Vec::new()))).await);
+        journal.protect(&group, [root.clone()]).unwrap();
+        journal.hold(&group).unwrap();
+        assert!(with_task_journal(journal.clone(), retry(Ok(Vec::new()))).await);
         kept().await;
         assert!(apply.sync_state.lock().await.held_tombstones().is_empty());
+        assert!(
+            journal.protected_in(&group).is_empty() && !journal.is_held(&group),
+            "released with the held entry"
+        );
+    }
+
+    /// A removal refused again and again does not journal the same text again: the
+    /// journal skips a record identical to the node's last one, so each retry costs no
+    /// new records.
+    #[tokio::test]
+    async fn a_repeat_retry_does_not_journal_the_same_text_again() {
+        let (ns, dir) = test_ns().await;
+        let journal = test_journal(dir.path());
+        let pe = Arc::new(Mutex::new(PendingEdges::default()));
+        let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
+        let (root, ..) = tree(&ns).await;
+        let _tenant = switchable_gate(&ns).await;
+        let attempt = || async {
+            with_task_journal(journal.clone(), async {
+                let applied = apply_change(&ns, &pe, &oc, tombstone(&root, 4, 10))
+                    .await
+                    .unwrap();
+                assert!(applied.held_tombstone);
+            })
+            .await;
+            journal.read_all().len()
+        };
+        let first = attempt().await;
+        assert!(first > 0, "the first attempt journaled the text");
+        assert_eq!(attempt().await, first, "a retry journals nothing new");
+        assert_eq!(attempt().await, first, "nor the next one");
+    }
+
+    /// A held node edited while the removal was held gets a record of its newer text
+    /// before it is deleted, when access is later granted; the first record stays.
+    #[tokio::test]
+    async fn a_held_node_edited_meanwhile_is_journaled_again_when_access_is_granted() {
+        let (apply, dir) = daemon_apply(0).await;
+        let (root, child, grandchild) = tree(&apply.ns).await;
+        let tenant = switchable_gate(&apply.ns).await;
+        let journal = test_journal(dir.path());
+        let live = live_edges_of(&apply);
+        apply.sync_state.lock().await.hold_tombstone(&root);
+        with_task_journal(journal.clone(), async {
+            let applied = apply_change(
+                &apply.ns,
+                &apply.pending_edges,
+                &apply.order_cache,
+                tombstone(&root, 4, 10),
+            )
+            .await
+            .unwrap();
+            assert!(applied.held_tombstone, "refused, so held");
+        })
+        .await;
+
+        let v = apply.ns.get_node(&child).await.unwrap().unwrap().version;
+        apply
+            .ns
+            .update_node(
+                &child,
+                v,
+                NodeUpdate {
+                    content: Some("child, edited while held".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        tenant.store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let done = with_task_journal(journal.clone(), async {
+            super::super::reconnect::retry_held_tombstones(
+                &apply.ns,
+                &apply.sync_state,
+                &live,
+                |_| async { Ok(vec![tombstone(&root, 4, 10)]) },
+            )
+            .await
+        })
+        .await;
+
+        assert!(done, "the tenant lets it through now");
+        for id in [&root, &child, &grandchild] {
+            assert!(apply.ns.get_node(id).await.unwrap().is_none(), "{id} gone");
+        }
+        let records = journal.read_all();
+        let of_child = |text: &str| {
+            records
+                .iter()
+                .any(|r| r.node_id == child && r.losing_content.as_deref() == Some(text))
+        };
+        assert!(of_child("child, edited while held"), "the newer text");
+        assert!(of_child("child text"), "the first text is still there");
+        assert!(apply.sync_state.lock().await.held_tombstones().is_empty());
+        let group = format!("tombstone:{root}");
+        assert!(
+            journal.protected_in(&group).is_empty() && !journal.is_held(&group),
+            "the completed removal released its protection"
+        );
+    }
+
+    /// The catch-up logs ONCE per cycle, at warn, how many removals stay held, however
+    /// many there are.
+    #[tokio::test]
+    async fn the_catch_up_logs_once_how_many_held_removals_stay_held() {
+        #[derive(Clone, Default)]
+        struct LogBuf(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for LogBuf {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuf {
+            type Writer = LogBuf;
+            fn make_writer(&'a self) -> LogBuf {
+                self.clone()
+            }
+        }
+        const SECOND: &str = "00000000-0000-4000-8000-0000000000e9";
+
+        let (apply, dir) = daemon_apply(0).await;
+        let (root, ..) = tree(&apply.ns).await;
+        local_text(&apply.ns, SECOND, "a second root").await;
+        let _tenant = switchable_gate(&apply.ns).await;
+        {
+            let mut st = apply.sync_state.lock().await;
+            st.hold_tombstone(&root);
+            st.hold_tombstone(SECOND);
+        }
+        let journal = test_journal(dir.path());
+        let live = live_edges_of(&apply);
+        let logs = LogBuf::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(logs.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let done = with_task_journal(journal, async {
+            super::super::reconnect::retry_held_tombstones(
+                &apply.ns,
+                &apply.sync_state,
+                &live,
+                |_| async { Ok(vec![tombstone(&root, 4, 10), tombstone(SECOND, 4, 11)]) },
+            )
+            .await
+        })
+        .await;
+
+        assert!(!done, "both are refused again");
+        let text = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        let summary: Vec<&str> = text
+            .lines()
+            .filter(|l| l.contains("refused stay held"))
+            .collect();
+        assert_eq!(summary.len(), 1, "one summary line per cycle: {text}");
+        assert!(summary[0].contains("held=2"), "{}", summary[0]);
     }
 
     /// Once the tenant lets the removal through, the retry applies the tombstone as the

@@ -451,6 +451,10 @@ where
         };
         if settled {
             sync_state.lock().await.release_tombstone(&id);
+            // A held entry released without the removal completing (the row is live
+            // again, or gone from the cloud): the journal protection it held goes too.
+            // When the removal did complete, the apply released it already.
+            super::apply::release_tombstone(&id);
         } else {
             still_held += 1;
         }

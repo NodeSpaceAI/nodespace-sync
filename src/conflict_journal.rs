@@ -288,13 +288,21 @@ struct PersistedGroup {
     group: String,
     since: i64,
     ids: Vec<String>,
+    /// A held group (see [`ConflictJournal::hold`]) is exempt from expiry and eviction.
+    #[serde(default)]
+    held: bool,
 }
 
-type Protected = (Vec<(String, HashSet<String>)>, HashMap<String, i64>);
+type Protected = (
+    Vec<(String, HashSet<String>)>,
+    HashMap<String, i64>,
+    HashSet<String>,
+);
 
 /// Read the persisted protection set, dropping groups older than
-/// [`PROTECTION_MAX_AGE_SECS`] (nothing would ever release them). Absent or
-/// unreadable is empty (logged).
+/// [`PROTECTION_MAX_AGE_SECS`] (nothing would ever release them) unless they are held
+/// (see [`ConflictJournal::hold`]): a held group stays for as long as its removal is
+/// held. Absent or unreadable is empty (logged).
 fn load_protected(file: &Path, now: i64) -> Protected {
     let Ok(raw) = std::fs::read(file) else {
         return Default::default();
@@ -303,16 +311,20 @@ fn load_protected(file: &Path, now: i64) -> Protected {
         Ok(groups) => {
             let mut protected = Vec::new();
             let mut at = HashMap::new();
+            let mut held = HashSet::new();
             for g in groups {
-                if now - g.since > PROTECTION_MAX_AGE_SECS {
+                if !g.held && now - g.since > PROTECTION_MAX_AGE_SECS {
                     warn!(group = %g.group, "conflict journal: dropping an expired protection (its operation never completed)");
                     continue;
                 }
-                info!(group = %g.group, nodes = g.ids.len(), "conflict journal: restored a held operation's protection");
+                info!(group = %g.group, nodes = g.ids.len(), held = g.held, "conflict journal: restored a held operation's protection");
                 at.insert(g.group.clone(), g.since);
+                if g.held {
+                    held.insert(g.group.clone());
+                }
                 protected.push((g.group, g.ids.into_iter().collect()));
             }
-            (protected, at)
+            (protected, at, held)
         }
         Err(e) => {
             warn!(error = %e, file = %file.display(), "conflict journal: the protected set is unreadable — starting without it");
@@ -456,6 +468,11 @@ struct Book {
     /// When each group was first protected (unix seconds), persisted so a group that
     /// is never released expires instead of pinning records forever.
     protected_at: HashMap<String, i64>,
+    /// Groups whose operation is HELD by something outside this device (a tombstone
+    /// the tenant's access check refuses): exempt from the age limit and from eviction,
+    /// because part of the subtree is already deleted and the journal holds its only
+    /// copy. Only [`ConflictJournal::release`] (or an emptied group) lifts it.
+    held_groups: HashSet<String>,
     /// Fingerprints of the [`UnsyncedNoteAtRemoval`] records on disk, read from the
     /// files on first use and kept current by every append. A retry of an unfinished
     /// wipe consults it so a note is never saved twice.
@@ -509,11 +526,12 @@ impl ConflictJournal {
     pub fn at(path: PathBuf, max_bytes: u64, notices: broadcast::Sender<ConflictNotice>) -> Self {
         // A held operation's protection survives a daemon restart: its journaled
         // nodes may already be deleted, so the journal holds their only copy.
-        let (protected, protected_at) =
+        let (protected, protected_at, held_groups) =
             load_protected(&Self::protected_file(&path), Utc::now().timestamp());
         let book = Book {
             protected,
             protected_at,
+            held_groups,
             ..Book::default()
         };
         Self {
@@ -551,6 +569,7 @@ impl ConflictJournal {
                 group: g.clone(),
                 since: book.protected_at.get(g).copied().unwrap_or(0),
                 ids: ids.iter().cloned().collect(),
+                held: book.held_groups.contains(g),
             })
             .collect();
         if let Some(parent) = file.parent() {
@@ -593,13 +612,62 @@ impl ConflictJournal {
         b.protected_at
             .entry(group.to_string())
             .or_insert_with(|| Utc::now().timestamp());
-        while b.protected.iter().map(|(_, i)| i.len()).sum::<usize>() > MAX_PROTECTED_IDS
-            && b.protected.len() > 1
-        {
-            let (g, _) = b.protected.remove(0);
+        // Past the cap the oldest group that is not held is released (never the group
+        // just protected, which is last, and never a held one: its journaled text is
+        // the only copy of what the held removal already deleted).
+        while b.protected.iter().map(|(_, i)| i.len()).sum::<usize>() > MAX_PROTECTED_IDS {
+            let last = b.protected.len() - 1;
+            let Some(pos) = b.protected[..last]
+                .iter()
+                .position(|(g, _)| !b.held_groups.contains(g))
+            else {
+                break;
+            };
+            let (g, _) = b.protected.remove(pos);
             b.protected_at.remove(&g);
         }
         self.persist_protected(&b)
+    }
+
+    /// Mark `group` HELD: its operation is waiting on something outside this device (a
+    /// tombstone the tenant's access check refuses, with part of the subtree already
+    /// deleted and its text only in the journal). A held group is exempt from the age
+    /// limit and from eviction, so it lasts as long as the removal is held, and its age is
+    /// refreshed on every call (the caller calls it on every refusal, so each retry
+    /// renews it). Only [`Self::release`], or emptying the group, lifts it. A group that
+    /// is not protected is left alone. Fails (`Err`) when the flag cannot be made durable.
+    pub fn hold(&self, group: &str) -> std::io::Result<()> {
+        let mut b = self.book.lock().unwrap_or_else(|p| p.into_inner());
+        if !b.protected.iter().any(|(g, _)| g == group) {
+            return Ok(());
+        }
+        b.held_groups.insert(group.to_string());
+        b.protected_at
+            .insert(group.to_string(), Utc::now().timestamp());
+        self.persist_protected(&b)
+    }
+
+    /// Release every held group (for example when the workspace data is wiped, and no
+    /// held removal is waiting any more). Other groups keep their normal bounds.
+    pub fn release_held(&self) {
+        let mut b = self.book.lock().unwrap_or_else(|p| p.into_inner());
+        if b.held_groups.is_empty() {
+            return;
+        }
+        let held = std::mem::take(&mut b.held_groups);
+        b.protected.retain(|(g, _)| !held.contains(g));
+        for g in &held {
+            b.protected_at.remove(g);
+        }
+        if let Err(e) = self.persist_protected(&b) {
+            warn!(error = %e, "conflict journal: could not persist the released held groups");
+        }
+    }
+
+    /// Whether `group` is currently HELD (see [`Self::hold`]).
+    pub fn is_held(&self, group: &str) -> bool {
+        let b = self.book.lock().unwrap_or_else(|p| p.into_inner());
+        b.held_groups.contains(group)
     }
 
     /// The node ids currently protected under `group`.
@@ -627,6 +695,7 @@ impl ConflictJournal {
         if b.protected[pos].1.is_empty() {
             b.protected.remove(pos);
             b.protected_at.remove(group);
+            b.held_groups.remove(group);
         }
         if let Err(e) = self.persist_protected(&b) {
             warn!(error = %e, "conflict journal: could not persist the narrowed protection set");
@@ -639,6 +708,7 @@ impl ConflictJournal {
         let before = b.protected.len();
         b.protected.retain(|(g, _)| g != group);
         b.protected_at.remove(group);
+        b.held_groups.remove(group);
         if b.protected.len() != before {
             if let Err(e) = self.persist_protected(&b) {
                 // A stale larger set on disk only over-protects (it expires); the
@@ -1699,6 +1769,117 @@ mod tests {
         let b = j.book.lock().unwrap();
         assert!(!b.is_protected("gone"), "expired");
         assert!(b.is_protected("kept"), "still held");
+    }
+
+    /// A HELD group (a removal the tenant refuses) is exempt from the age limit: a held
+    /// tombstone's journaled text is the only copy of what the cascade already deleted, so
+    /// it must survive a restart however long the removal has been held. A group that is
+    /// not held still expires.
+    #[test]
+    fn a_held_group_older_than_the_age_limit_survives_a_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = ConflictJournal::protected_file(&dir.path().join("j.jsonl"));
+        let first = journal(&dir, ConflictJournal::DEFAULT_MAX_BYTES);
+        first.protect("held-op", ["a".to_string()]).unwrap();
+        first.hold("held-op").unwrap();
+        first.protect("plain-op", ["b".to_string()]).unwrap();
+        drop(first);
+        // Both groups are now older than the limit on disk.
+        let old = Utc::now().timestamp() - PROTECTION_MAX_AGE_SECS - 10;
+        let mut groups: Vec<serde_json::Value> =
+            serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        for g in &mut groups {
+            g["since"] = serde_json::json!(old);
+        }
+        std::fs::write(&file, serde_json::to_vec(&groups).unwrap()).unwrap();
+
+        let second = journal(&dir, ConflictJournal::DEFAULT_MAX_BYTES);
+        assert!(
+            second.book.lock().unwrap().is_protected("a"),
+            "the held group survives"
+        );
+        assert!(second.is_held("held-op"), "and is still held");
+        assert!(
+            !second.book.lock().unwrap().is_protected("b"),
+            "a group that is not held expires"
+        );
+    }
+
+    /// Holding a group renews its age every time, so a retry that is refused again does
+    /// not leave the age at the first protection.
+    #[test]
+    fn holding_a_group_again_renews_its_age() {
+        let dir = tempfile::tempdir().unwrap();
+        let j = journal(&dir, ConflictJournal::DEFAULT_MAX_BYTES);
+        j.protect("op", ["a".to_string()]).unwrap();
+        let old = Utc::now().timestamp() - 1_000_000;
+        j.book
+            .lock()
+            .unwrap()
+            .protected_at
+            .insert("op".to_string(), old);
+        j.hold("op").unwrap();
+        let at = j.book.lock().unwrap().protected_at["op"];
+        assert!(at > old + 900_000, "the age was renewed, not kept: {at}");
+        // A group that is not protected is not created by holding it.
+        j.hold("never-protected").unwrap();
+        assert!(!j.is_held("never-protected"));
+    }
+
+    /// A held group is not evicted when the protected total passes the cap: the oldest
+    /// group that is NOT held goes instead, and the group just protected stays.
+    #[test]
+    fn a_held_group_is_not_evicted_when_the_total_passes_the_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let j = journal(&dir, ConflictJournal::DEFAULT_MAX_BYTES);
+        j.protect("held", (0..MAX_PROTECTED_IDS).map(|i| format!("h{i}")))
+            .unwrap();
+        j.hold("held").unwrap();
+        j.protect("plain", (0..10).map(|i| format!("p{i}")))
+            .unwrap();
+        {
+            let b = j.book.lock().unwrap();
+            assert!(b.is_protected("h0"), "the held group was not evicted");
+            assert!(b.is_protected("p0"), "the group just protected stays");
+        }
+        // And past the cap with a non-held group older than the new one, that one goes.
+        j.protect("newest", (0..10).map(|i| format!("n{i}")))
+            .unwrap();
+        let b = j.book.lock().unwrap();
+        assert!(b.is_protected("h0"), "still held");
+        assert!(
+            !b.is_protected("p0"),
+            "the oldest group that is not held went"
+        );
+        assert!(b.is_protected("n0"));
+    }
+
+    /// Releasing a group lifts the hold (and the protection), durably; releasing every
+    /// held group leaves the other groups alone.
+    #[test]
+    fn release_lifts_the_hold_and_release_held_leaves_other_groups() {
+        let dir = tempfile::tempdir().unwrap();
+        let j = journal(&dir, ConflictJournal::DEFAULT_MAX_BYTES);
+        j.protect("one", ["a".to_string()]).unwrap();
+        j.hold("one").unwrap();
+        j.protect("two", ["b".to_string()]).unwrap();
+        j.hold("two").unwrap();
+        j.protect("plain", ["c".to_string()]).unwrap();
+        j.release("one");
+        assert!(!j.is_held("one") && j.is_held("two"));
+        assert!(!j.book.lock().unwrap().is_protected("a"));
+
+        j.release_held();
+        assert!(!j.is_held("two"));
+        {
+            let b = j.book.lock().unwrap();
+            assert!(!b.is_protected("b"), "the held group was released");
+            assert!(b.is_protected("c"), "a group that is not held is kept");
+        }
+        drop(j);
+        let reloaded = journal(&dir, ConflictJournal::DEFAULT_MAX_BYTES);
+        let b = reloaded.book.lock().unwrap();
+        assert!(!b.is_protected("b") && b.is_protected("c"), "durable");
     }
 
     /// A directory whose entry change cannot be made durable is an error, not a
