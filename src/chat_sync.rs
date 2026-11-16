@@ -210,8 +210,13 @@ impl PreferenceClient {
                 .get("is_deleted")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
+            // The owner as the workspace holds it: the `plugin:` key of the `collection`
+            // bucket (a workspace that reads the shape a device holds), or the field of
+            // the legacy `sync-collection` bucket. A row never names both at once: the
+            // workspace refuses a legacy-shaped write once it reads the other shape.
             owner_person_id: r
-                .pointer("/properties/sync-collection/owner_person_id")
+                .pointer("/properties/collection/plugin:owner_person_id")
+                .or_else(|| r.pointer("/properties/sync-collection/owner_person_id"))
                 .and_then(Value::as_str)
                 .map(str::to_string),
         }))
@@ -977,6 +982,94 @@ mod tests {
             body["properties"]["sync-collection"]["owner_person_id"],
             "person-a"
         );
+    }
+
+    /// A workspace that reads the shape a device holds is sent the private collection as
+    /// a `collection` with the owner as a `plugin:` key, and nothing of the legacy shape;
+    /// a workspace that reads the legacy shape is never sent the `plugin:` key.
+    #[tokio::test]
+    async fn the_private_collection_follows_the_shape_the_workspace_reads() {
+        for level in [1, 2] {
+            let script: Arc<test_server::Script> = Arc::new(|_, _| (201, String::new()));
+            let (base, _seen, requests) = test_server::spawn_recording(script).await;
+            let writer = PostgrestWriter::new(
+                PostgrestConfig::new(base.clone(), "anon", "tenant_test")
+                    .with_typed_wire(crate::typed_wire::TypedWire::with_level(level)),
+                Arc::new(EchoGuard::new()),
+            )
+            .with_chat_gate(ChatGate::by_type_only().with_setting(ChatSyncSetting::unknown()));
+            let reader = PreferenceClient::new(&base, "anon", "tenant_test").unwrap();
+            ensure_private_collection(&writer, &reader, "jwt", "uid-a", "person-a", "Michael")
+                .await
+                .unwrap();
+            let seen = requests.lock().unwrap();
+            let body: Value = serde_json::from_str(&seen[0].body).unwrap();
+            if level >= 2 {
+                assert_eq!(body["node_type"], "collection");
+                assert_eq!(
+                    body["properties"],
+                    json!({ "collection": { "plugin:owner_person_id": "person-a" } })
+                );
+                assert!(
+                    !seen[0].body.contains("sync-collection"),
+                    "{}",
+                    seen[0].body
+                );
+            } else {
+                assert_eq!(body["node_type"], "sync-collection");
+                assert_eq!(
+                    body["properties"]["sync-collection"]["owner_person_id"],
+                    "person-a"
+                );
+                assert!(!seen[0].body.contains("plugin:"), "{}", seen[0].body);
+            }
+        }
+    }
+
+    /// The owner of an existing private collection is read in either shape, so a member's
+    /// second device finds the row whichever shape the workspace holds it in, and the
+    /// author and owner checks apply to both.
+    #[tokio::test]
+    async fn an_existing_private_collection_is_found_in_either_shape() {
+        let unique = r#"{"code":"23505","message":"duplicate key value violates unique constraint \"nodes_pkey\""}"#;
+        let row = |props: &str, by: &str| {
+            format!(
+                r#"[{{"node_type":"collection","version":1,"created_by":"{by}","is_deleted":false,"properties":{props}}}]"#
+            )
+        };
+        let plugin =
+            |owner: &str| format!(r#"{{"collection":{{"plugin:owner_person_id":"{owner}"}}}}"#);
+        let legacy =
+            |owner: &str| format!(r#"{{"sync-collection":{{"owner_person_id":"{owner}"}}}}"#);
+        for (found, expect_ok) in [
+            (row(&plugin("person-a"), "uid-a"), true),
+            (row(&legacy("person-a"), "uid-a"), true),
+            (row(&plugin("person-b"), "uid-a"), false),
+            (row(&plugin("person-a"), "uid-other"), false),
+            (row(r#"{"collection":{}}"#, "uid-a"), false),
+        ] {
+            let body = found.clone();
+            let script: Arc<test_server::Script> = Arc::new(move |_, path| {
+                if path.starts_with("/rest/v1/nodes") && path.contains("id=eq.") {
+                    (200, body.clone())
+                } else if path.starts_with("/rest/v1/nodes") {
+                    (409, unique.to_string())
+                } else {
+                    (500, format!("unexpected request: {path}"))
+                }
+            });
+            let (base, _seen, _requests) = test_server::spawn_recording(script).await;
+            let writer = PostgrestWriter::new(
+                PostgrestConfig::new(base.clone(), "anon", "tenant_test")
+                    .with_typed_wire(crate::typed_wire::TypedWire::with_level(2)),
+                Arc::new(EchoGuard::new()),
+            )
+            .with_chat_gate(ChatGate::by_type_only().with_setting(ChatSyncSetting::unknown()));
+            let reader = PreferenceClient::new(&base, "anon", "tenant_test").unwrap();
+            let out =
+                ensure_private_collection(&writer, &reader, "jwt", "uid-a", "person-a", "M").await;
+            assert_eq!(out.is_ok(), expect_ok, "{found}: {out:?}");
+        }
     }
 
     /// The member's other device made it first: found, not duplicated, but only when this

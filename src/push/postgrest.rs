@@ -883,13 +883,27 @@ impl PostgrestWriter {
         .await?;
         let mut body_obj = patch.clone();
         if carries_bucket {
-            let bucket = if local_type.is_some_and(crate::node_kinds::is_person) {
-                crate::node_kinds::WIRE_SYNC_PERSON
-            } else {
-                crate::node_kinds::WIRE_SYNC_COLLECTION
-            };
-            self.keep_cloud_bucket(jwt, id, expected_version, &mut body_obj, bucket)
-                .await?;
+            let is_person = local_type.is_some_and(crate::node_kinds::is_person);
+            match self.config.typed_wire.shape() {
+                crate::typed_wire::WireShape::Legacy => {
+                    let bucket = if is_person {
+                        crate::node_kinds::WIRE_SYNC_PERSON
+                    } else {
+                        crate::node_kinds::WIRE_SYNC_COLLECTION
+                    };
+                    self.keep_cloud_bucket(jwt, id, expected_version, &mut body_obj, bucket)
+                        .await?;
+                }
+                crate::typed_wire::WireShape::Plugin => {
+                    let bucket = if is_person {
+                        crate::node_kinds::PERSON
+                    } else {
+                        crate::node_kinds::COLLECTION
+                    };
+                    self.keep_cloud_plugin_keys(jwt, id, expected_version, &mut body_obj, bucket)
+                        .await?;
+                }
+            }
         }
         if let Some(map) = body_obj.as_object_mut() {
             map.insert("version".to_string(), serde_json::json!(new_version));
@@ -980,6 +994,71 @@ impl PostgrestWriter {
             }
         }
         props.insert(bucket.to_string(), Value::Object(merged));
+        Ok(())
+    }
+
+    /// [`Self::keep_cloud_bucket`] for a workspace that reads the shape a device holds
+    /// ([`crate::typed_wire::WireShape::Plugin`]). Sync's state is a `plugin:` key of the
+    /// type's own `bucket`, next to the core fields, so only the cloud row's `plugin:`
+    /// keys are put back (a core field this device removed stays removed, as before the
+    /// flip). Our value wins, except that a usable owner of the cloud's is never
+    /// replaced by an absent, null or unusable one of ours: a PATCH replaces `properties`
+    /// wholesale and the cloud refuses to clear or change the owner of a private
+    /// collection.
+    async fn keep_cloud_plugin_keys(
+        &self,
+        jwt: &str,
+        id: &str,
+        expected_version: i64,
+        patch: &mut Value,
+        bucket: &str,
+    ) -> Result<()> {
+        let Some(cloud) = self
+            .probe_node_selecting(jwt, id, "content,properties,node_type,lifecycle_status,")
+            .await?
+        else {
+            return Ok(());
+        };
+        if cloud.version != expected_version || cloud.is_deleted {
+            return Ok(());
+        }
+        let Some(Value::Object(theirs)) = cloud
+            .body
+            .as_ref()
+            .and_then(|b| b.properties.get(bucket).cloned())
+        else {
+            return Ok(());
+        };
+        let Some(props) = patch.get_mut("properties").and_then(Value::as_object_mut) else {
+            return Ok(());
+        };
+        let their_plugin: Vec<(String, Value)> = theirs
+            .into_iter()
+            .filter(|(k, _)| k.starts_with("plugin:"))
+            .collect();
+        if their_plugin.is_empty() {
+            return Ok(());
+        }
+        let ours = props
+            .entry(bucket.to_string())
+            .or_insert_with(|| Value::Object(serde_json::Map::new()));
+        if !ours.is_object() {
+            *ours = Value::Object(serde_json::Map::new());
+        }
+        let Some(ours) = ours.as_object_mut() else {
+            return Ok(());
+        };
+        let owner_usable = |v: Option<&Value>| v.is_some_and(crate::node_kinds::is_owner_person_id);
+        for (key, value) in their_plugin {
+            let keep_theirs = if key == crate::node_kinds::PLUGIN_OWNER_PERSON_ID {
+                !owner_usable(ours.get(&key)) && owner_usable(Some(&value))
+            } else {
+                !ours.contains_key(&key)
+            };
+            if keep_theirs {
+                ours.insert(key, value);
+            }
+        }
         Ok(())
     }
 
@@ -1356,7 +1435,9 @@ impl PostgrestWriter {
         };
         // The tier at both paths, as the cloud's `edge_with_permission` writes it: the Sync
         // path is what the cloud reads first, and the top-level key stays for a cloud (or
-        // an installed client) that reads only that one.
+        // an installed client) that reads only that one. A workspace that reads the shape a
+        // device holds is sent the Sync path only: `post_relationship` adapts every edge
+        // to the workspace's shape ([`crate::typed_wire::TypedWire::conform_edge`]).
         edge["properties"] = serde_json::json!({
             "permission": permission.as_str(),
             "sync": { "permission": permission.as_str() },
@@ -1435,6 +1516,7 @@ impl PostgrestWriter {
         edge: &Value,
         prefer: &str,
     ) -> Result<WriteOutcome> {
+        let edge = &*self.config.typed_wire.conform_edge(edge);
         let resp = self
             .auth(
                 self.http
@@ -5123,5 +5205,233 @@ mod tests {
             person_arm.contains("self.permit"),
             "insert_new_node's person arm sends a row without consulting the gate"
         );
+    }
+
+    // ---- the two wire shapes, by level (sync #1017, stage 1) ------------------------
+
+    /// What each write path of the writer sends, by the workspace's level: a device's
+    /// private collection (the `plugin:` owner) must not reach a workspace that reads the
+    /// legacy shape, and one that reads the shape a device holds is sent that shape only.
+    #[tokio::test]
+    async fn every_write_path_sends_the_shape_the_workspace_reads() {
+        use crate::push::test_server;
+        let device = json!({
+            "id": "c1", "node_type": "collection", "content": "Mine", "version": 1,
+            "properties": { "collection": { "plugin:owner_person_id": "p-1" } }
+        });
+        for level in [0, 1, 2] {
+            let script: Arc<test_server::Script> = Arc::new(|_, path| match path {
+                "/rest/v1/rpc/insert_node_with_member_of" | "/rest/v1/nodes" => {
+                    (201, String::new())
+                }
+                p if p.starts_with("/rest/v1/nodes") => (200, r#"[{"version":2}]"#.to_string()),
+                _ => (500, format!("unexpected request: {path}")),
+            });
+            let (base, _seen, requests) = test_server::spawn_recording(script).await;
+            let writer = writer_with_level(base, level);
+            writer.insert_node("jwt", &device, 1).await.unwrap();
+            writer
+                .insert_node_with_member_of("jwt", &device, "", 1)
+                .await
+                .unwrap();
+            writer
+                .update_node(
+                    "jwt",
+                    "c1",
+                    &json!({ "node_type": "collection", "content": "T2",
+                        "properties": { "collection": { "plugin:owner_person_id": "p-1" } } }),
+                    1,
+                    2,
+                )
+                .await
+                .unwrap();
+            let seen = requests.lock().unwrap();
+            let bodies: Vec<&str> = seen
+                .iter()
+                .filter(|r| !r.head.starts_with("GET"))
+                .map(|r| r.body.as_str())
+                .collect();
+            assert_eq!(bodies.len(), 3, "level {level}: {seen:?}");
+            for body in bodies {
+                if level >= 2 {
+                    assert!(
+                        body.contains("plugin:owner_person_id"),
+                        "level {level}: {body}"
+                    );
+                    assert!(
+                        !body.contains("sync-collection") && !body.contains("sync-person"),
+                        "level {level} sends the shape a device holds only: {body}"
+                    );
+                } else {
+                    assert!(
+                        !body.contains("plugin:owner_person_id"),
+                        "level {level} must never be sent a plugin owner: {body}"
+                    );
+                    assert!(body.contains("owner_person_id"), "level {level}: {body}");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_member_edge_is_written_with_both_tiers_below_the_plugin_level_and_the_sync_tier_above(
+    ) {
+        use crate::push::test_server;
+        for level in [0, 1, 2, 3] {
+            let script: Arc<test_server::Script> = Arc::new(|_, path| match path {
+                "/rest/v1/relationships" => (201, String::new()),
+                _ => (500, format!("unexpected request: {path}")),
+            });
+            let (base, _seen, requests) = test_server::spawn_recording(script).await;
+            let writer = writer_with_level(base, level);
+            writer
+                .ensure_member_of("jwt", "n1", "c1", Some(MemberPermission::ReadOnly))
+                .await
+                .unwrap();
+            // A pulled edge that still carries the top-level tier, pushed again.
+            writer
+                .insert_relationship(
+                    "jwt",
+                    &json!({ "id": "e2", "in_node": "c1", "out_node": "n2",
+                        "relationship_type": "member_of",
+                        "properties": { "permission": "modify" } }),
+                )
+                .await
+                .unwrap();
+            let seen = requests.lock().unwrap();
+            assert_eq!(seen.len(), 2, "level {level}");
+            let first: Value = serde_json::from_str(&seen[0].body).unwrap();
+            let second: Value = serde_json::from_str(&seen[1].body).unwrap();
+            assert_eq!(
+                first["properties"]["sync"]["permission"], "readOnly",
+                "level {level}"
+            );
+            if level >= 2 {
+                assert!(
+                    first["properties"].get("permission").is_none(),
+                    "level {level}"
+                );
+                assert!(
+                    second["properties"].get("permission").is_none(),
+                    "level {level}"
+                );
+                assert_eq!(
+                    second["properties"]["sync"]["permission"], "modify",
+                    "level {level}"
+                );
+            } else {
+                assert_eq!(
+                    first["properties"]["permission"], "readOnly",
+                    "level {level}"
+                );
+                assert_eq!(
+                    second["properties"],
+                    json!({ "permission": "modify" }),
+                    "level {level}"
+                );
+            }
+        }
+    }
+
+    /// A PATCH replaces `properties` wholesale. At the plugin level the cloud row's
+    /// `plugin:` keys are put back (the owner above all), a core field this device removed
+    /// stays removed, and a row that moved on (another version) is not merged.
+    #[tokio::test]
+    async fn a_plugin_level_patch_keeps_the_plugin_keys_of_the_cloud_bucket_and_nothing_else() {
+        use crate::push::test_server;
+        for (cloud_version, merged) in [(2, true), (9, false)] {
+            let cloud = json!([{
+                "content": "T", "node_type": "collection", "lifecycle_status": "active",
+                "version": cloud_version, "is_deleted": false,
+                "properties": { "collection": {
+                    "plugin:owner_person_id": "p-1", "plugin:newer": 7, "description": "old" } },
+            }])
+            .to_string();
+            let script: Arc<test_server::Script> = Arc::new(move |_, path| {
+                if path.contains("select=") {
+                    (200, cloud.clone())
+                } else {
+                    (200, r#"[{"version":3}]"#.to_string())
+                }
+            });
+            let (base, _seen, requests) = test_server::spawn_recording(script).await;
+            let writer = writer_with_level(base, 2);
+            // Ours lacks the owner and the newer key, and has dropped the description.
+            writer
+                .update_node(
+                    "jwt",
+                    "c1",
+                    &json!({ "node_type": "collection", "content": "T2",
+                        "properties": { "collection": { "name": "kept" } } }),
+                    2,
+                    3,
+                )
+                .await
+                .unwrap();
+            let seen = requests.lock().unwrap();
+            let patch = seen.iter().find(|r| r.head.starts_with("PATCH")).unwrap();
+            let body: Value = serde_json::from_str(&patch.body).unwrap();
+            let bucket = &body["properties"]["collection"];
+            assert_eq!(bucket["name"], "kept");
+            assert_eq!(
+                bucket.get("plugin:owner_person_id").is_some(),
+                merged,
+                "{bucket}"
+            );
+            assert_eq!(bucket.get("plugin:newer").is_some(), merged, "{bucket}");
+            assert!(
+                bucket.get("description").is_none(),
+                "a removed core field stays removed"
+            );
+            assert!(body["properties"].get("sync-collection").is_none());
+        }
+    }
+
+    /// Our usable owner wins over the cloud's; an absent, null, blank or unusable owner of
+    /// ours never replaces a usable one the cloud holds.
+    #[tokio::test]
+    async fn a_plugin_level_patch_never_replaces_a_usable_cloud_owner_with_an_unusable_one() {
+        use crate::push::test_server;
+        for (ours, expect) in [
+            (json!({}), "p-1"),
+            (json!({ "plugin:owner_person_id": null }), "p-1"),
+            (json!({ "plugin:owner_person_id": "  " }), "p-1"),
+            (json!({ "plugin:owner_person_id": 5 }), "p-1"),
+            (json!({ "plugin:owner_person_id": "p-2" }), "p-2"),
+        ] {
+            let cloud = json!([{
+                "content": "T", "node_type": "collection", "lifecycle_status": "active",
+                "version": 2, "is_deleted": false,
+                "properties": { "collection": { "plugin:owner_person_id": "p-1" } },
+            }])
+            .to_string();
+            let script: Arc<test_server::Script> = Arc::new(move |_, path| {
+                if path.contains("select=") {
+                    (200, cloud.clone())
+                } else {
+                    (200, r#"[{"version":3}]"#.to_string())
+                }
+            });
+            let (base, _seen, requests) = test_server::spawn_recording(script).await;
+            let writer = writer_with_level(base, 2);
+            writer
+                .update_node(
+                    "jwt",
+                    "c1",
+                    &json!({ "node_type": "collection", "content": "T2",
+                        "properties": { "collection": ours.clone() } }),
+                    2,
+                    3,
+                )
+                .await
+                .unwrap();
+            let seen = requests.lock().unwrap();
+            let patch = seen.iter().find(|r| r.head.starts_with("PATCH")).unwrap();
+            let body: Value = serde_json::from_str(&patch.body).unwrap();
+            assert_eq!(
+                body["properties"]["collection"]["plugin:owner_person_id"], expect,
+                "ours {ours}"
+            );
+        }
     }
 }

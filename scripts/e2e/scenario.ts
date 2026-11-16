@@ -689,7 +689,7 @@ let privateCollection = "", cloudOnlyChat = "";
 await step("10f", "'Sync AI chats' is off by default for M: the private collection exists, the preference row does not say on, turning on needs the confirmed count, and the cloud's own chat (written while off) is not pulled", "sync", async () => {
   if (!mHasNode) throw new Blocked("M never pulled the shared node (step 10)", "sync");
   const info = await until("M's setting read from the workspace", async () => { const i = await chatSyncOf(dM); return i.value === "OFF" && i.privateCollectionReady ? i : null; }, 90000, 1000);
-  const [pc] = await q(`select n.id from ${SCHEMA}.nodes n join ${SCHEMA}.auth_identities a on a.person_node_id = n.properties->'sync-collection'->>'owner_person_id' where a.supabase_uid = $1 and n.node_type in ('collection', 'sync-collection')`, [M.id]);
+  const [pc] = await q(`select n.id from ${SCHEMA}.nodes n join ${SCHEMA}.auth_identities a on a.person_node_id = coalesce(n.properties->'collection'->>'plugin:owner_person_id', n.properties->'sync-collection'->>'owner_person_id') where a.supabase_uid = $1 and n.node_type in ('collection', 'sync-collection')`, [M.id]);
   if (!pc) throw new Error("no private collection for M in the workspace");
   privateCollection = pc.id;
   const [ok] = await q(`select ${SCHEMA}.is_private_collection_of($1, $2::uuid) as ok`, [privateCollection, M.id]);
@@ -797,6 +797,9 @@ await step("10i", "an unreadable setting blocks chats: with the preference table
 // The rig's cloud (the cloud repo at origin/main, migration 26) answers typed_wire_level() = 1. Steps 10t and 10u run against that
 // typed workspace; 10v and 10w take the function away (a workspace that never applied the migration) and give it back, by a scratch
 // DDL statement on the rig's own database. Nothing here needs a credential or the real dev project.
+// The daemon speaks both wire shapes, by the level the workspace answers: steps 10t to 10x describe the legacy shape and run at level 1
+// (they say so and pass as skipped at level 2); step 10y describes the shape a device holds and runs at level 2 only (the cloud repo's
+// migration that raises typed_wire_level() to 2). Which one runs is read from the workspace in step 10t.
 const localType = async (d: Daemon, id: string) => (await d.client.call("node", "GetNode", { nodeId: id }).catch(() => null))?.nodeData?.nodeType as string | undefined;
 const cloudType = async (id: string) => (await q(`select node_type from ${SCHEMA}.nodes where id = $1`, [id]))[0]?.node_type as string | undefined;
 const pgrstReload = async () => { await q("notify pgrst, 'reload schema'"); await sleep(2500); };
@@ -835,12 +838,16 @@ const tryAs = async (uid: string, text: string, params: unknown[] = []) => {
   return "ok";
 };
 let plainVersion = 0, mPersonAtJoin = "", collO = "", collM = "", mixedOld = "", mixedNew = "", plainAtZero = "";
+let wireLevel = 0; // the workspace's typed_wire_level(), read in step 10t
+const skippedAtLevel2 = (id: string) => `skipped: the rig's workspace answers typed_wire_level() = ${wireLevel}, the shape a device holds; step ${id} describes the legacy shape and runs at level 1 (step 10y covers level 2)`;
 
 await step("10t", "a workspace that answers typed_wire_level() = 1: a collection made under the plain name on either device reaches the cloud as sync-collection, a person is always 'person' on the wire, O's bound person is the Sync subtype on the device and M's private collection is sync-collection in the cloud", "sync", async () => {
   if (!mHasNode) throw new Blocked("M never pulled the shared node (step 10)", "sync");
   if (!privateCollection) throw new Blocked("step 10f did not find M's private collection", "sync");
   const level = (await q(`select ${SCHEMA}.typed_wire_level() as l`))[0].l;
-  if (Number(level) !== 1) throw new Error(`the rig's workspace answers typed_wire_level() = ${level}, not 1`);
+  wireLevel = Number(level);
+  if (wireLevel === 2) return skippedAtLevel2("10t");
+  if (wireLevel !== 1) throw new Error(`the rig's workspace answers typed_wire_level() = ${level}, not 1 or 2`);
   collO = (await dO.client.call("node", "CreateCollection", { name: "Typed coll O" })).collectionId as string;
   collM = (await dM.client.call("node", "CreateCollection", { name: "Typed coll M" })).collectionId as string;
   for (const c of [collO, collM]) await until(`collection ${c.slice(0, 8)} in the cloud`, async () => (await cloudType(c)) !== undefined, 60000, 1000);
@@ -864,6 +871,7 @@ await step("10t", "a workspace that answers typed_wire_level() = 1: a collection
 });
 
 await step("10u", "mixed old-name and new-name rows: a collection row written into the cloud as 'collection' and one as 'sync-collection' are both applied as sync-collection on both devices, a note filed into the old-name row arrives, and a legacy client's update that names the old type cannot take the typed name away", "cloud+sync", async () => {
+  if (wireLevel === 2) return skippedAtLevel2("10u");
   if (!collO) throw new Blocked("step 10t did not run", "sync");
   mixedOld = crypto.randomUUID(); mixedNew = crypto.randomUUID();
   await q(`insert into ${SCHEMA}.nodes (id, node_type, content, properties, version, created_by) values ($1, 'collection', 'old-name row', '{}'::jsonb, 1, $3::uuid), ($2, 'sync-collection', 'new-name row', '{}'::jsonb, 1, $3::uuid)`, [mixedOld, mixedNew, O.id]);
@@ -888,6 +896,7 @@ await step("10u", "mixed old-name and new-name rows: a collection row written in
 });
 
 await step("10v", "the probe finds no typed_wire_level() (a workspace without the migration): M keeps plain names, a new collection is 'collection' locally and in the cloud, an edit of a typed collection never downgrades its cloud row, and turning chat sync on is refused", "sync", async () => {
+  if (wireLevel === 2) return skippedAtLevel2("10v");
   if (!collM) throw new Blocked("step 10t did not run", "sync");
   await dropTypedWire();
   try {
@@ -913,6 +922,7 @@ await step("10v", "the probe finds no typed_wire_level() (a workspace without th
 });
 
 await step("10w", "chats are withheld while the workspace is at level 0 and sent once it is typed: with chat sync on, a chat made after the probe lost its answer stays on the device (a note beside it is sent), and once the probe answers again the retype of the plain collection and of M's person pushes nothing", "sync", async () => {
+  if (wireLevel === 2) return skippedAtLevel2("10w");
   if (!plainAtZero) throw new Blocked("step 10v did not run", "sync");
   await restartDevice(dM, M);
   await until("the plain collection is still a collection on M", async () => (await localType(dM, plainAtZero)) === "collection", 90000, 1000);
@@ -954,6 +964,7 @@ await step("10w", "chats are withheld while the workspace is at level 0 and sent
 });
 
 await step("10x", "the private-collection owner rule holds for both names: a private collection naming another person is refused (42501) as 'sync-collection' and as 'collection', one naming the member's own person is accepted", "cloud", async () => {
+  if (wireLevel === 2) return skippedAtLevel2("10x");
   if (!collO) throw new Blocked("step 10t did not run", "sync");
   const [pO, pM] = [await personOf(O.id), await personOf(M.id)];
   const insert = (type: string, owner: string) => tryAs(M.id, `insert into ${SCHEMA}.nodes (id, node_type, content, properties, version, created_by) values ('${crypto.randomUUID()}', '${type}', 'private coll', '{"sync-collection": {"owner_person_id": "${owner}"}}'::jsonb, 1, '${M.id}'::uuid)`);
@@ -967,6 +978,28 @@ await step("10x", "the private-collection owner rule holds for both names: a pri
     if (!/^42501\b.*a private collection can only be owned by the person who creates it/.test(res[`${type} other`])) throw new Error(`M's private ${type} naming O's person was not refused by the owner rule (42501): ${res[`${type} other`]}`);
   }
   return `own person: accepted for both names; O's person: refused for both (${res["sync-collection other"].slice(0, 100)})`;
+});
+
+await step("10y", "a workspace that answers typed_wire_level() = 2 (the shape a device holds): collections reach the cloud as 'collection', a private collection carries its owner as plugin:owner_person_id, no row or bucket of the old subtypes exists, a member_of edge carries its tier at sync.permission only, and the owner rule holds on the plugin key", "sync", async () => {
+  if (wireLevel !== 2) return `skipped: the rig's workspace answers typed_wire_level() = ${wireLevel}; this step needs 2 (the cloud repo's migration that makes the workspace read the shape a device holds)`;
+  if (!mHasNode) throw new Blocked("M never pulled the shared node (step 10)", "sync");
+  if (!privateCollection) throw new Blocked("step 10f did not find M's private collection", "sync");
+  const cO = (await dO.client.call("node", "CreateCollection", { name: "Plugin coll O" })).collectionId as string;
+  const cM = (await dM.client.call("node", "CreateCollection", { name: "Plugin coll M" })).collectionId as string;
+  for (const c of [cO, cM]) await until(`collection ${c.slice(0, 8)} in the cloud`, async () => (await cloudType(c)) !== undefined, 60000, 1000);
+  for (const c of [cO, cM]) if ((await cloudType(c)) !== "collection") throw new Error(`collection ${c.slice(0, 8)} reached the cloud as "${await cloudType(c)}", not collection`);
+  const old = await q(`select count(*)::int n from ${SCHEMA}.nodes where node_type in ('sync-collection', 'sync-person') or properties ? 'sync-collection' or properties ? 'sync-person'`);
+  if (Number(old[0].n) !== 0) throw new Error(`${old[0].n} row(s) of the old subtypes or with an old bucket are in the workspace`);
+  const [pO, pM] = [await personOf(O.id), await personOf(M.id)];
+  const [own] = await q(`select node_type, properties->'collection'->>'plugin:owner_person_id' as owner from ${SCHEMA}.nodes where id = $1`, [privateCollection]);
+  if (own?.node_type !== "collection" || own?.owner !== pM) throw new Error(`M's private collection is ${JSON.stringify(own)} in the cloud, not a collection owned by M's person`);
+  const topTier = await q(`select count(*)::int n from ${SCHEMA}.relationships where relationship_type = 'member_of' and properties ? 'permission'`);
+  if (Number(topTier[0].n) !== 0) throw new Error(`${topTier[0].n} member_of edge(s) carry a top-level permission`);
+  const insert = (owner: string) => tryAs(M.id, `insert into ${SCHEMA}.nodes (id, node_type, content, properties, version, created_by) values ('${crypto.randomUUID()}', 'collection', 'private coll', '{"collection": {"plugin:owner_person_id": "${owner}"}}'::jsonb, 1, '${M.id}'::uuid)`);
+  const [mine, theirs] = [await insert(pM), await insert(pO)];
+  if (mine !== "ok") throw new Error(`M's private collection naming M's own person was refused: ${mine}`);
+  if (!/^42501\b.*a private collection can only be owned by the person who creates it/.test(theirs)) throw new Error(`M's private collection naming O's person was not refused by the owner rule (42501): ${theirs}`);
+  return `collections arrive as collection; M's private collection is owned through plugin:owner_person_id; no old subtype row or bucket; no top-level tier on a member_of edge; owner rule: own accepted, O's person refused (${theirs.slice(0, 100)})`;
 });
 
 const shared = async (label: string) => { // a fresh open node made by O and pulled by M, so each conflict starts settled

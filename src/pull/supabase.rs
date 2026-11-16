@@ -178,10 +178,11 @@ impl RemoteApply {
     }
 
     /// Does this change concern the member's private collection (`own`, when known): the
-    /// row itself, or an edge with it at either end? A node row whose
-    /// `sync-collection` field group names an owner (`owner_person_id` present and not
-    /// JSON null) counts too, whatever its id: that owner marker is what makes a collection
-    /// private. A typed collection with an empty or ownerless group is an ordinary shared
+    /// row itself, or an edge with it at either end? A node row that names an owner counts
+    /// too, whatever its id: that owner marker is what makes a collection private. The
+    /// owner is read in either shape the workspace can hold: the `owner_person_id` of the
+    /// `sync-collection` field group, or the `plugin:owner_person_id` key of the
+    /// `collection` bucket (present and not JSON null). A typed collection with an empty or ownerless group is an ordinary shared
     /// collection and is applied. A local store that does not register the
     /// sync-collection type cannot hold it, so such a row is never applied (the owner's
     /// chats are filed into the collection in the cloud only). An id-only edge delete
@@ -196,11 +197,7 @@ impl RemoteApply {
         match self {
             RemoteApply::NodeUpsert { node } => {
                 own == Some(node.id.as_str())
-                    || node
-                        .properties
-                        .get("sync-collection")
-                        .and_then(|g| g.get("owner_person_id"))
-                        .is_some_and(|o| !o.is_null())
+                    || crate::node_kinds::names_an_owner_on_wire(&node.properties)
             }
             RemoteApply::NodeDelete { id } => own == Some(id.as_str()),
             RemoteApply::RelUpsert { rel } | RemoteApply::RelDelete { rel } => {
@@ -802,6 +799,88 @@ mod tests {
         );
         assert!(own.concerns_private_collection(Some("mine")));
         assert!(!own.concerns_private_collection(Some("other")));
+    }
+
+    /// A workspace that reads the shape a device holds names a private collection's owner
+    /// as a `plugin:` key of the `collection` bucket. The row is as private as one that
+    /// names it in the legacy bucket: an admin can read another member's private row, and
+    /// applying it here would show it on this device.
+    #[test]
+    fn an_owner_in_either_shape_makes_a_row_private() {
+        let node = |ty: &str, props: Value| {
+            change(
+                "nodes",
+                "INSERT",
+                json!({ "id": "n1", "node_type": ty, "content": "", "version": 1, "properties": props }),
+                Value::Null,
+            )
+        };
+        for ty in ["collection", "sync-collection"] {
+            let private = |props: Value| node(ty, props).concerns_private_collection(Some("mine"));
+            assert!(private(
+                json!({ "collection": { "plugin:owner_person_id": "someone" } })
+            ));
+            // The same test as the cloud's: any value but JSON null names an owner.
+            for owner in [json!(""), json!("  "), json!(7), json!(true)] {
+                assert!(
+                    private(json!({ "collection": { "plugin:owner_person_id": owner } })),
+                    "{ty} {owner}"
+                );
+            }
+            assert!(!private(
+                json!({ "collection": { "plugin:owner_person_id": null } })
+            ));
+            assert!(!private(json!({ "collection": { "description": "d" } })));
+            assert!(!private(json!({ "collection": "x" })));
+            assert!(!private(
+                json!({ "person": { "plugin:owner_person_id": "x" } })
+            ));
+            assert!(private(
+                json!({ "sync-collection": { "owner_person_id": "someone" } })
+            ));
+        }
+    }
+
+    /// A cloud row converts to the same device node whichever shape the workspace holds
+    /// it in.
+    #[test]
+    fn a_cloud_row_in_either_shape_is_the_same_device_node() {
+        let row = |ty: &str, props: Value| SupabaseNode {
+            id: "c1".into(),
+            node_type: ty.into(),
+            content: "Mine".into(),
+            version: 3,
+            created_at: chrono::Utc::now(),
+            modified_at: chrono::Utc::now(),
+            properties: props,
+            title: None,
+            lifecycle_status: "active".into(),
+            sync_seq: 1,
+            is_deleted: false,
+        };
+        let legacy = row(
+            "sync-collection",
+            json!({ "collection": { "description": "d" }, "sync-collection": { "owner_person_id": "p-1" } }),
+        )
+        .to_core_node();
+        let plugin = row(
+            "collection",
+            json!({ "collection": { "description": "d", "plugin:owner_person_id": "p-1" } }),
+        )
+        .to_core_node();
+        assert_eq!(legacy.node_type, "collection");
+        assert_eq!(plugin.node_type, "collection");
+        assert_eq!(legacy.properties, plugin.properties);
+        assert_eq!(
+            plugin.properties,
+            json!({ "collection": { "description": "d", "plugin:owner_person_id": "p-1" } })
+        );
+        let person = row(
+            "person",
+            json!({ "person": { "plugin:auth_status": "bound" } }),
+        )
+        .to_core_node();
+        assert_eq!(person.properties["person"]["plugin:auth_status"], "bound");
     }
 
     /// A change on the settings node, or on a `has_role` edge or an edge with the

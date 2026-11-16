@@ -27,6 +27,20 @@ use crate::node_kinds::{COLLECTION, PERSON, WIRE_SYNC_COLLECTION, WIRE_SYNC_PERS
 /// The lowest `typed_wire_level()` at which the cloud accepts the type family.
 pub const REQUIRED_LEVEL: i64 = 1;
 
+/// The lowest `typed_wire_level()` at which the cloud reads the shape a device holds
+/// (the `plugin:` keys, the types `person` and `collection`, `sync.permission` alone).
+pub const PLUGIN_LEVEL: i64 = 2;
+
+/// The shape Sync's per-node state takes on the wire for one workspace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WireShape {
+    /// The workspace reads the subtype names and buckets (`sync-collection`,
+    /// `properties.sync-collection.owner_person_id`) and both edge tiers.
+    Legacy,
+    /// The workspace reads what a device holds.
+    Plugin,
+}
+
 const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// What one capability probe found.
@@ -75,6 +89,16 @@ impl TypedWire {
         self.level() >= REQUIRED_LEVEL
     }
 
+    /// The shape this workspace reads: [`WireShape::Plugin`] from [`PLUGIN_LEVEL`], the
+    /// legacy shape below it, and for a handle no probe has answered.
+    pub fn shape(&self) -> WireShape {
+        if self.level() >= PLUGIN_LEVEL {
+            WireShape::Plugin
+        } else {
+            WireShape::Legacy
+        }
+    }
+
     /// Take a probe's answer. An absent function closes the handle and is logged at
     /// info once per handle; an unreachable cloud leaves the last answer standing
     /// (a dropped connection says nothing about the schema).
@@ -117,10 +141,62 @@ impl TypedWire {
     pub fn wire_type<'a>(&self, local: &'a str) -> &'a str {
         match local {
             PERSON | WIRE_SYNC_PERSON => PERSON,
+            // The shape a device holds: a collection is `collection` on the wire too.
+            COLLECTION | WIRE_SYNC_COLLECTION if self.shape() == WireShape::Plugin => COLLECTION,
             COLLECTION | WIRE_SYNC_COLLECTION if self.is_typed() => WIRE_SYNC_COLLECTION,
             WIRE_SYNC_COLLECTION => COLLECTION,
             other => other,
         }
+    }
+
+    /// `properties` as this workspace reads them: the legacy buckets at
+    /// [`WireShape::Legacy`] ([`crate::node_kinds::properties_to_wire`]); at
+    /// [`WireShape::Plugin`] the `plugin:` keys in the type's own bucket, with no bucket
+    /// of the subtypes left (a live one becomes the key, a retired mark is dropped:
+    /// [`crate::node_kinds::properties_from_wire`]). Borrowed when nothing changes.
+    fn properties_on_wire<'a>(&self, properties: &'a Value) -> Cow<'a, Value> {
+        match self.shape() {
+            WireShape::Legacy => crate::node_kinds::properties_to_wire(properties),
+            WireShape::Plugin => crate::node_kinds::properties_from_wire(properties),
+        }
+    }
+
+    /// `edge` as this workspace reads it. Unchanged for a workspace that reads the legacy
+    /// shape (the edge keeps both tiers). For one that reads the shape a device holds, a
+    /// `member_of` edge carries its tier at `sync.permission` only: a top-level
+    /// `permission` (an edge this device pulled before the workspace moved on) is
+    /// removed, and its value becomes the `sync.permission` when that is missing. Borrowed
+    /// when nothing changes.
+    pub fn conform_edge<'a>(&self, edge: &'a Value) -> Cow<'a, Value> {
+        if self.shape() != WireShape::Plugin
+            || edge.get("relationship_type").and_then(Value::as_str) != Some("member_of")
+            || edge
+                .get("properties")
+                .and_then(Value::as_object)
+                .is_none_or(|p| !p.contains_key("permission"))
+        {
+            return Cow::Borrowed(edge);
+        }
+        let mut owned = edge.clone();
+        if let Some(props) = owned.get_mut("properties").and_then(Value::as_object_mut) {
+            let top = props.remove("permission");
+            let has_sync_tier = props
+                .get("sync")
+                .and_then(Value::as_object)
+                .is_some_and(|s| s.contains_key("permission"));
+            if let (Some(top), false) = (top, has_sync_tier) {
+                let sync = props
+                    .entry("sync".to_string())
+                    .or_insert_with(|| Value::Object(serde_json::Map::new()));
+                if !sync.is_object() {
+                    *sync = Value::Object(serde_json::Map::new());
+                }
+                if let Some(sync) = sync.as_object_mut() {
+                    sync.insert("permission".to_string(), top);
+                }
+            }
+        }
+        Cow::Owned(owned)
     }
 
     /// A PATCH body for an existing cloud row. Like [`Self::conform_row`], except that a
@@ -152,9 +228,7 @@ impl TypedWire {
         let local = row.get("node_type").and_then(Value::as_str);
         let wire = local.map(|l| self.wire_type(l));
         let type_changes = local.zip(wire).is_some_and(|(l, w)| l != w);
-        let properties = row
-            .get("properties")
-            .map(crate::node_kinds::properties_to_wire);
+        let properties = row.get("properties").map(|p| self.properties_on_wire(p));
         let properties_change = matches!(properties, Some(Cow::Owned(_)));
         if !type_changes && !properties_change {
             return Cow::Borrowed(row);
@@ -431,5 +505,235 @@ mod tests {
             out["properties"]["sync-collection"]["owner_person_id"],
             "p-1"
         );
+    }
+
+    // ---- the two wire shapes, by level (sync #1017, stage 1) ------------------------
+
+    /// What a device builds for a private collection: the owner as a `plugin:` key.
+    fn device_private_collection() -> Value {
+        json!({
+            "id": "c1", "node_type": "collection", "content": "Mine",
+            "properties": { "collection": { "description": "d", "plugin:owner_person_id": "p-1" } }
+        })
+    }
+
+    /// The row as the shared row builder leaves it (the legacy shape, then adapted by level).
+    fn built_private_collection() -> Value {
+        json!({
+            "id": "c1", "node_type": "sync-collection", "content": "Mine",
+            "properties": {
+                "collection": { "description": "d" },
+                "sync-collection": { "owner_person_id": "p-1" }
+            }
+        })
+    }
+
+    #[test]
+    fn the_shape_follows_the_level_and_a_fresh_handle_speaks_the_legacy_one() {
+        assert_eq!(TypedWire::default().shape(), WireShape::Legacy);
+        for level in [i64::MIN, -1, 0, 1] {
+            assert_eq!(
+                TypedWire::with_level(level).shape(),
+                WireShape::Legacy,
+                "{level}"
+            );
+        }
+        for level in [2, 3, i64::MAX] {
+            assert_eq!(
+                TypedWire::with_level(level).shape(),
+                WireShape::Plugin,
+                "{level}"
+            );
+        }
+        assert_eq!(PLUGIN_LEVEL, 2);
+    }
+
+    /// The leak this change must never open: a workspace that reads the legacy shape takes
+    /// a collection with no legacy owner for an open one, so a `plugin:` owner must never
+    /// reach it, on any write path, at any level below the plugin level.
+    #[test]
+    fn no_legacy_level_ever_puts_a_plugin_owner_on_the_wire() {
+        for level in [0, 1] {
+            let wire = TypedWire::with_level(level);
+            for ty in [
+                "collection",
+                "sync-collection",
+                "person",
+                "sync-person",
+                "text",
+            ] {
+                let row = json!({
+                    "id": "n", "node_type": ty, "content": "x",
+                    "properties": {
+                        "collection": { "plugin:owner_person_id": "p-1" },
+                        "person": { "plugin:auth_status": "bound" },
+                    }
+                });
+                let sent = wire.conform_row(&row).to_string();
+                assert!(
+                    !sent.contains("plugin:owner_person_id"),
+                    "{level} {ty}: {sent}"
+                );
+                let patch = wire.conform_patch(&row).to_string();
+                assert!(
+                    !patch.contains("plugin:owner_person_id"),
+                    "{level} {ty}: {patch}"
+                );
+            }
+            let device = device_private_collection();
+            let out = wire.conform_row(&device);
+            assert_eq!(
+                out["node_type"],
+                if level == 1 {
+                    "sync-collection"
+                } else {
+                    "collection"
+                }
+            );
+            assert_eq!(
+                out["properties"]["sync-collection"]["owner_person_id"],
+                "p-1"
+            );
+        }
+    }
+
+    #[test]
+    fn a_plugin_level_collection_is_a_collection_with_the_owner_as_a_plugin_key() {
+        let wire = TypedWire::with_level(PLUGIN_LEVEL);
+        for row in [device_private_collection(), built_private_collection()] {
+            let out = wire.conform_row(&row).into_owned();
+            assert_eq!(out["node_type"], "collection");
+            assert_eq!(
+                out["properties"],
+                json!({ "collection": { "description": "d", "plugin:owner_person_id": "p-1" } })
+            );
+            let sent = out.to_string();
+            assert!(
+                !sent.contains("sync-collection") && !sent.contains("sync-person"),
+                "{sent}"
+            );
+        }
+        let patch = json!({ "node_type": "sync-collection", "content": "T2" });
+        assert_eq!(wire.conform_patch(&patch)["node_type"], "collection");
+        // A row that names nothing of Sync's is untouched.
+        let plain = json!({ "id": "t", "node_type": "text", "content": "x", "properties": {} });
+        assert!(matches!(wire.conform_row(&plain), Cow::Borrowed(_)));
+        let device = json!({ "id": "c", "node_type": "collection", "content": "x",
+            "properties": { "collection": { "description": "d" } } });
+        assert!(matches!(wire.conform_row(&device), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn a_plugin_level_person_is_a_person_and_no_bucket_of_the_subtypes_is_sent() {
+        let wire = TypedWire::with_level(PLUGIN_LEVEL);
+        let built = json!({
+            "node_type": "sync-person", "content": "Ann",
+            "properties": { "sync-person": { "auth_status": "bound" } }
+        });
+        let out = wire.conform_row(&built).into_owned();
+        assert_eq!(out["node_type"], "person");
+        assert_eq!(
+            out["properties"],
+            json!({ "person": { "plugin:auth_status": "bound" } })
+        );
+        // The marks a move leaves on a node that once held a subtype bucket are not sent:
+        // a workspace that reads this shape refuses a write that carries the bucket.
+        for mark in [Value::Null, Value::Bool(false)] {
+            let retired = json!({
+                "node_type": "collection", "content": "x",
+                "properties": { "collection": {}, "sync-collection": mark }
+            });
+            let out = wire.conform_row(&retired).to_string();
+            assert!(!out.contains("sync-collection"), "{out}");
+        }
+        // A bucket still holding its field becomes the key and the bucket goes.
+        let live = json!({
+            "node_type": "collection", "content": "x",
+            "properties": { "sync-collection": { "owner_person_id": "p-9" } }
+        });
+        let out = wire.conform_row(&live).into_owned();
+        assert_eq!(
+            out["properties"],
+            json!({ "collection": { "plugin:owner_person_id": "p-9" } })
+        );
+    }
+
+    /// The level can only be read from the workspace: a fresh handle, an absent function
+    /// and a probe that cannot be answered all speak the legacy shape and never send the
+    /// owner key; an unreachable cloud after an answer of 2 keeps that answer.
+    #[test]
+    fn a_level_that_cannot_be_read_fails_closed_to_the_legacy_shape() {
+        let wire = TypedWire::default();
+        wire.record(&Probe::Unreachable("timeout".into()), "t");
+        assert_eq!(wire.shape(), WireShape::Legacy);
+        let sent = wire.conform_row(&device_private_collection()).to_string();
+        assert!(!sent.contains("plugin:owner_person_id"), "{sent}");
+
+        wire.record(&Probe::Level(PLUGIN_LEVEL), "t");
+        assert_eq!(wire.shape(), WireShape::Plugin);
+        wire.record(&Probe::Unreachable("5xx".into()), "t");
+        assert_eq!(
+            wire.shape(),
+            WireShape::Plugin,
+            "a dropped connection says nothing"
+        );
+
+        wire.record(&Probe::Absent, "t");
+        assert_eq!(wire.shape(), WireShape::Legacy);
+        wire.record(&Probe::Level(PLUGIN_LEVEL), "t");
+        wire.record(&Probe::Level(1), "t");
+        assert_eq!(
+            wire.shape(),
+            WireShape::Legacy,
+            "a workspace taken back reads the old shape"
+        );
+        assert_eq!(classify(200, "2"), Probe::Level(2));
+        assert_eq!(classify(200, "[2]"), Probe::Level(2));
+        assert!(matches!(classify(200, "two"), Probe::Unreachable(_)));
+    }
+
+    #[test]
+    fn a_member_edge_carries_its_tier_at_the_sync_path_only_from_the_plugin_level() {
+        let edge = json!({
+            "id": "e", "in_node": "c", "out_node": "n", "relationship_type": "member_of",
+            "properties": { "permission": "readOnly", "sync": { "permission": "readOnly" } }
+        });
+        for level in [0, 1] {
+            assert!(
+                matches!(
+                    TypedWire::with_level(level).conform_edge(&edge),
+                    Cow::Borrowed(_)
+                ),
+                "level {level} leaves the edge as it is"
+            );
+        }
+        let plugin = TypedWire::with_level(PLUGIN_LEVEL);
+        assert_eq!(
+            plugin.conform_edge(&edge)["properties"],
+            json!({ "sync": { "permission": "readOnly" } })
+        );
+        // An edge pulled before the workspace moved on may hold the top-level tier alone:
+        // it moves to the Sync path, never to a wider one.
+        let only_top = json!({
+            "relationship_type": "member_of", "properties": { "permission": "readOnly" }
+        });
+        assert_eq!(
+            plugin.conform_edge(&only_top)["properties"],
+            json!({ "sync": { "permission": "readOnly" } })
+        );
+        // The Sync path wins when both exist and disagree.
+        let both = json!({
+            "relationship_type": "member_of",
+            "properties": { "permission": "admin", "sync": { "permission": "modify" } }
+        });
+        assert_eq!(
+            plugin.conform_edge(&both)["properties"],
+            json!({ "sync": { "permission": "modify" } })
+        );
+        // Other edges and edges with no tier are untouched.
+        let child = json!({ "relationship_type": "has_child", "properties": { "order": 1.0 } });
+        assert!(matches!(plugin.conform_edge(&child), Cow::Borrowed(_)));
+        let bare = json!({ "relationship_type": "member_of" });
+        assert!(matches!(plugin.conform_edge(&bare), Cow::Borrowed(_)));
     }
 }
