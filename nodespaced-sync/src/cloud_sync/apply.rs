@@ -1451,7 +1451,7 @@ async fn drop_local_subtree_journaled(
     winning_modified_at: Option<DateTime<Utc>>,
     tombstone: Option<&Tombstone>,
     what: &str,
-) -> Result<(), ()> {
+) -> Result<LocalDrop, ()> {
     let id = &existing.id;
     // A local AI chat under the node leaves it first: the cascade must
     // not take a chat that exists only on this device.
@@ -1528,6 +1528,21 @@ async fn drop_local_subtree_journaled(
     .await;
     // On every outcome: a cascade that stopped part-way has still deleted these.
     forget_synced_of_removed(order_cache, &deleted).await;
+    // The tenant refused the access check of a node in the subtree. For a tombstone that
+    // is the tenant's own answer, not a fault: the removal is held (nothing is deleted
+    // that the tenant would not let this device check), the row is settled so the catch-up
+    // goes on, and every catch-up tries it again. A hard DELETE has no row to settle and
+    // keeps its own retry (`held_hard_deletes`), so it is still reported as not applied.
+    if outcome == super::reconnect::JournaledDrop::Denied && tombstone.is_some() {
+        forget_pushed_edits_of_dropped(
+            ns,
+            order_cache,
+            journaled.keys().cloned().chain([id.clone()]),
+        )
+        .await;
+        warn!(node_id = %id, "apply: {what} held — the tenant's access check refused a node in the subtree; the catch-up goes on and the removal is retried at each catch-up");
+        return Ok(LocalDrop::Held);
+    }
     if outcome != super::reconnect::JournaledDrop::Dropped {
         // A cascade that stopped part-way has already deleted some notes (their text
         // is in the journal): their pushed-edit records are done with now, not only
@@ -1548,7 +1563,16 @@ async fn drop_local_subtree_journaled(
         journaled.keys().cloned().chain([id.clone()]),
     )
     .await;
-    Ok(())
+    Ok(LocalDrop::Dropped)
+}
+
+/// What [`drop_local_subtree_journaled`] did when it did not fail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LocalDrop {
+    /// The subtree was removed.
+    Dropped,
+    /// A tombstone's removal the tenant's access check refused: kept, to be retried.
+    Held,
 }
 
 /// Remove one root `existing` filed into a collection the person lost access to, and
@@ -1782,6 +1806,15 @@ impl ApplySupabase for DaemonApply {
             let mut st = sync_state.lock().await;
             if let Some(s) = seq {
                 st.advance_live_cursor(s);
+            }
+            // A tombstone the tenant refused to let this device remove: the row is
+            // settled (the cursor passes it), and the removal is remembered so each
+            // catch-up tries it again.
+            if applied.held_tombstone {
+                st.hold_tombstone(&change_id);
+                if let Err(e) = st.save() {
+                    warn!(node_id = %change_id, error = %e, "pull: could not persist the held tombstone");
+                }
             }
             let Some((id, cloud_v)) = synced_node else {
                 return Ok(None);
@@ -2042,6 +2075,13 @@ pub struct Applied {
     /// Always `false` for edges, deletes and tombstones — none of them is a node
     /// the pull marks synced.
     pub converged: bool,
+    /// A tombstone whose local removal the tenant's access check refused: nothing
+    /// the tenant would not let this device check was deleted, so the subtree (or what
+    /// the refusal left of it) is still here. The row is settled for the cursor (it may
+    /// advance past it, and the rows after it apply), and the caller must remember the
+    /// node ([`SyncStateManager::hold_tombstone`]) so every catch-up tries the removal
+    /// again. Only a tombstone sets it.
+    pub held_tombstone: bool,
 }
 
 impl Applied {
@@ -2051,6 +2091,15 @@ impl Applied {
             durable,
             local_version: None,
             converged: false,
+            held_tombstone: false,
+        }
+    }
+
+    /// A tombstone the tenant's access check refused: settled, held for a retry.
+    fn held_tombstone() -> Self {
+        Self {
+            held_tombstone: true,
+            ..Self::no_node(true)
         }
     }
 }
@@ -2146,7 +2195,7 @@ pub async fn apply_change(
                     error!(node_id = %node.id, error = %e, "apply: tombstone not applied — the local node could not be read");
                 })?;
                 if let Some(existing) = existing {
-                    drop_local_subtree_journaled(
+                    let dropped = drop_local_subtree_journaled(
                         ns,
                         order_cache,
                         &existing,
@@ -2156,6 +2205,9 @@ pub async fn apply_change(
                         "tombstone",
                     )
                     .await?;
+                    if dropped == LocalDrop::Held {
+                        return Ok(Applied::held_tombstone());
+                    }
                 }
                 return Ok(Applied::no_node(true));
             }
@@ -2447,6 +2499,7 @@ pub async fn apply_change(
         durable: true,
         local_version,
         converged,
+        held_tombstone: false,
     })
 }
 
@@ -3952,6 +4005,11 @@ pub struct PageApplyOutcome {
     /// content, and marking it is what keeps steady-state reconnects from
     /// re-uploading the whole tenant.
     pub gate_declined: HashSet<String>,
+    /// Ids of tombstones in this page whose removal the tenant's access check refused:
+    /// the subtree is kept, the row counts as caught-up (the page goes on and the cursor
+    /// may pass it), and the caller must remember each id
+    /// ([`SyncStateManager::hold_tombstone`]) so every catch-up tries it again.
+    pub held_tombstones: Vec<String>,
 }
 
 /// Highest positive `sync_seq` across a page (its caught-up watermark).
@@ -4013,6 +4071,7 @@ async fn apply_page_per_row(
     let mut applied_count = 0usize;
     let mut halted = false;
     let mut gate_declined: HashSet<String> = HashSet::new();
+    let mut held_tombstones: Vec<String> = Vec::new();
     for change in page {
         let seq = change.sync_seq();
         // `apply_change` takes an owned change; clone the boxed row (cheap relative to
@@ -4025,6 +4084,11 @@ async fn apply_page_per_row(
                 // `PageApplyOutcome::gate_declined`).
                 if !applied.converged && change.synced_node().is_some() {
                     gate_declined.insert(change.id().to_string());
+                }
+                // A tombstone the tenant refused to let this device remove: settled for
+                // the cursor, remembered by the caller for a retry.
+                if applied.held_tombstone {
+                    held_tombstones.push(change.id().to_string());
                 }
                 if let Some(s) = seq {
                     applied_up_to = Some(applied_up_to.map_or(s, |p| p.max(s)));
@@ -4042,6 +4106,7 @@ async fn apply_page_per_row(
         applied_count,
         halted,
         gate_declined,
+        held_tombstones,
     }
 }
 
@@ -4427,6 +4492,7 @@ pub async fn apply_node_upserts_batched(
     //    `bulk_delete` opens its OWN `begin_batch_emit` and would nest inside the
     //    caller's guard; `delete_node` emits a single event through the shared guard.
     let mut halted = false;
+    let mut held_tombstones: Vec<String> = Vec::new();
     for (id, version, created_at, snap) in deletes {
         // A local AI chat under the node leaves it first: the cascade must not take a
         // chat that exists only on this device (ADR-085 §3).
@@ -4471,6 +4537,21 @@ pub async fn apply_node_upserts_batched(
         )
         .await;
         forget_synced_of_removed(order_cache, &deleted).await;
+        // The tenant refused the access check of a node in the subtree: its own answer,
+        // not a fault. The removal is held (nothing is deleted that the tenant would not
+        // let this device check) and the page goes on, so the tombstones and rows after
+        // it apply and the cursor can pass it; the caller remembers the id for a retry.
+        if outcome == super::reconnect::JournaledDrop::Denied {
+            forget_pushed_edits_of_dropped(
+                ns,
+                order_cache,
+                journaled.keys().cloned().chain([id.clone()]),
+            )
+            .await;
+            warn!(node_id = %id, "batched apply: tombstone held — the tenant's access check refused a node in the subtree; the page goes on and the removal is retried at each catch-up");
+            held_tombstones.push(id);
+            continue;
+        }
         if outcome != super::reconnect::JournaledDrop::Dropped {
             // Same as the per-row path: notes the part-way cascade did delete lose
             // their pushed-edit records now.
@@ -4498,6 +4579,7 @@ pub async fn apply_node_upserts_batched(
         applied_count: page.len(),
         halted,
         gate_declined,
+        held_tombstones,
     }
 }
 
@@ -12544,39 +12626,272 @@ mod tests {
         }
     }
 
-    /// A tombstone whose delete the access gate refuses (the gated path, no bypass) is
-    /// not applied: the cursor holds and the subtree stays.
-    #[tokio::test]
-    async fn a_tombstone_the_access_gate_refuses_is_not_applied() {
+    /// The tenant's refusal of the access check. The mock tenant is one-shot: it refuses
+    /// the FIRST check only, and a later check finds nobody there and fails open, so a test
+    /// that needs a second refusal sets up a second fixture.
+    async fn refusing_gate(ns: &Arc<NodeService>) {
         use crate::cloud_sync::subtree_gate::test_support::{
             http_response, mock_postgrest, signed_in_gate,
         };
+        let body = r#"{"code":"42501","message":"cannot delete a node you cannot access","hint":"access_refused"}"#;
+        let (addr, _req_rx) = mock_postgrest(http_response("403 Forbidden", body)).await;
+        ns.set_subtree_access_gate(Arc::new(signed_in_gate(format!("http://{addr}")).await));
+    }
+
+    /// A tombstone whose delete the access gate refuses (the gated path, no bypass) is
+    /// held, not applied: the subtree stays, the row is settled for the cursor (it does
+    /// not halt the page) and the id is reported for a retry. Per-row and batched.
+    #[tokio::test]
+    async fn a_tombstone_the_access_gate_refuses_is_held_and_not_applied() {
         for batched in [false, true] {
             let (ns, dir) = test_ns().await;
             let journal = test_journal(dir.path());
             let pe = Arc::new(Mutex::new(PendingEdges::default()));
             let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
             let (root, child, grandchild) = tree(&ns).await;
-            let body = r#"{"code":"42501","message":"cannot delete a node you cannot access","hint":"access_refused"}"#;
-            let (addr, _req_rx) = mock_postgrest(http_response("403 Forbidden", body)).await;
-            ns.set_subtree_access_gate(Arc::new(signed_in_gate(format!("http://{addr}")).await));
-            let failed = with_task_journal(journal.clone(), async {
+            refusing_gate(&ns).await;
+            let held = with_task_journal(journal.clone(), async {
                 if batched {
-                    apply_node_upserts_batched(&ns, &pe, &oc, &[tombstone(&root, 4, 10)])
-                        .await
-                        .halted
+                    let out =
+                        apply_node_upserts_batched(&ns, &pe, &oc, &[tombstone(&root, 4, 10)]).await;
+                    assert!(!out.halted, "batched: the page is not halted");
+                    assert_eq!(
+                        out.applied_up_to,
+                        Some(10),
+                        "batched: the cursor may pass it"
+                    );
+                    out.held_tombstones == [root.clone()]
                 } else {
-                    apply_change(&ns, &pe, &oc, tombstone(&root, 4, 10))
+                    let applied = apply_change(&ns, &pe, &oc, tombstone(&root, 4, 10))
                         .await
-                        .is_err()
+                        .expect("per-row: the row is settled, not failed");
+                    applied.held_tombstone
                 }
             })
             .await;
-            assert!(failed, "batched={batched}: not applied");
+            assert!(held, "batched={batched}: reported as held");
             for id in [&root, &child, &grandchild] {
                 assert!(ns.get_node(id).await.unwrap().is_some(), "{id} kept");
             }
         }
+    }
+
+    /// The catch-up goes on past a tombstone the tenant's access check refuses: the rows
+    /// after it in the page are applied, the page's watermark covers them, and the
+    /// removal is reported held. Before, one permanently refused tombstone halted the
+    /// page (and every page after it) at every cycle. Per-row and batched.
+    #[tokio::test]
+    async fn the_page_goes_on_past_a_tombstone_the_access_gate_refuses() {
+        const LATER: &str = "00000000-0000-4000-8000-0000000000f1";
+        for batched in [false, true] {
+            let (ns, dir) = test_ns().await;
+            let journal = test_journal(dir.path());
+            let pe = Arc::new(Mutex::new(PendingEdges::default()));
+            let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
+            let (root, child, grandchild) = tree(&ns).await;
+            refusing_gate(&ns).await;
+            let page = vec![
+                tombstone(&root, 4, 10),
+                upsert(
+                    LATER,
+                    1,
+                    "after the refused tombstone",
+                    "2026-01-01T00:00:00+00:00",
+                    11,
+                ),
+            ];
+            let out = with_task_journal(journal.clone(), async {
+                if batched {
+                    apply_node_upserts_batched(&ns, &pe, &oc, &page).await
+                } else {
+                    apply_page_per_row(&ns, &pe, &oc, &page).await
+                }
+            })
+            .await;
+            assert!(!out.halted, "batched={batched}: not halted");
+            assert_eq!(out.applied_up_to, Some(11), "batched={batched}: watermark");
+            assert_eq!(
+                out.held_tombstones,
+                std::slice::from_ref(&root),
+                "batched={batched}"
+            );
+            assert_eq!(
+                ns.get_node(LATER).await.unwrap().expect("applied").content,
+                "after the refused tombstone",
+                "batched={batched}: the row after the tombstone landed"
+            );
+            for id in [&root, &child, &grandchild] {
+                assert!(ns.get_node(id).await.unwrap().is_some(), "{id} kept");
+            }
+        }
+    }
+
+    /// A tombstone refused by the tenant, delivered live: nothing is deleted, the cursor
+    /// passes the row (no cursor hold: the retry does not depend on a replay window), and
+    /// the node is remembered, durably, for the catch-up. A hard DELETE that the gate
+    /// refuses is NOT remembered as a held tombstone (it has its own retry).
+    #[tokio::test]
+    async fn a_live_tombstone_the_access_gate_refuses_is_remembered_and_the_cursor_passes_it() {
+        let (apply, dir) = daemon_apply(0).await;
+        let (root, child, grandchild) = tree(&apply.ns).await;
+        refusing_gate(&apply.ns).await;
+        let journal = test_journal(dir.path());
+        with_task_journal(journal.clone(), async {
+            apply
+                .apply(tombstone(&root, 4, 10))
+                .await
+                .expect("the row is settled");
+        })
+        .await;
+        {
+            let st = apply.sync_state.lock().await;
+            assert_eq!(st.held_tombstones(), std::slice::from_ref(&root));
+            assert_eq!(st.failed_live_apply_floor(), None, "no cursor hold");
+            assert_eq!(st.last_sync_cursor(), Some(10), "the cursor passed the row");
+        }
+        for id in [&root, &child, &grandchild] {
+            assert!(apply.ns.get_node(id).await.unwrap().is_some(), "{id} kept");
+        }
+        // Durable: a restart still knows it.
+        let reloaded = SyncStateManager::load(dir.path().join("sync_state.json")).unwrap();
+        assert_eq!(reloaded.held_tombstones(), std::slice::from_ref(&root));
+    }
+
+    /// A hard DELETE that the access gate refuses is not a tombstone: it keeps its own
+    /// retry (`held_hard_deletes`, which the catch-up applies by id) and is not parked as a
+    /// held tombstone, whose retry would look for a cloud row that is gone.
+    #[tokio::test]
+    async fn a_live_hard_delete_the_access_gate_refuses_keeps_its_own_retry() {
+        let (apply, dir) = daemon_apply(0).await;
+        let (root, child, grandchild) = tree(&apply.ns).await;
+        refusing_gate(&apply.ns).await;
+        let journal = test_journal(dir.path());
+        with_task_journal(journal, async {
+            apply
+                .apply(RemoteApply::NodeDelete { id: root.clone() })
+                .await
+                .expect("a refused hard delete is parked, not failed");
+        })
+        .await;
+        let st = apply.sync_state.lock().await;
+        assert!(st.held_tombstones().is_empty(), "not a held tombstone");
+        assert_eq!(
+            st.held_hard_deletes(),
+            std::slice::from_ref(&root),
+            "its own retry"
+        );
+        drop(st);
+        for id in [&root, &child, &grandchild] {
+            assert!(apply.ns.get_node(id).await.unwrap().is_some(), "{id} kept");
+        }
+    }
+
+    /// The catch-up tries a held tombstone again at each cycle: while the tenant still
+    /// refuses it stays held (and the cycle reports it, without deleting anything), a
+    /// failed fetch leaves it held, and a row that is live again, or that the cloud no
+    /// longer returns, settles it with nothing deleted.
+    #[tokio::test]
+    async fn the_catch_up_keeps_a_held_tombstone_while_the_tenant_refuses_it() {
+        let (apply, dir) = daemon_apply(0).await;
+        let (root, child, grandchild) = tree(&apply.ns).await;
+        refusing_gate(&apply.ns).await;
+        apply.sync_state.lock().await.hold_tombstone(&root);
+        let journal = test_journal(dir.path());
+        let live = live_edges_of(&apply);
+        let retry = |rows: anyhow::Result<Vec<RemoteApply>>| {
+            let (ns, st, live, root) = (
+                apply.ns.clone(),
+                apply.sync_state.clone(),
+                live.clone(),
+                root.clone(),
+            );
+            async move {
+                super::super::reconnect::retry_held_tombstones(&ns, &st, &live, |ids| async move {
+                    assert_eq!(ids, [root]);
+                    rows
+                })
+                .await
+            }
+        };
+        let kept = || async {
+            for id in [&root, &child, &grandchild] {
+                assert!(apply.ns.get_node(id).await.unwrap().is_some(), "{id} kept");
+            }
+        };
+
+        // The tenant refuses again: held, nothing deleted, not done.
+        let refused = Ok(vec![tombstone(&root, 4, 10)]);
+        assert!(!with_task_journal(journal.clone(), retry(refused)).await);
+        kept().await;
+        assert_eq!(
+            apply.sync_state.lock().await.held_tombstones(),
+            std::slice::from_ref(&root)
+        );
+
+        // The cloud cannot be asked: held.
+        let offline = Err(anyhow::anyhow!("offline"));
+        assert!(!with_task_journal(journal.clone(), retry(offline)).await);
+        kept().await;
+        assert_eq!(
+            apply.sync_state.lock().await.held_tombstones(),
+            std::slice::from_ref(&root)
+        );
+
+        // The row is live again: the delete no longer stands.
+        let live_again = Ok(vec![upsert(
+            &root,
+            5,
+            "root text again",
+            "2099-01-01T00:00:00+00:00",
+            12,
+        )]);
+        assert!(with_task_journal(journal.clone(), retry(live_again)).await);
+        kept().await;
+        assert!(apply.sync_state.lock().await.held_tombstones().is_empty());
+        assert_eq!(
+            apply.ns.get_node(&root).await.unwrap().unwrap().content,
+            "root text",
+            "the live row is the replay's to apply, not the retry's"
+        );
+
+        // The cloud no longer returns the row (swept, or hidden from this person): nothing
+        // left to apply, and nothing deleted.
+        apply.sync_state.lock().await.hold_tombstone(&root);
+        assert!(with_task_journal(journal, retry(Ok(Vec::new()))).await);
+        kept().await;
+        assert!(apply.sync_state.lock().await.held_tombstones().is_empty());
+    }
+
+    /// Once the tenant lets the removal through, the retry applies the tombstone as the
+    /// replay would (the text is journaled first) and releases it.
+    #[tokio::test]
+    async fn the_catch_up_applies_a_held_tombstone_once_the_tenant_allows_it() {
+        let (apply, dir) = daemon_apply(0).await;
+        let (root, child, grandchild) = tree(&apply.ns).await;
+        apply.sync_state.lock().await.hold_tombstone(&root);
+        let journal = test_journal(dir.path());
+        let live = live_edges_of(&apply);
+
+        let done = with_task_journal(journal.clone(), async {
+            super::super::reconnect::retry_held_tombstones(
+                &apply.ns,
+                &apply.sync_state,
+                &live,
+                |_| async { Ok(vec![tombstone(&root, 4, 10)]) },
+            )
+            .await
+        })
+        .await;
+
+        assert!(done);
+        for id in [&root, &child, &grandchild] {
+            assert!(apply.ns.get_node(id).await.unwrap().is_none(), "{id} gone");
+        }
+        assert!(apply.sync_state.lock().await.held_tombstones().is_empty());
+        assert!(
+            !journal.read_all().is_empty(),
+            "the text was journaled before the delete"
+        );
     }
 
     /// A descendant EDITED after the final journaling pass and before its own delete
@@ -13791,7 +14106,8 @@ mod tests {
 
     /// The tombstone's node-by-node delete still goes through the access gate (only
     /// the lost-collection wipe and the conflict drop bypass it): a tenant that
-    /// refuses keeps the node, and the tombstone is retried.
+    /// refuses keeps the node, and the tombstone is held and retried at each catch-up
+    /// (the row is settled, so it does not halt the page).
     #[tokio::test]
     async fn a_tombstone_delete_is_still_gated() {
         use crate::cloud_sync::subtree_gate::test_support::{
@@ -13809,13 +14125,13 @@ mod tests {
 
             let held = with_task_journal(journal.clone(), async {
                 if batched {
-                    apply_node_upserts_batched(&ns, &pe, &oc, &[tombstone(JID, 4, 10)])
-                        .await
-                        .halted
+                    let out =
+                        apply_node_upserts_batched(&ns, &pe, &oc, &[tombstone(JID, 4, 10)]).await;
+                    !out.halted && out.held_tombstones == [JID.to_string()]
                 } else {
                     apply_change(&ns, &pe, &oc, tombstone(JID, 4, 10))
                         .await
-                        .is_err()
+                        .is_ok_and(|applied| applied.held_tombstone)
                 }
             })
             .await;
@@ -13868,7 +14184,7 @@ mod tests {
         let held = with_task_journal(journal.clone(), async {
             apply_change(&ns, &pe, &oc, tombstone(&root, 4, 10))
                 .await
-                .is_err()
+                .is_ok_and(|applied| applied.held_tombstone)
         })
         .await;
 

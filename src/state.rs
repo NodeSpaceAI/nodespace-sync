@@ -168,6 +168,15 @@ pub struct SyncStateData {
     #[serde(default)]
     pub held_node_refetches: Vec<String>,
 
+    /// Node ids whose cloud tombstone could not be applied here because the tenant's
+    /// access check refused the delete of a node in the subtree (the person cannot read
+    /// it). The removal stays held, nothing is deleted that the tenant would not let this
+    /// device check, and the catch-up moves past the row instead of halting on it. Every
+    /// catch-up cycle fetches these by id and tries the removal again, with no cap.
+    /// Durable, so the retry survives a restart.
+    #[serde(default)]
+    pub held_tombstones: Vec<String>,
+
     /// Ids seen to be an AI chat or something under one (ADR-085 §3), kept so a chat
     /// deleted locally, or an edge or descendant of one, is still recognised after a
     /// restart: the node can no longer be looked up, and its deletes must not be sent
@@ -1177,6 +1186,7 @@ impl SyncStateManager {
             || !self.state.pending_member_removals.is_empty()
             || !self.state.held_hard_deletes.is_empty()
             || !self.state.held_node_refetches.is_empty()
+            || !self.state.held_tombstones.is_empty()
             || !self.state.pending_deletes.is_empty()
             || !self.synced_ids.is_empty();
         self.state.last_sync_cursor = None;
@@ -1186,6 +1196,7 @@ impl SyncStateManager {
         // holds again.
         self.state.held_hard_deletes.clear();
         self.state.held_node_refetches.clear();
+        self.state.held_tombstones.clear();
         // A delete queued for the old database would tombstone, for everyone, a note the
         // restored database holds again.
         self.state.pending_deletes.clear();
@@ -1443,6 +1454,7 @@ impl SyncStateManager {
         self.state.pending_member_removals.clear();
         self.state.held_hard_deletes.clear();
         self.state.held_node_refetches.clear();
+        self.state.held_tombstones.clear();
         self.pull_gap_open = false;
         self.subscription_covering = false;
         self.failed_live_apply_floor = None;
@@ -1701,6 +1713,25 @@ impl SyncStateManager {
     /// Node ids still to be fetched by id, oldest first.
     pub fn held_node_refetches(&self) -> &[String] {
         &self.state.held_node_refetches
+    }
+
+    /// Park a cloud tombstone of `node_id` whose local removal the tenant's access check
+    /// refused, for a retry at each catch-up. Idempotent. Caller persists via `save`.
+    pub fn hold_tombstone(&mut self, node_id: &str) {
+        if !self.state.held_tombstones.iter().any(|id| id == node_id) {
+            self.state.held_tombstones.push(node_id.to_owned());
+        }
+    }
+
+    /// The held tombstone was applied, or no longer applies (the cloud row is live again
+    /// or gone).
+    pub fn release_tombstone(&mut self, node_id: &str) {
+        self.state.held_tombstones.retain(|id| id != node_id);
+    }
+
+    /// Node ids whose cloud tombstone is still to be applied here, oldest first.
+    pub fn held_tombstones(&self) -> &[String] {
+        &self.state.held_tombstones
     }
 
     /// Park a collection removal made here: `member` left `collection`, and the cloud
@@ -4616,6 +4647,43 @@ mod tests {
 
         reloaded.reset_workspace_data();
         assert!(reloaded.held_hard_deletes().is_empty());
+    }
+
+    /// A tombstone whose removal the tenant's access check refused is remembered by id:
+    /// idempotent, released when it applies, durable across a restart, and dropped with
+    /// the workspace data, the unbind and a changed database (a removal held for the old
+    /// database would delete a note the restored one holds again).
+    #[test]
+    fn held_tombstones_are_deduped_released_persisted_and_reset() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let mut mgr = SyncStateManager::load(path.clone()).unwrap();
+        assert!(mgr.held_tombstones().is_empty());
+
+        mgr.hold_tombstone("a");
+        mgr.hold_tombstone("b");
+        mgr.hold_tombstone("a");
+        assert_eq!(mgr.held_tombstones(), ["a", "b"]);
+        mgr.release_tombstone("a");
+        mgr.release_tombstone("zzz");
+        assert_eq!(mgr.held_tombstones(), ["b"]);
+
+        mgr.save().unwrap();
+        let mut reloaded = SyncStateManager::load(path).unwrap();
+        assert_eq!(reloaded.held_tombstones(), ["b"], "survives a restart");
+
+        reloaded.reset_workspace_data();
+        assert!(
+            reloaded.held_tombstones().is_empty(),
+            "workspace data reset"
+        );
+        reloaded.hold_tombstone("c");
+        reloaded.clear_workspace_binding();
+        assert!(reloaded.held_tombstones().is_empty(), "unbind");
+        reloaded.reset_cursors_if_db_changed("epoch-1");
+        reloaded.hold_tombstone("d");
+        assert!(reloaded.reset_cursors_if_db_changed("epoch-2"));
+        assert!(reloaded.held_tombstones().is_empty(), "changed database");
     }
 
     /// A removal owed to the cloud is the only record that a membership was taken away

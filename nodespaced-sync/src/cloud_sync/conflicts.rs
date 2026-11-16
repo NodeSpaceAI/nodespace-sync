@@ -389,7 +389,9 @@ impl LocalResolver for DaemonLocalResolver {
                     info!(node_id, "conflict drop held: the subtree changed after it was journaled — the next event or sweep re-decides");
                     Ok((false, Some(deleted)))
                 }
-                JournaledDrop::Failed => {
+                // The gate is bypassed above, so the tenant's refusal cannot come back; it
+                // would be a failure like any other.
+                JournaledDrop::Failed | JournaledDrop::Denied => {
                     anyhow::bail!("dropping the local subtree of {node_id} did not fully succeed")
                 }
             }
