@@ -374,6 +374,12 @@ impl LocalResolver for DaemonLocalResolver {
                 &mut deleted,
             )
             .await;
+            // The cloud's delete took these notes away here (on every outcome): their
+            // absence is not a delete this device owes.
+            self.sync_state
+                .lock()
+                .await
+                .forget_synced_ids(deleted.iter());
             match outcome {
                 JournaledDrop::Dropped => {
                     info!(node_id, "conflict resolved: the local node was dropped");
@@ -842,6 +848,32 @@ mod tests {
     }
 
     const LATE: &str = "00000000-0000-4000-8000-0000000000a3";
+
+    /// A cloud delete that wins over a local node takes the node and its subtree away
+    /// here: they leave the record of held notes. A node the drop kept stays recorded.
+    #[tokio::test]
+    async fn a_dropped_subtree_leaves_the_record_but_a_kept_node_stays() {
+        let (r, ns, _dir) = resolver("http://127.0.0.1:1".into(), true).await;
+        local(&ns, ID, "parent").await;
+        child_of(&ns, CHILD, ID, "journaled child").await;
+        local(&ns, LATE, "an unrelated note").await;
+        {
+            let mut st = r.sync_state.lock().await;
+            for id in [ID, CHILD, LATE] {
+                st.record_synced_id(id);
+            }
+        }
+        let journaled = journaled_now(&ns, &[CHILD]).await;
+
+        assert!(r
+            .drop_local(ID, None, &journaled, &Default::default())
+            .await
+            .unwrap());
+
+        let st = r.sync_state.lock().await;
+        assert!(!st.has_synced_id(ID) && !st.has_synced_id(CHILD));
+        assert!(st.has_synced_id(LATE), "a note the drop did not touch");
+    }
 
     /// A child that carries text but is not in the journaled set (created after the
     /// last enumeration) is not deleted, and neither is anything above it.

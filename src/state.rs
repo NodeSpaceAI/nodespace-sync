@@ -40,7 +40,9 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicUsize;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use chrono::{DateTime, Utc};
@@ -288,11 +290,25 @@ pub enum WorkspaceTerminal {
 /// is not the one recorded rather than as deletes (see [`SyncStateManager::lost_deletes`]).
 pub const MASS_LOSS_FLOOR: usize = 100;
 
+/// How long an id must have been missing from the store before it is owed as a lost delete.
+pub const LOST_DELETE_CONFIRM_AFTER: Duration = Duration::from_secs(30);
+
+/// What [`SyncStateManager::lost_deletes`] concluded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LostDeletes {
+    /// Ids that have been missing for the confirm delay: owed, sorted.
+    pub confirmed: Vec<String>,
+    /// Ids missing for the first time or not for long enough: a later pass decides.
+    pub waiting: usize,
+}
+
 /// Why [`SyncStateManager::lost_deletes`] answered nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LostDeletesRefused {
-    /// No session has tied this state to the database yet.
+    /// This session has not tied the state to the database yet.
     DatabaseNotTied,
+    /// The push consumer has events it has not finished handling.
+    EventsPending,
     /// The answer would be most of the record.
     MostOfTheRecord {
         /// Ids recorded as held that the store lacks.
@@ -344,6 +360,24 @@ pub struct SyncStateManager {
     synced_ids_dirty: HashSet<String>,
     /// Ids dropped since the last flush — deleted from the table on `save`.
     synced_ids_removed: HashSet<String>,
+    /// The whole record was dropped and the table still holds it: `save` empties the
+    /// table BEFORE it writes the metadata file, so a crash between the two never leaves
+    /// a stamp that matches a restored database next to the old database's record.
+    synced_ids_clear_pending: bool,
+    /// Ids a heal pass found recorded and missing from the store, and when it first did:
+    /// in memory only. An id is owed only once a later pass, a while on, still finds it
+    /// missing with nothing queued (see [`Self::lost_deletes`]).
+    lost_suspects: HashMap<String, Instant>,
+    /// How long an id must have been missing before it is owed.
+    lost_confirm_after: Duration,
+    /// This session tied the state to the database it runs against: the database's stamp
+    /// was read and the fresh one written ([`Self::commit_db_stamp`]). The record is not
+    /// read without it, however old the recorded stamp is.
+    stamp_verified: bool,
+    /// How many events the push consumer has not finished handling (queued or in the
+    /// burst being handled), shared with it. A delete still in that count may be the
+    /// event that explains a note's absence.
+    intake_pending: Arc<AtomicUsize>,
     /// Deterministic cloud has_child edge id → local `(parent, child)`
     /// endpoints, loaded from the `has_child_edge_endpoints` table at startup
     /// and mirrored back to it on `save()`. Durable so a `RelDeleteById`
@@ -519,6 +553,11 @@ impl SyncStateManager {
             synced_ids,
             synced_ids_dirty: HashSet::new(),
             synced_ids_removed: HashSet::new(),
+            synced_ids_clear_pending: false,
+            lost_suspects: HashMap::new(),
+            lost_confirm_after: LOST_DELETE_CONFIRM_AFTER,
+            stamp_verified: false,
+            intake_pending: Arc::new(AtomicUsize::new(0)),
             edges_by_node: index_edges_by_node(&edge_endpoints),
             edge_endpoints,
             edges_dirty: HashSet::new(),
@@ -564,6 +603,13 @@ impl SyncStateManager {
             }
             None => None,
         };
+        // A record that was just dropped (the database is not the one it described) is
+        // emptied before the metadata that adopts the new database's stamp is written.
+        if self.synced_ids_clear_pending {
+            self.flush_node_table().with_context(|| {
+                format!("failed to flush node sync state for {:?}", self.file_path)
+            })?;
+        }
         let json =
             serde_json::to_string_pretty(&self.state).context("failed to serialise sync state")?;
         atomic_write(&self.file_path, json.as_bytes())
@@ -594,6 +640,7 @@ impl SyncStateManager {
             && self.removed.is_empty()
             && self.synced_ids_dirty.is_empty()
             && self.synced_ids_removed.is_empty()
+            && !self.synced_ids_clear_pending
         {
             return Ok(());
         }
@@ -603,6 +650,10 @@ impl SyncStateManager {
             .transaction()
             .context("failed to begin node-state transaction")?;
 
+        if self.synced_ids_clear_pending {
+            tx.execute("DELETE FROM synced_ids", [])
+                .context("failed to clear the synced ids")?;
+        }
         for id in &self.synced_ids_removed {
             tx.execute("DELETE FROM synced_ids WHERE node_id = ?1", params![id])
                 .context("failed to delete a synced id")?;
@@ -667,6 +718,7 @@ impl SyncStateManager {
         self.removed.clear();
         self.synced_ids_dirty.clear();
         self.synced_ids_removed.clear();
+        self.synced_ids_clear_pending = false;
         Ok(())
     }
 
@@ -1072,6 +1124,9 @@ impl SyncStateManager {
     /// The caller saves, writes `fresh` into the database, and then calls
     /// [`Self::commit_db_stamp`]. Returns `true` when it dropped something worth logging.
     pub fn begin_db_stamp(&mut self, in_database: Option<&str>, fresh: &str) -> bool {
+        // Verified again only by the commit that follows the fresh stamp reaching the
+        // database: a stamp that could not be read or written leaves it unverified.
+        self.stamp_verified = false;
         let known = |stamp: &Option<String>| stamp.is_some() && stamp.as_deref() == in_database;
         let foreign = self.state.db_stamp.is_some()
             && !known(&self.state.db_stamp)
@@ -1092,6 +1147,7 @@ impl SyncStateManager {
     pub fn commit_db_stamp(&mut self) {
         if let Some(next) = self.state.db_stamp_next.take() {
             self.state.db_stamp = Some(next);
+            self.stamp_verified = true;
         }
     }
 
@@ -1483,6 +1539,7 @@ impl SyncStateManager {
     /// Drop `node_id` from the record: the cloud has settled its delete, or the pull took
     /// the note away here, so a missing note is no longer a delete owed.
     pub fn forget_synced_id(&mut self, node_id: &str) {
+        self.lost_suspects.remove(node_id);
         if self.synced_ids.remove(node_id) {
             self.synced_ids_dirty.remove(node_id);
             self.synced_ids_removed.insert(node_id.to_owned());
@@ -1491,10 +1548,20 @@ impl SyncStateManager {
 
     /// Drop the whole record (the database it described is gone).
     fn forget_all_synced_ids(&mut self) {
-        for id in self.synced_ids.drain() {
-            self.synced_ids_removed.insert(id);
-        }
+        self.synced_ids.clear();
         self.synced_ids_dirty.clear();
+        self.synced_ids_removed.clear();
+        self.synced_ids_clear_pending = true;
+        self.lost_suspects.clear();
+    }
+
+    /// Drop these ids from the record: the pull took the notes away here (a subtree
+    /// dropped for a lost collection or a cloud delete), so their absence is not a delete
+    /// this device owes.
+    pub fn forget_synced_ids<'a>(&mut self, ids: impl IntoIterator<Item = &'a String>) {
+        for id in ids {
+            self.forget_synced_id(id);
+        }
     }
 
     /// Has the cloud been seen to hold `node_id` live (see [`Self::record_synced_id`])?
@@ -1507,40 +1574,91 @@ impl SyncStateManager {
         self.synced_ids.len()
     }
 
+    /// The shared count of events the push consumer has not finished handling; the
+    /// consumer keeps it, [`Self::lost_deletes`] reads it.
+    pub fn intake_pending_handle(&self) -> Arc<AtomicUsize> {
+        self.intake_pending.clone()
+    }
+
+    /// How long an id must have been missing before it is owed (tests shorten it).
+    pub fn set_lost_delete_confirm_after(&mut self, after: Duration) {
+        self.lost_confirm_after = after;
+    }
+
     /// The deletes this device lost: ids recorded as held by the cloud that are gone from
     /// the local store (`present` is every id the store holds) and are not already in the
-    /// outbox. Sorted, so a pass is deterministic.
+    /// outbox.
     ///
     /// This is a recovery for a delete event that never reached the push consumer (the
-    /// broadcast skipped it), and it is only as good as the record. It answers nothing
-    /// (`Err`) when it cannot be trusted:
-    /// - before a session has tied the state to the database it runs against (no committed
-    ///   stamp, see [`Self::begin_db_stamp`]): the record might describe another database;
+    /// broadcast skipped it), and it is only as good as the record. It is deliberately slow
+    /// to conclude, and answers nothing (`Err`) when it cannot be trusted:
+    /// - before THIS session has tied the state to the database it runs against (the
+    ///   stamp was read and the fresh one written, see [`Self::commit_db_stamp`]): the
+    ///   record might describe another database;
+    /// - while the push consumer still has events it has not finished handling: a removal
+    ///   the pull made, or a delete made here, may be among them;
     /// - when the answer would be most of the record (more than `MASS_LOSS_FLOOR` ids and
     ///   more than half of it): that is a restored, replaced or emptied database the stamp
-    ///   did not tell apart, not a person's deletes.
+    ///   did not tell apart, not a person's deletes. Nothing is owed then, on this pass
+    ///   or any until the record shrinks or the daemon restarts.
+    ///
+    /// An id missing for the first time is only suspected; it is owed once a later pass,
+    /// at least the confirm delay on and with nothing queued at either, still finds it
+    /// missing. `now` is the time of this pass.
     pub fn lost_deletes(
-        &self,
+        &mut self,
         present: &HashSet<String>,
-    ) -> Result<Vec<String>, LostDeletesRefused> {
-        if self.state.db_stamp.is_none() {
+        now: Instant,
+    ) -> Result<LostDeletes, LostDeletesRefused> {
+        if !self.stamp_verified {
+            self.lost_suspects.clear();
             return Err(LostDeletesRefused::DatabaseNotTied);
         }
+        if self
+            .intake_pending
+            .load(std::sync::atomic::Ordering::Relaxed)
+            > 0
+        {
+            self.lost_suspects.clear();
+            return Err(LostDeletesRefused::EventsPending);
+        }
         let owed: HashSet<&String> = self.state.pending_deletes.iter().collect();
-        let mut lost: Vec<String> = self
+        let missing: Vec<String> = self
             .synced_ids
             .iter()
             .filter(|id| !present.contains(*id) && !owed.contains(*id))
             .cloned()
             .collect();
-        if lost.len() > MASS_LOSS_FLOOR && lost.len() * 2 > self.synced_ids.len() {
+        if missing.len() > MASS_LOSS_FLOOR && missing.len() * 2 > self.synced_ids.len() {
+            self.lost_suspects.clear();
             return Err(LostDeletesRefused::MostOfTheRecord {
-                lost: lost.len(),
+                lost: missing.len(),
                 recorded: self.synced_ids.len(),
             });
         }
-        lost.sort();
-        Ok(lost)
+        let mut confirmed: Vec<String> = Vec::new();
+        let mut suspects: HashMap<String, Instant> = HashMap::with_capacity(missing.len());
+        for id in missing {
+            match self.lost_suspects.get(&id) {
+                Some(since) if now.saturating_duration_since(*since) >= self.lost_confirm_after => {
+                    // Stays suspected as of its first sighting until it is parked or the
+                    // note is back, so what a pass's cap leaves over is owed again next
+                    // pass, not suspected afresh.
+                    suspects.insert(id.clone(), *since);
+                    confirmed.push(id);
+                }
+                Some(since) => {
+                    suspects.insert(id, *since);
+                }
+                None => {
+                    suspects.insert(id, now);
+                }
+            }
+        }
+        let waiting = suspects.len() - confirmed.len();
+        self.lost_suspects = suspects;
+        confirmed.sort();
+        Ok(LostDeletes { confirmed, waiting })
     }
 
     /// Park a cloud hard delete of `node_id` whose local removal was held back, for a
@@ -4200,6 +4318,21 @@ mod tests {
         list.iter().map(|s| s.to_string()).collect()
     }
 
+    /// Two passes with nothing to wait for: what the first only suspects the second owes.
+    fn lost_after_two_passes(
+        mgr: &mut SyncStateManager,
+        present: &HashSet<String>,
+    ) -> Result<LostDeletes, LostDeletesRefused> {
+        mgr.set_lost_delete_confirm_after(Duration::ZERO);
+        let t0 = Instant::now();
+        let first = mgr.lost_deletes(present, t0)?;
+        assert!(
+            first.confirmed.is_empty(),
+            "a first sighting is only suspected"
+        );
+        mgr.lost_deletes(present, t0)
+    }
+
     #[test]
     fn lost_deletes_are_the_recorded_ids_the_store_lacks_that_owe_nothing() {
         let dir = tempfile::tempdir().unwrap();
@@ -4210,23 +4343,143 @@ mod tests {
         }
         mgr.mark_pending_delete("owed");
         assert_eq!(
-            mgr.lost_deletes(&id_set(&["here", "unrecorded"])),
-            Ok(vec!["lost-a".to_string(), "lost-b".to_string()]),
+            lost_after_two_passes(&mut mgr, &id_set(&["here", "unrecorded"])),
+            Ok(LostDeletes {
+                confirmed: vec!["lost-a".to_string(), "lost-b".to_string()],
+                waiting: 0
+            }),
             "sorted; a note still here, one already owed and one never recorded are not lost"
         );
     }
 
+    /// A missing id is owed only when a later pass, the confirm delay on, still finds it
+    /// missing; one that came back in between is no longer suspected.
     #[test]
-    fn lost_deletes_answers_nothing_for_a_state_no_session_tied_to_the_database() {
+    fn an_id_is_owed_only_after_it_stays_missing_for_the_confirm_delay() {
         let dir = tempfile::tempdir().unwrap();
         let mut mgr = SyncStateManager::load(dir.path().join("s.json")).unwrap();
+        tied(&mut mgr);
+        mgr.record_synced_id("gone");
+        mgr.record_synced_id("back");
+        let t0 = Instant::now();
+        let both_missing = id_set(&[]);
+        let first = mgr.lost_deletes(&both_missing, t0).unwrap();
+        assert_eq!((first.confirmed.len(), first.waiting), (0, 2));
+        // Too soon: still waiting.
+        let soon = mgr
+            .lost_deletes(&both_missing, t0 + LOST_DELETE_CONFIRM_AFTER / 2)
+            .unwrap();
+        assert_eq!((soon.confirmed.len(), soon.waiting), (0, 2));
+        // `back` is in the store again at the next pass: it is no longer suspected, and
+        // would start over if it went missing again.
+        let later = t0 + LOST_DELETE_CONFIRM_AFTER;
+        let third = mgr.lost_deletes(&id_set(&["back"]), later).unwrap();
+        assert_eq!(third.confirmed, vec!["gone".to_string()]);
+        let again = mgr
+            .lost_deletes(&id_set(&[]), later + Duration::from_secs(1))
+            .unwrap();
+        assert_eq!(
+            again.confirmed,
+            vec!["gone".to_string()],
+            "`gone` is still owed; `back` starts over"
+        );
+        assert_eq!(again.waiting, 1);
+    }
+
+    /// While the push consumer has events it has not finished handling, nothing is read,
+    /// and what was suspected starts over: an event may be the delete that explains it.
+    #[test]
+    fn nothing_is_read_while_the_consumer_has_events_to_handle_and_suspicion_restarts() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut mgr = SyncStateManager::load(dir.path().join("s.json")).unwrap();
+        tied(&mut mgr);
+        mgr.record_synced_id("gone");
+        mgr.set_lost_delete_confirm_after(Duration::ZERO);
+        let t0 = Instant::now();
+        mgr.lost_deletes(&id_set(&[]), t0).unwrap();
+        let gauge = mgr.intake_pending_handle();
+        gauge.store(3, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(
+            mgr.lost_deletes(&id_set(&[]), t0),
+            Err(LostDeletesRefused::EventsPending)
+        );
+        gauge.store(0, std::sync::atomic::Ordering::Relaxed);
+        let after = mgr.lost_deletes(&id_set(&[]), t0).unwrap();
+        assert!(
+            after.confirmed.is_empty(),
+            "the earlier sighting does not count across a busy pass"
+        );
+        assert_eq!(
+            mgr.lost_deletes(&id_set(&[]), t0).unwrap().confirmed.len(),
+            1
+        );
+    }
+
+    #[test]
+    fn lost_deletes_answers_nothing_for_a_state_this_session_did_not_tie_to_the_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.json");
+        let mut mgr = SyncStateManager::load(path.clone()).unwrap();
         mgr.record_synced_id("lost");
         assert_eq!(
-            mgr.lost_deletes(&id_set(&[])),
-            Err(LostDeletesRefused::DatabaseNotTied)
+            lost_after_two_passes_err(&mut mgr),
+            LostDeletesRefused::DatabaseNotTied
         );
+        // A stamp recorded by an EARLIER session is not enough: the stamp this session
+        // read from the database, and the fresh one written to it, are what tie the state
+        // to it, and a failure of either leaves the commit out.
         tied(&mut mgr);
-        assert_eq!(mgr.lost_deletes(&id_set(&[])), Ok(vec!["lost".to_string()]));
+        mgr.save().unwrap();
+        let mut next = SyncStateManager::load(path).unwrap();
+        assert!(next.has_synced_id("lost"));
+        assert_eq!(
+            lost_after_two_passes_err(&mut next),
+            LostDeletesRefused::DatabaseNotTied,
+            "a stamp that was ever committed does not verify this session"
+        );
+        // The stamp is read but the fresh one never reaches the database: still unverified.
+        next.begin_db_stamp(Some("stamp-1"), "stamp-2");
+        assert_eq!(
+            lost_after_two_passes_err(&mut next),
+            LostDeletesRefused::DatabaseNotTied
+        );
+        next.commit_db_stamp();
+        assert!(lost_after_two_passes(&mut next, &id_set(&[])).is_ok());
+        // Renewing the stamp in a session that was verified un-verifies it until the new
+        // stamp has reached the database: a failed write leaves the state untied.
+        next.begin_db_stamp(Some("stamp-2"), "stamp-3");
+        assert_eq!(
+            lost_after_two_passes_err(&mut next),
+            LostDeletesRefused::DatabaseNotTied,
+            "a renewal whose fresh stamp was not committed does not keep the session verified"
+        );
+    }
+
+    /// Forgetting an id ends the suspicion of it: if it is recorded again and goes missing
+    /// again, the confirmation starts over, one sighting is not two.
+    #[test]
+    fn forgetting_an_id_ends_the_suspicion_of_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut mgr = SyncStateManager::load(dir.path().join("s.json")).unwrap();
+        tied(&mut mgr);
+        mgr.set_lost_delete_confirm_after(Duration::ZERO);
+        mgr.record_synced_id("n");
+        let t0 = Instant::now();
+        let first = mgr.lost_deletes(&id_set(&[]), t0).unwrap();
+        assert_eq!((first.confirmed.len(), first.waiting), (0, 1));
+        mgr.forget_synced_id("n");
+        mgr.record_synced_id("n");
+        let again = mgr.lost_deletes(&id_set(&[]), t0).unwrap();
+        assert!(
+            again.confirmed.is_empty(),
+            "the sighting before the forget does not count"
+        );
+        assert_eq!(again.waiting, 1);
+    }
+
+    fn lost_after_two_passes_err(mgr: &mut SyncStateManager) -> LostDeletesRefused {
+        mgr.set_lost_delete_confirm_after(Duration::ZERO);
+        mgr.lost_deletes(&id_set(&[]), Instant::now()).unwrap_err()
     }
 
     #[test]
@@ -4241,7 +4494,7 @@ mod tests {
         // 200 of 300 gone: over the floor and over half.
         let present: HashSet<String> = all[..100].iter().cloned().collect();
         assert_eq!(
-            mgr.lost_deletes(&present),
+            lost_after_two_passes(&mut mgr, &present),
             Err(LostDeletesRefused::MostOfTheRecord {
                 lost: 200,
                 recorded: 300
@@ -4249,14 +4502,22 @@ mod tests {
         );
         // 120 of 300 gone: over the floor but not most of the record.
         let present: HashSet<String> = all[..180].iter().cloned().collect();
-        assert_eq!(mgr.lost_deletes(&present).unwrap().len(), 120);
+        assert_eq!(
+            lost_after_two_passes(&mut mgr, &present)
+                .unwrap()
+                .confirmed
+                .len(),
+            120
+        );
         // Nearly all of a small record gone is a handful of deletes, not a replaced database.
         let mut small = SyncStateManager::load(dir.path().join("t.json")).unwrap();
         tied(&mut small);
         small.record_synced_id("only");
         assert_eq!(
-            small.lost_deletes(&id_set(&[])),
-            Ok(vec!["only".to_string()])
+            lost_after_two_passes(&mut small, &id_set(&[]))
+                .unwrap()
+                .confirmed,
+            vec!["only".to_string()]
         );
     }
 
@@ -4277,6 +4538,41 @@ mod tests {
         assert!(!mgr.has_synced_id("a"));
         mgr.save().unwrap();
         assert_eq!(SyncStateManager::load(path).unwrap().synced_id_count(), 0);
+    }
+
+    /// The record of the old database is emptied in the table BEFORE the metadata that adopts
+    /// the new database's stamp is written: a crash or a failed write between the two must
+    /// never leave a stamp that matches the restored database next to the old record.
+    #[test]
+    fn a_dropped_record_is_cleared_in_the_table_before_the_metadata_is_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.json");
+        let mut mgr = SyncStateManager::load(path.clone()).unwrap();
+        tied(&mut mgr);
+        mgr.record_synced_id("old-database-note");
+        mgr.save().unwrap();
+
+        let mut mgr = SyncStateManager::load(path.clone()).unwrap();
+        assert!(mgr.begin_db_stamp(Some("restored"), "stamp-2"));
+        // The metadata write fails (its directory is gone): the stamp adopting the restored
+        // database never reached the file, and the old record must already be gone.
+        mgr.file_path = dir.path().join("no-such-dir").join("s.json");
+        assert!(mgr.save().is_err());
+
+        let back = SyncStateManager::load(path).unwrap();
+        assert_eq!(back.synced_id_count(), 0, "the old record did not survive");
+    }
+
+    #[test]
+    fn synced_ids_are_forgotten_in_bulk_and_a_missing_one_is_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut mgr = SyncStateManager::load(dir.path().join("s.json")).unwrap();
+        for id in ["a", "b", "c"] {
+            mgr.record_synced_id(id);
+        }
+        let gone = ["a".to_string(), "c".to_string(), "never".to_string()];
+        mgr.forget_synced_ids(gone.iter());
+        assert!(!mgr.has_synced_id("a") && mgr.has_synced_id("b") && !mgr.has_synced_id("c"));
     }
 
     #[test]

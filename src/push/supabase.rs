@@ -682,42 +682,66 @@ pub async fn retry_pending_deletes_settling_edges(
 /// The most lost deletes parked in one pass; the rest follow on the next.
 const LOST_DELETES_PER_PASS: usize = 5000;
 
+/// What [`park_lost_deletes`] did.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct LostDeletesParked {
+    /// Deletes parked in the outbox this pass.
+    pub parked: usize,
+    /// Another pass is wanted: ids are waiting to be confirmed, the consumer had events
+    /// it had not finished handling, or more were left than one pass parks.
+    pub again: bool,
+}
+
 /// Park in the outbox the deletes this device lost: notes the cloud was seen to hold
-/// that the local store no longer has (`present` is every id it holds), and that owe
-/// nothing already. The push consumer reads the domain-event broadcast, and an event the
+/// that the local store no longer has (`present` is every id it holds), that have been
+/// missing for a while with nothing left for the consumer to handle, and that owe nothing
+/// already. The push consumer reads the domain-event broadcast, and an event the
 /// broadcast skipped never reaches it, so a delete made here can leave the cloud row live
 /// for everyone (and the note comes back on the next foreign edit). The outbox drain then
 /// sends each one like any other delete: a note that exists again locally is dropped
 /// unsent, a chat's delete is withheld while chat sync is off, a delete the database
 /// refuses brings the cloud's note back, and one for a row already gone is a no-op.
 ///
-/// Returns how many ids were parked. It parks nothing when the record cannot be trusted
-/// (see [`SyncStateManager::lost_deletes`]); a refusal is logged, never guessed past.
+/// It parks nothing when the record cannot be trusted (see
+/// [`SyncStateManager::lost_deletes`]); a refusal is logged with what it skipped, never
+/// guessed past. `now` is the time of this pass.
 pub async fn park_lost_deletes(
     state: &Arc<Mutex<SyncStateManager>>,
     present: &HashSet<String>,
-) -> usize {
+    now: std::time::Instant,
+) -> LostDeletesParked {
     let mut st = state.lock().await;
-    let lost = match st.lost_deletes(present) {
-        Ok(lost) => lost,
+    let found = match st.lost_deletes(present, now) {
+        Ok(found) => found,
         Err(crate::state::LostDeletesRefused::DatabaseNotTied) => {
-            debug!("lost deletes: not read, no session has tied the state to this database yet");
-            return 0;
+            debug!("lost deletes: not read, this session has not tied the state to the database");
+            return LostDeletesParked::default();
+        }
+        Err(crate::state::LostDeletesRefused::EventsPending) => {
+            debug!("lost deletes: not read, the push consumer still has events to handle");
+            return LostDeletesParked {
+                parked: 0,
+                again: true,
+            };
         }
         Err(crate::state::LostDeletesRefused::MostOfTheRecord { lost, recorded }) => {
             error!(
                 lost,
                 recorded,
-                "lost deletes: most of the record is missing from the local store — treated as a restored or replaced database, nothing is deleted in the cloud"
+                "lost deletes: {lost} of the {recorded} notes the cloud was seen to hold are missing from the local store — read as a restored or replaced database, so NO delete was parked and none will be until the daemon restarts (a restart reads the record again against the database's stamp)"
             );
-            return 0;
+            return LostDeletesParked::default();
         }
     };
-    if lost.is_empty() {
-        return 0;
+    let waiting = found.waiting > 0;
+    if found.confirmed.is_empty() {
+        return LostDeletesParked {
+            parked: 0,
+            again: waiting,
+        };
     }
-    let parked = lost.len().min(LOST_DELETES_PER_PASS);
-    for id in &lost[..parked] {
+    let parked = found.confirmed.len().min(LOST_DELETES_PER_PASS);
+    for id in &found.confirmed[..parked] {
         st.mark_pending_delete(id);
     }
     if let Err(e) = st.save() {
@@ -725,10 +749,13 @@ pub async fn park_lost_deletes(
     }
     warn!(
         parked,
-        left = lost.len() - parked,
+        left = found.confirmed.len() - parked,
         "lost deletes: notes the cloud holds that this device no longer has — their deletes are parked for the outbox drain"
     );
-    parked
+    LostDeletesParked {
+        parked,
+        again: true,
+    }
 }
 
 /// Delete in the cloud the recorded mention edges of the deleted note `node_id` (see
@@ -1722,10 +1749,12 @@ const QUEUE_DEPTH_WARN_LEVELS: [usize; 2] = [10_000, 100_000];
 /// for the next burst.
 const MAX_BURST_EVENTS: usize = 4096;
 
-/// How many events sit in the intake queue, for depth visibility. The intake counts
-/// each event in, the consumer counts each one out.
+/// How many events the consumer has not finished handling (in the intake queue, or in the
+/// burst being handled), for depth visibility and for the lost-delete recovery, which
+/// waits for it to reach zero (the counter is shared with the sync state). The intake
+/// counts each event in, the consumer counts each one out once it is handled.
 #[derive(Debug, Default)]
-struct QueueDepth(std::sync::atomic::AtomicUsize);
+struct QueueDepth(Arc<std::sync::atomic::AtomicUsize>);
 
 impl QueueDepth {
     /// Count one event in. Returns the warn level this event just reached, if any.
@@ -1967,6 +1996,13 @@ where
     /// away, and is dropped when the database is not the one recorded.
     pub async fn run(mut self) {
         info!("supabase push consumer started");
+        // Share the count of unhandled events with the sync state, which the lost-delete
+        // recovery reads. A consumer that starts has nothing in flight.
+        if let Some(state) = &self.sync_state {
+            let gauge = state.lock().await.intake_pending_handle();
+            gauge.store(0, std::sync::atomic::Ordering::Relaxed);
+            self.queue_depth = Arc::new(QueueDepth(gauge));
+        }
         let pump = self.start_intake();
         loop {
             // Block for the first event of the next burst (or shutdown).
@@ -1980,10 +2016,7 @@ where
                     return;
                 }
                 event = self.queue.recv() => match event {
-                    Some(ev) => {
-                        self.queue_depth.taken(1);
-                        ev
-                    }
+                    Some(ev) => ev,
                     None => {
                         info!("supabase push consumer: broadcast closed, stopping");
                         return;
@@ -1999,7 +2032,9 @@ where
             // single spaced edit keeps its current push latency.
             // One burst is capped; the rest stays queued, in order, for the next one.
             let batch = take_burst(&mut self.queue, first, MAX_BURST_EVENTS);
-            self.queue_depth.taken(batch.len() - 1);
+            // Counted out only once the burst is handled: an event being handled may be
+            // the delete that explains a missing note.
+            let burst_len = batch.len();
 
             // Consent gate: with sync disabled (signed in, not yet opted in)
             // nothing may leave the device. Drop the burst — the nodes stay
@@ -2010,6 +2045,7 @@ where
                     dropped = batch.len(),
                     "supabase push: sync disabled — withholding local events until consent"
                 );
+                self.queue_depth.taken(burst_len);
                 continue;
             }
 
@@ -2050,6 +2086,7 @@ where
                     error!(error = %e, "supabase push: event handler errored");
                 }
             }
+            self.queue_depth.taken(burst_len);
         }
     }
 
@@ -3244,7 +3281,8 @@ where
     /// longer counts as held by the cloud, so its absence here is not a lost delete.
     async fn forget_synced_id(&self, node_id: &str) {
         if let Some(state) = &self.sync_state {
-            state.lock().await.forget_synced_id(node_id);
+            // The record holds bare ids; an event may carry the `node:` form.
+            state.lock().await.forget_synced_id(strip_thing(node_id));
         }
     }
 
@@ -10836,6 +10874,252 @@ mod tests {
             "a delete that could not be sent"
         );
         assert_eq!(st.pending_deletes(), ["down-1"]);
+    }
+
+    /// A delete the cloud answered with no row (already absent, or refused) is settled too:
+    /// the note leaves the record. A cloud that takes none of them is the "absent" case.
+    #[tokio::test]
+    async fn a_delete_that_found_no_row_leaves_the_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let script: Arc<crate::push::test_server::Script> =
+            Arc::new(|_, _| (200, "[]".to_string()));
+        let (base, _seen, state, _path) = delete_harness(script, dir.path()).await;
+        let consumer = test_consumer_with_state(
+            &base,
+            no_fetch as fn(String) -> GateFut,
+            Some(state.clone()),
+        );
+        state.lock().await.record_synced_id("absent-1");
+
+        consumer
+            .handle_node_delete("absent-1".to_string(), None)
+            .await
+            .unwrap();
+
+        assert!(!state.lock().await.has_synced_id("absent-1"));
+    }
+
+    /// A chat's delete is never sent while chat sync is off, and a built-in item's never
+    /// is: both are settled without a request, so neither stays in the record.
+    #[tokio::test]
+    async fn a_withheld_delete_leaves_the_record() {
+        use crate::built_in_policy::test_support::{put, seed};
+        use crate::chat_policy::test_support::local_store;
+        let (_ldir, ns) = local_store().await;
+        let built_in = put(&ns, "text", "seeded", None, seed()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let script: Arc<crate::push::test_server::Script> =
+            Arc::new(|_, path| (500, format!("unexpected request: {path}")));
+        let (base, seen, state, _path) = delete_harness(script, dir.path()).await;
+        let mut consumer = test_consumer_with_state(
+            &base,
+            no_fetch as fn(String) -> GateFut,
+            Some(state.clone()),
+        );
+        consumer.writer = consumer
+            .writer
+            .clone()
+            .with_built_in_gate(BuiltInGate::new(ns));
+        consumer.writer.chat_gate().note_chat("chat-1");
+        {
+            let mut st = state.lock().await;
+            st.record_synced_id("chat-1");
+            st.record_synced_id(&built_in);
+        }
+
+        consumer
+            .handle_node_delete("chat-1".to_string(), None)
+            .await
+            .unwrap();
+        consumer
+            .handle_node_delete(built_in.clone(), None)
+            .await
+            .unwrap();
+
+        let st = state.lock().await;
+        assert!(!st.has_synced_id("chat-1"), "a chat's withheld delete");
+        assert!(
+            !st.has_synced_id(&built_in),
+            "a built-in item's withheld delete"
+        );
+        assert!(seen.lock().unwrap().is_empty(), "nothing was sent");
+    }
+
+    /// The outbox drain settles a chat entry it never sends like any other: the chat
+    /// leaves the record along with the outbox. A built-in item still in the store is not
+    /// a settled delete (the entry is dropped because the note is here), so it stays recorded.
+    #[tokio::test]
+    async fn the_drain_forgets_a_chat_entry_it_never_sends_and_keeps_a_note_that_is_here() {
+        use crate::built_in_policy::test_support::{put, seed};
+        use crate::chat_policy::test_support::local_store;
+        let (_ldir, ns) = local_store().await;
+        let built_in = put(&ns, "text", "seeded", None, seed()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let script: Arc<crate::push::test_server::Script> =
+            Arc::new(|_, path| (500, format!("unexpected request: {path}")));
+        let (base, seen, state, _path) = delete_harness(script, dir.path()).await;
+        let mut consumer = test_consumer_with_state(
+            &base,
+            no_fetch as fn(String) -> GateFut,
+            Some(state.clone()),
+        );
+        consumer.writer = consumer
+            .writer
+            .clone()
+            .with_built_in_gate(BuiltInGate::new(ns));
+        consumer.writer.chat_gate().note_chat("chat-1");
+        {
+            let mut st = state.lock().await;
+            for id in ["chat-1", built_in.as_str()] {
+                st.record_synced_id(id);
+                st.mark_pending_delete(id);
+            }
+        }
+
+        retry_pending_deletes(&consumer.writer, "jwt", &state).await;
+
+        let st = state.lock().await;
+        assert!(st.pending_deletes().is_empty());
+        assert!(!st.has_synced_id("chat-1"), "a chat's entry, never sent");
+        assert!(st.has_synced_id(&built_in), "a note that is still here");
+        assert!(seen.lock().unwrap().is_empty(), "nothing was sent");
+    }
+
+    /// A chat the state pinned is still withheld after a restart, when the note is gone and
+    /// chat sync is off: its entry (parked by the recovery) is never sent, and it leaves the
+    /// record. This is what keeps a recorded chat from being read as a delete owed.
+    #[tokio::test]
+    async fn a_pinned_chat_that_is_gone_is_never_sent_by_the_recovery_after_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.json");
+        {
+            let mut st = SyncStateManager::load(path.clone()).unwrap();
+            let gate =
+                crate::chat_policy::ChatGate::by_type_only().with_setting(st.chat_sync_setting());
+            gate.note_chat("chat-1");
+            st.record_synced_id("chat-1");
+            st.save().unwrap();
+        }
+        let script: Arc<crate::push::test_server::Script> =
+            Arc::new(|_, path| (500, format!("unexpected request: {path}")));
+        let (base, seen) = crate::push::test_server::spawn(script).await;
+        let state = Arc::new(Mutex::new(SyncStateManager::load(path).unwrap()));
+        let mut consumer = test_consumer_with_state(
+            &base,
+            no_fetch as fn(String) -> GateFut,
+            Some(state.clone()),
+        );
+        let gate = crate::chat_policy::ChatGate::by_type_only()
+            .with_setting(state.lock().await.chat_sync_setting());
+        consumer.writer = consumer.writer.clone().with_chat_gate(gate);
+        {
+            let mut st = state.lock().await;
+            st.begin_db_stamp(None, "stamp-1");
+            st.commit_db_stamp();
+            st.set_lost_delete_confirm_after(std::time::Duration::ZERO);
+        }
+
+        let present = HashSet::new();
+        let t0 = std::time::Instant::now();
+        park_lost_deletes(&state, &present, t0).await;
+        let parked = park_lost_deletes(&state, &present, t0).await;
+        assert_eq!(parked.parked, 1, "the recovery parks it for the drain");
+        retry_pending_deletes(&consumer.writer, "jwt", &state).await;
+
+        let st = state.lock().await;
+        assert!(st.pending_deletes().is_empty());
+        assert!(!st.has_synced_id("chat-1"));
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "a chat's delete is never sent"
+        );
+    }
+
+    /// A delete event may carry the `node:` form of the id; the record holds bare ids.
+    #[tokio::test]
+    async fn a_prefixed_id_on_a_delete_event_forgets_the_bare_recorded_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let script: Arc<crate::push::test_server::Script> =
+            Arc::new(|_, _| (200, "[]".to_string()));
+        let (base, _seen, state, _path) = delete_harness(script, dir.path()).await;
+        let consumer = test_consumer_with_state(
+            &base,
+            no_fetch as fn(String) -> GateFut,
+            Some(state.clone()),
+        );
+        state.lock().await.record_synced_id("pulled-9");
+
+        consumer
+            .handle_event(EventEnvelope {
+                event: DomainEvent::NodeDeleted {
+                    id: "node:pulled-9".to_string(),
+                    node_type: "text".to_string(),
+                },
+                metadata: nodespace_core::EventMetadata {
+                    source_client_id: Some(crate::echo::SYNC_SERVICE_CLIENT_ID.to_string()),
+                    playbook_context: None,
+                },
+            })
+            .await
+            .unwrap();
+
+        assert!(!state.lock().await.has_synced_id("pulled-9"));
+    }
+
+    /// The consumer counts an event as pending until it has finished handling it, in the
+    /// count the lost-delete recovery reads: while a push is stuck on the network, the
+    /// events behind it, and the one being handled, are all still pending.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn the_consumer_reports_events_pending_until_they_are_handled() {
+        let dir = tempfile::tempdir().unwrap();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        // Whatever happens below, the stand-in cloud's blocked thread is released when the
+        // test ends, so a failed assertion fails the test instead of hanging it.
+        struct Release(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for Release {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let _release_on_exit = Release(release.clone());
+        let gate = release.clone();
+        let script: Arc<crate::push::test_server::Script> = Arc::new(move |_, _| {
+            let _ = entered_tx.send(());
+            while !gate.load(std::sync::atomic::Ordering::SeqCst) {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            (200, r#"[{"id":"x","version":4}]"#.to_string())
+        });
+        let (base, _seen, state, _path) = delete_harness(script, dir.path()).await;
+        let cancel = CancellationToken::new();
+        let (tx, consumer) = consumer_with_queue(&base, state.clone(), cancel.clone());
+        let pending = state.lock().await.intake_pending_handle();
+        let handle = tokio::spawn(consumer.run());
+        tx.send(env_delete("d-1")).unwrap();
+        tx.send(env_delete("d-2")).unwrap();
+        // The first delete is in flight at the cloud: both events are still pending.
+        tokio::task::spawn_blocking(move || {
+            entered_rx
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap();
+        })
+        .await
+        .unwrap();
+        assert!(
+            pending.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+            "an event being handled is pending"
+        );
+        release.store(true, std::sync::atomic::Ordering::SeqCst);
+        for _ in 0..200 {
+            if pending.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert_eq!(pending.load(std::sync::atomic::Ordering::SeqCst), 0);
+        cancel.cancel();
+        let _ = handle.await;
     }
 
     /// An owed delete whose store cannot answer is neither dropped nor sent blind.

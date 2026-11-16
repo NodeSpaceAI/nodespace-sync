@@ -1368,7 +1368,13 @@ pub async fn reconcile_membership(
                 .collect();
             if !is_suspicious_wholesale_loss(&candidate, &members_accessible) {
                 if !hold_losses && !candidate.is_empty() && !members_accessible.is_empty() {
-                    prune_foreign_private_collections(ns, &foreign_private, &accessible).await;
+                    prune_foreign_private_collections(
+                        ns,
+                        sync_state,
+                        &foreign_private,
+                        &accessible,
+                    )
+                    .await;
                 }
                 diff_membership_with_access(&known, &current, &accessible, &top_level)
             } else {
@@ -1637,7 +1643,7 @@ pub async fn reconcile_membership(
             Some(cache) => drop_lost_member_roots(ns, cache, collection, &lost_set).await,
             None => true,
         };
-        if members_dropped && drop_collection_subtree(ns, collection).await {
+        if members_dropped && drop_collection_subtree(ns, sync_state, collection).await {
             new_known.remove(collection);
         } else {
             warn!(collection = %collection, "membership reconcile: lost-collection drop incomplete — retrying next reconnect");
@@ -1717,6 +1723,7 @@ async fn foreign_private_collections(ns: &Arc<NodeService>, own_person: &str) ->
 /// row when the probe was not a clean answer (the caller does not call this then).
 async fn prune_foreign_private_collections(
     ns: &Arc<NodeService>,
+    sync_state: &Arc<Mutex<SyncStateManager>>,
     foreign: &[String],
     accessible: &[String],
 ) {
@@ -1734,7 +1741,7 @@ async fn prune_foreign_private_collections(
             warn!(collection = %id, "membership reconcile: another person's private collection holds local content — keeping it");
             continue;
         }
-        if drop_collection_subtree(ns, id).await {
+        if drop_collection_subtree(ns, sync_state, id).await {
             info!(collection = %id, "membership reconcile: pruned another person's private collection row the workspace no longer sends");
         }
     }
@@ -1929,7 +1936,11 @@ async fn drop_lost_member_roots(
 /// lost, so the Sync subtree access gate would otherwise deny every one of these deletes —
 /// the tenant answers exactly the refusal that access loss predicts — and this cleanup
 /// could never complete.
-pub(super) async fn drop_collection_subtree(ns: &Arc<NodeService>, collection_id: &str) -> bool {
+pub(super) async fn drop_collection_subtree(
+    ns: &Arc<NodeService>,
+    sync_state: &Arc<Mutex<SyncStateManager>>,
+    collection_id: &str,
+) -> bool {
     // A local AI chat filed under the collection leaves it first: the wipe removes what
     // came from the workspace, and a chat exists only on this device (ADR-085 §3).
     if !super::apply::move_chats_to_root(ns, collection_id).await {
@@ -1939,6 +1950,9 @@ pub(super) async fn drop_collection_subtree(ns: &Arc<NodeService>, collection_id
     let order = subtree_delete_order(ns, collection_id).await;
     let mut dropped = 0usize;
     let mut all_ok = true;
+    // The ids this drop took, whichever way it ends: a delete of a node cascades over its
+    // descendants, so every id of the order that is gone afterwards counts.
+    let mut attempted: Vec<String> = Vec::new();
     for id in order.iter().rev() {
         if let Some(existing) = ns.get_node(id).await.ok().flatten() {
             let version = existing.version;
@@ -1952,8 +1966,17 @@ pub(super) async fn drop_collection_subtree(ns: &Arc<NodeService>, collection_id
                     warn!(node_id = %id, error = %e, "membership reconcile: drop failed");
                 }
             }
+            attempted.push(id.clone());
         }
     }
+    // The pull took these notes away here: their absence is not a delete this device owes.
+    let mut gone: Vec<String> = Vec::new();
+    for id in attempted {
+        if matches!(ns.get_node(&id).await, Ok(None)) {
+            gone.push(id);
+        }
+    }
+    sync_state.lock().await.forget_synced_ids(gone.iter());
     if dropped > 0 {
         info!(collection = %collection_id, dropped, "membership reconcile: dropped lost-collection subtree");
     }
@@ -2057,6 +2080,7 @@ pub(super) enum JournaledDrop {
 /// A node moved out of the subtree since the gather is kept (with everything under it),
 /// and, when `created` is given (node id -> creation time at journaling), so is a node
 /// that carries the journaled id and version but was created again since.
+#[cfg(test)]
 pub(super) async fn drop_journaled_subtree(
     ns: &Arc<NodeService>,
     root_id: &str,
@@ -2283,6 +2307,16 @@ async fn drop_journaled_subtree_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A state for the drop helpers that take one (the tempdir lives as long as the tuple).
+    fn scratch_state() -> (tempfile::TempDir, Arc<Mutex<SyncStateManager>>) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(Mutex::new(
+            SyncStateManager::load(dir.path().join("scratch-state.json")).unwrap(),
+        ));
+        (dir, state)
+    }
+
     use nodespace_core::{InsertPosition, Node, SqliteStore};
     use std::time::Duration;
 
@@ -2712,7 +2746,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(drop_collection_subtree(&ns, coll).await);
+        assert!(drop_collection_subtree(&ns, &scratch_state().1, coll).await);
 
         assert!(ns.get_node(coll).await.unwrap().is_none());
         assert!(
@@ -2789,7 +2823,12 @@ mod tests {
         .unwrap();
 
         assert!(
-            drop_collection_subtree(&ns, "00000000-0000-4000-8000-000000b0001f").await,
+            drop_collection_subtree(
+                &ns,
+                &scratch_state().1,
+                "00000000-0000-4000-8000-000000b0001f"
+            )
+            .await,
             "drop of a fully-present subtree reports success"
         );
         for id in [
@@ -2804,7 +2843,14 @@ mod tests {
         }
 
         // Dropping a collection with nothing local is a vacuous success.
-        assert!(drop_collection_subtree(&ns, "00000000-0000-4000-8000-000000b00026").await);
+        assert!(
+            drop_collection_subtree(
+                &ns,
+                &scratch_state().1,
+                "00000000-0000-4000-8000-000000b00026"
+            )
+            .await
+        );
     }
 
     /// sync#426: the gate that correctly denies a synced peer's own delete of a subtree it
@@ -2879,7 +2925,12 @@ mod tests {
         .unwrap();
 
         assert!(
-            drop_collection_subtree(&ns, "00000000-0000-4000-8000-000000b0001f").await,
+            drop_collection_subtree(
+                &ns,
+                &scratch_state().1,
+                "00000000-0000-4000-8000-000000b0001f"
+            )
+            .await,
             "the reconcile wipe must succeed even though the tenant denies every node"
         );
         for id in [
@@ -3153,7 +3204,7 @@ mod tests {
         // The reconcile's lost path drops the stale subtree the replay left behind.
         for collection in &delta.lost {
             assert!(
-                drop_collection_subtree(&ns, collection).await,
+                drop_collection_subtree(&ns, &scratch_state().1, collection).await,
                 "lost-collection drop succeeds"
             );
         }
@@ -4402,6 +4453,71 @@ mod tests {
         );
         assert!(ns.get_node(&kid).await.unwrap().is_none(), "its child too");
         assert_eq!(st.lock().await.known_collections(), colls(&[2]));
+    }
+
+    /// What the lost-collection drop takes away (the collection, the documents filed only
+    /// into it, what is under them) leaves the record of held notes; a collection the
+    /// person still reaches stays recorded.
+    #[tokio::test]
+    async fn a_lost_collections_notes_leave_the_record_of_held_notes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, st) = filed_fixture(dir.path(), &[1, 2], &[(1, &[1])]).await;
+        let doc = member_note(0, 1);
+        let kid = member_note(0, 2);
+        ns.create_node(Node::new_with_id(
+            kid.clone(),
+            "text".into(),
+            "under the document".into(),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+        ns.create_parent_edge(&kid, &doc, InsertPosition::End)
+            .await
+            .unwrap();
+        {
+            let mut state = st.lock().await;
+            for id in [coll(1), coll(2), doc.clone(), kid.clone()] {
+                state.record_synced_id(&id);
+            }
+        }
+        let cloud = spawn_membership_cloud(typed(&[2]), colls(&[1, 2]), vec![], vec![]).await;
+
+        reconcile_against(cloud, &ns, &st).await;
+
+        let state = st.lock().await;
+        assert!(
+            !state.has_synced_id(&coll(1)),
+            "the lost collection's own row"
+        );
+        assert!(
+            !state.has_synced_id(&doc),
+            "the document filed only into it"
+        );
+        assert!(!state.has_synced_id(&kid), "what is under the document");
+        assert!(state.has_synced_id(&coll(2)), "a collection that stays");
+    }
+
+    /// Another person's private collection row the workspace no longer sends is dropped
+    /// here by the prune: it leaves the record, the person's own private row stays.
+    #[tokio::test]
+    async fn a_pruned_private_row_leaves_the_record_of_held_notes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, st) = bound_fixture(dir.path()).await;
+        private_row(&ns, OTHERS_PRIVATE, OTHER).await;
+        private_row(&ns, MY_PRIVATE, ME).await;
+        {
+            let mut state = st.lock().await;
+            state.record_synced_id(OTHERS_PRIVATE);
+            state.record_synced_id(MY_PRIVATE);
+        }
+        let cloud = spawn_membership_cloud(typed(&[1]), colls(&[1]), vec![], vec![]).await;
+
+        reconcile_against(cloud, &ns, &st).await;
+
+        let state = st.lock().await;
+        assert!(!state.has_synced_id(OTHERS_PRIVATE));
+        assert!(state.has_synced_id(MY_PRIVATE));
     }
 
     /// A document also filed into a collection the person still reaches stays, as

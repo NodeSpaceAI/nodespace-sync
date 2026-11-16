@@ -516,6 +516,19 @@ async fn mark_pushed_edits_saved(order_cache: &OrderCache, ids: &[String]) {
     }
 }
 
+/// The pull took these notes away here (a cloud delete, a lost collection): their absence
+/// is not a delete this device owes, so they leave the record the lost-delete recovery
+/// reads. Called with the ids a drop reports it deleted, on every outcome.
+pub(super) async fn forget_synced_of_removed(order_cache: &OrderCache, ids: &[String]) {
+    if ids.is_empty() {
+        return;
+    }
+    let durable = order_cache.lock().await.durable_handle();
+    if let Some(state) = durable {
+        state.lock().await.forget_synced_ids(ids.iter());
+    }
+}
+
 /// A delete took these notes: their pushed-edit records are done with (saved, or not
 /// to be saved). Only a note that is really gone locally loses its record: a note kept
 /// by a held cascade, or moved out of the subtree, may still be deleted later.
@@ -1501,7 +1514,8 @@ async fn drop_local_subtree_journaled(
     // Delete node by node, re-checking each against the journal right before it goes: a
     // cascade would also remove a descendant edited after the last verification (the
     // access-gate round trip alone can take seconds).
-    let outcome = super::reconnect::drop_journaled_subtree(
+    let mut deleted = Vec::new();
+    let outcome = super::reconnect::drop_journaled_subtree_reporting(
         ns,
         id,
         &journaled,
@@ -1509,8 +1523,11 @@ async fn drop_local_subtree_journaled(
         Some(existing.version),
         Some(existing.created_at),
         false,
+        &mut deleted,
     )
     .await;
+    // On every outcome: a cascade that stopped part-way has still deleted these.
+    forget_synced_of_removed(order_cache, &deleted).await;
     if outcome != super::reconnect::JournaledDrop::Dropped {
         // A cascade that stopped part-way has already deleted some notes (their text
         // is in the journal): their pushed-edit records are done with now, not only
@@ -1577,7 +1594,8 @@ pub(super) async fn drop_lost_member_root(
         error!(node_id = %id, "membership reconcile: the journal protection could not be persisted — keeping a lost member");
         return false;
     }
-    let outcome = super::reconnect::drop_journaled_subtree(
+    let mut deleted = Vec::new();
+    let outcome = super::reconnect::drop_journaled_subtree_reporting(
         ns,
         id,
         &journaled,
@@ -1585,8 +1603,10 @@ pub(super) async fn drop_lost_member_root(
         Some(existing.version),
         Some(existing.created_at),
         true,
+        &mut deleted,
     )
     .await;
+    forget_synced_of_removed(order_cache, &deleted).await;
     forget_pushed_edits_of_dropped(
         ns,
         order_cache,
@@ -4438,7 +4458,8 @@ pub async fn apply_node_upserts_batched(
             halted = true;
             break;
         }
-        let outcome = super::reconnect::drop_journaled_subtree(
+        let mut deleted = Vec::new();
+        let outcome = super::reconnect::drop_journaled_subtree_reporting(
             ns,
             &id,
             &journaled,
@@ -4446,8 +4467,10 @@ pub async fn apply_node_upserts_batched(
             Some(version),
             Some(created_at),
             false,
+            &mut deleted,
         )
         .await;
+        forget_synced_of_removed(order_cache, &deleted).await;
         if outcome != super::reconnect::JournaledDrop::Dropped {
             // Same as the per-row path: notes the part-way cascade did delete lose
             // their pushed-edit records now.
@@ -10931,6 +10954,52 @@ mod tests {
         assert_eq!(rows.len(), ids.len(), "one record per node: {rows:?}");
         let got: HashSet<_> = rows.into_iter().map(|e| e.node_id).collect();
         assert_eq!(got, ids.iter().cloned().collect::<HashSet<_>>());
+    }
+
+    /// The notes a cloud delete takes away here (a tombstone, per row or batched, or a hard
+    /// DELETE) are not a delete this device owes: they leave the record the lost-delete
+    /// recovery reads, whole subtree included.
+    #[tokio::test]
+    async fn a_cloud_delete_of_a_subtree_leaves_the_record_of_held_notes() {
+        for mode in ["tombstone", "batched tombstone", "hard delete"] {
+            let (apply, _dir, ids, journal) = synced_tree(&[0, 1, 2]).await;
+            let state = apply.order_cache.lock().await.durable_handle().unwrap();
+            {
+                let mut st = state.lock().await;
+                for id in &ids {
+                    st.record_synced_id(id);
+                }
+            }
+            match mode {
+                "hard delete" => {
+                    with_task_journal(journal.clone(), async {
+                        apply_change(
+                            &apply.ns,
+                            &apply.pending_edges,
+                            &apply.order_cache,
+                            RemoteApply::NodeDelete { id: ids[0].clone() },
+                        )
+                        .await
+                        .unwrap();
+                    })
+                    .await;
+                }
+                other => {
+                    tombstone_both_ways(&apply, &journal, &ids[0], other == "batched tombstone")
+                        .await
+                }
+            }
+            for id in &ids {
+                assert!(
+                    apply.ns.get_node(id).await.unwrap().is_none(),
+                    "{mode}: {id}"
+                );
+                assert!(
+                    !state.lock().await.has_synced_id(id),
+                    "{mode}: {id} left the record"
+                );
+            }
+        }
     }
 
     /// A node that was never synced (no recorded base) keeps its copy even with a
