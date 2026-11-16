@@ -592,6 +592,9 @@ where
         st.reset_workspace_data();
         st.save()
             .map_err(|e| anyhow::anyhow!("persist the reset synced-state map: {e}"))?;
+        // The held tombstones went with the workspace data, so no held removal is
+        // waiting on the protection of its journaled text any more.
+        journal.release_held();
     }
     Ok(report)
 }
@@ -1347,6 +1350,35 @@ mod tests {
 
     /// The wipe is chosen by the state of the database it was handed, and by nothing
     /// else: another database holding the very same ids is not reached.
+    /// The held tombstones go with the workspace data, so the journal protection that
+    /// held removals took goes too (a held group would otherwise never expire); a group
+    /// that is not held keeps its normal bounds.
+    #[tokio::test]
+    async fn a_completed_wipe_releases_the_protection_of_held_removals() {
+        let db = Db::new().await;
+        db.bind().await;
+        db.state.lock().await.hold_tombstone("held-root");
+        db.journal
+            .protect("tombstone:held-root", ["leaf".to_string()])
+            .unwrap();
+        db.journal.hold("tombstone:held-root").unwrap();
+        db.journal
+            .protect("other-operation", ["x".to_string()])
+            .unwrap();
+
+        wipe_workspace_data(&db.ns, &db.state, &db.journal)
+            .await
+            .unwrap();
+
+        assert!(db.state.lock().await.held_tombstones().is_empty());
+        assert!(db.journal.protected_in("tombstone:held-root").is_empty());
+        assert!(!db.journal.is_held("tombstone:held-root"));
+        assert!(
+            !db.journal.protected_in("other-operation").is_empty(),
+            "a group that is not held is kept"
+        );
+    }
+
     #[tokio::test]
     async fn wipe_only_ever_touches_the_database_and_map_it_is_given() {
         let a = Db::new().await;
