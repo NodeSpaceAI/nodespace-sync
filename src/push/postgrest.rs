@@ -869,8 +869,8 @@ impl PostgrestWriter {
     /// refuses legacy-shaped writes that way, and the push would drop the node and journal it
     /// once the refusal repeats. So the workspace is asked its level again (at most once per
     /// [`crate::typed_wire::REPROBE_GAP`]); true when it now answers [`PLUGIN_LEVEL`] or
-    /// more, and the caller sends the write again in that shape. A refusal the level does not
-    /// explain (a forged owner, a removed member) leaves the level as it was and is returned
+    /// more (or already did, adopted by another write of the session), and the caller sends
+    /// the write again in that shape. A refusal the level does not explain (a forged owner, a removed member) leaves the level as it was and is returned
     /// as it came.
     async fn level_moved_on(
         &self,
@@ -881,11 +881,22 @@ impl PostgrestWriter {
     ) -> bool {
         use crate::typed_wire::WireShape;
         let wire = &self.config.typed_wire;
-        if sent != WireShape::Legacy
-            || !is_rls_rejection(status, body)
-            || !is_policy_refusal(body)
-            || !wire.claim_reprobe()
+        if sent != WireShape::Legacy || !is_rls_rejection(status, body) || !is_policy_refusal(body)
         {
+            return false;
+        }
+        // The handle is shared by every writer of the session: another write's probe may
+        // have adopted the new shape while this one was in flight in the old one. Its
+        // refusal is then not about this person's standing, and returning it would make an
+        // update replace the local edit with the cloud's at the first refusal. The
+        // adoption is trusted only while it is fresh: that is what makes the write sent
+        // again take the new shape without asking (a stale answer would send an owner in
+        // the legacy shape again, and loop). The retry is bounded: it goes out in the new
+        // shape, and a refusal of a write in that shape is final.
+        if wire.shape() == WireShape::Plugin && !wire.answer_is_stale() {
+            return true;
+        }
+        if !wire.claim_reprobe() {
             return false;
         }
         let probe = crate::typed_wire::probe(
@@ -5966,5 +5977,169 @@ mod tests {
         assert!(matches!(out, WriteOutcome::NotApplied), "{out:?}");
         let seen = sent(&requests);
         assert_eq!(seen.len(), 1, "one write, no probe: {seen:?}");
+    }
+
+    /// The handle is shared by every writer of the session. A write in flight in the
+    /// legacy shape can be refused just after another write's probe adopted the new level:
+    /// it is sent again in the new shape without asking, and the refusal never reaches the
+    /// caller. An update that saw it would replace the local edit with the cloud's at the
+    /// first refusal and journal it (the push's `replace_refused_update`); here the writer
+    /// answers `Applied`, so that path is not reached.
+    #[tokio::test]
+    async fn a_legacy_write_refused_after_the_new_level_was_adopted_is_sent_again_without_asking() {
+        use crate::push::supabase::LocalParent;
+        use crate::push::test_server;
+        for case in ["insert", "atomic", "plain", "patch", "edge"] {
+            let wire = crate::typed_wire::TypedWire::with_level(1);
+            let adopt = wire.clone();
+            let script: Arc<test_server::Script> = Arc::new(move |nth, path| {
+                if path == "/rest/v1/rpc/typed_wire_level" {
+                    return (500, "the level must not be asked again".to_string());
+                }
+                if path.contains("select=") {
+                    return (
+                        200,
+                        json!([{
+                            "content": "T", "node_type": "collection", "lifecycle_status": "active",
+                            "version": 2, "is_deleted": false,
+                            "properties": { "collection": { "plugin:owner_person_id": "p-1" } },
+                        }])
+                        .to_string(),
+                    );
+                }
+                match (nth, path.starts_with("/rest/v1/nodes?")) {
+                    // Another write's probe adopts level 2 while this one is in flight.
+                    (1, _) => {
+                        adopt.set_level(2);
+                        (403, STANDING_REFUSAL.to_string())
+                    }
+                    (_, true) => (200, r#"[{"version":3}]"#.to_string()),
+                    _ => (201, String::new()),
+                }
+            });
+            let (base, _seen, requests) = test_server::spawn_recording(script).await;
+            let writer = PostgrestWriter::new(
+                PostgrestConfig::new(base, "anon", "tenant_test").with_typed_wire(wire.clone()),
+                Arc::new(EchoGuard::new()),
+            );
+            match case {
+                "insert" => {
+                    let out = writer.insert_node("jwt", &owner_row(), 1).await.unwrap();
+                    assert!(
+                        matches!(out, WriteOutcome::Applied { .. }),
+                        "{case}: {out:?}"
+                    );
+                }
+                "atomic" => {
+                    let out = writer
+                        .insert_node_with_member_of("jwt", &owner_row(), "", 1)
+                        .await
+                        .unwrap();
+                    assert!(
+                        matches!(out, InsertNodeOutcome::Inserted { .. }),
+                        "{case}: {out:?}"
+                    );
+                }
+                "plain" => {
+                    let out = writer
+                        .insert_new_node("jwt", &owner_row(), "c-own", 1, &LocalParent::Root)
+                        .await
+                        .unwrap();
+                    assert!(
+                        matches!(out, InsertNodeOutcome::Inserted { .. }),
+                        "{case}: {out:?}"
+                    );
+                }
+                "patch" => {
+                    let patch = json!({ "node_type": "collection", "content": "T2",
+                        "properties": { "collection": { "plugin:owner_person_id": "p-1" } } });
+                    let out = writer.update_node("jwt", "c1", &patch, 2, 3).await.unwrap();
+                    assert!(
+                        matches!(out, WriteOutcome::Applied { .. }),
+                        "{case}: the update is not answered with a refusal, so the push never replaces the edit: {out:?}"
+                    );
+                }
+                _ => {
+                    let out = writer
+                        .ensure_member_of("jwt", "n1", "c1", Some(MemberPermission::ReadOnly))
+                        .await
+                        .unwrap();
+                    assert!(
+                        matches!(out, WriteOutcome::Applied { .. }),
+                        "{case}: {out:?}"
+                    );
+                }
+            }
+            let seen = sent(&requests);
+            assert!(
+                seen.iter().all(|(l, _)| !l.contains("typed_wire_level")),
+                "{case}: no probe: {seen:?}"
+            );
+            let writes: Vec<&(String, String)> =
+                seen.iter().filter(|(l, _)| !l.starts_with("GET")).collect();
+            assert_eq!(
+                writes.len(),
+                2,
+                "{case}: the refused write, then the same write again: {seen:?}"
+            );
+            if case == "edge" {
+                let second: Value = serde_json::from_str(&writes[1].1).unwrap();
+                assert!(
+                    second["properties"].get("permission").is_none(),
+                    "{case}: {second}"
+                );
+                assert_eq!(second["properties"]["sync"]["permission"], "readOnly");
+            } else {
+                assert!(
+                    writes[0].1.contains("sync-collection"),
+                    "{case}: {}",
+                    writes[0].1
+                );
+                assert!(
+                    writes[1].1.contains("plugin:owner_person_id"),
+                    "{case}: {}",
+                    writes[1].1
+                );
+                assert!(
+                    !writes[1].1.contains("sync-collection"),
+                    "{case}: {}",
+                    writes[1].1
+                );
+            }
+        }
+    }
+
+    /// The adoption is trusted only while it is fresh. A stale level 2 whose probe cannot be
+    /// answered sends an owner in the legacy shape; if the workspace refuses that, the
+    /// writer must end (the throttle bounds the probes) and not send the write again for
+    /// ever.
+    #[tokio::test]
+    async fn a_refusal_on_a_stale_level_that_cannot_be_refreshed_ends() {
+        use crate::push::test_server;
+        let script: Arc<test_server::Script> = Arc::new(|_, path| {
+            if path == "/rest/v1/rpc/typed_wire_level" {
+                (500, "down".to_string())
+            } else {
+                (403, STANDING_REFUSAL.to_string())
+            }
+        });
+        let (base, _seen, requests) = test_server::spawn_recording(script).await;
+        let writer = writer_with_level(base, 2);
+        writer
+            .typed_wire()
+            .backdate_answer(crate::typed_wire::ANSWER_TTL);
+        let out = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            writer.insert_node("jwt", &owner_row(), 1),
+        )
+        .await
+        .expect("the writer ends: it does not send the write again for ever")
+        .unwrap();
+        assert!(matches!(out, WriteOutcome::NotApplied), "{out:?}");
+        let writes = sent(&requests)
+            .iter()
+            .filter(|(l, _)| l == "POST /rest/v1/nodes")
+            .count();
+        assert!(writes <= 3, "bounded: {writes} writes");
     }
 }
