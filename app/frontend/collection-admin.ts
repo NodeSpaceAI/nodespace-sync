@@ -166,6 +166,21 @@ export const LAST_ADMIN_GUIDANCE = 'Make someone else an admin first, then chang
 /** The last member can't leave a restricted collection: it would silently open to everyone. */
 export const LAST_MEMBER_MESSAGE = "You can't remove the last person from this collection, because it would then be open to everyone.";
 export const LAST_MEMBER_GUIDANCE = 'To open it on purpose, use Open to everyone.';
+export const PRIVATE_COLLECTION_MESSAGE = 'This collection is private to its owner and cannot be opened to everyone.';
+export const HOLDS_CHAT_NODES_MESSAGE = 'This collection holds AI chats and cannot be opened to everyone.';
+
+/**
+ * The stable hints the tenant database puts on the refusals this dialog words, one value per refusal. They are the
+ * contract: the database may reword its message, and a refusal that carries one of these is told by it. The names are
+ * defined here once; the database's own migration raises each refusal with the matching hint.
+ */
+export const REFUSAL_HINTS = {
+  lastAdmin: 'last_admin',
+  lastMember: 'last_member',
+  privateCollectionMember: 'private_collection_member',
+  privateCollectionOpen: 'private_collection_open',
+  holdsChatNodes: 'holds_chat_nodes'
+} as const;
 
 /** The confirmation before "Open to everyone" (proposed copy: the docs specify none). */
 export const OPEN_CONFIRM_TITLE = 'Open this collection to everyone in the workspace?';
@@ -182,31 +197,46 @@ export type Refusal = { message: string; guidance: string | null };
 export const ACCESS_REFUSED = 'access_refused';
 
 /**
- * What a failed plugin command carries: the text, and the stable marker when the plugin sent one. The collection admin
- * commands reject with `{ message, marker? }` (an Error has a message too); every other failure is a string, or anything
- * else, stringified.
+ * What a failed plugin command carries: the text, the stable marker when the plugin sent one, and the database's own
+ * hint when the daemon passed one on. The collection admin commands reject with `{ message, marker?, hint? }` (an Error
+ * has a message too); every other failure is a string, or anything else, stringified.
  */
-export function failureParts(error: unknown): { text: string; marker: string | null } {
-  if (typeof error === 'string') return { text: error, marker: null };
+export function failureParts(error: unknown): { text: string; marker: string | null; hint: string | null } {
+  if (typeof error === 'string') return { text: error, marker: null, hint: null };
   if (error && typeof error === 'object') {
-    const { message, marker } = error as { message?: unknown; marker?: unknown };
-    if (typeof message === 'string') return { text: message, marker: typeof marker === 'string' ? marker : null };
+    const { message, marker, hint } = error as { message?: unknown; marker?: unknown; hint?: unknown };
+    if (typeof message === 'string') {
+      return { text: message, marker: typeof marker === 'string' ? marker : null, hint: typeof hint === 'string' ? hint : null };
+    }
   }
-  return { text: String(error), marker: null };
+  return { text: String(error), marker: null, hint: null };
 }
 
 /**
- * The words for a refused change. The plugin hands over the database's own text and, for a refusal of the caller's
- * standing, the stable `access_refused` marker; that refusal is told by the marker alone (the database's wording can
- * change). The trigger errors carry no marker and are told by their text; any other text is shown as it is.
+ * The words for a refused change. The plugin hands over the database's own text, the database's stable hint when the
+ * refusal carries one, and, for a refusal of the caller's standing, the stable `access_refused` marker. A hint this
+ * app knows names the refusal (the database's wording can change). Without one, as from a tenant that has not added
+ * the hints yet, the trigger errors are told by their text, and a refusal of standing by the marker alone; any other
+ * text is shown as it is.
  */
 export function explainRefusal(error: unknown): Refusal {
-  const { text: raw, marker } = failureParts(error);
+  const { text: raw, marker, hint } = failureParts(error);
   const text = raw.trim();
+  switch (hint) {
+    case REFUSAL_HINTS.lastAdmin:
+      return { message: LAST_ADMIN_MESSAGE, guidance: LAST_ADMIN_GUIDANCE };
+    case REFUSAL_HINTS.lastMember:
+      return { message: LAST_MEMBER_MESSAGE, guidance: LAST_MEMBER_GUIDANCE };
+    case REFUSAL_HINTS.privateCollectionMember:
+    case REFUSAL_HINTS.privateCollectionOpen:
+      return { message: PRIVATE_COLLECTION_MESSAGE, guidance: null };
+    case REFUSAL_HINTS.holdsChatNodes:
+      return { message: HOLDS_CHAT_NODES_MESSAGE, guidance: null };
+  }
   if (/last admin/i.test(text)) return { message: LAST_ADMIN_MESSAGE, guidance: LAST_ADMIN_GUIDANCE };
   if (/last (registered )?member/i.test(text)) return { message: LAST_MEMBER_MESSAGE, guidance: LAST_MEMBER_GUIDANCE };
-  if (/private to its owner/i.test(text)) return { message: 'This collection is private to its owner and cannot be opened to everyone.', guidance: null };
-  if (/holds chat nodes/i.test(text)) return { message: 'This collection holds AI chats and cannot be opened to everyone.', guidance: null };
+  if (/private to its owner/i.test(text)) return { message: PRIVATE_COLLECTION_MESSAGE, guidance: null };
+  if (/holds chat nodes/i.test(text)) return { message: HOLDS_CHAT_NODES_MESSAGE, guidance: null };
   if (marker === ACCESS_REFUSED) {
     return { message: "You don't have permission to change who can use this collection.", guidance: 'Its access may have changed since you opened this window.' };
   }

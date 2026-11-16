@@ -6,9 +6,12 @@ import {
   controlsOf,
   explainRefusal,
   failureParts,
+  HOLDS_CHAT_NODES_MESSAGE,
   isCollectionNodeType,
   LAST_ADMIN_GUIDANCE,
   LAST_ADMIN_MESSAGE,
+  LAST_MEMBER_GUIDANCE,
+  LAST_MEMBER_MESSAGE,
   levelName,
   LEVELS,
   lockLabel,
@@ -16,6 +19,8 @@ import {
   OPEN_BUTTON_LABEL,
   OPEN_CONFIRM_BUTTON_LABEL,
   openConfirmLines,
+  PRIVATE_COLLECTION_MESSAGE,
+  REFUSAL_HINTS,
   rosterRows,
   type CollectionAdminState
 } from './collection-admin';
@@ -177,11 +182,53 @@ describe('the words for a refusal', () => {
   });
 
   it('reads a plugin failure of any shape: a string, an Error, or the plugin\'s { message, marker } object', () => {
-    expect(failureParts('plain')).toEqual({ text: 'plain', marker: null });
-    expect(failureParts(new Error('boom'))).toEqual({ text: 'boom', marker: null });
-    expect(failureParts({ message: 'm', marker: 'access_refused' })).toEqual({ text: 'm', marker: 'access_refused' });
-    expect(failureParts({ message: 'm' })).toEqual({ text: 'm', marker: null });
-    expect(failureParts({ message: 7, marker: 3 })).toEqual({ text: '[object Object]', marker: null });
+    expect(failureParts('plain')).toEqual({ text: 'plain', marker: null, hint: null });
+    expect(failureParts(new Error('boom'))).toEqual({ text: 'boom', marker: null, hint: null });
+    expect(failureParts({ message: 'm', marker: 'access_refused' })).toEqual({ text: 'm', marker: 'access_refused', hint: null });
+    expect(failureParts({ message: 'm' })).toEqual({ text: 'm', marker: null, hint: null });
+    expect(failureParts({ message: 'm', marker: 'access_refused', hint: 'last_member' })).toEqual({ text: 'm', marker: 'access_refused', hint: 'last_member' });
+    expect(failureParts({ message: 'm', hint: 7 })).toEqual({ text: 'm', marker: null, hint: null });
+    expect(failureParts({ message: 7, marker: 3 })).toEqual({ text: '[object Object]', marker: null, hint: null });
+  });
+
+  it("tells each refusal by the database's hint first, whatever words the database used", () => {
+    const wording = 'wording that no phrase list knows';
+    const expected: [string, { message: string; guidance: string | null }][] = [
+      [REFUSAL_HINTS.lastAdmin, { message: LAST_ADMIN_MESSAGE, guidance: LAST_ADMIN_GUIDANCE }],
+      [REFUSAL_HINTS.lastMember, { message: LAST_MEMBER_MESSAGE, guidance: LAST_MEMBER_GUIDANCE }],
+      [REFUSAL_HINTS.privateCollectionMember, { message: PRIVATE_COLLECTION_MESSAGE, guidance: null }],
+      [REFUSAL_HINTS.privateCollectionOpen, { message: PRIVATE_COLLECTION_MESSAGE, guidance: null }],
+      [REFUSAL_HINTS.holdsChatNodes, { message: HOLDS_CHAT_NODES_MESSAGE, guidance: null }]
+    ];
+    for (const [hint, refusal] of expected) {
+      expect(explainRefusal({ message: wording, hint })).toEqual(refusal);
+      // The marker beside it changes nothing: the hint is the more specific of the two.
+      expect(explainRefusal({ message: wording, marker: 'access_refused', hint })).toEqual(refusal);
+    }
+    expect(REFUSAL_HINTS).toEqual({
+      lastAdmin: 'last_admin',
+      lastMember: 'last_member',
+      privateCollectionMember: 'private_collection_member',
+      privateCollectionOpen: 'private_collection_open',
+      holdsChatNodes: 'holds_chat_nodes'
+    });
+  });
+
+  it('prefers the hint to contradicting words', () => {
+    expect(explainRefusal({ message: 'cannot remove the last admin of restricted collection c-1', hint: REFUSAL_HINTS.holdsChatNodes }).message).toBe(HOLDS_CHAT_NODES_MESSAGE);
+    expect(explainRefusal({ message: 'collection c-1 holds chat nodes', hint: REFUSAL_HINTS.lastMember }).message).toBe(LAST_MEMBER_MESSAGE);
+  });
+
+  it('keeps telling a refusal by its words when the database sent no hint, or one this app does not know', () => {
+    for (const hint of [undefined, 'root_only_membership', 'some_future_hint', 'Last_Admin']) {
+      expect(explainRefusal({ message: 'cannot remove or demote the last admin of restricted collection c-1', hint }).message).toBe(LAST_ADMIN_MESSAGE);
+      expect(explainRefusal({ message: 'cannot remove the last registered member of c-1', hint }).message).toBe(LAST_MEMBER_MESSAGE);
+      expect(explainRefusal({ message: 'collection c-1 is private to its owner; it cannot take member p', hint }).message).toBe(PRIVATE_COLLECTION_MESSAGE);
+      expect(explainRefusal({ message: 'collection c-1 holds chat nodes and cannot be opened to everyone', hint }).message).toBe(HOLDS_CHAT_NODES_MESSAGE);
+    }
+    // An unknown hint with the marker is still a refusal of standing; with neither, the words as they are.
+    expect(explainRefusal({ message: 'x', marker: 'access_refused', hint: 'some_future_hint' }).message).toBe("You don't have permission to change who can use this collection.");
+    expect(explainRefusal({ message: 'plain words', hint: 'some_future_hint' })).toEqual({ message: 'plain words', guidance: null });
   });
 
   it('explains why a private or chat-holding collection cannot be opened', () => {

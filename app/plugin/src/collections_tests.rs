@@ -341,6 +341,134 @@ async fn other_refusals_carry_no_marker() {
     }
 }
 
+/// The status the daemon answers a refusal with, carrying the database's hint on its metadata.
+fn refused_with_hint(status: Status, hint: &str) -> Status {
+    let mut status = status;
+    status
+        .metadata_mut()
+        .insert("x-nodespace-refusal-hint", hint.parse().unwrap());
+    status
+}
+
+/// The hint the daemon puts on a refusal reaches the frontend next to the message, on every
+/// collection command and whatever the gRPC code, so the dialog can tell the refusals apart
+/// without matching the database's wording. A refusal of standing keeps its marker as well.
+#[tokio::test]
+async fn the_refusal_hint_reaches_the_frontend_on_every_command() {
+    let (fake, app) = connected();
+    for (status, marker, hint) in [
+        (
+            refused_with_hint(Status::failed_precondition("words"), "last_member"),
+            None,
+            "last_member",
+        ),
+        (
+            refused_with_hint(Status::failed_precondition("words"), "holds_chat_nodes"),
+            None,
+            "holds_chat_nodes",
+        ),
+        (
+            refused_with_hint(
+                Status::permission_denied("words"),
+                "private_collection_owner",
+            ),
+            Some("access_refused"),
+            "private_collection_owner",
+        ),
+    ] {
+        *fake.refuse.lock().unwrap() = Some(status);
+        let seen = |e: collections::CollectionAdminError| {
+            assert_eq!(e.hint.as_deref(), Some(hint));
+            assert_eq!(e.marker, marker, "{hint}");
+            assert_eq!(e.message, "words");
+        };
+        seen(
+            collections::list_members(app.clone(), "c".into())
+                .await
+                .unwrap_err(),
+        );
+        seen(
+            collections::set_member(app.clone(), "c".into(), "p".into(), "admin".into())
+                .await
+                .unwrap_err(),
+        );
+        seen(
+            collections::remove_member(app.clone(), "c".into(), "p".into())
+                .await
+                .unwrap_err(),
+        );
+        seen(
+            collections::open_collection_to_everyone(app.clone(), "c".into())
+                .await
+                .unwrap_err(),
+        );
+        seen(
+            collections::collection_admin_state(app.clone(), "c".into())
+                .await
+                .unwrap_err(),
+        );
+    }
+}
+
+/// A status without a hint, or with a value that is not a stable hint token (a daemon is not
+/// trusted to have filtered it), leaves the failure without one.
+#[tokio::test]
+async fn a_missing_or_malformed_hint_is_left_out() {
+    let (fake, app) = connected();
+    let too_long = "a".repeat(65);
+    for hint in [
+        "Perhaps you meant something",
+        "Last_Member",
+        "",
+        "a b",
+        too_long.as_str(),
+    ] {
+        *fake.refuse.lock().unwrap() = Some(
+            match hint.parse::<tonic::metadata::MetadataValue<tonic::metadata::Ascii>>() {
+                Ok(value) => {
+                    let mut status = Status::failed_precondition("words");
+                    status
+                        .metadata_mut()
+                        .insert("x-nodespace-refusal-hint", value);
+                    status
+                }
+                Err(_) => Status::failed_precondition("words"),
+            },
+        );
+        let err = collections::remove_member(app.clone(), "c".into(), "p".into())
+            .await
+            .unwrap_err();
+        assert_eq!(err.hint, None, "{hint:?}");
+    }
+    *fake.refuse.lock().unwrap() = Some(Status::failed_precondition("words"));
+    let err = collections::remove_member(app, "c".into(), "p".into())
+        .await
+        .unwrap_err();
+    assert_eq!(err.hint, None);
+}
+
+/// The hint is a key of its own on what the frontend receives, absent when there is none.
+#[test]
+fn the_failure_serializes_the_hint_only_when_there_is_one() {
+    let hinted =
+        collections::CollectionAdminError::plain("no").with_hint(Some("last_member".to_string()));
+    assert_eq!(
+        serde_json::to_value(&hinted).unwrap(),
+        serde_json::json!({ "message": "no", "hint": "last_member" })
+    );
+    let both = collections::CollectionAdminError::standing("no")
+        .with_hint(Some("private_collection_owner".to_string()));
+    assert_eq!(
+        serde_json::to_value(&both).unwrap(),
+        serde_json::json!({ "message": "no", "marker": "access_refused", "hint": "private_collection_owner" })
+    );
+    let none = collections::CollectionAdminError::plain("no").with_hint(None);
+    assert_eq!(
+        serde_json::to_value(&none).unwrap(),
+        serde_json::json!({ "message": "no" })
+    );
+}
+
 /// What the frontend receives: `{ message, marker }`, with no `marker` key when there is none.
 #[test]
 fn the_failure_serializes_as_message_and_marker() {

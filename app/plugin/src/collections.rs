@@ -43,14 +43,18 @@ fn versioned(status: tonic::Status) -> tonic::Status {
 /// marker and not by the database's wording.
 pub const ACCESS_REFUSED: &str = "access_refused";
 
-/// A failed collection command as the frontend receives it: `{ "message": ..., "marker": ... }`.
-/// `message` is the daemon's text, unchanged; `marker` is present only for a refusal of the
-/// caller's standing.
+/// A failed collection command as the frontend receives it:
+/// `{ "message": ..., "marker": ..., "hint": ... }`. `message` is the daemon's text, unchanged;
+/// `marker` is present only for a refusal of the caller's standing; `hint` is the database's own
+/// stable hint for the refusal (`last_member`, `holds_chat_nodes`, ...) when it sent one, which
+/// the frontend matches before it falls back to the wording.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CollectionAdminError {
     pub message: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub marker: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
 }
 
 impl CollectionAdminError {
@@ -58,23 +62,30 @@ impl CollectionAdminError {
         Self {
             message: message.into(),
             marker: None,
+            hint: None,
         }
     }
     pub(crate) fn standing(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
             marker: Some(ACCESS_REFUSED),
+            hint: None,
         }
+    }
+    pub(crate) fn with_hint(mut self, hint: Option<String>) -> Self {
+        self.hint = hint;
+        self
     }
 }
 
 impl From<CallFailure> for CollectionAdminError {
     fn from(failure: CallFailure) -> Self {
-        if failure.standing_refused {
+        let error = if failure.standing_refused {
             Self::standing(failure.message)
         } else {
             Self::plain(failure.message)
-        }
+        };
+        error.with_hint(failure.hint)
     }
 }
 

@@ -54,6 +54,7 @@ use chrono::{Duration as ChronoDuration, Utc};
 use nodespace_sync::pull::membership::{
     fetch_my_tenant_memberships, select_tenant, TenantMembership, TenantSelection,
 };
+use nodespace_sync::push::postgrest::is_standing_refusal_hint;
 
 use super::bind::{bind_workspace, discover_workspace_kind, BindContext, BindResult};
 use super::bind_choice::{
@@ -2362,25 +2363,58 @@ impl CloudSyncSvc {
             .and_then(|m| m.as_str())
             .map(str::to_string)
             .unwrap_or_else(|| format!("{rpc}: HTTP {status}"));
-        // The stable refusal marker (HINT access_refused) is a refusal of the caller's
-        // standing whatever SQLSTATE carries it; the text is the database's own.
-        if err.get("hint").and_then(|h| h.as_str()) == Some(ACCESS_REFUSED_HINT) {
-            return Err(Status::permission_denied(msg));
+        // The error's own hint, when it is a stable token: carried on the status so the client can
+        // tell the refusals apart without reading the database's wording.
+        let hint = refusal_hint(&err);
+        // A hint that marks a refusal of the caller's standing (the access marker, the owner
+        // rule's own hint) is one whatever SQLSTATE carries it; the text is the database's own.
+        if hint.is_some_and(is_standing_refusal_hint) {
+            return Err(with_refusal_hint(Status::permission_denied(msg), hint));
         }
-        Err(match code {
+        let refused = match code {
             "42501" => Status::permission_denied(msg),
             "23514" => Status::failed_precondition(msg),
             "22023" => Status::invalid_argument(msg),
             "23505" => Status::already_exists(msg),
             "P0002" => Status::not_found(msg),
             _ => Status::internal(format!("{rpc} (HTTP {status}, code {code}): {msg}")),
-        })
+        };
+        Err(with_refusal_hint(refused, hint))
     }
 }
 
-/// The cloud's stable marker on every refusal of a caller's standing (the HINT of the
-/// PostgREST error), whatever the SQLSTATE.
-const ACCESS_REFUSED_HINT: &str = "access_refused";
+/// The metadata key on a failed membership call's status that carries the PostgREST error's
+/// hint (an ASCII token such as `last_member` or `access_refused`). The Tauri plugin reads the
+/// same key (`app/plugin/src/people.rs`); the two crates share no code, so a test on each side
+/// pins the literal.
+pub(crate) const REFUSAL_HINT_METADATA_KEY: &str = "x-nodespace-refusal-hint";
+
+/// The longest hint token carried on a status.
+const REFUSAL_HINT_MAX_LEN: usize = 64;
+
+/// The error body's hint when it is a stable token: a non-empty string of at most
+/// [`REFUSAL_HINT_MAX_LEN`] bytes made of lowercase ASCII letters, digits and underscores. Free
+/// text (PostgreSQL's own hints are sentences), an empty value and anything that is not a
+/// string are not carried.
+fn refusal_hint(err: &serde_json::Value) -> Option<&str> {
+    let hint = err.get("hint")?.as_str()?;
+    let token = !hint.is_empty()
+        && hint.len() <= REFUSAL_HINT_MAX_LEN
+        && hint
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+    token.then_some(hint)
+}
+
+/// `status` with the refusal's hint on its metadata under [`REFUSAL_HINT_METADATA_KEY`].
+fn with_refusal_hint(mut status: Status, hint: Option<&str>) -> Status {
+    if let Some(value) = hint.and_then(|h| h.parse().ok()) {
+        status
+            .metadata_mut()
+            .insert(REFUSAL_HINT_METADATA_KEY, value);
+    }
+    status
+}
 
 /// A tenant that predates the collection-admin functions answers PostgREST `PGRST202`
 /// (no such function); that is "not available here yet", not an internal fault.
@@ -11241,6 +11275,154 @@ mod tests {
             assert_eq!(err.code(), tonic::Code::PermissionDenied, "code {code}");
             assert_eq!(err.message(), "not authorized to open collection coll-1");
         }
+    }
+
+    /// The refusal's own hint reaches the client on the status, whatever the gRPC code it maps
+    /// to: the app tells the refusals apart by it instead of by the database's wording.
+    #[tokio::test]
+    async fn a_refusal_hint_is_carried_on_the_status_for_every_mapped_code() {
+        // The plugin reads this literal (its tests send it); the two crates share no code.
+        assert_eq!(super::REFUSAL_HINT_METADATA_KEY, "x-nodespace-refusal-hint");
+        for (http, code, hint, expected_code) in [
+            (
+                "403 Forbidden",
+                "42501",
+                "access_refused",
+                tonic::Code::PermissionDenied,
+            ),
+            (
+                "403 Forbidden",
+                "42501",
+                "private_collection_owner",
+                tonic::Code::PermissionDenied,
+            ),
+            (
+                "400 Bad Request",
+                "23514",
+                "last_member",
+                tonic::Code::FailedPrecondition,
+            ),
+            (
+                "400 Bad Request",
+                "23514",
+                "last_admin",
+                tonic::Code::FailedPrecondition,
+            ),
+            (
+                "400 Bad Request",
+                "23514",
+                "holds_chat_nodes",
+                tonic::Code::FailedPrecondition,
+            ),
+            (
+                "400 Bad Request",
+                "23514",
+                "private_collection_open",
+                tonic::Code::FailedPrecondition,
+            ),
+            (
+                "400 Bad Request",
+                "23514",
+                "private_collection_member",
+                tonic::Code::FailedPrecondition,
+            ),
+        ] {
+            let (svc, _rx, _dir) = svc_with_cloud(vec![(
+                "open_collection_to_everyone",
+                http,
+                refusal_body(code, Some(hint)),
+            )])
+            .await;
+            let err = svc
+                .open_collection_to_everyone(open_req("coll-1"))
+                .await
+                .expect_err("refused");
+            assert_eq!(err.code(), expected_code, "{code} {hint}");
+            assert_eq!(
+                err.metadata()
+                    .get(super::REFUSAL_HINT_METADATA_KEY)
+                    .and_then(|v| v.to_str().ok()),
+                Some(hint),
+                "{code} {hint}"
+            );
+        }
+    }
+
+    /// Only a stable hint token is carried: free text, an empty or over-long value, a hint that is
+    /// not a string and a refusal without a hint leave the status without the key, and a refusal
+    /// that is told by its SQLSTATE alone is unchanged.
+    #[tokio::test]
+    async fn only_a_stable_hint_token_is_carried() {
+        let long = "a".repeat(65);
+        for hint in [
+            serde_json::json!("Perhaps you meant something else"),
+            serde_json::json!("Last_Member"),
+            serde_json::json!(""),
+            serde_json::json!(long),
+            serde_json::json!(["last_member"]),
+            serde_json::Value::Null,
+        ] {
+            let body = serde_json::json!({
+                "code": "23514", "message": "cannot remove the last member", "hint": hint
+            })
+            .to_string();
+            let (svc, _rx, _dir) = svc_with_cloud(vec![(
+                "open_collection_to_everyone",
+                "400 Bad Request",
+                body,
+            )])
+            .await;
+            let err = svc
+                .open_collection_to_everyone(open_req("coll-1"))
+                .await
+                .expect_err("refused");
+            assert_eq!(err.code(), tonic::Code::FailedPrecondition, "{hint}");
+            assert!(
+                err.metadata()
+                    .get(super::REFUSAL_HINT_METADATA_KEY)
+                    .is_none(),
+                "{hint}"
+            );
+        }
+        let (svc, _rx, _dir) = svc_with_cloud(vec![(
+            "open_collection_to_everyone",
+            "400 Bad Request",
+            refusal_body("23514", None),
+        )])
+        .await;
+        let err = svc
+            .open_collection_to_everyone(open_req("coll-1"))
+            .await
+            .expect_err("refused");
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+        assert!(err
+            .metadata()
+            .get(super::REFUSAL_HINT_METADATA_KEY)
+            .is_none());
+    }
+
+    /// The owner rule's hint is a refusal of the caller's standing whatever SQLSTATE carries it,
+    /// like the access marker; a free-text hint beside 42501 is still PERMISSION_DENIED by its
+    /// SQLSTATE and carries no key.
+    #[tokio::test]
+    async fn the_owner_rule_hint_is_permission_denied_whatever_the_sqlstate() {
+        let (svc, _rx, _dir) = svc_with_cloud(vec![(
+            "open_collection_to_everyone",
+            "400 Bad Request",
+            refusal_body("P0001", Some("private_collection_owner")),
+        )])
+        .await;
+        let err = svc
+            .open_collection_to_everyone(open_req("coll-1"))
+            .await
+            .expect_err("refused");
+        assert_eq!(err.code(), tonic::Code::PermissionDenied);
+        assert_eq!(
+            err.metadata()
+                .get(super::REFUSAL_HINT_METADATA_KEY)
+                .and_then(|v| v.to_str().ok()),
+            Some("private_collection_owner")
+        );
     }
 
     #[tokio::test]

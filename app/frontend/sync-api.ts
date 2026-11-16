@@ -46,8 +46,9 @@ export const removePerson = (email: string) => invoke<{ outcome: string; email: 
 /** Owner only (the database is the gate). Keyed by the person node id from the roster. */
 export const setPersonRole = (personId: string, role: AddableRole) => invoke<void>(`${PLUGIN}|set_person_role`, { personId, role });
 // The collection admin commands (sync#535). The database decides who may do what; a refused call
-// rejects with `{ message, marker? }`: its own text, and `marker: 'access_refused'` for a refusal of the
-// caller's standing. One the daemon does not know rejects with an "update" message.
+// rejects with `{ message, marker?, hint? }`: its own text, `marker: 'access_refused'` for a refusal of the
+// caller's standing, and the database's stable `hint` for the refusal when it sent one. One the daemon does not know
+// rejects with an "update" message.
 /** A collection's members and their tiers, and whether the caller may add a first member or grant admin (`null` when unknown). */
 export const listMembers = (collectionId: string) => invoke<CollectionRoster>(`${PLUGIN}|list_members`, { collectionId });
 /** Gives a person a tier on a collection; on an open collection the first member restricts it. */

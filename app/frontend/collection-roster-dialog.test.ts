@@ -216,6 +216,21 @@ describe('the roster dialog', () => {
     expect(screen.getByTestId('roster-error-guidance').textContent).toContain('access may have changed');
   });
 
+  it("tells a refusal by the hint the plugin sends, whatever words the database used, and keeps the words as the fallback", async () => {
+    plugin({ refuse: { remove_member: { message: 'wording that no phrase list knows', hint: 'last_admin' } } });
+    await open();
+    await fireEvent.click(screen.getByRole('button', { name: 'Remove ann@example.com from this collection' }));
+    expect((await screen.findByTestId('roster-error-message')).textContent).toBe("You can't remove or demote the last admin of this collection.");
+    expect(screen.getByTestId('roster-error-guidance').textContent).toContain('Make someone else an admin first');
+  });
+
+  it('tells the same refusal by its words when the database sent no hint', async () => {
+    plugin({ refuse: { remove_member: { message: 'cannot remove or demote the last admin of restricted collection c-1' } } });
+    await open();
+    await fireEvent.click(screen.getByRole('button', { name: 'Remove ann@example.com from this collection' }));
+    expect((await screen.findByTestId('roster-error-message')).textContent).toBe("You can't remove or demote the last admin of this collection.");
+  });
+
   it('shows a refusal without the marker as the database wrote it, even when it sounds like a permission refusal', async () => {
     plugin({ refuse: { set_member: 'not authorized to change members of collection c-1' } });
     await open();
