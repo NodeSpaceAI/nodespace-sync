@@ -198,29 +198,43 @@ pub fn is_rls_rejection(status: u16, body: &str) -> bool {
 /// tenant migration cannot change how a refusal is read.
 pub const ACCESS_REFUSED_HINT: &str = "access_refused";
 
-/// Does this PostgREST error body carry the tenant database's access-refusal marker
-/// ([`ACCESS_REFUSED_HINT`])?
-pub fn has_access_refused_hint(body: &str) -> bool {
+/// The `hint` of the refusal of a private collection's owner rule: the owner field of a
+/// private collection must be its creator's own bound person. A PostgreSQL error carries one
+/// hint, so this refusal is told by its own value; it is a refusal of the caller's standing
+/// exactly like [`ACCESS_REFUSED_HINT`] (see [`is_standing_refusal_hint`]).
+pub const PRIVATE_COLLECTION_OWNER_HINT: &str = "private_collection_owner";
+
+/// Is this hint the stable mark of a refusal of the caller's standing? True for the access
+/// marker ([`ACCESS_REFUSED_HINT`]) and for the owner rule's own hint
+/// ([`PRIVATE_COLLECTION_OWNER_HINT`]); every other hint (`last_member`,
+/// `root_only_membership`, free text) is not, and the comparison is exact.
+pub fn is_standing_refusal_hint(hint: &str) -> bool {
+    hint == ACCESS_REFUSED_HINT || hint == PRIVATE_COLLECTION_OWNER_HINT
+}
+
+/// Does this PostgREST error body carry a hint that marks a refusal of the caller's standing
+/// ([`is_standing_refusal_hint`])? A hint that is not a string does not.
+pub fn has_standing_refusal_hint(body: &str) -> bool {
     serde_json::from_str::<Value>(body)
         .ok()
         .and_then(|v| {
             v.get("hint")
                 .and_then(Value::as_str)
-                .map(|h| h == ACCESS_REFUSED_HINT)
+                .map(is_standing_refusal_hint)
         })
         .unwrap_or(false)
 }
 
 /// Is this `42501` body a refusal of THIS PERSON's access rather than a plain privilege
-/// error ("permission denied for ...", a missed GRANT)? Two things say it: the tenant
-/// database's marker ([`ACCESS_REFUSED_HINT`]), which the refusals of
-/// `insert_node_with_member_of` carry (how a removed or suspended member's insert is turned
-/// away), and the row-level-security policy refusal, which Postgres raises itself without a
-/// hint ("new row violates row-level security policy ..."; that text is Postgres', stable
-/// across versions, and the only text still read). The SQLSTATE test in
-/// [`is_rls_rejection`] stays the first gate.
+/// error ("permission denied for ...", a missed GRANT)? Two things say it: a hint that marks
+/// a refusal of the caller's standing ([`is_standing_refusal_hint`]: the access marker, which
+/// the refusals of `insert_node_with_member_of` carry to turn away a removed or suspended
+/// member's insert, and the owner rule's own hint), and the row-level-security policy
+/// refusal, which Postgres raises itself without a hint ("new row violates row-level security
+/// policy ..."; that text is Postgres', stable across versions, and the only text still
+/// read). The SQLSTATE test in [`is_rls_rejection`] stays the first gate.
 pub fn is_policy_refusal(body: &str) -> bool {
-    has_access_refused_hint(body) || body.to_ascii_lowercase().contains("row-level security")
+    has_standing_refusal_hint(body) || body.to_ascii_lowercase().contains("row-level security")
 }
 
 /// Classify an INSERT response. Success (2xx) → `Applied` at the version we
@@ -2881,6 +2895,87 @@ mod tests {
             r#"{"code":"42501","hint":["access_refused"]}"#
         ));
         assert!(!is_policy_refusal("42501 access_refused"));
+    }
+
+    /// The refusal of a private collection's owner rule carries its own hint, which is a
+    /// refusal of the caller's standing just like the access marker: a node insert it
+    /// turns away is a policy refusal (dropped and journaled), not a missed grant (retried).
+    #[test]
+    fn the_owner_rule_hint_is_a_policy_refusal_like_the_marker() {
+        let body = |hint: &str| {
+            format!(
+                r#"{{"code":"42501","message":"the owner of a private collection must be its creator","hint":"{hint}"}}"#
+            )
+        };
+        assert!(is_policy_refusal(&body("private_collection_owner")));
+        assert!(is_standing_refusal_hint("private_collection_owner"));
+        assert!(is_standing_refusal_hint(ACCESS_REFUSED_HINT));
+        // The other stable hints are not a refusal of standing; a near miss is not either.
+        for hint in [
+            "last_member",
+            "root_only_membership",
+            "private_collection_owne",
+            "Private_Collection_Owner",
+            "",
+        ] {
+            assert!(!is_standing_refusal_hint(hint), "{hint}");
+            assert!(!is_policy_refusal(&body(hint)), "{hint}");
+        }
+        // Unchanged: the same 42501 without any hint is a missed grant.
+        assert!(!is_policy_refusal(
+            r#"{"code":"42501","message":"the owner of a private collection must be its creator"}"#
+        ));
+    }
+
+    /// A root node insert refused by the owner rule is `RlsRejected` when the refusal
+    /// carries the owner hint (the push drops the node and journals it) and stays
+    /// `PermissionDenied` (retried, node kept) from a tenant that sends no hint.
+    #[tokio::test]
+    async fn an_insert_refused_by_the_owner_rule_is_dropped_only_when_it_carries_the_hint() {
+        use crate::push::supabase::LocalParent;
+        use crate::push::test_server;
+
+        let node =
+            json!({ "id": "n1", "node_type": "collection", "content": "Mine", "version": 1 });
+        for (body, expected_rejected) in [
+            (
+                r#"{"code":"42501","message":"the owner of a private collection must be its creator","hint":"private_collection_owner"}"#,
+                true,
+            ),
+            (
+                r#"{"code":"42501","message":"the owner of a private collection must be its creator","hint":"access_refused"}"#,
+                true,
+            ),
+            (
+                r#"{"code":"42501","message":"the owner of a private collection must be its creator"}"#,
+                false,
+            ),
+        ] {
+            let script: Arc<test_server::Script> = Arc::new(move |_, path| match path {
+                "/rest/v1/rpc/insert_node_with_member_of" => (403, body.to_string()),
+                _ => (500, format!("unexpected request: {path}")),
+            });
+            let (base, _seen) = test_server::spawn(script).await;
+            let writer = PostgrestWriter::new(
+                PostgrestConfig::new(base, "anon", "tenant_test"),
+                Arc::new(EchoGuard::new()),
+            );
+            let out = writer
+                .insert_new_node("jwt", &node, "c-own", 1, &LocalParent::Root)
+                .await
+                .unwrap();
+            if expected_rejected {
+                assert!(
+                    matches!(out, InsertNodeOutcome::RlsRejected),
+                    "{body}: {out:?}"
+                );
+            } else {
+                assert!(
+                    matches!(out, InsertNodeOutcome::PermissionDenied),
+                    "{body}: {out:?}"
+                );
+            }
+        }
     }
 
     #[test]

@@ -74,6 +74,33 @@ pub struct Removed {
 pub(crate) struct CallFailure {
     pub message: String,
     pub standing_refused: bool,
+    /// The database's own hint for the refusal (a stable token such as `last_member`), when the
+    /// daemon put one on the status ([`REFUSAL_HINT_METADATA_KEY`]).
+    pub hint: Option<String>,
+}
+
+/// The metadata key on a refused call's status that carries the database's hint. The daemon
+/// sets it (`nodespaced-sync/src/cloud_sync/grpc.rs`); the two crates share no code, so a test on
+/// each side pins the literal.
+pub(crate) const REFUSAL_HINT_METADATA_KEY: &str = "x-nodespace-refusal-hint";
+
+/// The longest hint token read from a status.
+const REFUSAL_HINT_MAX_LEN: usize = 64;
+
+/// The hint on a status when it is a stable token (non-empty, at most [`REFUSAL_HINT_MAX_LEN`]
+/// bytes of lowercase ASCII letters, digits and underscores); anything else is left out.
+pub(crate) fn refusal_hint(status: &tonic::Status) -> Option<String> {
+    let hint = status
+        .metadata()
+        .get(REFUSAL_HINT_METADATA_KEY)?
+        .to_str()
+        .ok()?;
+    let token = !hint.is_empty()
+        && hint.len() <= REFUSAL_HINT_MAX_LEN
+        && hint
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+    token.then(|| hint.to_string())
 }
 
 /// Runs one daemon call on the shared channel, bounded in time; a refusal is the daemon's
@@ -101,6 +128,7 @@ where
     let plain = |message: String| CallFailure {
         message,
         standing_refused: false,
+        hint: None,
     };
     let link = app
         .try_state::<DaemonLink>()
@@ -111,6 +139,7 @@ where
         Ok(Err(status)) => Err(CallFailure {
             message: refusal(&status),
             standing_refused: status.code() == tonic::Code::PermissionDenied,
+            hint: refusal_hint(&status),
         }),
         Err(_elapsed) => {
             tracing::warn!("nodespace-sync: {what} timed out");
