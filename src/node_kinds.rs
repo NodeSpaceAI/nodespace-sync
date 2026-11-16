@@ -152,6 +152,26 @@ pub fn owner_person_id_of(properties: &Value) -> Option<&str> {
         .map(str::trim)
 }
 
+/// Does a cloud row's `properties` name an owner at all, in either shape the workspace can
+/// hold, whatever its value (JSON null aside)? That is what makes a collection private in
+/// the cloud's own test (`->> IS NOT NULL`, a blank string included).
+pub fn names_an_owner_on_wire(properties: &Value) -> bool {
+    let present = |bucket: &str, key: &str| {
+        properties
+            .get(bucket)
+            .and_then(|b| b.get(key))
+            .is_some_and(|o| !o.is_null())
+    };
+    present(WIRE_SYNC_COLLECTION, "owner_person_id") || present(COLLECTION, PLUGIN_OWNER_PERSON_ID)
+}
+
+/// `properties` in the one shape two rows are compared in, whichever shape each came in
+/// (a device's row as it is built, a cloud row as the workspace holds it): the legacy
+/// buckets, with an empty or retired bucket left out. Idempotent.
+pub fn canonical_properties(properties: &Value) -> Value {
+    properties_to_wire(&without_empty_subtype_buckets(properties)).into_owned()
+}
+
 /// Is `value` the mark of a retired bucket of the workspace's? `null`: the node held a core
 /// bucket already. `false`: the move had to add the empty core bucket (see
 /// [`retire_wire_buckets`]), which the digest must not count.
@@ -545,5 +565,36 @@ mod tests {
         assert_eq!(*without_empty_subtype_buckets(&b), old_with_core);
         // Never sent to the workspace.
         assert_eq!(*properties_to_wire(&a), json!({ "collection": {} }));
+    }
+
+    #[test]
+    fn a_row_in_either_shape_has_one_canonical_form_and_names_its_owner() {
+        let legacy = serde_json::json!({
+            "collection": { "description": "d" },
+            "sync-collection": { "owner_person_id": "p-1" }
+        });
+        let plugin = serde_json::json!({ "collection": { "description": "d", "plugin:owner_person_id": "p-1" } });
+        assert_eq!(canonical_properties(&legacy), canonical_properties(&plugin));
+        assert_eq!(
+            canonical_properties(&canonical_properties(&plugin)),
+            canonical_properties(&plugin),
+            "idempotent"
+        );
+        // A retired mark and an empty bucket are not content in either shape.
+        let retired =
+            serde_json::json!({ "collection": { "description": "d" }, "sync-collection": null });
+        assert_eq!(
+            canonical_properties(&retired),
+            canonical_properties(&serde_json::json!({ "collection": { "description": "d" } }))
+        );
+        assert!(names_an_owner_on_wire(&legacy));
+        assert!(names_an_owner_on_wire(&plugin));
+        assert!(!names_an_owner_on_wire(&retired));
+        assert!(!names_an_owner_on_wire(
+            &serde_json::json!({ "collection": { "plugin:owner_person_id": null } })
+        ));
+        assert!(!names_an_owner_on_wire(
+            &serde_json::json!({ "person": { "plugin:owner_person_id": "p" } })
+        ));
     }
 }

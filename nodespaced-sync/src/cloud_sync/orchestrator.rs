@@ -1800,7 +1800,8 @@ enum ReconcileOutcome {
 /// Does the probed cloud row hold exactly the content `node` would write: text,
 /// properties (as pushed, without the machine-bound ones), type and lifecycle? A type
 /// and its Sync subtype are the same type here: the name alone is never a reason to
-/// write. `false` when the probe carried no content columns.
+/// write, and neither is the shape the workspace holds Sync's keys in (both rows are
+/// compared in one shape). `false` when the probe carried no content columns.
 fn cloud_row_matches(
     cloud: &nodespace_sync::push::postgrest::CloudNodeProbe,
     node: &nodespace_core::Node,
@@ -1810,8 +1811,8 @@ fn cloud_row_matches(
     };
     let row = nodespace_sync::migration::push::node_row(node);
     row["content"].as_str() == Some(body.content.as_str())
-        && *nodespace_sync::node_kinds::without_empty_subtype_buckets(&row["properties"])
-            == *nodespace_sync::node_kinds::without_empty_subtype_buckets(&body.properties)
+        && nodespace_sync::node_kinds::canonical_properties(&row["properties"])
+            == nodespace_sync::node_kinds::canonical_properties(&body.properties)
         && nodespace_sync::node_kinds::same_kind(&node.node_type, &body.node_type)
         && node.lifecycle_status == body.lifecycle_status
 }
@@ -15292,5 +15293,63 @@ mod tests {
             }
         );
         assert!(st.lock().await.has_pending_member_removal(COLL, MEMBER));
+    }
+}
+
+#[cfg(test)]
+mod wire_shape_tests {
+    use super::*;
+    use nodespace_sync::push::postgrest::{CloudNodeBody, CloudNodeProbe};
+    use serde_json::json;
+
+    fn probe(node_type: &str, properties: serde_json::Value) -> CloudNodeProbe {
+        CloudNodeProbe {
+            body: Some(CloudNodeBody {
+                content: "Mine".into(),
+                properties,
+                node_type: node_type.into(),
+                lifecycle_status: "active".into(),
+            }),
+            version: 2,
+            modified_at: Utc::now(),
+            is_deleted: false,
+            parent_id: None,
+            parent_edge_created_at: None,
+            parent_edge_moved_at: None,
+            parent_edge_sync_seq: None,
+        }
+    }
+
+    /// The sweep writes a node only when the cloud row differs from what the node would
+    /// write. A row the workspace holds in the shape a device holds is the same row as one
+    /// in the legacy shape, so a workspace that moved on is not re-written on every pass.
+    #[test]
+    fn a_cloud_row_matches_in_either_shape_and_only_when_it_is_the_same_content() {
+        let node = nodespace_core::Node::new_with_id(
+            "c1".into(),
+            "collection".into(),
+            "Mine".into(),
+            json!({ "collection": { "description": "d", "plugin:owner_person_id": "p-1" } }),
+        );
+        let legacy = probe(
+            "sync-collection",
+            json!({ "collection": { "description": "d" }, "sync-collection": { "owner_person_id": "p-1" } }),
+        );
+        let plugin = probe(
+            "collection",
+            json!({ "collection": { "description": "d", "plugin:owner_person_id": "p-1" } }),
+        );
+        assert!(cloud_row_matches(&legacy, &node));
+        assert!(cloud_row_matches(&plugin, &node));
+        let other_owner = probe(
+            "collection",
+            json!({ "collection": { "description": "d", "plugin:owner_person_id": "p-2" } }),
+        );
+        assert!(!cloud_row_matches(&other_owner, &node));
+        let other_text = probe(
+            "collection",
+            json!({ "collection": { "description": "x", "plugin:owner_person_id": "p-1" } }),
+        );
+        assert!(!cloud_row_matches(&other_text, &node));
     }
 }
