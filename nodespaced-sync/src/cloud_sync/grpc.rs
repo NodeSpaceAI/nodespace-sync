@@ -1107,6 +1107,11 @@ impl CloudSyncSvc {
     /// recorded. Assumes the transition lock is held.
     async fn unbind_locked(&self, db_id: &str) -> anyhow::Result<()> {
         let sync_state = self.sync_state_for(db_id).await?;
+        let journal = super::apply::journal_for_user(
+            &self.state_root,
+            &self.config.user_id,
+            &self.conflict_tx,
+        );
         // The unbind resets the synced-state map, which would turn the leftovers of an
         // unfinished removal wipe into ordinary local notes that no later removal
         // could select. Finish that wipe first, or refuse the unbind.
@@ -1117,11 +1122,6 @@ impl CloudSyncSvc {
                 .await?
                 .node_service_grpc
                 .node_service();
-            let journal = super::apply::journal_for_user(
-                &self.state_root,
-                &self.config.user_id,
-                &self.conflict_tx,
-            );
             super::status::complete_pending_wipe(&ns, &sync_state, &journal).await?;
         }
         let ns = super::write_tenant_binding(&self.manager, db_id, "", "", false).await?;
@@ -1137,6 +1137,9 @@ impl CloudSyncSvc {
             st.clear_workspace_binding();
             st.save()?;
         }
+        // The held removals of the workspace being left went with its synced-state map,
+        // so nothing waits on the protection of their journaled text any more.
+        journal.release_held();
         self.activate_locked(db_id.to_string()).await?;
         Ok(())
     }
@@ -4720,6 +4723,85 @@ mod tests {
         assert_eq!(st.workspace_terminal(), None);
         assert!(st.synced_node_ids().is_empty());
         drop(st);
+        svc.deactivate_locked().await;
+    }
+
+    /// "Sign out and unbind" forgets the workspace's held removals, so the journal groups
+    /// that protect their saved text are released with them: kept for a list that no
+    /// longer exists they would stay protected until some later wipe.
+    #[tokio::test]
+    async fn unbinding_releases_the_held_journal_groups_of_the_workspace_it_leaves() {
+        let (svc, _dir) = make_test_svc().await;
+        // The journal the unbind reaches is the process-wide one (the orchestrator installs
+        // it for the user's file): scope this one as that, so the test reads the same
+        // in-memory book the unbind releases from.
+        let journal = Arc::new(nodespace_sync::conflict_journal::ConflictJournal::for_user(
+            &svc.state_root,
+            &svc.config.user_id,
+            svc.conflict_tx.clone(),
+        ));
+        svc.sync_state.lock().await.hold_tombstone("note-1");
+        journal.protect("group-1", ["note-1".to_string()]).unwrap();
+        journal.hold("group-1").unwrap();
+
+        super::super::apply::with_task_journal(journal.clone(), async {
+            svc.bind_workspace_rpc(String::new(), String::new())
+                .await
+                .unwrap();
+        })
+        .await;
+
+        assert!(svc.sync_state.lock().await.held_tombstones().is_empty());
+        assert!(!journal.is_held("group-1"), "the hold is lifted");
+        assert!(
+            journal.protected_in("group-1").is_empty(),
+            "and so is the protection"
+        );
+        svc.deactivate_locked().await;
+    }
+
+    /// A bind that fails after the database was bound again resets the workspace data,
+    /// held removals included, so the journal groups that protect their saved text are
+    /// released with them.
+    #[tokio::test]
+    async fn a_failed_bind_releases_the_held_journal_groups_its_reset_forgot() {
+        let (svc, _dir) = make_test_svc().await;
+        let id = svc
+            .manager
+            .resolve_database_id(Some(&svc.default_db_id))
+            .await
+            .unwrap();
+        let ns = svc
+            .manager
+            .get_or_open(&id)
+            .await
+            .unwrap()
+            .node_service_grpc
+            .node_service();
+        let journal = super::super::apply::journal_for_user(
+            &svc.state_root,
+            &svc.config.user_id,
+            &svc.conflict_tx,
+        );
+        svc.sync_state.lock().await.hold_tombstone("note-1");
+        journal.protect("group-1", ["note-1".to_string()]).unwrap();
+        journal.hold("group-1").unwrap();
+
+        let ctx = super::super::bind::BindContext {
+            manager: &svc.manager,
+            db_id: &svc.default_db_id,
+            ns: &ns,
+            sync_state: &svc.sync_state,
+            journal: &journal,
+            base_url: "http://127.0.0.1:1",
+            anon_key: "anon",
+            fresh_database: false,
+        };
+        super::super::bind::roll_back(&ctx).await;
+
+        assert!(svc.sync_state.lock().await.held_tombstones().is_empty());
+        assert!(!journal.is_held("group-1"), "the hold is lifted");
+        assert!(journal.protected_in("group-1").is_empty());
         svc.deactivate_locked().await;
     }
 
@@ -11314,11 +11396,13 @@ mod tests {
                 "holds_chat_nodes",
                 tonic::Code::FailedPrecondition,
             ),
+            // Opening a private collection to everyone is refused with 42501 (the marker's
+            // SQLSTATE), so a hint replacing the marker on that refusal maps like it.
             (
-                "400 Bad Request",
-                "23514",
+                "403 Forbidden",
+                "42501",
                 "private_collection_open",
-                tonic::Code::FailedPrecondition,
+                tonic::Code::PermissionDenied,
             ),
             (
                 "400 Bad Request",
@@ -11348,6 +11432,32 @@ mod tests {
         }
     }
 
+    /// The token cap is exact: a hint of 64 bytes is carried, one byte more is not.
+    #[tokio::test]
+    async fn a_hint_of_exactly_the_cap_is_carried() {
+        let at_cap = "a".repeat(64);
+        let mixed = format!("{}_0", "z".repeat(62));
+        for hint in [at_cap, mixed] {
+            assert_eq!(hint.len(), 64);
+            let (svc, _rx, _dir) = svc_with_cloud(vec![(
+                "open_collection_to_everyone",
+                "400 Bad Request",
+                refusal_body("23514", Some(&hint)),
+            )])
+            .await;
+            let err = svc
+                .open_collection_to_everyone(open_req("coll-1"))
+                .await
+                .expect_err("refused");
+            assert_eq!(
+                err.metadata()
+                    .get(super::REFUSAL_HINT_METADATA_KEY)
+                    .and_then(|v| v.to_str().ok()),
+                Some(hint.as_str())
+            );
+        }
+    }
+
     /// Only a stable hint token is carried: free text, an empty or over-long value, a hint that is
     /// not a string and a refusal without a hint leave the status without the key, and a refusal
     /// that is told by its SQLSTATE alone is unchanged.
@@ -11357,6 +11467,8 @@ mod tests {
         for hint in [
             serde_json::json!("Perhaps you meant something else"),
             serde_json::json!("Last_Member"),
+            serde_json::json!("last-member"),
+            serde_json::json!("last\u{0}member"),
             serde_json::json!(""),
             serde_json::json!(long),
             serde_json::json!(["last_member"]),

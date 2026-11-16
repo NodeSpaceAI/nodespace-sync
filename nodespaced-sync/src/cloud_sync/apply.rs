@@ -208,7 +208,13 @@ impl OrderMap {
 }
 
 /// Apply-side cache for has_child edges seen on pull.
-#[derive(Default)]
+///
+/// Production builds one through [`EdgeCache::persistent`] only: the cache then keeps
+/// the durable sync-state handle that the apply paths write through (the edge
+/// endpoints, the pushed-edit records, and the record of synced ids a note the pull
+/// removed must leave: [`forget_synced_of_removed`]). A cache with no durable handle
+/// exists in tests only (`EdgeCache::default()` is `cfg(test)`), so no production path
+/// can silently skip those writes.
 pub struct EdgeCache {
     /// Cloud `order` (fractional sibling index) keyed by `(parent, child)` (S2).
     /// Local edge orders are assigned independently by the fractional calculator,
@@ -241,6 +247,21 @@ pub struct EdgeCache {
     /// this device pushed. `None` (tests, a cache with no session): the copy keeps the
     /// text this device pushed.
     retained_text: Option<RetainedTextReader>,
+}
+
+/// An ephemeral cache with no durable handle, for tests. Judges chats by node type only.
+#[cfg(test)]
+impl Default for EdgeCache {
+    fn default() -> Self {
+        Self {
+            order: OrderMap::default(),
+            endpoints: HashMap::new(),
+            durable: None,
+            chat_gate: ChatGate::default(),
+            pending_mentions: PendingMentions::default(),
+            retained_text: None,
+        }
+    }
 }
 
 impl EdgeCache {

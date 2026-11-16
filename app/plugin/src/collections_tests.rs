@@ -416,11 +416,14 @@ async fn the_refusal_hint_reaches_the_frontend_on_every_command() {
 async fn a_missing_or_malformed_hint_is_left_out() {
     let (fake, app) = connected();
     let too_long = "a".repeat(65);
+    // A NUL byte cannot be tested here: tonic refuses it in a metadata value, so the
+    // plugin can never be handed one.
     for hint in [
         "Perhaps you meant something",
         "Last_Member",
         "",
         "a b",
+        "last-member",
         too_long.as_str(),
     ] {
         *fake.refuse.lock().unwrap() = Some(
@@ -445,6 +448,35 @@ async fn a_missing_or_malformed_hint_is_left_out() {
         .await
         .unwrap_err();
     assert_eq!(err.hint, None);
+}
+
+/// The token cap is exact: a hint of 64 bytes is read, one byte more is not, and a hyphen, a
+/// space or an upper-case letter at the cap's length leaves it out.
+#[test]
+fn the_hint_cap_is_exact_and_the_charset_is_lowercase_letters_digits_and_underscore() {
+    let at_cap = "a".repeat(64);
+    let status = refused_with_hint(Status::failed_precondition("words"), &at_cap);
+    assert_eq!(
+        crate::people::refusal_hint(&status).as_deref(),
+        Some(at_cap.as_str())
+    );
+    let mixed = format!("{}_0", "z".repeat(62));
+    assert_eq!(mixed.len(), 64);
+    let status = refused_with_hint(Status::failed_precondition("words"), &mixed);
+    assert_eq!(
+        crate::people::refusal_hint(&status).as_deref(),
+        Some(mixed.as_str()),
+        "digits and underscores count"
+    );
+    for bad in [
+        "a".repeat(65),
+        format!("{}-", "a".repeat(63)),
+        format!("{} ", "a".repeat(63)),
+        format!("{}A", "a".repeat(63)),
+    ] {
+        let status = refused_with_hint(Status::failed_precondition("words"), &bad);
+        assert_eq!(crate::people::refusal_hint(&status), None, "{bad:?}");
+    }
 }
 
 /// The hint is a key of its own on what the frontend receives, absent when there is none.
