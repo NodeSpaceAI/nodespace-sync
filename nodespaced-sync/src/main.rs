@@ -76,7 +76,6 @@ use nodespace_daemon::{
     DatabaseManager, DatabaseServiceImpl, DbManagerLayer,
 };
 use tokio::net::UnixListener;
-use tokio_stream::wrappers::UnixListenerStream;
 use tokio_util::sync::CancellationToken;
 use tonic::transport::Server;
 use tracing::{error, info, warn};
@@ -1219,8 +1218,13 @@ async fn run(
             socket = %socket_path.display(),
             "gRPC: serving base community services + CloudSyncService on UDS"
         );
+        // Second layer behind the 0o600 socket: refuse any peer whose effective uid
+        // differs from this daemon's (ADR-052 section 2). Core's check, not a copy.
         let served = router
-            .serve_with_incoming_shutdown(UnixListenerStream::new(listener), shutdown)
+            .serve_with_incoming_shutdown(
+                nodespace_daemon::peer_auth::owner_only_incoming(listener),
+                shutdown,
+            )
             .await;
         defuse_serve_drain_watchdog(&drain_watchdog);
         served.context("tonic server")?;
@@ -2147,5 +2151,47 @@ mod tests {
         let args = Args::parse_from(["nodespaced", "--user-id", "../escape"]);
 
         assert!(resolve_registry_path(&args).is_err());
+    }
+
+    // The Sync daemon has one Unix serving path and it must hand tonic core's
+    // peer-checked stream (ADR-052 section 2), never a raw listener stream. The
+    // serving code is inline in a large async fn that needs the full daemon, so
+    // this pins the source: no raw listener stream anywhere under src, and exactly
+    // one serving call site, through the check. Needles are built from fragments
+    // so this test does not match itself.
+    #[test]
+    fn the_unix_serving_path_uses_the_peer_checked_stream() {
+        let raw = ["Unix", "ListenerStream"].concat();
+        let site = [
+            "nodespace_daemon::peer_auth::owner_only",
+            "_incoming(listener)",
+        ]
+        .concat();
+        let serve = [".serve_with_incoming", "_shutdown("].concat();
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut dirs = vec![dir];
+        let (mut sites, mut serves) = (0, 0);
+        while let Some(d) = dirs.pop() {
+            for e in std::fs::read_dir(&d).unwrap() {
+                let path = e.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if path.extension().is_some_and(|x| x == "rs") {
+                    let src = std::fs::read_to_string(&path).unwrap();
+                    assert!(
+                        !src.contains(&raw),
+                        "{} serves a raw listener stream",
+                        path.display()
+                    );
+                    sites += src.matches(&site).count();
+                    serves += src.matches(&serve).count();
+                }
+            }
+        }
+        assert_eq!(serves, 1, "expected exactly one Unix serving call site");
+        assert_eq!(
+            sites, 1,
+            "the Unix serving path must use owner_only_incoming"
+        );
     }
 }
