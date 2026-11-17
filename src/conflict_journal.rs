@@ -647,14 +647,26 @@ impl ConflictJournal {
         self.persist_protected(&b)
     }
 
-    /// Release every held group (for example when the workspace data is wiped, and no
-    /// held removal is waiting any more). Other groups keep their normal bounds.
-    pub fn release_held(&self) {
+    /// The group that protects the journaled subtree of the held removal of `root_id`.
+    pub fn tombstone_group(root_id: &str) -> String {
+        format!("tombstone:{root_id}")
+    }
+
+    /// Release the held groups of the removals of these `root_ids` (a database's held
+    /// removals went with its history, so nothing waits on their journaled text any more).
+    /// The held groups of other removals, which the journal file shares across the user's
+    /// databases, and the groups that are not held keep their bounds.
+    pub fn release_held_removals(&self, root_ids: &[String]) {
         let mut b = self.book.lock().unwrap_or_else(|p| p.into_inner());
-        if b.held_groups.is_empty() {
+        let held: HashSet<String> = root_ids
+            .iter()
+            .map(|id| Self::tombstone_group(id))
+            .filter(|g| b.held_groups.contains(g))
+            .collect();
+        if held.is_empty() {
             return;
         }
-        let held = std::mem::take(&mut b.held_groups);
+        b.held_groups.retain(|g| !held.contains(g));
         b.protected.retain(|(g, _)| !held.contains(g));
         for g in &held {
             b.protected_at.remove(g);
@@ -1857,29 +1869,38 @@ mod tests {
     /// Releasing a group lifts the hold (and the protection), durably; releasing every
     /// held group leaves the other groups alone.
     #[test]
-    fn release_lifts_the_hold_and_release_held_leaves_other_groups() {
+    fn release_lifts_the_hold_and_release_held_removals_leaves_other_groups() {
         let dir = tempfile::tempdir().unwrap();
         let j = journal(&dir, ConflictJournal::DEFAULT_MAX_BYTES);
         j.protect("one", ["a".to_string()]).unwrap();
         j.hold("one").unwrap();
-        j.protect("two", ["b".to_string()]).unwrap();
-        j.hold("two").unwrap();
-        j.protect("plain", ["c".to_string()]).unwrap();
+        j.protect("tombstone:two", ["b".to_string()]).unwrap();
+        j.hold("tombstone:two").unwrap();
+        j.protect("tombstone:three", ["d".to_string()]).unwrap();
+        j.hold("tombstone:three").unwrap();
+        j.protect("tombstone:plain", ["c".to_string()]).unwrap();
         j.release("one");
-        assert!(!j.is_held("one") && j.is_held("two"));
+        assert!(!j.is_held("one") && j.is_held("tombstone:two"));
         assert!(!j.book.lock().unwrap().is_protected("a"));
 
-        j.release_held();
-        assert!(!j.is_held("two"));
+        // Only the named removals' held groups: another removal's stays held, and a
+        // group that is not held keeps its normal bounds.
+        j.release_held_removals(&["two".to_string(), "plain".to_string()]);
+        assert!(!j.is_held("tombstone:two"));
+        assert!(j.is_held("tombstone:three"), "another removal stays held");
         {
             let b = j.book.lock().unwrap();
-            assert!(!b.is_protected("b"), "the held group was released");
+            assert!(!b.is_protected("b"), "the named held group was released");
+            assert!(b.is_protected("d"));
             assert!(b.is_protected("c"), "a group that is not held is kept");
         }
         drop(j);
         let reloaded = journal(&dir, ConflictJournal::DEFAULT_MAX_BYTES);
         let b = reloaded.book.lock().unwrap();
-        assert!(!b.is_protected("b") && b.is_protected("c"), "durable");
+        assert!(
+            !b.is_protected("b") && b.is_protected("c") && b.is_protected("d"),
+            "durable"
+        );
     }
 
     /// A directory whose entry change cannot be made durable is an error, not a

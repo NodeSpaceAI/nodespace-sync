@@ -594,7 +594,7 @@ where
             .map_err(|e| anyhow::anyhow!("persist the reset synced-state map: {e}"))?;
         // The held tombstones went with the workspace data, so no held removal is
         // waiting on the protection of its journaled text any more.
-        journal.release_held();
+        st.release_dropped_held_removals(journal);
     }
     Ok(report)
 }
@@ -1365,6 +1365,11 @@ mod tests {
         db.journal
             .protect("other-operation", ["x".to_string()])
             .unwrap();
+        // Another database's held removal, in the same journal file.
+        db.journal
+            .protect("tombstone:other-db-root", ["y".to_string()])
+            .unwrap();
+        db.journal.hold("tombstone:other-db-root").unwrap();
 
         wipe_workspace_data(&db.ns, &db.state, &db.journal)
             .await
@@ -1376,6 +1381,10 @@ mod tests {
         assert!(
             !db.journal.protected_in("other-operation").is_empty(),
             "a group that is not held is kept"
+        );
+        assert!(
+            db.journal.is_held("tombstone:other-db-root"),
+            "another database's held removal is kept"
         );
     }
 

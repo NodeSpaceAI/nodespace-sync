@@ -461,7 +461,7 @@ pub(super) async fn roll_back(ctx: &BindContext<'_>) {
         // The reset dropped the held removals, so nothing waits on the protection of
         // their journaled text any more (only once the reset is persisted: a state that
         // could not be saved still lists them).
-        Ok(()) if reset => ctx.journal.release_held(),
+        Ok(()) if reset => st.release_dropped_held_removals(ctx.journal),
         Ok(()) => {}
         Err(e) => warn!(error = %e, "bind: could not persist the cleared bind record"),
     }

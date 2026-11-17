@@ -1424,7 +1424,7 @@ fn protect_held_tombstone(root_id: &str, journaled: &Journaled) -> bool {
     match current_journal() {
         Some(j) => j
             .protect(
-                &format!("tombstone:{root_id}"),
+                &ConflictJournal::tombstone_group(root_id),
                 journaled.keys().cloned().chain([root_id.to_string()]),
             )
             .is_ok(),
@@ -1436,7 +1436,7 @@ fn protect_held_tombstone(root_id: &str, journaled: &Journaled) -> bool {
 /// row is live again or gone): its records may rotate out like any other.
 pub(super) fn release_tombstone(root_id: &str) {
     if let Some(j) = current_journal() {
-        j.release(&format!("tombstone:{root_id}"));
+        j.release(&ConflictJournal::tombstone_group(root_id));
     }
 }
 
@@ -1447,7 +1447,7 @@ pub(super) fn release_tombstone(root_id: &str) {
 /// every refusal, so each retry renews it; [`release_tombstone`] lifts it.
 fn hold_tombstone_protection(root_id: &str) {
     if let Some(j) = current_journal() {
-        if let Err(e) = j.hold(&format!("tombstone:{root_id}")) {
+        if let Err(e) = j.hold(&ConflictJournal::tombstone_group(root_id)) {
             error!(node_id = %root_id, error = %e, "apply: the held removal's journal protection could not be marked held — it expires after 30 days");
         }
     }
