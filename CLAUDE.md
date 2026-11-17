@@ -324,7 +324,8 @@ of `app/build.rs`. If one bites twice, that is the signal for core to add a gene
 ### Pre-Push Test Gate
 
 There is no CI runner for the Rust tests in this repo, so `.githooks/pre-push` — which runs
-`bun run scripts/test-gate.ts`, i.e. `cargo test --workspace` and then
+`bun run scripts/test-gate.ts`, i.e. the Sync frontend import-boundary check
+(`scripts/check-sync-frontend-imports.ts`, a fast script that needs nothing from `.core/`), then `cargo test --workspace` and then
 `cargo clippy --workspace --all-targets -- -D warnings` — is the only automated gate
 standing between a local change and `main`.
 

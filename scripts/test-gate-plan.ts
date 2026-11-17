@@ -31,6 +31,9 @@ export const APP_PREREQUISITES = [
 // scripts/test-gate-plan.test.ts fails when this list drifts from app/tauri.conf.json
 // (`build.frontendDist` and every `bundle.icon`).
 
+/** Arguments after `bun` for the Sync frontend import-boundary check, the first step of the gate. */
+export const IMPORT_CHECK_ARGS = ["scripts/check-sync-frontend-imports.ts"];
+
 export interface GatePlan {
   /** Arguments after `cargo` for the tests. */
   args: string[];

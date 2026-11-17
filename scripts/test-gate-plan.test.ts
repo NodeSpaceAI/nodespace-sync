@@ -2,7 +2,8 @@ import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join, normalize } from "path";
 import { describe, expect, test } from "bun:test";
-import { APP_PACKAGE, APP_PREREQUISITES, missingPrerequisites, planGate } from "./test-gate-plan";
+import { spawnSync } from "child_process";
+import { IMPORT_CHECK_ARGS, APP_PACKAGE, APP_PREREQUISITES, missingPrerequisites, planGate } from "./test-gate-plan";
 
 describe("planGate", () => {
   test("runs the whole workspace when nothing is missing", () => {
@@ -86,5 +87,34 @@ describe("prerequisites", () => {
   test("the notice names every missing path", () => {
     const notice = planGate(APP_PREREQUISITES).notice!;
     for (const p of APP_PREREQUISITES) expect(notice).toContain(p);
+  });
+});
+
+describe("the frontend import-boundary step", () => {
+  const repo = join(import.meta.dir, "..");
+  const check = (root: string) => spawnSync("bun", [...IMPORT_CHECK_ARGS, root], { cwd: repo, encoding: "utf8" });
+  const tree = (text: string) => {
+    const root = mkdtempSync(join(tmpdir(), "gate-imports-"));
+    mkdirSync(root, { recursive: true });
+    writeFileSync(join(root, "a.ts"), text);
+    return root;
+  };
+
+  test("test-gate.ts runs it before the cargo steps", () => {
+    const gate = readFileSync(join(import.meta.dir, "test-gate.ts"), "utf8");
+    const at = gate.indexOf("IMPORT_CHECK_ARGS}`");
+    expect(at).toBeGreaterThan(-1);
+    expect(at).toBeLessThan(gate.indexOf("plan.args}`"));
+  });
+
+  test("it fails on a violating import and passes on a clean one", () => {
+    const bad = check(tree("import x from '../../.core/y';"));
+    expect(bad.status).toBe(1);
+    expect(bad.stderr).toContain("outside the frontend root");
+    expect(check(tree("import { onMount } from 'svelte';")).status).toBe(0);
+  });
+
+  test("it passes on the real Sync frontend", () => {
+    expect(spawnSync("bun", IMPORT_CHECK_ARGS, { cwd: repo }).status).toBe(0);
   });
 });

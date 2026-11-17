@@ -3,7 +3,7 @@
 /**
  * Local pre-push test gate (mirrors nodespace-core's ADR-047 gate).
  *
- * Runs the Rust test suite and clippy (`-D warnings`, all targets) before code leaves the machine (the app crate only when core's
+ * Runs the Sync frontend import-boundary check (a fast script), then the Rust test suite and clippy (`-D warnings`, all targets) before code leaves the machine (the app crate only when core's
  * frontend checkout `.core/` is present; see test-gate-plan.ts). This repo has NO CI
  * runner for tests — this hook is the only gate. Sync defects live in
  * reconnect/replay/convergence paths where a regression doesn't crash, it
@@ -28,7 +28,7 @@
 
 import { $ } from "bun";
 import { fileURLToPath } from "url";
-import { missingPrerequisites, planGate } from "./test-gate-plan";
+import { IMPORT_CHECK_ARGS, missingPrerequisites, planGate } from "./test-gate-plan";
 
 async function run(label: string, cmd: () => Promise<unknown>) {
   console.log(`\n▶ ${label}`);
@@ -47,6 +47,7 @@ async function run(label: string, cmd: () => Promise<unknown>) {
 // it is excluded, loudly, and the canary covers it.
 const plan = planGate(missingPrerequisites(fileURLToPath(new URL("..", import.meta.url))));
 if (plan.notice) console.warn(`\n⚠ ${plan.notice}`);
+await run(`bun ${IMPORT_CHECK_ARGS.join(" ")}`, () => $`bun ${IMPORT_CHECK_ARGS}`);
 await run(`cargo ${plan.args.join(" ")}`, () => $`cargo ${plan.args}`);
 await run(`cargo ${plan.clippyArgs.join(" ")}`, () => $`cargo ${plan.clippyArgs}`);
 if (plan.notice) console.warn(`\n⚠ ${plan.notice}`);

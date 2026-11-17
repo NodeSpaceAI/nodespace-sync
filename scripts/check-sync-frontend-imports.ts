@@ -6,7 +6,9 @@
  * `src` only, so the boundary for extension code is held here (ADR-082 section 3 puts the
  * extension lint boundary in nodespace-sync's build).
  *
- *   bun scripts/check-sync-frontend-imports.ts
+ *   bun scripts/check-sync-frontend-imports.ts [<frontend-root>]   (default: <repo>/app/frontend)
+ *
+ * The pre-push gate (scripts/test-gate.ts), the app build, the canary and `check:app-frontend` run it.
  */
 import { readdirSync, readFileSync, statSync } from 'fs';
 import { dirname, join, relative, resolve, isAbsolute, sep } from 'path';
@@ -53,7 +55,7 @@ export function violations(root: string): string[] {
 }
 
 if (import.meta.main) {
-  const root = join(dirname(import.meta.dir), 'app/frontend');
+  const root = process.argv[2] ?? join(dirname(import.meta.dir), 'app/frontend');
   const bad = violations(root);
   for (const b of bad) console.error(b);
   if (bad.length === 0) console.log('the Sync frontend imports only the extension API, @tauri-apps/api and svelte');
