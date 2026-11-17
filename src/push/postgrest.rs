@@ -1221,6 +1221,7 @@ impl PostgrestWriter {
             let version = row
                 .as_ref()
                 .and_then(|r| r.get("version"))
+                // A missing or non-integer version records None, which skips nothing (deliberate).
                 .and_then(Value::as_u64);
             self.echo.record_cloud_delete(id, version);
         }

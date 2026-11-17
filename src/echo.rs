@@ -123,14 +123,15 @@ const ECHO_CACHE_MAX_CAPACITY: u64 = 10_000;
 /// own and so uses the delete namespace at both ends:
 /// ```text
 /// 1. Domain event arrives — Layer 1 origin tag; skip if it is ours
-/// 2. Soft delete lands in cloud — call record_cloud_delete(node_id)
+/// 2. Soft delete lands in cloud — call record_cloud_delete(node_id, version)
 /// 3. The realtime stream echoes the tombstone back — call is_cloud_delete_echo(); skip if true
 /// ```
 ///
 /// **Pull path** (cloud → local):
 /// ```text
 /// 1. The realtime stream delivers an event — call should_skip_live_select() for a content
-///    change, is_cloud_delete_echo() for a tombstone; skip if true
+///    change, is_cloud_delete_echo() for a tombstone; skip if true. A content change is
+///    also skipped if is_late_edit_of_own_delete() (an edit in flight when we deleted)
 /// 2. Write to local DB with source_client_id = SYNC_SERVICE_CLIENT_ID
 /// 3. call record_local_write(node_id, version)
 /// 4. Domain event fires — Layer 1 (origin tag) catches it automatically
@@ -144,9 +145,12 @@ pub struct EchoGuard {
     /// Nodes whose soft-delete tombstone we pushed to cloud (ADR-042).
     /// When LIVE SELECT echoes that tombstone back, skip it.
     ///
-    /// Separate from [`Self::cloud_written`] and version-free — see
-    /// [`EchoGuard::record_cloud_delete`] for why a tombstone cannot be keyed by
-    /// version.
+    /// Separate from [`Self::cloud_written`]: the tombstone does not bump the row's
+    /// version, so it cannot be keyed by version — see
+    /// [`EchoGuard::record_cloud_delete`]. The value is the cloud version the delete
+    /// took (`None` when unknown), used only by
+    /// [`EchoGuard::is_late_edit_of_own_delete`]. Entries expire after the echo TTL
+    /// (5 minutes).
     cloud_deleted: Cache<String, Option<u64>>,
 
     /// Versions we pulled to local: `node_id → version`.
