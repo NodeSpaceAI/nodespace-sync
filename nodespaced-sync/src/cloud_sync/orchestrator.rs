@@ -1276,6 +1276,7 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
                 cloud_time: cloud_time.clone(),
                 echo: echo.clone(),
                 collection: config.collection.clone(),
+                catch_up: gap_catch_up.clone(),
                 poisoned: poisoned_pushes.clone(),
                 swept_memberships: Default::default(),
                 swept_mentions: Default::default(),
@@ -1629,6 +1630,9 @@ struct PushSweepContext {
     /// that is our OWN recent write would otherwise win every LWW tie-break.
     echo: Arc<EchoGuard>,
     collection: String,
+    /// Asks for a catch-up cycle, which retries the held tombstone removals: the sweep
+    /// raises it after holding one for a note whose cloud row is a tombstone.
+    catch_up: Arc<Notify>,
     /// Session-scoped set of node ids whose push is permanently rejected by the
     /// cloud (RLS drop or a class-23 CHECK constraint the daemon can never
     /// satisfy — e.g. pushing another user's `person` node). Without this the
@@ -3273,8 +3277,18 @@ impl PushSweepContext {
         // never resurrected by a pending local edit. No snapshot here — the pull
         // path's tombstone branch preserves the local text unconditionally when it
         // applies the delete, so recording one now would only duplicate it.
+        // The pull path will not deliver this tombstone again once its cursor is past it,
+        // so the removal is held for the catch-up cycle, which applies it as a pulled
+        // tombstone is applied (journaling the unsaved text first).
         if cloud.is_deleted {
-            debug!(node = %id, "unsynced push sweep: cloud row is a tombstone — delete wins, leaving the local edit for the pull path to retire");
+            debug!(node = %id, "unsynced push sweep: cloud row is a tombstone — delete wins, holding the local copy's removal for the catch-up");
+            let mut st = self.sync_state.lock().await;
+            st.hold_tombstone(id);
+            if let Err(e) = st.save() {
+                warn!(node = %id, error = %e, "unsynced push sweep: could not persist the held tombstone");
+            }
+            drop(st);
+            self.catch_up.notify_one();
             return ReconcileOutcome::CloudWins;
         }
         // The cloud already holds exactly what this device holds: nothing to write, and
@@ -5486,6 +5500,7 @@ mod tests {
             cloud_time: Arc::new(CloudTimeCache::new()),
             echo: Arc::new(EchoGuard::new()),
             collection: "c0000000-0000-0000-0000-000000000001".to_string(),
+            catch_up: Arc::new(Notify::new()),
             poisoned: Arc::new(Mutex::new(HashMap::new())),
             swept_memberships: Default::default(),
             swept_mentions: Default::default(),
@@ -6878,6 +6893,7 @@ mod tests {
             cloud_time: Arc::new(CloudTimeCache::new()),
             echo,
             collection: "c0000000-0000-0000-0000-000000000001".to_string(),
+            catch_up: Arc::new(Notify::new()),
             poisoned: Arc::new(Mutex::new(HashMap::new())),
             swept_memberships: Default::default(),
             swept_mentions: Default::default(),
@@ -7021,6 +7037,115 @@ mod tests {
             Some(8),
             "recorded at the version the rebase produced — recording the local version \
              (3) is what hid the unpushed edit from every later sweep"
+        );
+    }
+
+    /// A local note whose cloud row is a tombstone (the late edit that re-created it came
+    /// after the guard window, or after a restart) is not pushed and is not delivered the
+    /// tombstone again by the pull. The sweep holds its removal and asks for a catch-up,
+    /// which retires it as a pulled tombstone is retired: the unsynced text is journaled
+    /// with cause `delete_wins` and the note goes.
+    #[tokio::test]
+    async fn push_sweep_retires_a_local_note_whose_cloud_row_is_a_tombstone() {
+        use nodespace_sync::conflict_journal::{ConflictCause, ConflictJournal};
+        use nodespace_sync::pull::supabase::{RemoteApply, SupabaseNode};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, id) = local_node_with_edits(dir.path(), &["unsynced text after the delete"]).await;
+        // Only this note's cloud row is a tombstone; the seeded person is not on the cloud.
+        let tombstoned = id.clone();
+        let script: Arc<CloudScript> = Arc::new(move |method, path| {
+            match method {
+            "POST" if path.starts_with("/rest/v1/rpc/insert_node_with_member_of")
+                || path == "/rest/v1/nodes" =>
+            {
+                (409, DUPLICATE_PK.to_string())
+            }
+            "GET" if path.contains(&tombstoned) => (
+                200,
+                r#"[{"version":4,"modified_at":"2020-01-01T00:00:00Z","is_deleted":true,"relationships":[]}]"#
+                    .to_string(),
+            ),
+            "GET" => (200, "[]".to_string()),
+            _ => (500, format!("unexpected {method} {path}")),
+        }
+        });
+        let (base, seen) = spawn_scripted_cloud(script).await;
+        let (ctx, sync_state) =
+            scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+
+        ctx.push_unsynced_once("jwt", &CancellationToken::new())
+            .await
+            .unwrap();
+
+        assert!(
+            seen.lock().unwrap().iter().all(|(m, _, _)| m != "PATCH"),
+            "a tombstoned cloud row is never written over"
+        );
+        assert_eq!(
+            sync_state.lock().await.held_tombstones(),
+            std::slice::from_ref(&id),
+            "the removal is held, durably, for the catch-up"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), ctx.catch_up.notified())
+                .await
+                .is_ok(),
+            "and a catch-up is asked for"
+        );
+
+        // The catch-up fetches the tombstone and applies it as a pulled one.
+        let tombstone = RemoteApply::NodeUpsert {
+            node: Box::new(SupabaseNode {
+                id: id.clone(),
+                node_type: "text".into(),
+                content: "created before the outage".into(),
+                properties: serde_json::json!({}),
+                title: None,
+                lifecycle_status: "active".into(),
+                version: 4,
+                created_at: ts("2020-01-01T00:00:00Z"),
+                modified_at: ts("2020-01-01T00:00:00Z"),
+                sync_seq: 9,
+                is_deleted: true,
+            }),
+        };
+        let live = LiveEdges::new(
+            Arc::new(Mutex::new(Default::default())),
+            Arc::new(Mutex::new(EdgeCache::default())),
+        );
+        let journal = Arc::new(ConflictJournal::at(
+            dir.path().join("journal.jsonl"),
+            ConflictJournal::DEFAULT_MAX_BYTES,
+            nodespace_sync::conflict_journal::notice_channel(),
+        ));
+        let done = super::super::apply::with_task_journal(
+            journal.clone(),
+            super::super::reconnect::retry_held_tombstones(
+                &ns,
+                &sync_state,
+                &live,
+                |ids| async move {
+                    assert_eq!(ids.len(), 1);
+                    Ok(vec![tombstone])
+                },
+            ),
+        )
+        .await;
+
+        assert!(done, "nothing is left held");
+        assert!(
+            ns.get_node(&id).await.unwrap().is_none(),
+            "the local copy is retired"
+        );
+        assert!(sync_state.lock().await.held_tombstones().is_empty());
+        let rows = journal.read_all();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].cause, ConflictCause::DeleteWins);
+        assert_eq!(rows[0].node_id, id);
+        assert_eq!(
+            rows[0].losing_content.as_deref(),
+            Some("unsynced text after the delete")
         );
     }
 
@@ -8162,6 +8287,7 @@ mod tests {
             cloud_time: Arc::new(CloudTimeCache::new()),
             echo: Arc::new(EchoGuard::new()),
             collection: "c0000000-0000-0000-0000-000000000001".to_string(),
+            catch_up: Arc::new(Notify::new()),
             poisoned: Arc::new(Mutex::new(HashMap::new())),
             swept_memberships: Default::default(),
             swept_mentions: Default::default(),
@@ -11244,6 +11370,7 @@ mod tests {
             cloud_time: Arc::new(CloudTimeCache::new()),
             echo: Arc::new(EchoGuard::new()),
             collection: "c0000000-0000-0000-0000-000000000001".to_string(),
+            catch_up: Arc::new(Notify::new()),
             poisoned: Arc::new(Mutex::new(HashMap::new())),
             swept_memberships: Default::default(),
             swept_mentions: Default::default(),
@@ -11996,6 +12123,7 @@ mod tests {
             cloud_time: Arc::new(CloudTimeCache::new()),
             echo: Arc::new(EchoGuard::new()),
             collection: "c0000000-0000-0000-0000-000000000001".to_string(),
+            catch_up: Arc::new(Notify::new()),
             poisoned: Arc::new(Mutex::new(HashMap::new())),
             swept_memberships: Default::default(),
             swept_mentions: Default::default(),
