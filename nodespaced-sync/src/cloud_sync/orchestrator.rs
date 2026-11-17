@@ -251,7 +251,7 @@ async fn tie_state_to_database(
         }
     };
     let fresh = uuid::Uuid::new_v4().to_string();
-    let forgot_history = {
+    {
         let mut st = sync_state.lock().await;
         let forgot = st.begin_db_stamp(in_database.as_deref(), &fresh);
         if forgot {
@@ -266,14 +266,12 @@ async fn tie_state_to_database(
             warn!(error = %e, "sync state: could not save the database stamp check — not renewed this session");
             return;
         }
-        forgot
-    };
-    if forgot_history {
         // The held removals went with the old database's history (a removal held for it
         // would delete a note the restored one holds again), so nothing waits on the
         // protection of their journaled text any more. After the save: a state that
-        // could not be saved still lists them, and their protection must stay.
-        journal.release_held();
+        // could not be saved still lists them, and their protection must stay. This
+        // includes the removals a changed database file dropped when the state was loaded.
+        st.release_dropped_held_removals(journal);
     }
     if let Err(e) = crate::sync_settings::set_db_stamp(node_service, &fresh).await {
         warn!(error = %e, "sync state: could not write the database stamp — the old one stands");
@@ -15247,13 +15245,23 @@ mod tests {
             .unwrap();
         // A removal held by the tenant's access check, its text only in the journal.
         st.lock().await.hold_tombstone("note-1");
-        journal.protect("group-1", ["note-1".to_string()]).unwrap();
-        journal.hold("group-1").unwrap();
+        journal
+            .protect("tombstone:note-1", ["note-1".to_string()])
+            .unwrap();
+        journal.hold("tombstone:note-1").unwrap();
+        // Another database of the same user holds its own removal in the shared journal.
+        journal
+            .protect("tombstone:other-root", ["leaf".to_string()])
+            .unwrap();
+        journal.hold("tombstone:other-root").unwrap();
 
         // The next session of the same database keeps the held removal and its group.
         tie_state_to_database(&ns, &st, &journal).await;
         assert_eq!(st.lock().await.held_tombstones(), ["note-1"]);
-        assert!(journal.is_held("group-1"), "the same database keeps it");
+        assert!(
+            journal.is_held("tombstone:note-1"),
+            "the same database keeps it"
+        );
 
         // A restore: the held list is forgotten, so the group must not outlive it.
         crate::sync_settings::set_db_stamp(&ns, &backup_stamp)
@@ -15261,11 +15269,53 @@ mod tests {
             .unwrap();
         tie_state_to_database(&ns, &st, &journal).await;
         assert!(st.lock().await.held_tombstones().is_empty());
-        assert!(!journal.is_held("group-1"), "the hold is lifted");
+        assert!(!journal.is_held("tombstone:note-1"), "the hold is lifted");
         assert!(
-            journal.protected_in("group-1").is_empty(),
+            journal.protected_in("tombstone:note-1").is_empty(),
             "and so is the protection"
         );
+        assert!(
+            journal.is_held("tombstone:other-root"),
+            "another database's held removal keeps its protection"
+        );
+    }
+
+    /// A database file that changed identity drops the held list when the state is
+    /// loaded; the journal groups of those removals are released at the session start,
+    /// although the list the stamp check sees is already empty.
+    #[tokio::test]
+    async fn a_database_file_change_at_load_releases_the_held_journal_groups() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, _own) = local_node_with_edits(dir.path(), &[]).await;
+        let state_root = dir.path().join("state");
+        let path = crate::cloud_sync::sync_state_path(&state_root, "alice", "db-1");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        {
+            // The state of an earlier database file, with a held removal.
+            let mut old = SyncStateManager::load(path).unwrap();
+            old.reset_cursors_if_db_changed("an-earlier-file");
+            old.hold_tombstone("note-1");
+            old.save().unwrap();
+        }
+        let journal = test_journal(dir.path());
+        journal
+            .protect("tombstone:note-1", ["note-1".to_string()])
+            .unwrap();
+        journal.hold("tombstone:note-1").unwrap();
+
+        let st = crate::cloud_sync::load_sync_state_for_db(
+            &state_root,
+            "alice",
+            "db-1",
+            &dir.path().join("sync.db"),
+        )
+        .await
+        .unwrap();
+        assert!(st.lock().await.held_tombstones().is_empty());
+
+        tie_state_to_database(&ns, &st, &journal).await;
+        assert!(!journal.is_held("tombstone:note-1"), "the hold is lifted");
+        assert!(journal.protected_in("tombstone:note-1").is_empty());
     }
 
     /// An owed removal the cloud answers with 401 (the token expired) was never judged

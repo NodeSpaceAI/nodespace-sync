@@ -1136,10 +1136,10 @@ impl CloudSyncSvc {
             // and the synced-state map of the workspace being left.
             st.clear_workspace_binding();
             st.save()?;
+            // The held removals of the workspace being left went with its synced-state map,
+            // so nothing waits on the protection of their journaled text any more.
+            st.release_dropped_held_removals(&journal);
         }
-        // The held removals of the workspace being left went with its synced-state map,
-        // so nothing waits on the protection of their journaled text any more.
-        journal.release_held();
         self.activate_locked(db_id.to_string()).await?;
         Ok(())
     }
@@ -4741,8 +4741,10 @@ mod tests {
             svc.conflict_tx.clone(),
         ));
         svc.sync_state.lock().await.hold_tombstone("note-1");
-        journal.protect("group-1", ["note-1".to_string()]).unwrap();
-        journal.hold("group-1").unwrap();
+        journal
+            .protect("tombstone:note-1", ["note-1".to_string()])
+            .unwrap();
+        journal.hold("tombstone:note-1").unwrap();
 
         super::super::apply::with_task_journal(journal.clone(), async {
             svc.bind_workspace_rpc(String::new(), String::new())
@@ -4752,9 +4754,9 @@ mod tests {
         .await;
 
         assert!(svc.sync_state.lock().await.held_tombstones().is_empty());
-        assert!(!journal.is_held("group-1"), "the hold is lifted");
+        assert!(!journal.is_held("tombstone:note-1"), "the hold is lifted");
         assert!(
-            journal.protected_in("group-1").is_empty(),
+            journal.protected_in("tombstone:note-1").is_empty(),
             "and so is the protection"
         );
         svc.deactivate_locked().await;
@@ -4784,8 +4786,10 @@ mod tests {
             &svc.conflict_tx,
         );
         svc.sync_state.lock().await.hold_tombstone("note-1");
-        journal.protect("group-1", ["note-1".to_string()]).unwrap();
-        journal.hold("group-1").unwrap();
+        journal
+            .protect("tombstone:note-1", ["note-1".to_string()])
+            .unwrap();
+        journal.hold("tombstone:note-1").unwrap();
 
         let ctx = super::super::bind::BindContext {
             manager: &svc.manager,
@@ -4800,8 +4804,8 @@ mod tests {
         super::super::bind::roll_back(&ctx).await;
 
         assert!(svc.sync_state.lock().await.held_tombstones().is_empty());
-        assert!(!journal.is_held("group-1"), "the hold is lifted");
-        assert!(journal.protected_in("group-1").is_empty());
+        assert!(!journal.is_held("tombstone:note-1"), "the hold is lifted");
+        assert!(journal.protected_in("tombstone:note-1").is_empty());
         svc.deactivate_locked().await;
     }
 

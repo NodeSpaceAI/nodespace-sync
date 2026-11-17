@@ -383,6 +383,10 @@ pub struct SyncStateManager {
     /// was read and the fresh one written ([`Self::commit_db_stamp`]). The record is not
     /// read without it, however old the recorded stamp is.
     stamp_verified: bool,
+    /// Held removals dropped from the held list whose journal groups are not released
+    /// yet (kept in memory only, until the caller released them after the cleared state
+    /// was saved: see [`Self::release_dropped_held_removals`]).
+    dropped_held_removals: Vec<String>,
     /// How many events the push consumer has not finished handling (queued or in the
     /// burst being handled), shared with it. A delete still in that count may be the
     /// event that explains a note's absence.
@@ -566,6 +570,7 @@ impl SyncStateManager {
             lost_suspects: HashMap::new(),
             lost_confirm_after: LOST_DELETE_CONFIRM_AFTER,
             stamp_verified: false,
+            dropped_held_removals: Vec::new(),
             intake_pending: Arc::new(AtomicUsize::new(0)),
             edges_by_node: index_edges_by_node(&edge_endpoints),
             edge_endpoints,
@@ -1196,7 +1201,7 @@ impl SyncStateManager {
         // holds again.
         self.state.held_hard_deletes.clear();
         self.state.held_node_refetches.clear();
-        self.state.held_tombstones.clear();
+        self.drop_held_tombstones();
         // A delete queued for the old database would tombstone, for everyone, a note the
         // restored database holds again.
         self.state.pending_deletes.clear();
@@ -1454,7 +1459,7 @@ impl SyncStateManager {
         self.state.pending_member_removals.clear();
         self.state.held_hard_deletes.clear();
         self.state.held_node_refetches.clear();
-        self.state.held_tombstones.clear();
+        self.drop_held_tombstones();
         self.pull_gap_open = false;
         self.subscription_covering = false;
         self.failed_live_apply_floor = None;
@@ -1718,6 +1723,8 @@ impl SyncStateManager {
     /// Park a cloud tombstone of `node_id` whose local removal the tenant's access check
     /// refused, for a retry at each catch-up. Idempotent. Caller persists via `save`.
     pub fn hold_tombstone(&mut self, node_id: &str) {
+        // Held again: its journal group is live, so it is no longer waiting to be released.
+        self.dropped_held_removals.retain(|id| id != node_id);
         if !self.state.held_tombstones.iter().any(|id| id == node_id) {
             self.state.held_tombstones.push(node_id.to_owned());
         }
@@ -1727,6 +1734,30 @@ impl SyncStateManager {
     /// or gone).
     pub fn release_tombstone(&mut self, node_id: &str) {
         self.state.held_tombstones.retain(|id| id != node_id);
+    }
+
+    /// Empty the held list, remembering the removals so their journal groups are released
+    /// once the caller has saved the cleared state.
+    fn drop_held_tombstones(&mut self) {
+        for id in std::mem::take(&mut self.state.held_tombstones) {
+            if !self.dropped_held_removals.contains(&id) {
+                self.dropped_held_removals.push(id);
+            }
+        }
+    }
+
+    /// Release the journal groups of every held removal dropped from this state since the
+    /// last call (a database change, a restore, an unbind, a reset). Call it after the
+    /// cleared state is saved: a state that could not be saved still lists them, and
+    /// their protection must stay. Only this database's removals are released: the journal
+    /// file is shared with the user's other databases.
+    pub fn release_dropped_held_removals(
+        &mut self,
+        journal: &crate::conflict_journal::ConflictJournal,
+    ) {
+        if !self.dropped_held_removals.is_empty() {
+            journal.release_held_removals(&std::mem::take(&mut self.dropped_held_removals));
+        }
     }
 
     /// Node ids whose cloud tombstone is still to be applied here, oldest first.
