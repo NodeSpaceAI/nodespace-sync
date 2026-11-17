@@ -1215,10 +1215,14 @@ impl PostgrestWriter {
         let outcome = classify_mutation(status, &body, 0)?;
         let mut row = None;
         if matches!(outcome, WriteOutcome::Applied { .. }) {
-            self.echo.record_cloud_delete(id);
             row = serde_json::from_str::<Vec<Value>>(&body)
                 .ok()
                 .and_then(|rows| rows.into_iter().next());
+            let version = row
+                .as_ref()
+                .and_then(|r| r.get("version"))
+                .and_then(Value::as_u64);
+            self.echo.record_cloud_delete(id, version);
         }
         Ok((outcome, row))
     }
@@ -3338,6 +3342,11 @@ mod tests {
             echo.is_cloud_echo("n1", 5),
             "the delete must not overwrite what the version namespace records"
         );
+        // The version the delete took is kept, so an edit in flight at or below it is
+        // recognised (#1024) and a later write is not.
+        assert!(echo.is_late_edit_of_own_delete("n1", 5));
+        assert!(echo.is_late_edit_of_own_delete("n1", 2));
+        assert!(!echo.is_late_edit_of_own_delete("n1", 6));
     }
 
     /// A soft delete that affected no rows (RLS rejection / absent row) records

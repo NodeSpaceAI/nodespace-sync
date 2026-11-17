@@ -656,6 +656,16 @@ impl<A: ApplySupabase> SupabaseApplyLoop<A> {
                 return;
             }
         } else if let Some(version) = apply.version() {
+            // An edit event for a note this device deleted, at or below the version the
+            // delete took, was in flight when the delete landed. The cloud row is a
+            // tombstone, so applying it would re-create the note here alone.
+            if version >= 0 && self.echo.is_late_edit_of_own_delete(target, version as u64) {
+                debug!(
+                    node_id = target,
+                    version, "supabase pull: skipping a late edit of a note this device deleted"
+                );
+                return;
+            }
             if version >= 0 && self.echo.should_skip_live_select(target, version as u64) {
                 trace!(
                     node_id = target,
@@ -1720,7 +1730,7 @@ mod tests {
     #[tokio::test]
     async fn loop_skips_our_own_delete_echo_but_not_a_peers() {
         let echo = Arc::new(EchoGuard::new());
-        echo.record_cloud_delete("X"); // we deleted X
+        echo.record_cloud_delete("X", None); // we deleted X
         let applied = Arc::new(Mutex::new(Vec::new()));
         let apply = RecordingApply {
             applied: applied.clone(),
@@ -1744,6 +1754,44 @@ mod tests {
         handle.await.unwrap();
 
         assert_eq!(*applied.lock().unwrap(), vec!["Y".to_string()]);
+    }
+
+    /// #1024: a late edit event (version at or below the cloud version this device's own
+    /// delete took) for a note this device just deleted must not re-create it. A
+    /// genuinely newer version (a re-created note) still applies.
+    #[tokio::test]
+    async fn loop_skips_a_late_edit_of_a_note_we_just_deleted_but_not_a_newer_one() {
+        let echo = Arc::new(EchoGuard::new());
+        echo.record_cloud_delete("X", Some(2)); // we deleted X; the cloud row stood at version 2
+        let applied = Arc::new(Mutex::new(Vec::new()));
+        let apply = RecordingApply {
+            applied: applied.clone(),
+            landed: Some(1),
+        };
+        let (tx, rx) = mpsc::channel(8);
+        let cancel = CancellationToken::new();
+        let handle = tokio::spawn(
+            SupabaseApplyLoop::new(rx, echo, Arc::new(CloudTimeCache::new()), apply, cancel).run(),
+        );
+        tx.send(PullEvent::Change(upsert_change("X", 2)))
+            .await
+            .unwrap();
+        tx.send(PullEvent::Change(upsert_change("X", 1)))
+            .await
+            .unwrap();
+        tx.send(PullEvent::Change(upsert_change("Y", 2)))
+            .await
+            .unwrap();
+        tx.send(PullEvent::Change(upsert_change("X", 3)))
+            .await
+            .unwrap();
+        drop(tx);
+        handle.await.unwrap();
+        assert_eq!(
+            *applied.lock().unwrap(),
+            vec!["Y".to_string(), "X".to_string()],
+            "the late edits of X (v2, v1) are skipped; another note and a newer X apply"
+        );
     }
 
     #[tokio::test]

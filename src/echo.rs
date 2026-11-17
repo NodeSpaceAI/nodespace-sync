@@ -147,7 +147,7 @@ pub struct EchoGuard {
     /// Separate from [`Self::cloud_written`] and version-free — see
     /// [`EchoGuard::record_cloud_delete`] for why a tombstone cannot be keyed by
     /// version.
-    cloud_deleted: Cache<String, ()>,
+    cloud_deleted: Cache<String, Option<u64>>,
 
     /// Versions we pulled to local: `node_id → version`.
     /// When a domain event fires with this version, skip it.
@@ -272,8 +272,32 @@ impl EchoGuard {
     /// Only a delete **we** pushed belongs here. Never stamp this from the pull
     /// path on applying a *foreign* tombstone: that would make this device
     /// suppress the next genuine delete of the same id.
-    pub fn record_cloud_delete(&self, node_id: &str) {
-        self.cloud_deleted.insert(node_id.to_owned(), ());
+    ///
+    /// `version` is the cloud row's version the delete took (the tombstone does not
+    /// bump it), when the database returned the row; `None` when it did not. It lets
+    /// [`Self::is_late_edit_of_own_delete`] recognise an edit event that was already
+    /// in flight when the delete landed.
+    pub fn record_cloud_delete(&self, node_id: &str, version: Option<u64>) {
+        self.cloud_deleted.insert(node_id.to_owned(), version);
+    }
+
+    /// Return `true` if a live (non-tombstone) node event for `node_id` at `version`
+    /// is an edit that was delivered late: this device deleted the note, the cloud row
+    /// stood at a version at or above `version` when it did, and no live node has been
+    /// pushed under the id since. Applying it would re-create, here only, a note the
+    /// cloud and every peer have deleted (delete wins, ADR-042). A higher version is a
+    /// genuine later write (the note re-created elsewhere) and is not matched; so is
+    /// any delete whose version is unknown.
+    pub fn is_late_edit_of_own_delete(&self, node_id: &str, version: u64) -> bool {
+        let hit = self
+            .cloud_deleted
+            .get(node_id)
+            .flatten()
+            .is_some_and(|deleted_at| version <= deleted_at);
+        if hit {
+            tracing::trace!(node_id, version, "late edit of an own delete suppressed");
+        }
+        hit
     }
 
     /// Return `true` if an incoming soft-delete tombstone for `node_id` is the
@@ -457,7 +481,7 @@ mod tests {
     #[test]
     fn cloud_delete_echo_detected_after_record() {
         let guard = EchoGuard::new();
-        guard.record_cloud_delete("node-1");
+        guard.record_cloud_delete("node-1", None);
         assert!(guard.is_cloud_delete_echo("node-1"));
     }
 
@@ -470,7 +494,7 @@ mod tests {
     #[test]
     fn cloud_delete_echo_different_node_id_no_false_positive() {
         let guard = EchoGuard::new();
-        guard.record_cloud_delete("node-1");
+        guard.record_cloud_delete("node-1", None);
         assert!(!guard.is_cloud_delete_echo("node-2"));
     }
 
@@ -490,7 +514,7 @@ mod tests {
         // not hold both: `record_cloud_write` clears the delete entry by design.)
         let guard = EchoGuard::new();
         guard.record_cloud_write("node-1", 5);
-        guard.record_cloud_delete("node-1");
+        guard.record_cloud_delete("node-1", None);
         assert!(
             guard.is_cloud_echo("node-1", 5),
             "the delete must not mask the content write it followed"
@@ -509,8 +533,26 @@ mod tests {
         );
 
         let guard = EchoGuard::new();
-        guard.record_cloud_delete("node-1");
+        guard.record_cloud_delete("node-1", None);
         assert!(!guard.is_cloud_echo("node-1", 5));
+    }
+
+    /// #1024: an edit at or below the version our delete took is late; a higher one,
+    /// another id, an unknown delete version, and a re-created note are not.
+    #[test]
+    fn a_late_edit_of_our_own_delete_is_recognised_by_version() {
+        let guard = EchoGuard::new();
+        guard.record_cloud_delete("n", Some(2));
+        assert!(guard.is_late_edit_of_own_delete("n", 1));
+        assert!(guard.is_late_edit_of_own_delete("n", 2));
+        assert!(!guard.is_late_edit_of_own_delete("n", 3));
+        assert!(!guard.is_late_edit_of_own_delete("other", 1));
+
+        guard.record_cloud_delete("unknown", None);
+        assert!(!guard.is_late_edit_of_own_delete("unknown", 1));
+
+        guard.record_cloud_write("n", 1);
+        assert!(!guard.is_late_edit_of_own_delete("n", 1));
     }
 
     /// A landed content write clears the delete entry for that id.
@@ -524,7 +566,7 @@ mod tests {
     #[test]
     fn a_content_write_clears_the_delete_echo_for_that_id() {
         let guard = EchoGuard::new();
-        guard.record_cloud_delete("2026-06-08");
+        guard.record_cloud_delete("2026-06-08", None);
         assert!(guard.is_cloud_delete_echo("2026-06-08"));
 
         // The date page is re-created and pushed — the row we tombstoned is not
@@ -537,7 +579,7 @@ mod tests {
         assert!(guard.is_cloud_echo("2026-06-08", 1));
 
         // Only that id is cleared.
-        guard.record_cloud_delete("other");
+        guard.record_cloud_delete("other", None);
         guard.record_cloud_write("2026-06-08", 2);
         assert!(guard.is_cloud_delete_echo("other"));
     }
@@ -545,7 +587,7 @@ mod tests {
     #[test]
     fn ttl_expiry_clears_delete_echo_entry() {
         let guard = EchoGuard::with_config(Duration::from_millis(50), 100);
-        guard.record_cloud_delete("node-1");
+        guard.record_cloud_delete("node-1", None);
         assert!(guard.is_cloud_delete_echo("node-1"));
 
         thread::sleep(Duration::from_millis(100));
