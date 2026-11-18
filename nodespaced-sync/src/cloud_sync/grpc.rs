@@ -4182,6 +4182,224 @@ mod tests {
         .is_none());
     }
 
+    // ---- membership replay worker in the daemon ----
+
+    fn signed_jwt(uid: &str) -> String {
+        use base64::Engine as _;
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(format!(r#"{{"sub":"{uid}","role":"authenticated"}}"#));
+        format!("hdr.{payload}.sig")
+    }
+
+    async fn replay_svc(
+        routes: Vec<(&'static str, &'static str, String)>,
+        uid: Option<&str>,
+    ) -> (
+        CloudSyncSvc,
+        mpsc::UnboundedReceiver<String>,
+        tempfile::TempDir,
+    ) {
+        let (svc, rx, dir) = svc_with_cloud(routes).await;
+        match uid {
+            Some(u) => {
+                svc.token_store
+                    .set(TokenEntry {
+                        access_token: signed_jwt(u),
+                        refresh_token: Some("rt".into()),
+                        expires_at: Utc::now() + ChronoDuration::hours(1),
+                    })
+                    .await;
+            }
+            None => svc.token_store.clear().await,
+        }
+        (svc, rx, dir)
+    }
+
+    async fn queue_add(svc: &CloudSyncSvc, author: &str) {
+        use nodespace_sync::membership_intents::{IntentKind, NewIntent};
+        let schema = svc.active_schema().await;
+        let db = svc.active_or_default_db_id().await;
+        let queue = svc.membership_queue.clone();
+        let mut store = queue.lock(&db, Utc::now()).await.unwrap();
+        store
+            .enqueue(
+                NewIntent {
+                    intent_id: "i1".into(),
+                    kind: IntentKind::AddPerson,
+                    target_address: Some("new@x.com".into()),
+                    target_person_id: None,
+                    role: Some("member".into()),
+                    author_uid: author.into(),
+                    author_person_id: None,
+                    subject_person_id: None,
+                    schema,
+                    base: None,
+                },
+                Utc::now(),
+            )
+            .unwrap();
+    }
+
+    async fn intent_state(svc: &CloudSyncSvc) -> nodespace_sync::membership_intents::IntentState {
+        let db = svc.active_or_default_db_id().await;
+        let queue = svc.membership_queue.clone();
+        let store = queue.lock(&db, Utc::now()).await.unwrap();
+        store.get("i1").unwrap().state
+    }
+
+    const ACTIVE_ROWS: &str =
+        r#"[{"tenant_id":"t","tenant_schema":"tenant_demo","status":"active"}]"#;
+
+    #[tokio::test]
+    async fn the_worker_sends_a_queued_add_as_the_signed_in_account_to_its_own_workspace() {
+        use nodespace_sync::membership_intents::IntentState;
+        use nodespace_sync::membership_worker::{Step, Worker};
+        let (svc, mut rx, _d) = replay_svc(
+            vec![
+                ("my_tenant_memberships", "200 OK", ACTIVE_ROWS.into()),
+                (
+                    "add_person",
+                    "200 OK",
+                    r#"{"outcome":"added","email":"new@x.com","role":"member","person_node_id":"p-1"}"#.into(),
+                ),
+            ],
+            Some("uid-1"),
+        )
+        .await;
+        queue_add(&svc, "uid-1").await;
+        let env = super::super::membership_queue::SvcEnv::new(svc.clone());
+        let mut worker = Worker::default();
+        let queue = svc.membership_queue.clone();
+        assert_eq!(worker.step(&queue, &env).await, Step::Worked);
+        assert_eq!(intent_state(&svc).await, IntentState::Applied);
+        let mut reqs = Vec::new();
+        while let Ok(r) = rx.try_recv() {
+            reqs.push(r);
+        }
+        let add = reqs
+            .iter()
+            .find(|r| r.starts_with("POST /rest/v1/rpc/add_person "))
+            .expect("the add was sent");
+        let lower = add.to_ascii_lowercase();
+        assert!(
+            add.contains(&format!("Bearer {}", signed_jwt("uid-1"))),
+            "{add}"
+        );
+        assert!(lower.contains("content-profile: tenant_demo"), "{add}");
+        assert!(
+            add.contains(r#""email":"new@x.com""#) && add.contains(r#""role":"member""#),
+            "{add}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_worker_sends_nothing_when_signed_out_or_as_another_account() {
+        use nodespace_sync::membership_intents::IntentState;
+        use nodespace_sync::membership_replay::Hold;
+        use nodespace_sync::membership_worker::{Step, Worker};
+        for (uid, want) in [(None, Hold::SignedOut), (Some("uid-2"), Hold::OtherAccount)] {
+            let (svc, mut rx, _d) = replay_svc(
+                vec![
+                    ("my_tenant_memberships", "200 OK", ACTIVE_ROWS.into()),
+                    ("add_person", "200 OK", "{}".into()),
+                ],
+                uid,
+            )
+            .await;
+            queue_add(&svc, "uid-1").await;
+            let env = super::super::membership_queue::SvcEnv::new(svc.clone());
+            let queue = svc.membership_queue.clone();
+            let got = Worker::default().step(&queue, &env).await;
+            assert_eq!(got, Step::Waiting(want), "{uid:?}");
+            assert_eq!(intent_state(&svc).await, IntentState::Pending);
+            while let Ok(r) = rx.try_recv() {
+                assert!(!r.contains("/rpc/add_person"), "{r}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_removed_account_pauses_the_worker_and_the_status_is_read_once_a_minute() {
+        use nodespace_sync::membership_worker::{Step, Worker};
+        let (svc, mut rx, _d) = replay_svc(
+            vec![(
+                "my_tenant_memberships",
+                "200 OK",
+                r#"[{"tenant_id":"t","tenant_schema":"tenant_demo","status":"removed"}]"#.into(),
+            )],
+            Some("uid-1"),
+        )
+        .await;
+        queue_add(&svc, "uid-1").await;
+        let env = super::super::membership_queue::SvcEnv::new(svc.clone());
+        let queue = svc.membership_queue.clone();
+        let mut worker = Worker::default();
+        assert_eq!(worker.step(&queue, &env).await, Step::Paused);
+        assert_eq!(worker.step(&queue, &env).await, Step::Paused);
+        let mut status_reads = 0;
+        while let Ok(r) = rx.try_recv() {
+            assert!(!r.contains("/rpc/add_person"));
+            if r.contains("/rpc/my_tenant_memberships") {
+                status_reads += 1;
+            }
+        }
+        assert_eq!(
+            status_reads, 1,
+            "the second step used the remembered status"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_started_worker_replays_a_queued_change_and_stops_with_the_daemon() {
+        use nodespace_sync::membership_intents::IntentState;
+        let (svc, _rx, _d) = replay_svc(
+            vec![
+                ("my_tenant_memberships", "200 OK", ACTIVE_ROWS.into()),
+                (
+                    "add_person",
+                    "200 OK",
+                    r#"{"outcome":"added","email":"new@x.com","role":"member","person_node_id":"p-1"}"#.into(),
+                ),
+            ],
+            Some("uid-1"),
+        )
+        .await;
+        svc.start_membership_worker();
+        // Nothing is queued yet: the task waits. Recording a change and waking it sends it.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        queue_add(&svc, "uid-1").await;
+        svc.membership_queue.wake();
+        let mut state = intent_state(&svc).await;
+        for _ in 0..100 {
+            if state == IntentState::Applied {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            state = intent_state(&svc).await;
+        }
+        assert_eq!(state, IntentState::Applied);
+        svc.cancel.cancel();
+    }
+
+    #[tokio::test]
+    async fn an_idle_worker_makes_no_call_and_writes_no_file() {
+        use nodespace_sync::membership_worker::{Step, Worker};
+        let (svc, mut rx, dir) = replay_svc(vec![], Some("uid-1")).await;
+        let env = super::super::membership_queue::SvcEnv::new(svc.clone());
+        let queue = svc.membership_queue.clone();
+        assert_eq!(Worker::default().step(&queue, &env).await, Step::Idle);
+        assert!(rx.try_recv().is_err(), "no request");
+        let wrote = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("membership-intents-")
+            });
+        assert!(!wrote, "an empty queue writes no file");
+    }
+
     /// The gRPC mapping of a membership answer is unchanged by the classifier: the named
     /// SQLSTATEs map to their statuses, and a 401, 429 or 5xx still folds into INTERNAL
     /// (the classifier, not this mapping, tells them apart).

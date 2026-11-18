@@ -254,6 +254,12 @@ pub struct Intent {
     /// The author's person id in the workspace, when known.
     #[serde(default)]
     pub author_person_id: Option<String>,
+    /// The target's person id when it was known as the change was recorded (an add or a
+    /// removal by address for someone the cached list already showed). It lets two changes
+    /// about the same person be recognised as such although one names the address and the
+    /// other the person id.
+    #[serde(default)]
+    pub subject_person_id: Option<String>,
     /// The tenant schema it was queued for. Replay only targets this schema.
     pub schema: String,
     pub base: Option<IntentBase>,
@@ -289,17 +295,31 @@ pub struct Intent {
 }
 
 impl Intent {
-    /// What this intent is about: the address (lowercased) or the person id. Two intents
-    /// with the same key concern the same person, which the dependency and collapse logic
-    /// of replay needs. `None` for an intent with no subject (leave) or whose address has
-    /// been blanked.
-    pub fn subject_key(&self) -> Option<String> {
-        match (&self.target_address, &self.target_person_id) {
-            (Some(a), _) => Some(format!("address:{}", a.to_lowercase())),
-            (None, Some(p)) => Some(format!("person:{p}")),
-            (None, None) => None,
-        }
+    /// What this intent is about: the address (lowercased) and the person id, whichever it
+    /// has (a person id is `target_person_id`, else the `subject_person_id` known when it
+    /// was recorded). Two intents with a key in common concern the same person, which the
+    /// dependency, wait and collapse logic of replay needs. Empty for an intent with no
+    /// subject (leave) or whose address was blanked and that never had a person id.
+    pub fn subject_keys(&self) -> Vec<String> {
+        subject_keys_of(
+            self.target_address.as_deref(),
+            self.target_person_id
+                .as_deref()
+                .or(self.subject_person_id.as_deref()),
+        )
     }
+}
+
+/// The keys for a target: its address (trimmed, lowercased) and its person id.
+pub(crate) fn subject_keys_of(address: Option<&str>, person_id: Option<&str>) -> Vec<String> {
+    let mut keys = Vec::new();
+    if let Some(a) = address {
+        keys.push(format!("address:{}", a.trim().to_lowercase()));
+    }
+    if let Some(p) = person_id {
+        keys.push(format!("person:{p}"));
+    }
+    keys
 }
 
 impl fmt::Debug for Intent {
@@ -326,6 +346,8 @@ pub struct NewIntent {
     pub role: Option<String>,
     pub author_uid: String,
     pub author_person_id: Option<String>,
+    /// See [`Intent::subject_person_id`].
+    pub subject_person_id: Option<String>,
     pub schema: String,
     pub base: Option<IntentBase>,
 }
@@ -541,6 +563,7 @@ impl IntentStore {
             role: new.role,
             author_uid: new.author_uid,
             author_person_id: new.author_person_id,
+            subject_person_id: new.subject_person_id,
             schema: new.schema,
             base: new.base,
             created_at: now,
@@ -608,6 +631,39 @@ impl IntentStore {
         if to.is_finished() {
             apply_retention(&mut next.intents, now, Some(intent_id));
         }
+        self.commit(next)?;
+        Ok(out)
+    }
+
+    /// Hold an open intent for the author's confirmation, recording why (a short token such
+    /// as `too_old`). Unlike a failed attempt this does not count as a retry. A held intent
+    /// stays held (a repeated hold is a no-op that keeps the first reason).
+    pub fn hold(&mut self, intent_id: &str, reason: &str) -> Result<Intent, IntentError> {
+        if !field_ok(reason) {
+            return Err(IntentError::Invalid(
+                "hold reason is empty or too long".into(),
+            ));
+        }
+        let cur = self.get(intent_id).ok_or(IntentError::NotFound)?;
+        if cur.state == IntentState::NeedsConfirmation {
+            return Ok(cur.clone());
+        }
+        if !cur.state.can_move_to(IntentState::NeedsConfirmation) {
+            return Err(IntentError::IllegalTransition {
+                from: cur.state,
+                to: IntentState::NeedsConfirmation,
+            });
+        }
+        let mut next = self.snapshot();
+        let rec = next
+            .intents
+            .iter_mut()
+            .find(|i| i.intent_id == intent_id)
+            .ok_or(IntentError::NotFound)?;
+        rec.state = IntentState::NeedsConfirmation;
+        rec.last_error_kind = Some(reason.to_string());
+        rec.next_attempt_at = None;
+        let out = rec.clone();
         self.commit(next)?;
         Ok(out)
     }
@@ -863,6 +919,7 @@ struct Parts<'a> {
     intent_id: &'a str,
     author_uid: &'a str,
     author_person_id: Option<&'a str>,
+    subject_person_id: Option<&'a str>,
     schema: &'a str,
     role: Option<&'a str>,
     person_id: Option<&'a str>,
@@ -879,7 +936,7 @@ fn validate_fields(p: &Parts<'_>) -> Result<(), IntentError> {
     if !field_ok(p.author_uid) || !field_ok(p.schema) {
         return bad("author and schema are required");
     }
-    for v in [p.role, p.person_id, p.author_person_id]
+    for v in [p.role, p.person_id, p.author_person_id, p.subject_person_id]
         .into_iter()
         .flatten()
     {
@@ -911,6 +968,7 @@ fn validate_new(new: &NewIntent) -> Result<(), IntentError> {
         intent_id: &new.intent_id,
         author_uid: &new.author_uid,
         author_person_id: new.author_person_id.as_deref(),
+        subject_person_id: new.subject_person_id.as_deref(),
         schema: &new.schema,
         role: new.role.as_deref(),
         person_id: new.target_person_id.as_deref(),
@@ -938,6 +996,7 @@ fn validate_loaded(i: &Intent) -> Result<(), IntentError> {
         intent_id: &i.intent_id,
         author_uid: &i.author_uid,
         author_person_id: i.author_person_id.as_deref(),
+        subject_person_id: i.subject_person_id.as_deref(),
         schema: &i.schema,
         role: i.role.as_deref(),
         person_id: i.target_person_id.as_deref(),
@@ -1094,6 +1153,7 @@ mod tests {
             role: Some("member".into()),
             author_uid: "uid-1".into(),
             author_person_id: None,
+            subject_person_id: None,
             schema: "tenant_a".into(),
             base: None,
         }
@@ -1720,6 +1780,7 @@ mod tests {
             role: role.map(Into::into),
             author_uid: "uid-1".into(),
             author_person_id: None,
+            subject_person_id: None,
             schema: "tenant_a".into(),
             base: None,
         };
@@ -2202,7 +2263,7 @@ mod tests {
     }
 
     #[test]
-    fn subject_key_names_the_person_not_the_request() {
+    fn subject_keys_name_the_person_not_the_request() {
         let dir = tempdir().unwrap();
         let (mut s, _) = open(dir.path(), t(0));
         let (a, _) = s.enqueue(add("i1", "Bob@Example.com"), t(0)).unwrap();
@@ -2216,8 +2277,11 @@ mod tests {
                 t(0),
             )
             .unwrap();
-        assert_eq!(a.subject_key(), b.subject_key());
-        assert!(a.subject_key().is_some());
+        assert_eq!(a.subject_keys(), b.subject_keys());
+        assert_eq!(
+            a.subject_keys(),
+            vec!["address:bob@example.com".to_string()]
+        );
         let (c, _) = s
             .enqueue(
                 NewIntent {
@@ -2230,7 +2294,7 @@ mod tests {
                 t(0),
             )
             .unwrap();
-        assert_eq!(c.subject_key().as_deref(), Some("person:p1"));
+        assert_eq!(c.subject_keys(), vec!["person:p1".to_string()]);
         let (d, _) = s
             .enqueue(
                 NewIntent {
@@ -2242,11 +2306,66 @@ mod tests {
                 t(0),
             )
             .unwrap();
-        assert_eq!(d.subject_key(), None);
-        // A blanked address has no key.
+        assert!(d.subject_keys().is_empty());
+        // An address change that knew the person id carries both keys, so it matches a
+        // later change that names only the id.
+        let (e, _) = s
+            .enqueue(
+                NewIntent {
+                    subject_person_id: Some("p9".into()),
+                    ..add("i5", "carol@x.com")
+                },
+                t(0),
+            )
+            .unwrap();
+        assert_eq!(
+            e.subject_keys(),
+            vec!["address:carol@x.com".to_string(), "person:p9".to_string()]
+        );
+        // Blanking the address leaves the person key.
+        s.transition("i5", IntentState::Cancelled, None, t(1))
+            .unwrap();
+        assert_eq!(
+            s.mark_result_shown("i5", t(1)).unwrap().subject_keys(),
+            vec!["person:p9".to_string()]
+        );
+        // A blanked address with no person id has no key.
         s.transition("i1", IntentState::Cancelled, None, t(1))
             .unwrap();
-        assert_eq!(s.mark_result_shown("i1", t(1)).unwrap().subject_key(), None);
+        assert!(s
+            .mark_result_shown("i1", t(1))
+            .unwrap()
+            .subject_keys()
+            .is_empty());
+    }
+
+    #[test]
+    fn holding_records_the_reason_without_counting_a_retry() {
+        let dir = tempdir().unwrap();
+        let (mut s, _) = open(dir.path(), t(0));
+        s.enqueue(add("i1", "a@x.com"), t(0)).unwrap();
+        let h = s.hold("i1", "too_old").unwrap();
+        assert_eq!(h.state, IntentState::NeedsConfirmation);
+        assert_eq!(h.last_error_kind.as_deref(), Some("too_old"));
+        assert_eq!((h.retries, h.attempts), (0, 0));
+        // Repeating keeps the first reason.
+        assert_eq!(
+            s.hold("i1", "other").unwrap().last_error_kind.as_deref(),
+            Some("too_old")
+        );
+        // A finished intent cannot be held; bad input is refused.
+        s.enqueue(add("i2", "b@x.com"), t(0)).unwrap();
+        s.transition("i2", IntentState::Cancelled, None, t(1))
+            .unwrap();
+        assert!(matches!(
+            s.hold("i2", "x"),
+            Err(IntentError::IllegalTransition { .. })
+        ));
+        assert!(s.hold("i1", "").is_err());
+        assert_eq!(s.hold("nope", "x").unwrap_err(), IntentError::NotFound);
+        drop(s);
+        let (s2, _) = open(dir.path(), t(1));
+        assert_eq!(s2.get("i1").unwrap().state, IntentState::NeedsConfirmation);
     }
 
     #[test]
