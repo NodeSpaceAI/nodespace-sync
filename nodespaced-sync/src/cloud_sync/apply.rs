@@ -7053,6 +7053,38 @@ mod tests {
         }
     }
 
+    /// A tombstone carries the version the row had when it was deleted (a soft delete
+    /// does not bump it), so it can arrive at exactly the version a local edit was based
+    /// on. It still wins and the text is journaled once; applying it again finds no node
+    /// and records nothing more.
+    #[tokio::test]
+    async fn tombstone_at_the_version_a_local_edit_is_based_on_journals_once() {
+        let (ns, dir) = test_ns().await;
+        let journal = test_journal(dir.path());
+        let pe = Arc::new(Mutex::new(PendingEdges::default()));
+        let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
+        local_text(&ns, JID, "edit at the tombstone version").await;
+        let version = ns.get_node(JID).await.unwrap().unwrap().version;
+
+        with_task_journal(journal.clone(), async {
+            for _ in 0..2 {
+                apply_change(&ns, &pe, &oc, tombstone(JID, version, 10))
+                    .await
+                    .unwrap();
+            }
+        })
+        .await;
+
+        assert!(ns.get_node(JID).await.unwrap().is_none());
+        let rows = journal.read_all();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].cause, ConflictCause::DeleteWins);
+        assert_eq!(
+            rows[0].losing_content.as_deref(),
+            Some("edit at the tombstone version")
+        );
+    }
+
     /// A cold page (nothing local) creates every node in one `bulk_create` and
     /// reports the page's max `sync_seq` as the caught-up watermark.
     #[tokio::test]

@@ -8645,6 +8645,37 @@ mod tests {
         assert!(local.calls().is_empty());
     }
 
+    /// A local edit at the SAME cloud version as a tombstone (a soft delete does not bump
+    /// `version`, so no OCC conflict is detected): the push re-probes, sees the tombstone
+    /// and journals nothing (the pull apply records `delete_wins` with the text). Each
+    /// sweep costs a bounded number of requests that does not grow, and nothing is
+    /// recorded as pushed or dropped locally.
+    #[tokio::test]
+    async fn an_edit_at_the_version_of_a_tombstone_is_left_to_the_pull_and_does_not_grow() {
+        const PROBE_TOMBSTONE_AT_BASE: &str =
+            r#"[{"version":1,"modified_at":"2027-01-15T08:00:10+00:00","is_deleted":true}]"#;
+        let (base, seen) =
+            crate::push::test_server::spawn(scripted("[]", PROBE_TOMBSTONE_AT_BASE, (201, "")))
+                .await;
+        let (h, local, _dir) = handling(true);
+        let c = consumer_with(
+            &base,
+            pushnode("n1", Some(1), 2, CLOUD_T - 10),
+            Some(h.clone()),
+            None,
+        );
+
+        c.handle_node_upsert("n1".into(), None).await.unwrap();
+        let first = seen.lock().unwrap().len();
+        c.handle_node_upsert("n1".into(), None).await.unwrap();
+        let per_sweep = seen.lock().unwrap().len() - first;
+
+        assert!(journaled(&h).is_empty(), "the pull apply journals it");
+        assert!(local.calls().is_empty(), "the local node is left for the pull");
+        assert!(first <= 8, "bounded work for one sweep: {first}");
+        assert_eq!(per_sweep, first, "a sweep does not cost more each time");
+    }
+
     // ── Field-wise merge of a move and a text edit made apart ─────────────────────
 
     const BASE_TEXT: &str = "base text";
