@@ -201,6 +201,38 @@ pub async fn list_tenant_members<R: Runtime>(app: AppHandle<R>) -> Result<Vec<Me
         .collect())
 }
 
+/// The error a change that has NOT been applied comes back as, until the People section shows
+/// queued changes itself: a change the daemon only saved, held or cancelled must never read as
+/// done (a queued removal leaves the person with access). `None` when the cloud applied it (or
+/// an older daemon reported no state).
+fn not_applied(what: Change, intent_state: &str) -> Option<String> {
+    let waiting = match what {
+        Change::Add => "the person is not in the workspace yet",
+        Change::Remove => "the person still has access",
+        Change::Role => "the role has not changed",
+    };
+    match intent_state {
+        "" | "applied" => None,
+        "pending" | "sending" => Some(format!(
+            "Saved on this device. It has not been sent yet; {waiting}."
+        )),
+        "needs_confirmation" => {
+            Some("This change needs your confirmation before it is sent.".into())
+        }
+        "cancelled" => {
+            Some("The change was cancelled before it was sent; nothing was changed.".into())
+        }
+        _ => Some(format!("The change was not applied; {waiting}.")),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Change {
+    Add,
+    Remove,
+    Role,
+}
+
 /// Adds a person by email with the role `member` or `tenant_admin` (the latter only for the
 /// owner). The database trims, lowercases and validates the address.
 #[tauri::command]
@@ -210,10 +242,18 @@ pub async fn add_person<R: Runtime>(
     role: String,
 ) -> Result<Added, String> {
     let response = call(&app, "AddPerson", |mut c| async move {
-        c.add_person(AddPersonRequest { email, role }).await
+        c.add_person(AddPersonRequest {
+            email,
+            role,
+            intent_id: String::new(),
+        })
+        .await
     })
     .await?;
     let r = response.into_inner();
+    if let Some(text) = not_applied(Change::Add, &r.intent_state) {
+        return Err(text);
+    }
     Ok(Added {
         outcome: r.outcome,
         email: r.email,
@@ -229,10 +269,17 @@ pub async fn remove_person<R: Runtime>(
     email: String,
 ) -> Result<Removed, String> {
     let response = call(&app, "RemovePerson", |mut c| async move {
-        c.remove_person(RemovePersonRequest { email }).await
+        c.remove_person(RemovePersonRequest {
+            email,
+            intent_id: String::new(),
+        })
+        .await
     })
     .await?;
     let r = response.into_inner();
+    if let Some(text) = not_applied(Change::Remove, &r.intent_state) {
+        return Err(text);
+    }
     Ok(Removed {
         outcome: r.outcome,
         email: r.email,
@@ -249,10 +296,17 @@ pub async fn set_person_role<R: Runtime>(
     person_id: String,
     role: String,
 ) -> Result<(), String> {
-    call(&app, "SetPersonRole", |mut c| async move {
-        c.set_person_role(SetPersonRoleRequest { person_id, role })
-            .await
+    let response = call(&app, "SetPersonRole", |mut c| async move {
+        c.set_person_role(SetPersonRoleRequest {
+            person_id,
+            role,
+            intent_id: String::new(),
+        })
+        .await
     })
     .await?;
-    Ok(())
+    match not_applied(Change::Role, &response.into_inner().intent_state) {
+        Some(text) => Err(text),
+        None => Ok(()),
+    }
 }

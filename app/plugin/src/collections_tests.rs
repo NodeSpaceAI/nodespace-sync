@@ -113,7 +113,8 @@ impl tower::Service<http::Request<tonic::body::BoxBody>> for FakeService {
                     "set_member",
                     format!("{}|{}|{}", r.collection_id, r.person_id, r.permission),
                     MembershipAck {
-                        detail: "ok".into()
+                        detail: "ok".into(),
+                        ..Default::default()
                     }
                 ))
             }
@@ -122,7 +123,8 @@ impl tower::Service<http::Request<tonic::body::BoxBody>> for FakeService {
                     "remove_member",
                     format!("{}|{}", r.collection_id, r.person_id),
                     MembershipAck {
-                        detail: "ok".into()
+                        detail: "ok".into(),
+                        ..Default::default()
                     }
                 ))
             }
@@ -136,7 +138,8 @@ impl tower::Service<http::Request<tonic::body::BoxBody>> for FakeService {
                         "open_collection_to_everyone",
                         r.collection_id,
                         MembershipAck {
-                            detail: "ok".into()
+                            detail: "ok".into(),
+                            ..Default::default()
                         }
                     )
                 )

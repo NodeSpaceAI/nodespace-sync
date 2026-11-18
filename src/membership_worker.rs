@@ -130,6 +130,8 @@ pub struct QueueHandle {
     user_id: String,
     slot: Mutex<Option<(String, IntentStore)>>,
     wake: Notify,
+    /// Bumped whenever the queue changed, for whoever watches it.
+    changed: tokio::sync::watch::Sender<u64>,
 }
 
 /// The open store, held under the queue's lock.
@@ -142,6 +144,7 @@ impl QueueHandle {
             user_id,
             slot: Mutex::new(None),
             wake: Notify::new(),
+            changed: tokio::sync::watch::channel(0).0,
         }
     }
 
@@ -162,6 +165,16 @@ impl QueueHandle {
         }
         MutexGuard::try_map(guard, |slot| slot.as_mut().map(|(_, s)| s))
             .map_err(|_| IntentError::Io("the queue is not open".into()))
+    }
+
+    /// Say the queue changed (a watcher looks again).
+    pub fn notify_changed(&self) {
+        self.changed.send_modify(|n| *n = n.wrapping_add(1));
+    }
+
+    /// A receiver that sees every change of the queue.
+    pub fn subscribe(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.changed.subscribe()
     }
 
     /// Wake the worker now (an intent was recorded, the session changed).
@@ -207,6 +220,9 @@ const PREFLIGHT_VALID: ChronoDuration = ChronoDuration::seconds(60);
 pub struct Worker {
     last_call_at: Option<DateTime<Utc>>,
     last_recheck_at: Option<DateTime<Utc>>,
+    /// What the last answer named (the address as the cloud normalised it, the person id),
+    /// for the verdict that is about to be recorded.
+    identity: Option<(Option<String>, Option<String>)>,
     /// An intent whose preflight just cleared it and when, so a send that waits a second for
     /// spacing does not read the list a second time.
     cleared: Option<(String, DateTime<Utc>)>,
@@ -256,6 +272,23 @@ fn classify_sent(sent: &Sent) -> (MembershipAnswer, Option<String>) {
             (answer, outcome)
         }
     }
+}
+
+/// The address and the person node id the cloud answered an add or a removal with.
+fn body_identity(sent: &Sent) -> (Option<String>, Option<String>) {
+    let Sent::Answer(a) = sent else {
+        return (None, None);
+    };
+    let Ok(v) = serde_json::from_str::<Value>(&a.body) else {
+        return (None, None);
+    };
+    let get = |k: &str| {
+        v.get(k)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    (get("email"), get("person_node_id"))
 }
 
 fn text(v: &Value, key: &str) -> String {
@@ -321,7 +354,12 @@ impl Worker {
     /// Do one thing for the queue (see the module doc).
     pub async fn step<E: ReplayEnv>(&mut self, queue: &QueueHandle, env: &E) -> Step {
         match self.step_inner(queue, env).await {
-            Ok(step) => step,
+            Ok(step) => {
+                if step == Step::Worked {
+                    queue.notify_changed();
+                }
+                step
+            }
             Err(e) => Step::Failed(e.to_string()),
         }
     }
@@ -486,6 +524,7 @@ impl Worker {
         }
         self.last_call_at = Some(sent_at);
         let (answer, outcome) = classify_sent(&sent);
+        self.identity = Some(body_identity(&sent));
         let mut verdict = judge(&intent, &answer, outcome.as_deref());
         let mut shown = answer;
         if verdict == Verdict::ReadThenDecide {
@@ -539,6 +578,7 @@ impl Worker {
                 at: now,
             },
         };
+        let identity = self.identity.take();
         let mut recheck = false;
         let mut refresh = false;
         {
@@ -552,6 +592,9 @@ impl Worker {
             }
             match verdict {
                 Verdict::Applied { outcome } => {
+                    if let Some((email, person)) = identity {
+                        store.record_cloud_identity(id, email.as_deref(), person.as_deref())?;
+                    }
                     store.transition(
                         id,
                         IntentState::Applied,
@@ -560,6 +603,9 @@ impl Worker {
                     )?;
                 }
                 Verdict::AlreadyInEffect { outcome } => {
+                    if let Some((email, person)) = identity {
+                        store.record_cloud_identity(id, email.as_deref(), person.as_deref())?;
+                    }
                     store.transition(id, IntentState::Applied, Some(result(Some(outcome))), now)?;
                 }
                 Verdict::Refused {
@@ -570,8 +616,9 @@ impl Worker {
                     if res.hint.is_none() {
                         res.hint = Some(reason.token().to_string());
                     }
+                    // The role the person already has, for the wording "already a member as ...".
                     if let RefuseReason::AlreadyMemberWithRole(role) = &reason {
-                        res.message = Some(role.clone());
+                        res.outcome = Some(role.clone());
                     }
                     store.transition(id, IntentState::Refused, Some(res), now)?;
                     // The changes made on top of a state that did not happen wait for the author.
@@ -947,6 +994,9 @@ mod tests {
         assert_eq!(r.step().await, Step::Worked);
         let i = r.get("a").await;
         assert_eq!(i.state, IntentState::Applied);
+        // The cloud's own address and person are kept, until the result is seen.
+        assert_eq!(i.cloud_email.as_deref(), Some("a@x.com"));
+        assert_eq!(i.cloud_person_id.as_deref(), Some("p-1"));
         assert_eq!(i.result.unwrap().outcome.as_deref(), Some("added"));
         assert_eq!(r.env.calls(), vec!["add_person"]);
         let (_, args) = r.env.calls.lock().unwrap()[0].clone();
@@ -1272,7 +1322,7 @@ mod tests {
         assert_eq!(i.state, IntentState::Refused);
         let res = i.result.unwrap();
         assert_eq!(res.hint.as_deref(), Some("already_member_with_role"));
-        assert_eq!(res.message.as_deref(), Some("tenant_admin"));
+        assert_eq!(res.outcome.as_deref(), Some("tenant_admin"));
     }
 
     #[tokio::test]
@@ -1686,6 +1736,18 @@ mod tests {
         }
         assert_eq!(waits, vec![5, 5, 8, 16, 32, 64, 128, 256, 300, 300]);
         assert_eq!(*r.env.refreshes.lock().unwrap(), 10);
+    }
+
+    #[tokio::test]
+    async fn a_step_that_changed_something_tells_the_watchers_and_an_idle_one_does_not() {
+        let mut r = rig();
+        let changes = r.queue.subscribe();
+        assert_eq!(r.step().await, Step::Idle);
+        assert!(!changes.has_changed().unwrap(), "idle changes nothing");
+        r.add("a", "a@x.com").await;
+        r.env.push(ok(ADDED));
+        assert_eq!(r.step().await, Step::Worked);
+        assert!(changes.has_changed().unwrap(), "a worked step is announced");
     }
 
     #[tokio::test]
