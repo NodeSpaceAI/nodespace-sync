@@ -17,6 +17,7 @@ import {
   composeCachedView,
   composeRefresh,
   composeView,
+  mayPollIntents,
   mayRefresh,
   readdRole,
   REFRESH_INTERVAL_MS,
@@ -440,5 +441,26 @@ describe('the view from the last good read', () => {
     expect(composeCachedView('me@example.com', cached('owner', { people: false }))).toBeNull();
     expect(composeCachedView('me@example.com', cached('owner', { roster: false }))).toBeNull();
     expect(composeCachedView('me@example.com', null)).toBeNull();
+  });
+});
+
+describe('a failed background read keeps the rows and says they are the last good read', () => {
+  const ready = { kind: 'ready', viewer: 'owner', rows: [] } as const;
+  const down = { ok: false, message: 'down' } as const;
+  it('stamps the time of the last good read when the roster read fails, and keeps an earlier stamp', () => {
+    expect(composeRefresh(ready, 'me@example.com', down, null, 5000)).toEqual({ ...ready, asOf: 5000 });
+    expect(composeRefresh({ ...ready, asOf: 1000 }, 'me@example.com', down, null, 5000)).toEqual({ ...ready, asOf: 1000 });
+    expect(composeRefresh(ready, 'me@example.com', down, null)).toBe(ready);
+  });
+  it('a refused list with a good roster is not offline, and a good read clears the stamp', () => {
+    expect(composeRefresh(ready, 'me@example.com', { ok: true, value: [member({ email: 'me@example.com', role: 'owner' })] }, down, 5000)).toBe(ready);
+    const live = composeRefresh({ ...ready, asOf: 1000 }, 'me@example.com', { ok: true, value: [member({ email: 'me@example.com', role: 'owner' })] }, { ok: true, value: [] }, 5000);
+    expect(live.kind === 'ready' && live.asOf).toBeUndefined();
+  });
+  it('the saved changes are read only while visible and not for a hidden section', () => {
+    expect(mayPollIntents({ kind: 'loading' }, true)).toBe(true);
+    expect(mayPollIntents(ready, true)).toBe(true);
+    expect(mayPollIntents(ready, false)).toBe(false);
+    expect(mayPollIntents({ kind: 'hidden' }, true)).toBe(false);
   });
 });

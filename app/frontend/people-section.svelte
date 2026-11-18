@@ -19,6 +19,7 @@
     composeCachedView,
     composeRefresh,
     composeView,
+    mayPollIntents,
     mayRefresh,
     readdRole,
     REFRESH_INTERVAL_MS,
@@ -80,6 +81,10 @@
   let confirmBox = $state<HTMLElement | null>(null);
   /** The changes saved on this device, read from the daemon (never edited here). */
   let intents = $state<IntentEntry[]>([]);
+  /** The saved change a Cancel, Send anyway, Discard or Dismiss is in flight for: one at a time. */
+  let pendingIntent = $state<string | null>(null);
+  /** When the list was last read from the workspace itself (ms), for the age of a list kept while it cannot be reached. */
+  let lastGoodAt: number | undefined;
   /** Applied changes already on screen for one read: marked as seen on the next. */
   let shownApplied = new Set<string>();
 
@@ -155,9 +160,11 @@
       if (mine === generation) {
         if (background) {
           // A failed refresh keeps the rows; an open confirmation stays (it is checked against the list when confirmed).
-          people = onLoaded(people, composeRefresh(people.view, email, members, list));
+          people = onLoaded(people, composeRefresh(people.view, email, members, list, lastGoodAt));
+          if (members.ok && (list === null || list.ok) && people.view.kind === 'ready') lastGoodAt = Date.now();
         } else {
           people = onLoaded(people, next);
+          if (next.kind === 'ready' && next.asOf === undefined) lastGoodAt = Date.now();
           // A confirmation belongs to the list it was opened on.
           confirming = null;
         }
@@ -167,15 +174,19 @@
     }
   }
 
-  let intentsInFlight = false;
+  /** Bumped when the account changes: a read begun for the old account is dropped when it returns. */
+  let intentsGeneration = 0;
+  let intentsInFlight = -1;
 
   /** Reads the saved changes; a change that just went through brings a re-read of the list, and an applied one already shown is marked as seen. */
   async function loadIntents() {
-    if (intentsInFlight || !signedInEmail) return;
-    intentsInFlight = true;
+    if (!signedInEmail) return;
+    const mine = intentsGeneration;
+    if (intentsInFlight === mine) return;
+    intentsInFlight = mine;
     try {
       const read = await attempt(listIntents);
-      if (!read.ok || !Array.isArray(read.value)) return;
+      if (mine !== intentsGeneration || !read.ok || !Array.isArray(read.value)) return;
       const before = intents;
       intents = read.value;
       if (newlyApplied(before, intents)) refresh();
@@ -186,20 +197,26 @@
         } catch {
           // Seen again on the next read.
         }
+        if (mine !== intentsGeneration) return;
       }
       for (const i of intents) if (i.state === 'applied' && !i.result_shown) shownApplied.add(i.intent_id);
     } finally {
-      intentsInFlight = false;
+      if (intentsInFlight === mine) intentsInFlight = -1;
     }
   }
 
   /** Cancel, send anyway, drop or dismiss one saved change; the daemon's refusal text is shown as it is. */
   async function intentAction(call: (id: string) => Promise<unknown>, id: string) {
+    if (pendingIntent !== null) return;
+    pendingIntent = id;
     people = { ...people, error: null, notice: null };
+    const who = signedInEmail;
     try {
       await call(id);
     } catch (error) {
-      people = onActionRefused(people, failureText(error));
+      if (who === signedInEmail) people = onActionRefused(people, failureText(error));
+    } finally {
+      pendingIntent = null;
     }
     await loadIntents();
     refresh();
@@ -222,7 +239,10 @@
 
   onMount(() => {
     const timer = setInterval(refresh, REFRESH_INTERVAL_MS);
-    const intentTimer = setInterval(() => void loadIntents(), INTENT_POLL_MS);
+    const intentTimer = setInterval(() => {
+      const visible = typeof document === 'undefined' || document.visibilityState !== 'hidden';
+      if (mayPollIntents(people.view, visible)) void loadIntents();
+    }, INTENT_POLL_MS);
     window.addEventListener('focus', refresh);
     document.addEventListener('visibilitychange', refresh);
     return () => {
@@ -242,6 +262,9 @@
       emailInput = '';
       emailError = '';
       intents = [];
+      pendingIntent = null;
+      lastGoodAt = undefined;
+      intentsGeneration++;
       shownApplied = new Set();
       load(email);
       void loadIntents();
@@ -362,16 +385,16 @@
               {#if line.canCancel || line.canConfirm || line.canDiscard || line.canDismiss}
                 <div class="mt-1 flex flex-wrap gap-2">
                   {#if line.canConfirm}
-                    <Button size="sm" variant="default" onclick={() => intentAction(confirmIntent, line.id)}>Send anyway</Button>
+                    <Button size="sm" variant="default" disabled={pendingIntent !== null} onclick={() => intentAction(confirmIntent, line.id)}>Send anyway</Button>
                   {/if}
                   {#if line.canCancel}
-                    <Button size="sm" variant="outline" onclick={() => intentAction(cancelIntent, line.id)}>Cancel change</Button>
+                    <Button size="sm" variant="outline" disabled={pendingIntent !== null} onclick={() => intentAction(cancelIntent, line.id)}>Cancel change</Button>
                   {/if}
                   {#if line.canDiscard}
-                    <Button size="sm" variant="outline" onclick={() => intentAction(discardIntent, line.id)}>Discard</Button>
+                    <Button size="sm" variant="outline" disabled={pendingIntent !== null} onclick={() => intentAction(discardIntent, line.id)}>Discard</Button>
                   {/if}
                   {#if line.canDismiss}
-                    <Button size="sm" variant="outline" onclick={() => intentAction(discardIntent, line.id)}>Dismiss</Button>
+                    <Button size="sm" variant="outline" disabled={pendingIntent !== null} onclick={() => intentAction(discardIntent, line.id)}>Dismiss</Button>
                   {/if}
                 </div>
               {/if}
