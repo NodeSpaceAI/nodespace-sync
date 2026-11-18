@@ -586,6 +586,15 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
             &journal,
         )
         .await;
+        if gate == Gate::Removed {
+            // The workspace is gone for this device: so are the people lists cached from it.
+            super::discard_membership_cache_if_removed(
+                &handles.state_root,
+                &config.user_id,
+                &handles.sync_state,
+            )
+            .await;
+        }
         if gate != Gate::Proceed {
             let terminal = match gate {
                 Gate::Removed => TerminalState::Removed,

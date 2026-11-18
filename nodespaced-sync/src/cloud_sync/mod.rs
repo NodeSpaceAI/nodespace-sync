@@ -60,7 +60,7 @@ use nodespace_core::services::node_service::access_gate::{AlwaysAllowGate, Subtr
 use nodespace_core::NodeService;
 use nodespace_daemon::{DatabaseManager, SubtreeGateFactory};
 use nodespace_sync::conflict_journal::{notice_channel, ConflictNotice};
-use nodespace_sync::state::{PersistedTenantLedger, SyncStateManager};
+use nodespace_sync::state::{PersistedTenantLedger, SyncStateManager, WorkspaceTerminal};
 use tokio::sync::{broadcast, watch, Mutex};
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
@@ -1182,6 +1182,51 @@ pub async fn load_sync_state_for_db(
             .context("persist sync state after DB-epoch check")?;
     }
     Ok(sync_state)
+}
+
+/// When the workspace of a database is removed for this device, drop the people lists cached
+/// from it (they hold other people's addresses). The database is named by its sync-state file
+/// (`sync-state-{user}-{db}.json`); a state saved anywhere else names no database and nothing
+/// is dropped. Best effort: a failure is logged without any address.
+pub(crate) async fn discard_membership_cache_if_removed(
+    state_root: &Path,
+    user_id: &str,
+    sync_state: &Arc<Mutex<SyncStateManager>>,
+) {
+    let (removed, file) = {
+        let st = sync_state.lock().await;
+        (
+            matches!(
+                st.workspace_terminal(),
+                Some(WorkspaceTerminal::Removed | WorkspaceTerminal::RemovedPendingWipe)
+            ),
+            st.file_path().to_path_buf(),
+        )
+    };
+    if !removed {
+        return;
+    }
+    let Some(db_id) = file
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(|n| n.strip_prefix(&format!("sync-state-{user_id}-")))
+        .and_then(|n| n.strip_suffix(".json"))
+        .map(nodespace_sync::private_file::safe_key)
+    else {
+        return;
+    };
+    let root = state_root.to_path_buf();
+    let done = tokio::task::spawn_blocking(move || {
+        nodespace_sync::membership_read_cache::discard_database(&root, &db_id)
+    })
+    .await;
+    match done {
+        Ok(Ok(_)) => {}
+        Ok(Err(e)) => {
+            warn!(error = %e, "could not remove the cached people lists of a removed workspace")
+        }
+        Err(e) => warn!(error = %e, "removing the cached people lists failed"),
+    }
 }
 
 /// Delete `db_id`'s sync-state files: the JSON file, the node table beside it and their

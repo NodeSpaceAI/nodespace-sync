@@ -11,6 +11,7 @@ use chrono::{DateTime, Utc};
 use nodespace_sync::membership_replay::WorkspaceState;
 use nodespace_sync::membership_worker::{self, HttpAnswer, ReplayEnv, Sent, SessionView};
 use nodespace_sync::pull::membership::call_membership_rpc_detailed;
+use nodespace_sync::state::WorkspaceTerminal;
 use serde_json::Value;
 use tracing::warn;
 
@@ -214,15 +215,87 @@ impl CloudSyncSvc {
         let env = SvcEnv::new(self.clone());
         let queue = self.membership_queue.clone();
         let cancel = self.cancel.clone();
+        let svc = self.clone();
         tokio::spawn(async move {
+            // Before anything is replayed: a database that was removed from its workspace leaves
+            // no queue or cached people lists behind, even if it was never opened again.
+            svc.sweep_removed_membership_data().await;
             membership_worker::run(&queue, &env, &cancel).await;
         });
+    }
+
+    /// Drop the queued changes and cached people lists of every registered database whose
+    /// workspace is recorded as removed (or its wipe pending). A database with no sync-state
+    /// file has nothing recorded and is left alone.
+    pub(crate) async fn sweep_removed_membership_data(&self) {
+        let ids: Vec<String> = self
+            .manager
+            .list()
+            .await
+            .databases
+            .into_iter()
+            .map(|l| l.entry.id.to_string())
+            .collect();
+        for id in ids {
+            let on_disk = id == self.default_db_id
+                || super::sync_state_path(&self.state_root, &self.config.user_id, &id).exists();
+            if !on_disk {
+                continue;
+            }
+            let Ok(state) = self.sync_state_of(&id).await else {
+                continue;
+            };
+            let removed = matches!(
+                state.lock().await.workspace_terminal(),
+                Some(WorkspaceTerminal::Removed | WorkspaceTerminal::RemovedPendingWipe)
+            );
+            if removed {
+                self.discard_membership_data(&id).await;
+            }
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_removed_workspace_drops_the_cache_of_its_database_and_no_other() {
+        use nodespace_sync::membership_read_cache::{cache_path, record_people};
+        use nodespace_sync::state::{SyncStateManager, WorkspaceTerminal};
+        for (terminal, gone) in [
+            (None, false),
+            (Some(WorkspaceTerminal::Suspended), false),
+            (Some(WorkspaceTerminal::Removed), true),
+            (Some(WorkspaceTerminal::RemovedPendingWipe), true),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let state =
+                SyncStateManager::load(super::super::sync_state_path(root, "alice", "db-1"))
+                    .unwrap();
+            let state = std::sync::Arc::new(tokio::sync::Mutex::new(state));
+            if let Some(t) = terminal {
+                state.lock().await.set_workspace_terminal(t);
+            }
+            for (acct, db) in [("a1", "db-1"), ("a2", "db-1"), ("a1", "db-2")] {
+                record_people(root, acct, db, "t", acct, vec![], chrono::Utc::now()).unwrap();
+            }
+            super::super::discard_membership_cache_if_removed(root, "alice", &state).await;
+            for (acct, db, mine) in [
+                ("a1", "db-1", true),
+                ("a2", "db-1", true),
+                ("a1", "db-2", false),
+            ] {
+                assert_eq!(
+                    !cache_path(root, acct, db).unwrap().exists(),
+                    gone && mine,
+                    "{terminal:?} {acct} {db}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn a_remembered_status_is_good_only_for_the_same_account_and_workspace_and_for_a_minute() {

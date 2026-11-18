@@ -5788,6 +5788,155 @@ mod tests {
         }
     }
 
+    /// A second registered database, made the active one, with its own cached people list.
+    async fn second_active_database_with_a_cache(
+        svc: &CloudSyncSvc,
+    ) -> (String, std::path::PathBuf) {
+        let second = svc
+            .manager
+            .create("Second".into(), Some(svc.state_root.join("second.db")))
+            .await
+            .unwrap()
+            .id
+            .to_string();
+        *svc.active.lock().await = Some(super::super::ActiveSession {
+            db_id: second.clone(),
+            schema: svc.config.schema.clone(),
+            cancel: None,
+        });
+        let schema = svc.active_schema().await;
+        membership_read_cache::record_people(
+            &svc.state_root,
+            "uid-1",
+            &second,
+            &schema,
+            "uid-1",
+            vec![],
+            Utc::now(),
+        )
+        .unwrap();
+        let path = membership_read_cache::cache_path(&svc.state_root, "uid-1", &second).unwrap();
+        (second, path)
+    }
+
+    #[tokio::test]
+    async fn a_removed_boot_database_does_not_hide_the_cache_of_the_healthy_active_one() {
+        use nodespace_sync::state::WorkspaceTerminal;
+        let (svc, _rx, _d) = people_svc("200 OK", people_body()).await;
+        let (_second, path) = second_active_database_with_a_cache(&svc).await;
+        svc.sync_state
+            .lock()
+            .await
+            .set_workspace_terminal(WorkspaceTerminal::Removed);
+        let got = svc
+            .get_cached_people(Request::new(GetCachedPeopleRequest {}))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(
+            got.has_people,
+            "the active database is healthy: its cache is served"
+        );
+        assert!(path.exists(), "and kept");
+    }
+
+    #[tokio::test]
+    async fn a_removed_active_database_serves_nothing_even_when_the_boot_database_is_healthy() {
+        use nodespace_sync::state::WorkspaceTerminal;
+        let (svc, _rx, _d) = people_svc("200 OK", people_body()).await;
+        let (second, path) = second_active_database_with_a_cache(&svc).await;
+        svc.sync_state_of(&second)
+            .await
+            .unwrap()
+            .lock()
+            .await
+            .set_workspace_terminal(WorkspaceTerminal::Removed);
+        let got = svc
+            .get_cached_people(Request::new(GetCachedPeopleRequest {}))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!got.has_people && !got.has_roster);
+        assert!(!path.exists(), "the removed database's file is dropped");
+    }
+
+    #[tokio::test]
+    async fn the_start_up_sweep_drops_the_membership_files_of_removed_databases_only() {
+        use nodespace_sync::state::WorkspaceTerminal;
+        for terminal in [
+            WorkspaceTerminal::Removed,
+            WorkspaceTerminal::RemovedPendingWipe,
+        ] {
+            let (svc, dir, _rx) = people_svc("200 OK", people_body()).await;
+            // The boot database is healthy and has a cache; a second one is removed and has a
+            // cache and a queue file.
+            let boot = svc.default_db_id.clone();
+            membership_read_cache::record_people(
+                &svc.state_root,
+                "uid-1",
+                &boot,
+                &svc.config.schema,
+                "uid-1",
+                vec![],
+                Utc::now(),
+            )
+            .unwrap();
+            let (second, cache) = second_active_database_with_a_cache(&svc).await;
+            let queue_file = nodespace_sync::membership_intents::intents_path(
+                &svc.state_root,
+                &nodespace_sync::private_file::safe_key(&svc.config.user_id),
+                &second,
+            )
+            .unwrap();
+            svc.membership_queue
+                .lock(&second, Utc::now())
+                .await
+                .unwrap()
+                .enqueue(
+                    nodespace_sync::membership_intents::NewIntent {
+                        intent_id: "i1".into(),
+                        kind: nodespace_sync::membership_intents::IntentKind::AddPerson,
+                        target_address: Some("a@b.com".into()),
+                        target_person_id: None,
+                        role: Some("member".into()),
+                        author_uid: "uid-1".into(),
+                        author_person_id: None,
+                        subject_person_id: None,
+                        schema: "tenant_x".into(),
+                        base: None,
+                    },
+                    Utc::now(),
+                )
+                .unwrap();
+            assert!(queue_file.exists() && cache.exists());
+            {
+                let state = svc.sync_state_of(&second).await.unwrap();
+                let mut st = state.lock().await;
+                st.set_workspace_terminal(terminal);
+                st.save().unwrap();
+            }
+            // A daemon start over the same files.
+            let again = restart_svc(&svc, dir.path()).await;
+            again.start_membership_worker();
+            tokio::time::timeout(std::time::Duration::from_secs(15), async {
+                while cache.exists() || queue_file.exists() {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .expect("starting the worker sweeps the removed database's files");
+            again.cancel.cancel();
+            assert!(
+                !cache.exists(),
+                "{terminal:?}: the removed database's cache is gone"
+            );
+            assert!(!queue_file.exists(), "{terminal:?}: and its queue file");
+            let boot_cache =
+                membership_read_cache::cache_path(&svc.state_root, "uid-1", &boot).unwrap();
+            assert!(boot_cache.exists(), "a healthy database keeps its files");
+        }
+    }
+
     #[tokio::test]
     async fn the_cached_lists_belong_to_the_account_that_read_them() {
         let (svc, _rx, _d) = people_svc("200 OK", people_body()).await;
@@ -12041,6 +12190,59 @@ mod tests {
             })
             .await;
         assert_eq!(started, super::super::first_sync::Started::Running);
+    }
+
+    /// A session whose workspace is recorded as removed drops the people lists cached from it
+    /// as soon as it sees that, without anyone asking for them.
+    #[tokio::test]
+    async fn a_session_that_finds_its_workspace_removed_drops_the_cached_people_lists() {
+        use nodespace_sync::state::WorkspaceTerminal;
+        let auth = crate::auth::fake_worker::FakeWorker::start().await;
+        let jwt = crate::auth::fake_worker::jwt("uid-alice", "alice@example.test");
+        let (svc, _dir) = svc_for_auth_at(&auth, "http://127.0.0.1:1", "tenant_demo").await;
+        crate::sync_settings::set_sync_enabled(&svc.node_service, true)
+            .await
+            .unwrap();
+        svc.token_store
+            .set(TokenEntry {
+                access_token: jwt,
+                refresh_token: Some("rt".into()),
+                expires_at: Utc::now() + ChronoDuration::seconds(600),
+            })
+            .await;
+        let db = svc.default_db_id.clone();
+        let mut removed = SyncStateManager::load(super::super::sync_state_path(
+            &svc.state_root,
+            &svc.config.user_id,
+            &db,
+        ))
+        .unwrap();
+        removed.set_workspace_terminal(WorkspaceTerminal::Removed);
+        removed.save().unwrap();
+        membership_read_cache::record_people(
+            &svc.state_root,
+            "uid-alice",
+            &db,
+            "tenant_demo",
+            "uid-alice",
+            vec![],
+            Utc::now(),
+        )
+        .unwrap();
+        let cache = membership_read_cache::cache_path(&svc.state_root, "uid-alice", &db).unwrap();
+        assert!(cache.exists());
+        start_session(
+            &svc,
+            svc.handles_for(Arc::new(Mutex::new(removed)), svc.config.schema.clone()),
+        )
+        .await;
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            while cache.exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the session dropped the cached lists of the removed workspace");
     }
 
     /// A status a live session publishes (the catch-up, the socket's progress).

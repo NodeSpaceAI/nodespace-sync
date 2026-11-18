@@ -1063,6 +1063,25 @@ mod tests {
     }
 
     #[test]
+    fn the_random_part_of_a_temp_file_name_never_contains_a_dot() {
+        // The orphan sweep reads `{account}.{db}.{random}` as exactly three dot-separated parts.
+        let dir = tempdir().unwrap();
+        for _ in 0..500 {
+            let f = tempfile::Builder::new()
+                .prefix(&temp_prefix("acct", "db-1"))
+                .suffix(".tmp")
+                .tempfile_in(dir.path())
+                .unwrap();
+            let name = f.path().file_name().unwrap().to_string_lossy().into_owned();
+            let rest = name
+                .strip_prefix("membership-reads-tmp-")
+                .and_then(|r| r.strip_suffix(".tmp"))
+                .unwrap();
+            assert_eq!(rest.split('.').count(), 3, "{name}");
+        }
+    }
+
+    #[test]
     fn a_crashed_first_write_leaves_no_temp_file_behind_a_database_discard() {
         let dir = tempdir().unwrap();
         // An account whose first write crashed: a temp file and no main file.
