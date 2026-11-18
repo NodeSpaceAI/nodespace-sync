@@ -3800,147 +3800,145 @@ async fn apply_node_upsert_inner(
         }
     }
 
-    // The node is now written. Flag it as a possible duplicate if a
-    // uniqueness-flagged field collides with an existing local node (ADR-065,
-    // suggest-don't-block). This runs strictly AFTER the write and never changes
-    // the apply outcome — a collision only adds a local marker; it never blocks,
-    // skips, or reverses the write, so a benign duplicate can't wedge the cursor.
-    mark_possible_duplicate(ns, id, core).await;
+    // A node colliding with another on a unique field is already journaled by now:
+    // `create_node` / `update_node` run core's post-commit collision detection,
+    // errors swallowed, so the record exists at apply time. The batched path
+    // writes through `bulk_create` / `bulk_update`, which run no such check, and
+    // journals through [`journal_unique_collisions`] instead.
     Ok(UpsertApplied::Written(landed))
 }
 
-/// Boolean property key, under a node's type-namespaced properties, that flags it
-/// as a possible duplicate: it shares a uniqueness-flagged value with an existing
-/// local node (ADR-065, suggest-don't-block). Local-only and value-free — the UI
-/// re-runs the uniqueness lookup at display time to name WHICH node is duplicated,
-/// so only the presence of the flag is stored. See [`mark_possible_duplicate`].
-const POSSIBLE_DUPLICATE_KEY: &str = "_possible_duplicate";
-
-/// After a pulled node has been written, flag it as a *possible duplicate* when
-/// one of its type's uniqueness-flagged fields collides with an existing local
-/// node.
+/// After a pulled node has been written, journal a `UniqueFieldCollision` conflict
+/// record for every uniqueness-flagged field of its type that collides with another
+/// local node: the same record, id and evidence as core's post-commit detection after
+/// `create_node` / `update_node` (ADR-068), which the batched apply's `bulk_create` /
+/// `bulk_update` do not run. A uniqueness collision is surfaced, never rejected.
 ///
-/// Strictly additive and side-effect-free on the write path (ADR-065): the node
-/// has ALREADY been written when this runs, and a collision only sets a local
-/// marker — it never blocks, skips, or reverses the apply. Two devices that each
-/// created the same person offline must both end up holding both nodes with a
-/// non-blocking indicator, not a stuck cursor, so every error here is swallowed:
-/// a failed scan leaves the write intact.
+/// Strictly after the write and never part of the apply outcome: the node is already
+/// committed, and every error here (schema lookup, collision lookup, journal write)
+/// is logged and swallowed, so a failed scan or journal write can neither fail the
+/// apply nor stall the cursor. Nothing is stamped on the node, so it touches no
+/// version, no `modified_at`, no event and nothing pushed.
 ///
-/// The marker is a raw `json_set` on the local store (see
-/// [`set_possible_duplicate_marker`]) that touches neither `version` nor
-/// `modified_at` and emits no domain event, so it never perturbs the LWW / echo
-/// state or pushes to the cloud — the flag stays on THIS device (the tenant schema
-/// carries no such field). Setting it again is a harmless no-op, so re-applying or
-/// re-scanning a converged pair neither loops nor churns the version.
+/// Idempotent: the record id is derived from the sorted participant ids and
+/// `{type}.{field}`, and the journal upserts on it. A page applied again finds the
+/// same record and only bumps its occurrence count; a record the user resolved or
+/// dismissed is not reopened.
 ///
-/// **Deliberately NOT delegated to core's `NodeService::mark_possible_duplicates`**,
-/// a same-purpose scan-and-mark primitive core ships for exactly this convergence
-/// case. Evaluated for consolidation and rejected: the two policies differ in ways
-/// that would change observable apply behavior, not just its implementation —
-/// core's primitive marks **both** the incoming node and every node it collides
-/// with (this hook marks only the incoming node), checks **every**
-/// uniqueness-flagged field before writing anything (this hook stops at the first
-/// collision — immaterial today with a single unique field, `person.email`, but
-/// not equivalent in general), and **propagates** lookup errors to its caller,
-/// where this hook swallows every error by design (the paragraph above — a
-/// best-effort background hook must never let a scan failure surface as a sync
-/// problem). Both already resolve a collision through the identical
-/// `find_conflicting_unique` store call and the identical
-/// `_possible_duplicate`/`local_only` property path, so those are not the gap —
-/// the marking-scope, field-coverage, and error-handling policies are. Swapping
-/// this call site for core's primitive without first reconciling that policy (or
-/// adding a thin caller-side adapter that restricts it to incoming-node-only,
-/// first-field, swallow-errors semantics) would silently start flagging the
-/// existing local node too. Left as a deliberate duplicate rather than forced
-/// into a false DRY merge.
-async fn mark_possible_duplicate(ns: &Arc<NodeService>, id: &str, core: &nodespace_core::Node) {
-    // Uniqueness is a per-type schema rule; resolve the type's flagged fields once,
-    // keeping each field's case-fold flag for the conflict query. No schema, or no
-    // unique field (the common case — only person.email is unique today), means
-    // there is nothing to scan, so this fast-paths out before any duplicate lookup.
-    // Enumerating the schema's `unique` / `uniqueCaseInsensitive` fields keeps the
-    // scan generic across any type that gains a unique field.
-    let unique_fields = match ns.get_schema_node(&core.node_type).await {
-        Ok(Some(schema)) => schema
-            .fields
-            .into_iter()
-            .filter(|f| f.unique.unwrap_or(false) || f.unique_case_insensitive.unwrap_or(false))
-            .map(|f| (f.name, f.unique_case_insensitive.unwrap_or(false)))
-            .collect::<Vec<_>>(),
-        Ok(None) => return,
-        Err(e) => {
-            debug!(node_id = %id, error = %e, "possible-duplicate: schema lookup failed (sync unaffected)");
-            return;
-        }
-    };
-    if unique_fields.is_empty() {
-        return;
+/// Mirrors core's `detect_unique_field_collisions` (crate-private there) built from
+/// the public pieces it uses: the `extends`-chain field resolution, the shared
+/// `find_conflicting_unique` predicate, `deterministic_conflict_id` and
+/// `record_conflict`. Core's version stays the one place that decides what a
+/// collision is; this one only has to call it on the batched path.
+async fn journal_unique_collisions(
+    ns: &Arc<NodeService>,
+    core: &nodespace_core::Node,
+    scan: &mut CollisionScan,
+) {
+    if let Err(e) = try_journal_unique_collisions(ns, core, scan).await {
+        warn!(node_id = %core.id, error = %e, "unique-field collision journaling failed (apply unaffected)");
     }
+}
 
-    // Node properties are namespaced by type: `{ "<type>": { "<field>": ... } }`.
-    let type_props = core.properties.get(&core.node_type);
-    for (field, case_insensitive) in &unique_fields {
-        let Some(value) = type_props
-            .and_then(|p| p.get(field))
+/// What one batched page's collision scan remembers: the unique fields of each type
+/// (resolved once per type, not per row) and the conflict records already journaled
+/// by this page, so two colliding rows of one page record their conflict once and
+/// its occurrence count stays 1, as on the per-row path.
+#[derive(Default)]
+struct CollisionScan {
+    /// node type -> (field name, bucket the value lives under, case-insensitive).
+    unique_fields: HashMap<String, Vec<(String, String, bool)>>,
+    journaled: HashSet<String>,
+}
+
+async fn try_journal_unique_collisions(
+    ns: &Arc<NodeService>,
+    core: &nodespace_core::Node,
+    scan: &mut CollisionScan,
+) -> Result<(), String> {
+    use nodespace_core::models::ConflictKind;
+
+    if !scan.unique_fields.contains_key(&core.node_type) {
+        // Resolved through the `extends` chain: a field a type inherits (a subtype
+        // of `person` inherits its unique `email`) is flagged on the ancestor and
+        // its value lives under the ancestor's bucket. A type without a schema
+        // yields no fields. A failed lookup is not cached, so the next row retries.
+        let (fields, owners, _chain) = ns
+            .resolve_field_owners(&core.node_type)
+            .await
+            .map_err(|e| e.to_string())?;
+        let resolved = fields
+            .iter()
+            .filter(|f| f.unique.unwrap_or(false) || f.unique_case_insensitive.unwrap_or(false))
+            .map(|f| {
+                (
+                    f.name.clone(),
+                    owners
+                        .get(&f.name)
+                        .cloned()
+                        .unwrap_or_else(|| core.node_type.clone()),
+                    f.unique_case_insensitive.unwrap_or(false),
+                )
+            })
+            .collect();
+        scan.unique_fields.insert(core.node_type.clone(), resolved);
+    }
+    let unique_fields = scan.unique_fields[&core.node_type].clone();
+    for (field_name, bucket, case_insensitive) in &unique_fields {
+        let bucket = bucket.as_str();
+        let Some(value) = core
+            .properties
+            .get(bucket)
+            .and_then(|p| p.get(field_name))
             .and_then(|v| v.as_str())
         else {
-            continue; // absent or non-string — nothing to collide on
+            continue; // absent or non-string: nothing to collide on
         };
         if value.trim().is_empty() {
             continue; // empty values are never a duplicate
         }
-        // The SAME store predicate create-time uses, so create and convergence agree
-        // on what a duplicate is — but excluding the just-applied node, so a real
-        // OTHER conflict is found deterministically rather than by scan order.
-        match ns
+        let Some(other) = ns
             .store()
             .find_conflicting_unique(
                 &core.node_type,
-                // Bucket = the type itself: `get_schema_node` above lists the
-                // type's own declared fields, whose values live under that type's
-                // namespace (only an `extends`-inherited field is bucketed under
-                // an ancestor).
-                &core.node_type,
-                field,
+                bucket,
+                field_name,
                 value,
-                Some(id),
+                Some(&core.id),
                 *case_insensitive,
             )
             .await
-        {
-            Ok(Some(_other)) => {
-                set_possible_duplicate_marker(ns, id, &core.node_type).await;
-                return; // one indicator per node is enough
-            }
-            Ok(None) => {}
-            Err(e) => {
-                debug!(node_id = %id, field = %field, error = %e, "possible-duplicate: lookup failed (sync unaffected)");
-            }
+            .map_err(|e| e.to_string())?
+        else {
+            continue;
+        };
+        let node_ids = vec![core.id.clone(), other];
+        let id = nodespace_core::services::node_service::deterministic_conflict_id(
+            ConflictKind::UniqueFieldCollision,
+            &node_ids,
+            &format!("{}.{}", core.node_type, field_name),
+        );
+        if !scan.journaled.insert(id.clone()) {
+            continue; // the other row of this page already recorded it
         }
+        let detail = serde_json::json!({
+            "node_type": core.node_type,
+            "field": field_name,
+            "value": value,
+            "case_insensitive": *case_insensitive,
+        });
+        ns.store()
+            .record_conflict(
+                &id,
+                ConflictKind::UniqueFieldCollision,
+                &node_ids,
+                detail,
+                None,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
     }
-}
-
-/// Set the local-only `_possible_duplicate` boolean flag on node `id` under its
-/// type namespace.
-///
-/// Written via `set_property_bool` — a raw `json_set` UPDATE that does NOT bump
-/// `version` or `modified_at` and emits no domain event (the same local-bookkeeping
-/// pattern as `_seed.user_modified`), so the indicator never perturbs the LWW /
-/// echo state or pushes to the cloud. Idempotent (setting `true` again is a no-op)
-/// and best-effort — a marker-write failure must never break sync.
-async fn set_possible_duplicate_marker(ns: &Arc<NodeService>, id: &str, node_type: &str) {
-    // The type namespace already exists (the value we matched on lives under it), so
-    // json_set can create the leaf flag beneath it.
-    let path = format!("$.{node_type}.{POSSIBLE_DUPLICATE_KEY}");
-    match ns.store().set_property_bool(id, &path, true).await {
-        Ok(()) => {
-            debug!(node_id = %id, "possible-duplicate: flagged converged node (local-only, non-blocking)")
-        }
-        Err(e) => {
-            debug!(node_id = %id, error = %e, "possible-duplicate: marker write failed (sync unaffected)")
-        }
-    }
+    Ok(())
 }
 
 /// Substring the local store embeds in the error it raises when it PERMANENTLY
@@ -4237,8 +4235,7 @@ pub async fn apply_node_upserts_batched(
     }
 
     // Types in this page that carry a uniqueness-flagged field. Only rows of these
-    // types can produce a possible-duplicate marker (ADR-065), so the read-only
-    // collision scan after the writes is confined to them rather than every row of
+    // types can collide (ADR-065), so the read-only collision scan after the writes is confined to them rather than every row of
     // a large cold pull. Resolved once per distinct type here, not per row.
     let mut dup_types: HashSet<String> = HashSet::new();
     {
@@ -4250,8 +4247,10 @@ pub async fn apply_node_upserts_batched(
             if node.is_deleted || !seen.insert(node.node_type.as_str()) {
                 continue;
             }
-            if let Ok(Some(schema)) = ns.get_schema_node(&node.node_type).await {
-                if schema.fields.iter().any(|f| {
+            // Through the `extends` chain, so a subtype of a type that owns the
+            // unique field is covered.
+            if let Ok((fields, _, _)) = ns.resolve_field_owners(&node.node_type).await {
+                if fields.iter().any(|f| {
                     f.unique.unwrap_or(false) || f.unique_case_insensitive.unwrap_or(false)
                 }) {
                     dup_types.insert(node.node_type.clone());
@@ -4273,8 +4272,9 @@ pub async fn apply_node_upserts_batched(
     // 2) Partition in-memory using the SAME gate as the per-row path.
     let mut creates: Vec<nodespace_core::Node> = Vec::new();
     let mut updates: Vec<(String, NodeUpdate)> = Vec::new();
-    // Written nodes of a uniqueness-flagged type, scanned for possible duplicates
-    // once the batched writes have committed (mirrors the per-row apply's marker).
+    // Written nodes of a uniqueness-flagged type, scanned for collisions once the
+    // batched writes have committed and journaled (the per-row apply gets this from
+    // core's `create_node` / `update_node`).
     let mut dup_targets: Vec<nodespace_core::Node> = Vec::new();
     // Superseded edits from a version-tie overwrite, journaled only AFTER
     // `bulk_update` succeeds (a fallback records its own — no double-write).
@@ -4516,12 +4516,13 @@ pub async fn apply_node_upserts_batched(
     // delivers edges while the nodes come by the catch-up) waits in the buffer; the
     // per-row path attaches it when the node lands, so the batched path must too.
     drain_pending_edges_for(ns, pending_edges, order_cache, &landed).await;
-    // Now that the writes have committed, flag any converged duplicates (ADR-065).
-    // Strictly additive and confined to uniqueness-flagged rows: it never blocks or
-    // reverses a committed write, so a benign duplicate landing on the reconnect
-    // fast path gets the same non-blocking indicator as the live path.
+    // Now that the writes have committed, journal any duplicate the page carried
+    // (ADR-068), as `create_node` / `update_node` do for the per-row path.
+    // Confined to rows of a uniqueness-flagged type; it never blocks or reverses a
+    // committed write.
+    let mut scan = CollisionScan::default();
     for core in &dup_targets {
-        mark_possible_duplicate(ns, &core.id, core).await;
+        journal_unique_collisions(ns, core, &mut scan).await;
     }
 
     // 4) Tombstone deletes are rare (a fresh cold pull carries none). Apply per-row —
@@ -10237,15 +10238,6 @@ mod tests {
         }
     }
 
-    /// Read the local-only `_possible_duplicate` boolean flag off a person node.
-    async fn marker_of(ns: &Arc<NodeService>, id: &str) -> Option<bool> {
-        let node = ns.get_node(id).await.unwrap().unwrap();
-        node.properties
-            .get("person")
-            .and_then(|p| p.get(POSSIBLE_DUPLICATE_KEY))
-            .and_then(|v| v.as_bool())
-    }
-
     /// The acceptance criterion: two persons sharing a unique email, applied via the
     /// pull path, BOTH land and every apply returns `Ok(true)` (cursor advances). A
     /// uniqueness collision must NEVER reject, skip, or roll back a synced write —
@@ -10308,222 +10300,306 @@ mod tests {
         );
     }
 
-    /// After a colliding node is applied, it carries the `_possible_duplicate`
-    /// boolean flag.
-    #[tokio::test]
-    async fn applied_duplicate_is_marked() {
-        let dir = tempfile::tempdir().unwrap();
-        let ns = sync_ns(dir.path()).await;
-        let pending_edges = Arc::new(Mutex::new(PendingEdges::default()));
-        let order_cache: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
+    // ---- a pulled duplicate is journaled at apply time ----------------------
 
-        // An existing local person, then a colliding one arrives via pull.
+    const EXISTING_ALICE: &str = "00000000-0000-4000-8000-000000b00016";
+    const PULLED_ALICE: &str = "00000000-0000-4000-8000-000000b00007";
+
+    async fn create_local_alice(ns: &Arc<NodeService>) {
         ns.create_node(Node::new_with_id(
-            "00000000-0000-4000-8000-000000b00016".into(),
+            EXISTING_ALICE.into(),
             "person".into(),
             String::new(),
             serde_json::json!({ "person": { "first_name": "Alice", "email": "a@x.com" } }),
         ))
         .await
         .unwrap();
+    }
 
-        apply_change(
-            &ns,
-            &pending_edges,
-            &order_cache,
-            person_upsert(
-                "00000000-0000-4000-8000-000000b00007",
-                "Alice (dup)",
-                "a@x.com",
-                1,
-            ),
+    /// Every open unique-field collision record in the local journal.
+    async fn collision_records(
+        ns: &Arc<NodeService>,
+    ) -> Vec<nodespace_core::models::ConflictRecord> {
+        ns.list_conflicts(
+            Some(nodespace_core::models::ConflictStatus::Open),
+            Some(nodespace_core::models::ConflictKind::UniqueFieldCollision),
+            None,
         )
         .await
-        .unwrap();
+        .unwrap()
+    }
 
+    fn assert_alice_record(rec: &nodespace_core::models::ConflictRecord) {
+        let mut ids = rec.node_ids.clone();
+        ids.sort();
+        let mut want = vec![EXISTING_ALICE.to_string(), PULLED_ALICE.to_string()];
+        want.sort();
+        assert_eq!(ids, want, "the record names both participants");
+        assert_eq!(rec.detail["node_type"], "person");
+        assert_eq!(rec.detail["field"], "email");
+        assert_eq!(rec.detail["value"], "a@x.com");
+    }
+
+    /// A node pulled one at a time that collides with an existing local node on a
+    /// unique field is journaled during the apply, once; applying the same row
+    /// again adds no second record.
+    #[tokio::test]
+    async fn per_row_pull_of_a_duplicate_journals_one_record_at_apply() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = sync_ns(dir.path()).await;
+        let pe = Arc::new(Mutex::new(PendingEdges::default()));
+        let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
+        create_local_alice(&ns).await;
+        // The local create journals nothing: there is no second node yet.
+        assert!(collision_records(&ns).await.is_empty());
+
+        for _ in 0..2 {
+            apply_change(
+                &ns,
+                &pe,
+                &oc,
+                person_upsert(PULLED_ALICE, "Alice (dup)", "a@x.com", 1),
+            )
+            .await
+            .unwrap();
+        }
+        let records = collision_records(&ns).await;
+        assert_eq!(records.len(), 1, "one record, however often it is applied");
+        assert_alice_record(&records[0]);
+    }
+
+    /// The reconnect fast path (batched replay) journals a pulled duplicate too:
+    /// one colliding with a local node and one colliding with another node of the
+    /// same page. Re-applying the page adds no record.
+    #[tokio::test]
+    async fn batched_pull_of_a_duplicate_journals_one_record_at_apply() {
+        let (ns, _dir) = test_ns().await;
+        let pe = Arc::new(Mutex::new(PendingEdges::default()));
+        let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
+        create_local_alice(&ns).await;
+
+        let page = |rows: Vec<(&str, &str, &str)>| -> Vec<RemoteApply> {
+            rows.into_iter()
+                .enumerate()
+                .map(|(i, (id, name, email))| {
+                    let mut c = person_upsert(id, name, email, 1);
+                    if let RemoteApply::NodeUpsert { node } = &mut c {
+                        node.sync_seq = 10 + i as i64;
+                    }
+                    c
+                })
+                .collect()
+        };
+        let rows = vec![
+            (PULLED_ALICE, "Alice (dup)", "a@x.com"),
+            ("00000000-0000-4000-8000-000000c0001e", "Bob", "b@x.com"),
+            (
+                "00000000-0000-4000-8000-000000c0001f",
+                "Bob (dup)",
+                "B@x.com",
+            ),
+        ];
+        for pass in 0..2 {
+            let out = apply_node_upserts_batched(&ns, &pe, &oc, &page(rows.clone())).await;
+            assert!(!out.halted, "a uniqueness collision never halts the page");
+            if pass == 0 {
+                // Two colliding rows of one page each find the other; the record is
+                // still written once, so it counts one occurrence, as per-row does.
+                let first = collision_records(&ns).await;
+                assert!(
+                    first.iter().all(|r| r.occurrences == 1),
+                    "first apply counts one occurrence: {first:?}"
+                );
+            }
+        }
+        let records = collision_records(&ns).await;
         assert_eq!(
-            marker_of(&ns, "00000000-0000-4000-8000-000000b00007").await,
-            Some(true),
-            "the converged node is flagged as a possible duplicate"
+            records.len(),
+            2,
+            "one record per colliding pair: {records:?}"
+        );
+        let alice = records
+            .iter()
+            .find(|r| r.node_ids.contains(&PULLED_ALICE.to_string()))
+            .expect("the pull-vs-local collision is journaled");
+        assert_alice_record(alice);
+        assert!(
+            records.iter().any(|r| r
+                .node_ids
+                .contains(&"00000000-0000-4000-8000-000000c0001f".to_string())
+                && r.node_ids
+                    .contains(&"00000000-0000-4000-8000-000000c0001e".to_string())),
+            "the within-page collision (case-insensitive) is journaled"
         );
     }
 
-    /// A unique value that doesn't collide, and an empty value, set no marker.
+    /// A person already held locally whose email, in a newer cloud row of a batched
+    /// page, changes to another local person's is journaled: the update branch scans
+    /// too.
     #[tokio::test]
-    async fn non_colliding_or_empty_value_sets_no_marker() {
-        let dir = tempfile::tempdir().unwrap();
-        let ns = sync_ns(dir.path()).await;
-        let pending_edges = Arc::new(Mutex::new(PendingEdges::default()));
-        let order_cache: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
-
+    async fn batched_pull_that_updates_a_row_into_a_duplicate_journals_it() {
+        let (ns, _dir) = test_ns().await;
+        let pe = Arc::new(Mutex::new(PendingEdges::default()));
+        let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
+        create_local_alice(&ns).await;
         ns.create_node(Node::new_with_id(
-            "00000000-0000-4000-8000-000000b00016".into(),
+            PULLED_ALICE.into(),
             "person".into(),
+            String::new(),
+            serde_json::json!({ "person": { "first_name": "Al", "email": "al@x.com" } }),
+        ))
+        .await
+        .unwrap();
+        assert!(collision_records(&ns).await.is_empty());
+
+        let mut row = person_upsert(PULLED_ALICE, "Alice (dup)", "a@x.com", 5);
+        if let RemoteApply::NodeUpsert { node } = &mut row {
+            node.sync_seq = 10;
+        }
+        let out = apply_node_upserts_batched(&ns, &pe, &oc, &[row]).await;
+        assert!(!out.halted);
+        assert_eq!(
+            ns.get_node(PULLED_ALICE).await.unwrap().unwrap().properties["person"]["email"],
+            "a@x.com",
+            "the update applied"
+        );
+        let records = collision_records(&ns).await;
+        assert_eq!(records.len(), 1, "{records:?}");
+        assert_alice_record(&records[0]);
+        assert_eq!(records[0].occurrences, 1);
+    }
+
+    /// A subtype that inherits `person`'s unique email through `extends` is scanned:
+    /// the field is flagged on the ancestor and its value lives in the ancestor's
+    /// bucket.
+    #[tokio::test]
+    async fn batched_pull_journals_a_collision_on_an_inherited_unique_field() {
+        let (ns, _dir) = test_ns().await;
+        let pe = Arc::new(Mutex::new(PendingEdges::default()));
+        let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
+        nodespace_core::schema::handle_create_schema(
+            &ns,
+            serde_json::json!({
+                "name": "contact-person",
+                "extends": "person",
+                "fields": [{ "name": "nickname", "type": "text", "protection": "user", "indexed": false }]
+            }),
+        )
+        .await
+        .unwrap();
+        ns.create_node(Node::new_with_id(
+            EXISTING_ALICE.into(),
+            "contact-person".into(),
             String::new(),
             serde_json::json!({ "person": { "first_name": "Alice", "email": "a@x.com" } }),
         ))
         .await
         .unwrap();
+        let mut row: RemoteApply = RemoteApply::NodeUpsert {
+            node: Box::new(
+                serde_json::from_value(serde_json::json!({
+                    "id": PULLED_ALICE,
+                    "node_type": "contact-person",
+                    "content": "",
+                    "properties": { "person": { "first_name": "Alice (dup)", "email": "a@x.com" } },
+                    "version": 1,
+                    "sync_seq": 10,
+                }))
+                .unwrap(),
+            ),
+        };
+        if let RemoteApply::NodeUpsert { node } = &mut row {
+            node.sync_seq = 10;
+        }
+        let out = apply_node_upserts_batched(&ns, &pe, &oc, &[row]).await;
+        assert!(!out.halted);
+        let records = collision_records(&ns).await;
+        assert_eq!(records.len(), 1, "{records:?}");
+        assert_eq!(records[0].detail["node_type"], "contact-person");
+        assert_eq!(records[0].detail["field"], "email");
+    }
 
-        // A different email — no collision.
+    /// A journal that cannot be written never fails or stalls the apply: the page
+    /// still applies, nothing halts, and both nodes are present.
+    #[tokio::test]
+    async fn batched_pull_still_applies_when_the_journal_write_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = sync_ns(dir.path()).await;
+        let pe = Arc::new(Mutex::new(PendingEdges::default()));
+        let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
+        create_local_alice(&ns).await;
+        {
+            let conn = rusqlite::Connection::open(dir.path().join("db")).unwrap();
+            conn.execute_batch("DROP TABLE conflict_participant")
+                .unwrap();
+        }
+        let mut dup = person_upsert(PULLED_ALICE, "Alice (dup)", "a@x.com", 1);
+        if let RemoteApply::NodeUpsert { node } = &mut dup {
+            node.sync_seq = 10;
+        }
+        let out = apply_node_upserts_batched(&ns, &pe, &oc, &[dup]).await;
+        assert!(!out.halted, "a failed journal write never halts the page");
+        assert!(ns.get_node(PULLED_ALICE).await.unwrap().is_some());
+    }
+
+    /// The same for a row applied on its own.
+    #[tokio::test]
+    async fn per_row_pull_still_applies_when_the_journal_write_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = sync_ns(dir.path()).await;
+        let pe = Arc::new(Mutex::new(PendingEdges::default()));
+        let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
+        create_local_alice(&ns).await;
+        {
+            let conn = rusqlite::Connection::open(dir.path().join("db")).unwrap();
+            conn.execute_batch("DROP TABLE conflict_participant")
+                .unwrap();
+        }
+        let applied = apply_change(
+            &ns,
+            &pe,
+            &oc,
+            person_upsert(PULLED_ALICE, "Alice (dup)", "a@x.com", 1),
+        )
+        .await;
+        assert_eq!(applied.map(|a| a.durable), Ok(true));
+        assert!(ns.get_node(PULLED_ALICE).await.unwrap().is_some());
+    }
+
+    /// A pulled node whose unique value matches nothing, or is empty, journals
+    /// nothing.
+    #[tokio::test]
+    async fn non_colliding_or_empty_pull_journals_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = sync_ns(dir.path()).await;
+        let pe = Arc::new(Mutex::new(PendingEdges::default()));
+        let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
+        create_local_alice(&ns).await;
         apply_change(
             &ns,
-            &pending_edges,
-            &order_cache,
+            &pe,
+            &oc,
             person_upsert("00000000-0000-4000-8000-000000c00002", "Bob", "b@x.com", 1),
         )
         .await
         .unwrap();
-        assert!(
-            marker_of(&ns, "00000000-0000-4000-8000-000000c00002")
-                .await
-                .is_none(),
-            "a non-colliding unique value is never marked"
-        );
-
-        // An empty email — never a duplicate, even against the empty string.
         apply_change(
             &ns,
-            &pending_edges,
-            &order_cache,
+            &pe,
+            &oc,
             person_upsert("00000000-0000-4000-8000-000000c00011", "Carol", "", 1),
         )
         .await
         .unwrap();
-        assert!(
-            marker_of(&ns, "00000000-0000-4000-8000-000000c00011")
-                .await
-                .is_none(),
-            "an empty unique value is never marked"
-        );
-    }
-
-    /// The fix that makes the indicator side-effect-free: setting the marker must
-    /// NOT bump the node's `version` (nor perturb sync state), and re-scanning a
-    /// converged pair is an idempotent no-op that never loops or re-churns.
-    #[tokio::test]
-    async fn marker_write_does_not_bump_version_and_is_idempotent() {
-        let dir = tempfile::tempdir().unwrap();
-        let ns = sync_ns(dir.path()).await;
-
-        ns.create_node(Node::new_with_id(
-            "00000000-0000-4000-8000-000000b00016".into(),
-            "person".into(),
-            String::new(),
-            serde_json::json!({ "person": { "first_name": "Alice", "email": "a@x.com" } }),
-        ))
+        apply_change(
+            &ns,
+            &pe,
+            &oc,
+            person_upsert("00000000-0000-4000-8000-000000c00012", "Dan", "", 1),
+        )
         .await
         .unwrap();
-        ns.create_node(Node::new_with_id(
-            "00000000-0000-4000-8000-000000b00007".into(),
-            "person".into(),
-            String::new(),
-            serde_json::json!({ "person": { "first_name": "Alice (dup)", "email": "a@x.com" } }),
-        ))
-        .await
-        .unwrap();
-
-        // Capture the version BEFORE any marker is written.
-        let core = ns
-            .get_node("00000000-0000-4000-8000-000000b00007")
-            .await
-            .unwrap()
-            .unwrap();
-        let version_before = core.version;
-        assert!(
-            marker_of(&ns, "00000000-0000-4000-8000-000000b00007")
-                .await
-                .is_none(),
-            "not marked yet"
-        );
-
-        // Mark it — the flag is set but the version must be untouched.
-        mark_possible_duplicate(&ns, "00000000-0000-4000-8000-000000b00007", &core).await;
-        assert_eq!(
-            marker_of(&ns, "00000000-0000-4000-8000-000000b00007").await,
-            Some(true),
-            "flag is set"
-        );
-        assert_eq!(
-            ns.get_node("00000000-0000-4000-8000-000000b00007")
-                .await
-                .unwrap()
-                .unwrap()
-                .version,
-            version_before,
-            "the marker write must NOT bump the node version"
-        );
-
-        // Re-scan: idempotent no-op — still flagged, still no version churn.
-        mark_possible_duplicate(&ns, "00000000-0000-4000-8000-000000b00007", &core).await;
-        assert_eq!(
-            marker_of(&ns, "00000000-0000-4000-8000-000000b00007").await,
-            Some(true),
-            "the flag is unchanged after a re-scan"
-        );
-        assert_eq!(
-            ns.get_node("00000000-0000-4000-8000-000000b00007")
-                .await
-                .unwrap()
-                .unwrap()
-                .version,
-            version_before,
-            "an idempotent re-scan does not churn the node version"
-        );
-    }
-
-    /// The reconnect fast path (batched replay) also converges duplicates: a page
-    /// carrying two persons with the same email lands both (never rejected) and the
-    /// later one is flagged as a possible duplicate, matching the per-row path.
-    #[tokio::test]
-    async fn batched_apply_marks_converged_duplicate() {
-        let (ns, _dir) = test_ns().await;
-        let pe = Arc::new(Mutex::new(PendingEdges::default()));
-        let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
-
-        let mut first = person_upsert(
-            "00000000-0000-4000-8000-000000b0001d",
-            "Alice",
-            "a@x.com",
-            1,
-        );
-        let mut second = person_upsert(
-            "00000000-0000-4000-8000-000000b0001e",
-            "Alice (dup)",
-            "a@x.com",
-            1,
-        );
-        // Give the page positive sync_seqs so it reports a caught-up watermark.
-        if let RemoteApply::NodeUpsert { node } = &mut first {
-            node.sync_seq = 10;
-        }
-        if let RemoteApply::NodeUpsert { node } = &mut second {
-            node.sync_seq = 11;
-        }
-        let page = vec![first, second];
-
-        let out = apply_node_upserts_batched(&ns, &pe, &oc, &page).await;
-        assert!(!out.halted, "a uniqueness collision never halts the page");
-        assert!(
-            ns.get_node("00000000-0000-4000-8000-000000b0001d")
-                .await
-                .unwrap()
-                .is_some(),
-            "first persists"
-        );
-        assert!(
-            ns.get_node("00000000-0000-4000-8000-000000b0001e")
-                .await
-                .unwrap()
-                .is_some(),
-            "the colliding duplicate persists too"
-        );
-        // p2 collides with the already-written p1, so it is flagged.
-        assert_eq!(
-            marker_of(&ns, "00000000-0000-4000-8000-000000b0001e").await,
-            Some(true),
-            "the later duplicate is flagged as a possible duplicate"
-        );
+        assert!(collision_records(&ns).await.is_empty());
     }
 
     // ---- the settings node stays on the device (ADR-083 section 2) ----------
