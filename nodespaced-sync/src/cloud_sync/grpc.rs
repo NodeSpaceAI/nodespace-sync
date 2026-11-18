@@ -4350,6 +4350,85 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_workspace_status_is_read_again_when_the_account_changes() {
+        use nodespace_sync::membership_worker::ReplayEnv;
+        let (svc, mut rx, _d) = replay_svc(
+            vec![("my_tenant_memberships", "200 OK", ACTIVE_ROWS.into())],
+            Some("uid-1"),
+        )
+        .await;
+        let env = super::super::membership_queue::SvcEnv::new(svc.clone());
+        let count = |rx: &mut mpsc::UnboundedReceiver<String>| {
+            let mut n = 0;
+            while let Ok(r) = rx.try_recv() {
+                if r.contains("/rpc/my_tenant_memberships") {
+                    n += 1;
+                }
+            }
+            n
+        };
+        assert_eq!(env.session().await.signed_in_uid.as_deref(), Some("uid-1"));
+        assert_eq!(count(&mut rx), 1);
+        // The same account within the minute: remembered.
+        env.session().await;
+        assert_eq!(count(&mut rx), 0);
+        // Another account signs in: it has a status of its own.
+        svc.token_store
+            .set(TokenEntry {
+                access_token: signed_jwt("uid-2"),
+                refresh_token: Some("rt".into()),
+                expires_at: Utc::now() + ChronoDuration::hours(1),
+            })
+            .await;
+        let view = env.session().await;
+        assert_eq!(view.signed_in_uid.as_deref(), Some("uid-2"));
+        assert_eq!(
+            count(&mut rx),
+            1,
+            "the status was read again for the new account"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_environment_sends_nothing_as_an_account_other_than_the_authors() {
+        use nodespace_sync::membership_worker::{ReplayEnv, Sent};
+        let (svc, mut rx, _d) =
+            replay_svc(vec![("list_people", "200 OK", "[]".into())], Some("uid-2")).await;
+        let env = super::super::membership_queue::SvcEnv::new(svc.clone());
+        let sent = env
+            .send(
+                "uid-1",
+                "tenant_demo",
+                "list_people",
+                &serde_json::json!({}),
+            )
+            .await;
+        assert!(matches!(sent, Sent::NotSent));
+        assert!(rx.try_recv().is_err(), "no request went out");
+        // The author's own session sends.
+        let sent = env
+            .send(
+                "uid-2",
+                "tenant_demo",
+                "list_people",
+                &serde_json::json!({}),
+            )
+            .await;
+        assert!(matches!(sent, Sent::Answer(_)));
+        // Signed out: nothing is sent either.
+        svc.token_store.clear().await;
+        let sent = env
+            .send(
+                "uid-2",
+                "tenant_demo",
+                "list_people",
+                &serde_json::json!({}),
+            )
+            .await;
+        assert!(matches!(sent, Sent::NotSent));
+    }
+
+    #[tokio::test]
     async fn the_started_worker_replays_a_queued_change_and_stops_with_the_daemon() {
         use nodespace_sync::membership_intents::IntentState;
         let (svc, _rx, _d) = replay_svc(

@@ -635,6 +635,30 @@ impl IntentStore {
         Ok(out)
     }
 
+    /// Take back a send that never went out: `Sending` returns to `Pending` and the attempt
+    /// that was counted when it started is not counted. Refused for any other state.
+    pub fn unsend(&mut self, intent_id: &str) -> Result<Intent, IntentError> {
+        let cur = self.get(intent_id).ok_or(IntentError::NotFound)?;
+        if cur.state != IntentState::Sending {
+            return Err(IntentError::IllegalTransition {
+                from: cur.state,
+                to: IntentState::Pending,
+            });
+        }
+        let mut next = self.snapshot();
+        let rec = next
+            .intents
+            .iter_mut()
+            .find(|i| i.intent_id == intent_id)
+            .ok_or(IntentError::NotFound)?;
+        rec.state = IntentState::Pending;
+        rec.attempts = rec.attempts.saturating_sub(1);
+        rec.sent_at = None;
+        let out = rec.clone();
+        self.commit(next)?;
+        Ok(out)
+    }
+
     /// Hold an open intent for the author's confirmation, recording why (a short token such
     /// as `too_old`). Unlike a failed attempt this does not count as a retry. A held intent
     /// stays held (a repeated hold is a no-op that keeps the first reason).
@@ -2660,5 +2684,37 @@ mod tests {
             ),
             (0, 0)
         );
+    }
+
+    #[test]
+    fn unsend_takes_back_a_send_that_never_went_out_without_counting_it() {
+        let dir = tempdir().unwrap();
+        let (mut s, _) = open(dir.path(), t(0));
+        s.enqueue(add("i1", "a@x.com"), t(0)).unwrap();
+        // Only a sending intent can be taken back.
+        assert!(matches!(
+            s.unsend("i1"),
+            Err(IntentError::IllegalTransition { .. })
+        ));
+        assert_eq!(s.unsend("nope").unwrap_err(), IntentError::NotFound);
+        let sending = s
+            .transition("i1", IntentState::Sending, None, t(1))
+            .unwrap();
+        assert_eq!((sending.attempts, sending.sent_at), (1, Some(t(1))));
+        let back = s.unsend("i1").unwrap();
+        assert_eq!(back.state, IntentState::Pending);
+        assert_eq!((back.attempts, back.retries, back.sent_at), (0, 0, None));
+        drop(s);
+        let (s2, _) = open(dir.path(), t(1));
+        assert_eq!(s2.get("i1").unwrap().attempts, 0);
+        // A send that was counted before stays counted.
+        let (mut s2, _) = open(dir.path(), t(1));
+        s2.transition("i1", IntentState::Sending, None, t(2))
+            .unwrap();
+        s2.transition("i1", IntentState::Pending, None, t(2))
+            .unwrap();
+        s2.transition("i1", IntentState::Sending, None, t(3))
+            .unwrap();
+        assert_eq!(s2.unsend("i1").unwrap().attempts, 1);
     }
 }

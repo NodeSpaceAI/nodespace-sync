@@ -50,15 +50,17 @@ use crate::membership_intents::{
 };
 use crate::membership_read_cache::PersonRow;
 use crate::membership_replay::{
-    derive_queue_not_before, hold_dependents, judge, judge_exists, needs_preflight, plan,
-    preflight, ConfirmReason, Hold, Plan, Preflight, RefuseReason, Session, Verdict,
+    backoff, derive_queue_not_before, gate, hold_dependents, judge, judge_exists, needs_preflight,
+    plan, preflight, ConfirmReason, Gate, Hold, Plan, Preflight, RefuseReason, Session, Verdict,
     WorkspaceState, MIN_SPACING,
 };
 
 /// The least time between two re-reads of the workspace status after standing refusals.
 pub const RECHECK_MIN_INTERVAL: ChronoDuration = ChronoDuration::seconds(60);
-/// How long an expired token waits for a refresh before the intent is tried again.
-pub const AUTH_RETRY_DELAY: ChronoDuration = ChronoDuration::seconds(5);
+/// The shortest wait before an intent is tried again after an expired token; the wait then
+/// grows with the failed attempts like any other retry (at most five minutes), so a session
+/// that stays rejected is not hammered.
+pub const AUTH_RETRY_DELAY: Duration = Duration::from_secs(5);
 /// How often the loop looks again while it waits for a condition (signed in, active).
 pub const CONDITION_POLL: Duration = Duration::from_secs(30);
 /// The longest the loop sleeps with nothing to do (a wake cuts it short).
@@ -76,6 +78,10 @@ pub struct SessionView {
     pub workspace: WorkspaceState,
 }
 
+fn spacing_gap() -> ChronoDuration {
+    ChronoDuration::from_std(MIN_SPACING).unwrap_or(ChronoDuration::seconds(1))
+}
+
 /// A raw answer from the cloud.
 #[derive(Debug, Clone)]
 pub struct HttpAnswer {
@@ -90,6 +96,8 @@ pub enum Sent {
     Answer(HttpAnswer),
     /// No answer: offline, a timeout, a dropped connection.
     TransportFailure,
+    /// Nothing was sent: the session is not the intent's author's (or has none).
+    NotSent,
 }
 
 /// Everything the worker needs from the outside.
@@ -99,7 +107,17 @@ pub trait ReplayEnv: Send + Sync {
     fn active_db_id(&self) -> impl Future<Output = String> + Send;
     fn session(&self) -> impl Future<Output = SessionView> + Send;
     /// Call `rpc` in `schema` as the signed-in account.
-    fn send(&self, schema: &str, rpc: &str, args: &Value) -> impl Future<Output = Sent> + Send;
+    ///
+    /// `author_uid` is the account the intent was made for: an implementation sends only if
+    /// the session it would use is that account's, and answers [`Sent::NotSent`] otherwise
+    /// (a sign-in as someone else can land at any moment, so the check belongs at the call).
+    fn send(
+        &self,
+        author_uid: &str,
+        schema: &str,
+        rpc: &str,
+        args: &Value,
+    ) -> impl Future<Output = Sent> + Send;
     /// Read the workspace status afresh and remember it (the next [`Self::session`] shows it).
     fn recheck_status(&self, schema: &str) -> impl Future<Output = ()> + Send;
     /// Refresh the session token (best effort).
@@ -174,11 +192,24 @@ pub enum Step {
     Failed(String),
 }
 
+/// Why the people list could not be read.
+enum ReadFailure {
+    Answer(MembershipAnswer),
+    /// The session is not the intent's author's: nothing was sent.
+    NotSent,
+}
+
+/// How long a preflight that cleared an intent stays valid when its send waits for spacing.
+const PREFLIGHT_VALID: ChronoDuration = ChronoDuration::seconds(60);
+
 /// The worker's small amount of in-memory state.
 #[derive(Debug, Default)]
 pub struct Worker {
     last_call_at: Option<DateTime<Utc>>,
     last_recheck_at: Option<DateTime<Utc>>,
+    /// An intent whose preflight just cleared it and when, so a send that waits a second for
+    /// spacing does not read the list a second time.
+    cleared: Option<(String, DateTime<Utc>)>,
 }
 
 /// The cloud function and arguments an intent asks for.
@@ -212,7 +243,7 @@ pub fn request_for(intent: &Intent) -> (&'static str, Value) {
 /// Classify a raw call result; the second value is the outcome word of a 2xx body.
 fn classify_sent(sent: &Sent) -> (MembershipAnswer, Option<String>) {
     match sent {
-        Sent::TransportFailure => (classify_transport_failure(), None),
+        Sent::TransportFailure | Sent::NotSent => (classify_transport_failure(), None),
         Sent::Answer(a) => {
             let answer = classify_membership_answer(a.status, &a.body, a.retry_after.as_deref());
             let outcome = (answer.class == AnswerClass::Applied)
@@ -264,18 +295,26 @@ impl Worker {
     async fn read_people<E: ReplayEnv>(
         &mut self,
         env: &E,
-        schema: &str,
-    ) -> Result<Vec<PersonRow>, MembershipAnswer> {
-        self.last_call_at = Some(env.now());
+        intent: &Intent,
+    ) -> Result<Vec<PersonRow>, ReadFailure> {
         let sent = env
-            .send(schema, "list_people", &serde_json::json!({}))
+            .send(
+                &intent.author_uid,
+                &intent.schema,
+                "list_people",
+                &serde_json::json!({}),
+            )
             .await;
+        if matches!(sent, Sent::NotSent) {
+            return Err(ReadFailure::NotSent);
+        }
+        self.last_call_at = Some(env.now());
         let (answer, _) = classify_sent(&sent);
         match (&answer.class, &sent) {
             (AnswerClass::Applied, Sent::Answer(a)) => {
-                decode_people(&a.body).ok_or_else(unrecognised)
+                decode_people(&a.body).ok_or_else(|| ReadFailure::Answer(unrecognised()))
             }
-            _ => Err(answer),
+            _ => Err(ReadFailure::Answer(answer)),
         }
     }
 
@@ -346,11 +385,18 @@ impl Worker {
             },
         };
 
-        // A removal, role change or retried add checks the list before anything is sent.
-        if needs_preflight(&intent) {
-            match self.read_people(env, &intent.schema).await {
+        // A removal, role change or retried add checks the list before anything is sent (a
+        // check made a moment ago for this very intent still stands).
+        let already_cleared = self
+            .cleared
+            .as_ref()
+            .is_some_and(|(id, at)| *id == intent.intent_id && now - *at <= PREFLIGHT_VALID);
+        if needs_preflight(&intent) && !already_cleared {
+            match self.read_people(env, &intent).await {
                 Ok(people) => match preflight(&intent, &people) {
-                    Preflight::Send => {}
+                    Preflight::Send => {
+                        self.cleared = Some((intent.intent_id.clone(), env.now()));
+                    }
                     Preflight::AlreadyInEffect(outcome) => {
                         let v = Verdict::AlreadyInEffect { outcome };
                         return self.apply(queue, env, &db, &intent, v, None).await;
@@ -367,11 +413,48 @@ impl Worker {
                         return self.apply(queue, env, &db, &intent, v, None).await;
                     }
                 },
-                Err(answer) => {
+                Err(ReadFailure::NotSent) => return Ok(self.not_sent(env)),
+                Err(ReadFailure::Answer(answer)) => {
                     let v = judge(&intent, &answer, None);
                     return self.apply(queue, env, &db, &intent, v, Some(&answer)).await;
                 }
             }
+        }
+
+        // The read counts as a call: at least a second before the send. Then look at the
+        // session again: the list can take a while, and the account or the workspace may
+        // have changed meanwhile. Nothing is persisted as "sending" for a call that does not
+        // go out.
+        let now2 = env.now();
+        if let Some(ready) = self.last_call_at.map(|t| t + spacing_gap()) {
+            if now2 < ready {
+                return Ok(Step::Sleep(ready));
+            }
+        }
+        let view2 = env.session().await;
+        let session2 = Session {
+            signed_in_uid: view2.signed_in_uid.as_deref(),
+            bound_schema: &view2.bound_schema,
+            workspace: view2.workspace,
+        };
+        let fresh = queue.lock(&db, now2).await?.get(&intent.intent_id).cloned();
+        let Some(fresh) = fresh else {
+            return Ok(Step::Worked);
+        };
+        match gate(&fresh, &session2, now2) {
+            Gate::Proceed => {}
+            Gate::Hold(Hold::Removed) => return Ok(Step::Paused),
+            Gate::Hold(h) => return Ok(Step::Waiting(h)),
+            Gate::WaitUntil(at) => return Ok(Step::Sleep(at)),
+            Gate::NeedsConfirmation(r) => {
+                let mut store = queue.lock(&db, now2).await?;
+                match store.hold(&fresh.intent_id, r.token()) {
+                    Ok(_) | Err(IntentError::IllegalTransition { .. } | IntentError::NotFound) => {}
+                    Err(e) => return Err(e),
+                }
+                return Ok(Step::Worked);
+            }
+            Gate::NotPending => return Ok(Step::Worked),
         }
 
         // Persist "sending" before the call: a crash after this point leaves an intent whose
@@ -386,24 +469,50 @@ impl Worker {
             }
             store.transition(&intent.intent_id, IntentState::Sending, None, sent_at)?;
         }
-        self.last_call_at = Some(sent_at);
+        self.cleared = None;
         let (rpc, args) = request_for(&intent);
-        let sent = env.send(&intent.schema, rpc, &args).await;
+        let sent = env
+            .send(&intent.author_uid, &intent.schema, rpc, &args)
+            .await;
+        if matches!(sent, Sent::NotSent) {
+            // The session changed between the check and the call: nothing went out, so
+            // the attempt is taken back and not counted.
+            let mut store = queue.lock(&db, env.now()).await?;
+            match store.unsend(&intent.intent_id) {
+                Ok(_) | Err(IntentError::IllegalTransition { .. } | IntentError::NotFound) => {}
+                Err(e) => return Err(e),
+            }
+            return Ok(self.not_sent(env));
+        }
+        self.last_call_at = Some(sent_at);
         let (answer, outcome) = classify_sent(&sent);
         let mut verdict = judge(&intent, &answer, outcome.as_deref());
         let mut shown = answer;
         if verdict == Verdict::ReadThenDecide {
-            verdict = match self.read_people(env, &intent.schema).await {
+            verdict = match self.read_people(env, &intent).await {
                 Ok(people) => judge_exists(&intent, &people),
-                Err(read_answer) => {
+                Err(ReadFailure::Answer(read_answer)) => {
                     let v = judge(&intent, &read_answer, None);
                     shown = read_answer;
                     v
                 }
+                // The add went out and its answer says the person exists, but the session
+                // changed before the list could be read: the outcome stays unknown.
+                Err(ReadFailure::NotSent) => Verdict::Retry {
+                    after: backoff(intent.retries),
+                    kind: "transient",
+                },
             };
         }
         self.apply(queue, env, &db, &intent, verdict, Some(&shown))
             .await
+    }
+
+    /// Nothing went out because the session is not the author's: take a short breath so the
+    /// loop does not spin; the next step reads the session again.
+    fn not_sent<E: ReplayEnv>(&mut self, env: &E) -> Step {
+        self.last_call_at = Some(env.now());
+        Step::Worked
     }
 
     /// Record the verdict on the intent (which is `Pending` after a preflight and `Sending`
@@ -482,10 +591,13 @@ impl Worker {
                     }
                 }
                 Verdict::AuthExpired => {
+                    let wait = backoff(intent.retries).max(AUTH_RETRY_DELAY);
+                    let at =
+                        now + ChronoDuration::from_std(wait).unwrap_or(ChronoDuration::seconds(5));
                     store.record_attempt_result(
                         id,
                         result(None),
-                        Some(now + AUTH_RETRY_DELAY),
+                        Some(at),
                         Some("auth_expired"),
                     )?;
                     if state == IntentState::Sending {
@@ -600,6 +712,10 @@ mod tests {
         /// For each call, the state the store file showed for the first intent at that moment.
         states_at_call: StdMutex<Vec<Option<IntentState>>>,
         rechecks: StdMutex<u32>,
+        session_calls: StdMutex<usize>,
+        /// From the n-th call of `session()` on, the session is this one (an account swap or a
+        /// status change landing mid-step).
+        swap: StdMutex<Option<(usize, SessionView)>>,
         refreshes: StdMutex<u32>,
         /// What a status re-read changes the session's workspace to.
         recheck_result: StdMutex<WorkspaceState>,
@@ -619,6 +735,8 @@ mod tests {
                 calls: StdMutex::new(Vec::new()),
                 states_at_call: StdMutex::new(Vec::new()),
                 rechecks: StdMutex::new(0),
+                session_calls: StdMutex::new(0),
+                swap: StdMutex::new(None),
                 refreshes: StdMutex::new(0),
                 recheck_result: StdMutex::new(WorkspaceState::Active),
             }
@@ -650,9 +768,19 @@ mod tests {
             DB.into()
         }
         async fn session(&self) -> SessionView {
+            let n = {
+                let mut c = self.session_calls.lock().unwrap();
+                *c += 1;
+                *c
+            };
+            if let Some((from, view)) = self.swap.lock().unwrap().as_ref() {
+                if n >= *from {
+                    return view.clone();
+                }
+            }
             self.view.lock().unwrap().clone()
         }
-        async fn send(&self, _schema: &str, rpc: &str, args: &Value) -> Sent {
+        async fn send(&self, _author_uid: &str, _schema: &str, rpc: &str, args: &Value) -> Sent {
             self.calls
                 .lock()
                 .unwrap()
@@ -773,6 +901,22 @@ mod tests {
         async fn step(&mut self) -> Step {
             self.worker.step(&self.queue, &self.env).await
         }
+        /// One step, and when it only waits out the second of spacing after a list read,
+        /// the clock reaches it and the step is taken again.
+        async fn step_sent(&mut self) -> Step {
+            let s = self.step().await;
+            if let Step::Sleep(at) = s {
+                let now = self.env.now();
+                if at <= now + secs(1) {
+                    if at > now {
+                        self.env.advance(at - now);
+                    }
+                    return self.step().await;
+                }
+            }
+            s
+        }
+
         /// Step until the worker has nothing to do now, letting the clock reach each wait
         /// time; returns the final step.
         async fn settle(&mut self) -> Step {
@@ -966,7 +1110,7 @@ mod tests {
                 r.env.push(people(&[]));
             }
             r.env.push(err(400, &pg("XX000", None, "odd")));
-            assert_eq!(r.step().await, Step::Worked, "answer {n}");
+            assert_eq!(r.step_sent().await, Step::Worked, "answer {n}");
             let i = r.get("a").await;
             if n < 24 {
                 assert_eq!(i.state, IntentState::Pending, "answer {n}");
@@ -990,7 +1134,7 @@ mod tests {
         let i = r.get("a").await;
         assert_eq!(i.state, IntentState::Pending);
         assert_eq!(i.last_error_kind.as_deref(), Some("auth_expired"));
-        assert_eq!(i.next_attempt_at, Some(t0() + AUTH_RETRY_DELAY));
+        assert_eq!(i.next_attempt_at, Some(t0() + secs(5)));
         assert_eq!(*r.env.refreshes.lock().unwrap(), 1);
     }
 
@@ -1154,7 +1298,7 @@ mod tests {
         r.env
             .push(people(&[("bob@x.com", "member", "active", true)]));
         r.env.push(ok(r#"{"outcome":"removed"}"#));
-        r.step().await;
+        r.step_sent().await;
         assert_eq!(r.env.calls(), vec!["list_people", "remove_person"]);
         assert_eq!(r.get("rm").await.state, IntentState::Applied);
     }
@@ -1367,7 +1511,7 @@ mod tests {
         r.env.advance(secs(2));
         r.env.push(people(&[]));
         r.env.push(ok(ADDED));
-        r.step().await;
+        r.step_sent().await;
         assert_eq!(r.get("add").await.state, IntentState::Applied);
         assert_eq!(r.get("rm").await.state, IntentState::Pending);
         assert_eq!(
@@ -1387,6 +1531,161 @@ mod tests {
         }
         assert_eq!(r.settle().await, Step::Idle);
         assert!(r.env.calls().is_empty());
+    }
+
+    async fn removal_with_base(r: &Rig) {
+        let base = crate::membership_intents::IntentBase {
+            status: "active".into(),
+            role: Some("member".into()),
+            claimed: true,
+            read_at: t0(),
+        };
+        r.enqueue(NewIntent {
+            base: Some(base),
+            ..new_intent(
+                "rm",
+                IntentKind::RemovePerson,
+                Some("bob@x.com"),
+                None,
+                None,
+            )
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_session_that_changes_after_the_list_read_stops_the_send_and_counts_nothing() {
+        for (view, want) in [
+            (
+                SessionView {
+                    signed_in_uid: Some("uid-2".into()),
+                    bound_schema: "tenant_a".into(),
+                    workspace: WorkspaceState::Active,
+                },
+                Step::Waiting(Hold::OtherAccount),
+            ),
+            (
+                SessionView {
+                    signed_in_uid: Some("uid-1".into()),
+                    bound_schema: "tenant_a".into(),
+                    workspace: WorkspaceState::Suspended,
+                },
+                Step::Waiting(Hold::Suspended),
+            ),
+            (
+                SessionView {
+                    signed_in_uid: Some("uid-1".into()),
+                    bound_schema: "tenant_a".into(),
+                    workspace: WorkspaceState::Removed,
+                },
+                Step::Paused,
+            ),
+            (
+                SessionView {
+                    signed_in_uid: Some("uid-1".into()),
+                    bound_schema: "tenant_b".into(),
+                    workspace: WorkspaceState::Active,
+                },
+                Step::Waiting(Hold::OtherWorkspace),
+            ),
+        ] {
+            let mut r = rig();
+            removal_with_base(&r).await;
+            r.env
+                .push(people(&[("bob@x.com", "member", "active", true)]));
+            // Step one: the session is read (call 1), the list is read, the send waits out
+            // the spacing. Step two reads the session (call 2) and again just before the
+            // send (call 3): that is where the change lands.
+            *r.env.swap.lock().unwrap() = Some((3, view));
+            assert!(matches!(r.step().await, Step::Sleep(_)));
+            r.env.advance(secs(1));
+            assert_eq!(r.step().await, want);
+            assert_eq!(
+                r.env.calls(),
+                vec!["list_people"],
+                "nothing but the read went out"
+            );
+            let i = r.get("rm").await;
+            assert_eq!(i.state, IntentState::Pending);
+            assert_eq!((i.attempts, i.retries), (0, 0));
+            assert!(r
+                .env
+                .states_at_call
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|s| *s == Some(IntentState::Pending)));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_send_the_environment_refuses_is_taken_back_without_counting() {
+        let mut r = rig();
+        r.add("a", "a@x.com").await;
+        r.env.push(Sent::NotSent);
+        assert_eq!(r.step().await, Step::Worked);
+        let i = r.get("a").await;
+        assert_eq!(i.state, IntentState::Pending);
+        assert_eq!((i.attempts, i.retries), (0, 0));
+        assert_eq!(i.sent_at, None);
+        assert_eq!(i.last_error_kind, None);
+        // The loop does not spin: the next call waits out the spacing.
+        assert_eq!(r.step().await, Step::Sleep(t0() + secs(1)));
+        // A list read that was not sent records nothing either.
+        let mut r = rig();
+        removal_with_base(&r).await;
+        r.env.push(Sent::NotSent);
+        assert_eq!(r.step().await, Step::Worked);
+        let i = r.get("rm").await;
+        assert_eq!(
+            (i.state, i.attempts, i.retries),
+            (IntentState::Pending, 0, 0)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_list_read_counts_toward_spacing_and_is_not_repeated_for_the_same_send() {
+        let mut r = rig();
+        removal_with_base(&r).await;
+        r.env
+            .push(people(&[("bob@x.com", "member", "active", true)]));
+        r.env.push(ok(r#"{"outcome":"removed"}"#));
+        // The read and the send are never closer than a second.
+        assert_eq!(r.step().await, Step::Sleep(t0() + secs(1)));
+        assert_eq!(r.env.calls(), vec!["list_people"]);
+        r.env.advance(secs(1));
+        r.step().await;
+        assert_eq!(
+            r.env.calls(),
+            vec!["list_people", "remove_person"],
+            "one list read"
+        );
+        assert_eq!(r.get("rm").await.state, IntentState::Applied);
+    }
+
+    #[tokio::test]
+    async fn a_session_the_cloud_keeps_rejecting_is_retried_with_a_growing_capped_delay() {
+        let mut r = rig();
+        r.enqueue(new_intent(
+            "leave",
+            IntentKind::LeaveTenant,
+            None,
+            None,
+            None,
+        ))
+        .await;
+        let mut waits = Vec::new();
+        for _ in 0..10 {
+            r.env.push(err(401, &pg("PGRST301", None, "JWT expired")));
+            assert_eq!(r.step().await, Step::Worked);
+            let i = r.get("leave").await;
+            assert_eq!(i.last_error_kind.as_deref(), Some("auth_expired"));
+            let at = i.next_attempt_at.unwrap();
+            waits.push((at - r.env.now()).num_seconds());
+            r.env.advance(at - r.env.now());
+        }
+        assert_eq!(waits, vec![5, 5, 8, 16, 32, 64, 128, 256, 300, 300]);
+        assert_eq!(*r.env.refreshes.lock().unwrap(), 10);
     }
 
     #[tokio::test]

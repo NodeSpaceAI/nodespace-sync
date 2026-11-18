@@ -21,31 +21,48 @@ use super::CloudSyncSvc;
 /// How long a read of the workspace status is trusted when no refusal asks for a new one.
 const STATUS_TTL: Duration = Duration::from_secs(60);
 
+/// The last read of the workspace status, good only for the account and workspace it was
+/// read for: another account or another workspace has a status of its own.
+#[derive(Default)]
+struct StatusMemory {
+    entry: Option<(String, String, Instant, WorkspaceState)>,
+}
+
+impl StatusMemory {
+    fn get(&self, uid: &str, schema: &str, now: Instant) -> Option<WorkspaceState> {
+        self.entry
+            .as_ref()
+            .filter(|(u, sc, at, _)| {
+                u == uid && sc == schema && now.duration_since(*at) < STATUS_TTL
+            })
+            .map(|(_, _, _, state)| *state)
+    }
+
+    fn put(&mut self, uid: &str, schema: &str, now: Instant, state: WorkspaceState) {
+        self.entry = Some((uid.to_string(), schema.to_string(), now, state));
+    }
+}
+
 /// The worker's view of the daemon.
 pub(super) struct SvcEnv {
     svc: CloudSyncSvc,
-    status: StdMutex<Option<(Instant, WorkspaceState)>>,
+    status: StdMutex<StatusMemory>,
 }
 
 impl SvcEnv {
     pub(super) fn new(svc: CloudSyncSvc) -> Self {
         Self {
             svc,
-            status: StdMutex::new(None),
+            status: StdMutex::new(StatusMemory::default()),
         }
     }
 
-    fn cached_status(&self) -> Option<WorkspaceState> {
-        let guard = self.status.lock().unwrap_or_else(|p| p.into_inner());
-        guard
-            .as_ref()
-            .filter(|(at, _)| at.elapsed() < STATUS_TTL)
-            .map(|(_, s)| *s)
-    }
-
-    fn remember(&self, state: Option<WorkspaceState>) {
-        let mut guard = self.status.lock().unwrap_or_else(|p| p.into_inner());
-        *guard = state.map(|s| (Instant::now(), s));
+    fn remember(&self, uid: &str, schema: &str, state: WorkspaceState) {
+        // An unverified read is not remembered: the next look asks again.
+        if state != WorkspaceState::Unverified {
+            let mut guard = self.status.lock().unwrap_or_else(|p| p.into_inner());
+            guard.put(uid, schema, Instant::now(), state);
+        }
     }
 
     /// Read the workspace status of `schema` from the cloud, as the signed-in account.
@@ -77,15 +94,22 @@ impl ReplayEnv for SvcEnv {
         let token = self.svc.token_store.current().await;
         let signed_in_uid = token.as_ref().and_then(|t| jwt_subject(&t.access_token));
         let bound_schema = self.svc.active_schema().await;
-        let workspace = if signed_in_uid.is_none() || bound_schema.is_empty() {
-            WorkspaceState::Unverified
-        } else if let Some(cached) = self.cached_status() {
-            cached
-        } else {
-            let state = self.read_status(&bound_schema).await;
-            // An unverified read is not remembered: the next look asks again.
-            self.remember((state != WorkspaceState::Unverified).then_some(state));
-            state
+        let workspace = match &signed_in_uid {
+            Some(uid) if !bound_schema.is_empty() => {
+                let cached = {
+                    let guard = self.status.lock().unwrap_or_else(|p| p.into_inner());
+                    guard.get(uid, &bound_schema, Instant::now())
+                };
+                match cached {
+                    Some(state) => state,
+                    None => {
+                        let state = self.read_status(&bound_schema).await;
+                        self.remember(uid, &bound_schema, state);
+                        state
+                    }
+                }
+            }
+            _ => WorkspaceState::Unverified,
         };
         SessionView {
             signed_in_uid,
@@ -94,10 +118,15 @@ impl ReplayEnv for SvcEnv {
         }
     }
 
-    async fn send(&self, schema: &str, rpc: &str, args: &Value) -> Sent {
+    async fn send(&self, author_uid: &str, schema: &str, rpc: &str, args: &Value) -> Sent {
+        // Only the account the change was made for may send it: a sign-in as someone else
+        // can land at any moment, and the token is read here, at the call.
         let Some(jwt) = self.svc.token_store.current().await.map(|t| t.access_token) else {
-            return Sent::TransportFailure;
+            return Sent::NotSent;
         };
+        if jwt_subject(&jwt).as_deref() != Some(author_uid) {
+            return Sent::NotSent;
+        }
         let http = match super::bounded_http_client() {
             Ok(h) => h,
             Err(e) => {
@@ -130,11 +159,27 @@ impl ReplayEnv for SvcEnv {
     }
 
     async fn recheck_status(&self, schema: &str) {
+        let Some(uid) = self
+            .svc
+            .token_store
+            .current()
+            .await
+            .and_then(|t| jwt_subject(&t.access_token))
+        else {
+            return;
+        };
         let state = self.read_status(schema).await;
-        self.remember((state != WorkspaceState::Unverified).then_some(state));
+        self.remember(&uid, schema, state);
     }
 
     async fn refresh_session(&self) {
+        // The cloud rejected the token, so it is no good whatever its recorded expiry says:
+        // mark it due, then refresh (a still-fresh-looking token would otherwise be skipped
+        // and the same rejection would repeat).
+        if let Some(mut entry) = self.svc.token_store.current().await {
+            entry.expires_at = Utc::now();
+            self.svc.token_store.set(entry).await;
+        }
         let _ = self
             .svc
             .handles()
@@ -153,5 +198,32 @@ impl CloudSyncSvc {
         tokio::spawn(async move {
             membership_worker::run(&queue, &env, &cancel).await;
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_remembered_status_is_good_only_for_the_same_account_and_workspace_and_for_a_minute() {
+        let mut m = StatusMemory::default();
+        let t0 = Instant::now();
+        assert_eq!(m.get("u1", "a", t0), None);
+        m.put("u1", "a", t0, WorkspaceState::Active);
+        assert_eq!(m.get("u1", "a", t0), Some(WorkspaceState::Active));
+        // Another account, another workspace: nothing remembered for them.
+        assert_eq!(m.get("u2", "a", t0), None);
+        assert_eq!(m.get("u1", "b", t0), None);
+        // Good for a minute, then asked again.
+        assert_eq!(
+            m.get("u1", "a", t0 + STATUS_TTL - Duration::from_millis(1)),
+            Some(WorkspaceState::Active)
+        );
+        assert_eq!(m.get("u1", "a", t0 + STATUS_TTL), None);
+        // A new read for another account replaces it; the first is no longer remembered.
+        m.put("u2", "a", t0, WorkspaceState::Removed);
+        assert_eq!(m.get("u2", "a", t0), Some(WorkspaceState::Removed));
+        assert_eq!(m.get("u1", "a", t0), None);
     }
 }
