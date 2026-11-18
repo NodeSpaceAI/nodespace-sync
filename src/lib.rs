@@ -27,6 +27,7 @@ pub mod local_only;
 pub mod membership_answer;
 pub mod membership_intents;
 pub mod membership_read_cache;
+pub mod membership_replay;
 pub mod merge;
 pub mod migration;
 pub mod node_kinds;

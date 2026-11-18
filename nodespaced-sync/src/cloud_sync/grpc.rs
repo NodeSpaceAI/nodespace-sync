@@ -575,6 +575,7 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
         // tenant role + status. A thin pass-through over the cloud
         // `list_tenant_members` RPC — the cloud gates who may read it.
         let schema = self.active_schema().await;
+        let db_id = self.active_or_default_db_id().await;
         let body = self
             .membership_call_for_schema(&schema, "list_tenant_members", serde_json::json!({}))
             .await?;
@@ -591,7 +592,7 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
                 status: m.status.clone(),
             })
             .collect();
-        self.cache_read(&schema, move |root, user, db, schema| {
+        self.cache_read(&db_id, &schema, move |root, user, db, schema| {
             membership_read_cache::record_roster(root, user, db, schema, cached, Utc::now())
         })
         .await;
@@ -736,6 +737,7 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
         _req: Request<ListPeopleRequest>,
     ) -> Result<Response<ListPeopleResponse>, Status> {
         let schema = self.active_schema().await;
+        let db_id = self.active_or_default_db_id().await;
         let body = self
             .membership_call_for_schema(&schema, "list_people", serde_json::json!({}))
             .await?;
@@ -763,7 +765,7 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
                 person_node_id: p.person_node_id.clone(),
             })
             .collect();
-        self.cache_read(&schema, move |root, user, db, schema| {
+        self.cache_read(&db_id, &schema, move |root, user, db, schema| {
             membership_read_cache::record_people(root, user, db, schema, cached, Utc::now())
         })
         .await;
@@ -2328,27 +2330,18 @@ impl CloudSyncSvc {
         }
     }
 
-    /// Forward a membership operation to its cloud `/rpc/<rpc>` as the signed-in
-    /// user, mapping the outcome to a precise gRPC status:
-    /// UNAUTHENTICATED if not signed in; a transport failure → UNAVAILABLE
-    /// (retryable); and a PostgREST error to the status below. A refusal carrying the
-    /// `access_refused` HINT is PERMISSION_DENIED whatever its SQLSTATE and is checked
-    /// first. Otherwise by code: `42501`→PERMISSION_DENIED (gate rejection, NOT a
-    /// retryable fault), `23514`→FAILED_PRECONDITION (last-admin protection),
-    /// `22023`→INVALID_ARGUMENT (bad argument, such as an invalid permission),
-    /// `23505`→ALREADY_EXISTS, `P0002`→NOT_FOUND (no such tenant identity); anything
-    /// else → INTERNAL. On success returns the raw body.
     /// Write one snapshot into the membership read cache, for the signed-in user, the
-    /// active database and `schema` (the one the read was made against). Best effort: a
+    /// database `db_id` and `schema` (both resolved once, before the read, by the caller,
+    /// so a switch that lands mid-read cannot file the snapshot under another database). Best effort: a
     /// failure is logged (no addresses) and never fails the read it follows. Call it only
     /// after a read that succeeded and decoded.
-    async fn cache_read<F>(&self, schema: &str, write: F)
+    async fn cache_read<F>(&self, db_id: &str, schema: &str, write: F)
     where
         F: FnOnce(&Path, &str, &str, &str) -> Result<(), membership_read_cache::CacheError>
             + Send
             + 'static,
     {
-        let db_id = self.active_or_default_db_id().await;
+        let db_id = db_id.to_string();
         let user_id = self.config.user_id.clone();
         let root = self.state_root.clone();
         let schema = schema.to_string();
@@ -2361,6 +2354,16 @@ impl CloudSyncSvc {
         }
     }
 
+    /// Forward a membership operation to its cloud `/rpc/<rpc>` as the signed-in
+    /// user, mapping the outcome to a precise gRPC status:
+    /// UNAUTHENTICATED if not signed in; a transport failure → UNAVAILABLE
+    /// (retryable); and a PostgREST error to the status below. A refusal carrying the
+    /// `access_refused` HINT is PERMISSION_DENIED whatever its SQLSTATE and is checked
+    /// first. Otherwise by code: `42501`→PERMISSION_DENIED (gate rejection, NOT a
+    /// retryable fault), `23514`→FAILED_PRECONDITION (last-admin protection),
+    /// `22023`→INVALID_ARGUMENT (bad argument, such as an invalid permission),
+    /// `23505`→ALREADY_EXISTS, `P0002`→NOT_FOUND (no such tenant identity); anything
+    /// else → INTERNAL. On success returns the raw body.
     pub(super) async fn membership_call(
         &self,
         rpc: &str,
