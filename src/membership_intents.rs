@@ -9,38 +9,73 @@
 //!
 //! # File
 //!
-//! `membership-intents-{user}-{database}.json` in the Sync state root, one per signed-in
-//! user and database (the scheme of the sync-state file). It holds a format version, the
-//! next sequence number and the records. It is written atomically (temp file in the same
+//! `membership-intents-{user}.{database}.json` in the Sync state root, one per signed-in
+//! user and database. `user` and `database` are restricted to `[A-Za-z0-9_-]`, at most 64
+//! bytes each (they are UUID-like ids), so the `.` between them cannot occur inside either
+//! and two (user, database) pairs never share a name. The body repeats both ids; a file
+//! whose ids differ from the ones it was opened for (renamed or copied) is quarantined.
+//! It holds a format version, the ids, the next sequence number and the records, and is
+//! written atomically (temp file `membership-intents-tmp-{user}.{database}.*` in the same
 //! directory, fsync, rename, fsync of the directory) with mode `0600` on unix.
 //!
-//! A file that cannot be read back (invalid JSON, over [`MAX_FILE_BYTES`], duplicate ids,
-//! a sequence number at or beyond `next_seq`) is moved aside to `<file>.corrupt` (replacing
-//! an earlier one) and the queue starts empty; [`OpenOutcome::Quarantined`] says so, so the
+//! The file is never larger than [`MAX_FILE_BYTES`]: a write that would exceed it is
+//! refused before anything is written, so the store never produces a file it would
+//! itself quarantine on the next open.
+//!
+//! On open, the store (a) removes stale temp files of its own name (left by a crash
+//! between create and rename), (b) tightens an existing file to `0600` (unix), (c) removes
+//! a quarantined `.corrupt` copy older than [`RETENTION`] (the quarantine stamps the copy's
+//! modification time with the time of the quarantine), and (d) purges finished intents.
+//!
+//! A file that cannot be read back (invalid JSON, over [`MAX_FILE_BYTES`], ids that do not
+//! match, duplicate intent ids, a sequence number out of order or at or beyond `next_seq`,
+//! a record that fails validation) is moved aside to `<file>.corrupt` (replacing an
+//! earlier one) and the queue starts empty; [`OpenOutcome::Quarantined`] says so, so the
 //! caller can show a notice. A file written by a NEWER format is refused and left
 //! untouched: renaming it would destroy data an upgraded daemon could read.
 //!
+//! If the rename succeeded but only the directory fsync failed, the new state IS on disk
+//! (the rename is atomic and visible), so the store adopts it and logs a warning without
+//! any address. Any failure before the rename leaves memory and disk unchanged.
+//!
 //! # Caps and retention
 //!
-//! At most [`MAX_OPEN_INTENTS`] intents that are not finished; an enqueue beyond that is
-//! refused with [`IntentError::QueueFull`]. Finished intents are kept for
-//! [`RETENTION`] (30 days) and at most [`MAX_FINISHED_INTENTS`] of them (oldest dropped).
-//! The third party's address is dropped from a finished intent as soon as its result has
-//! been shown ([`IntentStore::mark_result_shown`]), together with the cloud's message
-//! text (which can echo the address); it is otherwise dropped with the record.
+//! At most [`MAX_OPEN_INTENTS`] intents that are not finished (`Pending`, `Sending`,
+//! `NeedsConfirmation`); an enqueue beyond that is refused with
+//! [`IntentError::QueueFull`]. Finished intents are kept for [`RETENTION`] (30 days) and
+//! at most [`MAX_FINISHED_INTENTS`] of them (the earliest finished dropped first). Both
+//! rules run on open and on every move to a finished state. The third party's address is
+//! dropped from a finished intent as soon as its result has been shown
+//! ([`IntentStore::mark_result_shown`]), together with the cloud's message text (which can
+//! echo the address); it is otherwise dropped with the record.
 //!
 //! # Logging
 //!
 //! [`Intent`]'s `Debug` omits the address. Callers must not log addresses either.
+//!
+//! # Requirements this store leaves to the replay stage
+//!
+//! - `call_membership_rpc` returns `(u16, String)`: it swallows a body-read error and
+//!   does not expose `Retry-After`. Replay needs a variant that returns the header and
+//!   treats a failed body read as transient.
+//! - `membership_call_for_schema` must call
+//!   [`crate::membership_answer::classify_membership_answer`] (it still folds every
+//!   unnamed answer into INTERNAL).
+//! - "only the owner may add a tenant admin" carries the `access_refused` hint, so it
+//!   classifies as a standing refusal although it refuses only that intent (spec 2.6).
+//!   Replay must therefore NOT pause the whole queue on a standing refusal by itself: it
+//!   re-reads the workspace status first and pauses only if that shows the account lost
+//!   its standing.
+//! - `attempts` counts sends started; `retries` counts recorded failed attempts
+//!   ([`IntentStore::record_attempt_result`]) and is what the 24-attempt cap uses.
 
 use std::collections::HashSet;
 use std::fmt;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
-use tempfile::NamedTempFile;
 
 use crate::membership_answer::MembershipAnswer;
 
@@ -50,15 +85,17 @@ pub const FORMAT_VERSION: u32 = 1;
 pub const MAX_OPEN_INTENTS: usize = 50;
 /// Finished intents kept for the history, at most.
 pub const MAX_FINISHED_INTENTS: usize = 100;
-/// How long a finished intent is kept.
+/// How long a finished intent (and a quarantined copy) is kept.
 pub const RETENTION: Duration = Duration::days(30);
-/// A file larger than this is not read (it is quarantined).
+/// A file larger than this is not read (it is quarantined) and is never written.
 pub const MAX_FILE_BYTES: u64 = 1024 * 1024;
 /// Longest accepted address (RFC 5321 path limit).
 pub const MAX_ADDRESS_LEN: usize = 320;
-/// Longest accepted id, role or person id.
+/// Longest accepted id, role, person id, code, hint, outcome or error kind.
 pub const MAX_FIELD_LEN: usize = 128;
-/// Longest stored cloud message.
+/// Longest user or database id in a file name.
+pub const MAX_PATH_PART_LEN: usize = 64;
+/// Longest stored cloud message (characters).
 pub const MAX_MESSAGE_LEN: usize = 500;
 
 /// What the intent asks the cloud to do.
@@ -73,8 +110,9 @@ pub enum IntentKind {
     LeaveTenant,
 }
 
-/// Where an intent is in its life. Only `Pending` and `Sending` are open; the rest are
-/// finished. "Already in effect" is `Applied` with [`IntentResult::outcome`] set.
+/// Where an intent is in its life. `Pending`, `Sending` and `NeedsConfirmation` are open;
+/// the rest are finished. "Already in effect" is `Applied` with
+/// [`IntentResult::outcome`] set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IntentState {
@@ -82,6 +120,10 @@ pub enum IntentState {
     Pending,
     /// Persisted just before a send; after a restart the outcome is unknown.
     Sending,
+    /// Held until the author confirms or discards: older than the age limit, the target
+    /// changed since it was asked, an earlier intent on the same subject was refused, or
+    /// the attempts ran out on an unrecognised answer. Not sent while in this state.
+    NeedsConfirmation,
     /// The cloud accepted it (or it was already in effect).
     Applied,
     /// The cloud refused it.
@@ -95,7 +137,10 @@ pub enum IntentState {
 impl IntentState {
     /// A finished state: no further transition.
     pub fn is_finished(self) -> bool {
-        !matches!(self, Self::Pending | Self::Sending)
+        !matches!(
+            self,
+            Self::Pending | Self::Sending | Self::NeedsConfirmation
+        )
     }
 
     /// Whether `self -> to` is a legal move. Moving to the state an intent is already in
@@ -103,9 +148,16 @@ impl IntentState {
     pub fn can_move_to(self, to: Self) -> bool {
         use IntentState::*;
         match self {
-            Pending => matches!(to, Sending | Applied | Refused | Cancelled | Expired),
-            // No cancel while it is being sent; an unknown outcome returns to Pending.
-            Sending => matches!(to, Pending | Applied | Refused),
+            Pending => matches!(
+                to,
+                Sending | NeedsConfirmation | Applied | Refused | Cancelled | Expired
+            ),
+            // No cancel while it is being sent; an unknown outcome returns to Pending;
+            // attempts spent on an unrecognised answer hold it for the author.
+            Sending => matches!(to, Pending | NeedsConfirmation | Applied | Refused),
+            // Confirm returns it to Pending; the author may discard it; a refusal found
+            // while it waited, or the age gate, finishes it.
+            NeedsConfirmation => matches!(to, Pending | Cancelled | Expired | Refused),
             Applied | Refused | Cancelled | Expired => false,
         }
     }
@@ -194,6 +246,9 @@ pub struct Intent {
     pub role: Option<String>,
     /// The account that queued it. Replay only runs for this account.
     pub author_uid: String,
+    /// The author's person id in the workspace, when known.
+    #[serde(default)]
+    pub author_person_id: Option<String>,
     /// The tenant schema it was queued for. Replay only targets this schema.
     pub schema: String,
     pub base: Option<IntentBase>,
@@ -202,11 +257,36 @@ pub struct Intent {
     pub state: IntentState,
     /// Sends started (incremented on each move to `Sending`).
     pub attempts: u32,
+    /// Failed attempts recorded by [`IntentStore::record_attempt_result`]; the replay's
+    /// attempt cap counts these.
+    #[serde(default)]
+    pub retries: u32,
     pub sent_at: Option<DateTime<Utc>>,
+    /// Earliest time the next attempt may start (backoff), when one is set.
+    #[serde(default)]
+    pub next_attempt_at: Option<DateTime<Utc>>,
+    /// A short token naming why the last attempt did not finish it (for example
+    /// `transient`, `auth_expired`, `unclassified`).
+    #[serde(default)]
+    pub last_error_kind: Option<String>,
     pub result: Option<IntentResult>,
     pub finished_at: Option<DateTime<Utc>>,
     /// When the person was shown the result (the address is blanked then).
     pub result_shown_at: Option<DateTime<Utc>>,
+}
+
+impl Intent {
+    /// What this intent is about: the address (lowercased) or the person id. Two intents
+    /// with the same key concern the same person, which the dependency and collapse logic
+    /// of replay needs. `None` for an intent with no subject (leave) or whose address has
+    /// been blanked.
+    pub fn subject_key(&self) -> Option<String> {
+        match (&self.target_address, &self.target_person_id) {
+            (Some(a), _) => Some(format!("address:{}", a.to_lowercase())),
+            (None, Some(p)) => Some(format!("person:{p}")),
+            (None, None) => None,
+        }
+    }
 }
 
 impl fmt::Debug for Intent {
@@ -218,6 +298,7 @@ impl fmt::Debug for Intent {
             .field("kind", &self.kind)
             .field("state", &self.state)
             .field("attempts", &self.attempts)
+            .field("retries", &self.retries)
             .finish_non_exhaustive()
     }
 }
@@ -231,6 +312,7 @@ pub struct NewIntent {
     pub target_person_id: Option<String>,
     pub role: Option<String>,
     pub author_uid: String,
+    pub author_person_id: Option<String>,
     pub schema: String,
     pub base: Option<IntentBase>,
 }
@@ -276,37 +358,77 @@ pub enum OpenOutcome {
 #[derive(Serialize, Deserialize)]
 struct FileBody {
     version: u32,
+    user_id: String,
+    database_id: String,
     next_seq: u64,
     intents: Vec<Intent>,
 }
 
-/// Path of the intent file for a user and database under `state_root`.
-pub fn intents_path(state_root: &Path, user_id: &str, db_id: &str) -> Result<PathBuf, IntentError> {
+/// A user or database id fit for a file name: `[A-Za-z0-9_-]`, 1 to
+/// [`MAX_PATH_PART_LEN`] bytes. No `.`, so the separator between the two parts cannot
+/// occur inside either.
+fn path_part_ok(v: &str) -> bool {
+    !v.is_empty()
+        && v.len() <= MAX_PATH_PART_LEN
+        && v.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn check_parts(user_id: &str, db_id: &str) -> Result<(), IntentError> {
     for (what, v) in [("user id", user_id), ("database id", db_id)] {
-        if v.is_empty() || v.contains(['/', '\\', '\0']) || v == "." || v == ".." {
+        if !path_part_ok(v) {
             return Err(IntentError::Invalid(format!(
                 "{what} is not a safe file name part"
             )));
         }
     }
-    Ok(state_root.join(format!("membership-intents-{user_id}-{db_id}.json")))
+    Ok(())
 }
 
-/// Delete the intent file (unbind, removal, sign-out-and-unbind). Absent is success.
+/// Path of the intent file for a user and database under `state_root`.
+pub fn intents_path(state_root: &Path, user_id: &str, db_id: &str) -> Result<PathBuf, IntentError> {
+    check_parts(user_id, db_id)?;
+    Ok(state_root.join(format!("membership-intents-{user_id}.{db_id}.json")))
+}
+
+/// The prefix of this store's temp files. It ends in `.` and the database id cannot
+/// contain one, so it never matches another store's temp file.
+fn temp_prefix(user_id: &str, db_id: &str) -> String {
+    format!("membership-intents-tmp-{user_id}.{db_id}.")
+}
+
+/// Remove this store's stale temp files (a crash between create and rename leaves one).
+fn sweep_temp_files(state_root: &Path, user_id: &str, db_id: &str) -> Result<(), IntentError> {
+    let prefix = temp_prefix(user_id, db_id);
+    let rd = match std::fs::read_dir(state_root) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(io(&e)),
+    };
+    for entry in rd.flatten() {
+        if entry.file_name().to_string_lossy().starts_with(&prefix) {
+            match std::fs::remove_file(entry.path()) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(io(&e)),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Delete the intent file, its quarantined copy and its stale temp files (unbind, removal,
+/// sign-out-and-unbind). Absent is success.
 pub fn discard_file(state_root: &Path, user_id: &str, db_id: &str) -> Result<(), IntentError> {
     let path = intents_path(state_root, user_id, db_id)?;
-    match std::fs::remove_file(&path) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(io(&e)),
+    for p in [path.clone(), corrupt_path(&path)] {
+        match std::fs::remove_file(&p) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(io(&e)),
+        }
     }
-    // A quarantined copy holds the same third-party data.
-    let corrupt = corrupt_path(&path);
-    match std::fs::remove_file(&corrupt) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(io(&e)),
-    }
+    sweep_temp_files(state_root, user_id, db_id)
 }
 
 fn corrupt_path(path: &Path) -> PathBuf {
@@ -319,18 +441,31 @@ fn io(e: &std::io::Error) -> IntentError {
     IntentError::Io(e.to_string())
 }
 
+/// What a successful write achieved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WriteOutcome {
+    /// Renamed into place and the directory entry flushed.
+    Durable,
+    /// Renamed into place, but flushing the directory failed. The new file is what a
+    /// reader sees now; only its survival of a power loss right now is in doubt.
+    DirectorySyncFailed,
+}
+
 /// The durable queue. Every mutating method persists before it returns and leaves the
-/// in-memory state unchanged when the write fails.
+/// in-memory state unchanged when the write fails before the rename.
 #[derive(Debug)]
 pub struct IntentStore {
     path: PathBuf,
+    user_id: String,
+    database_id: String,
     next_seq: u64,
     intents: Vec<Intent>,
 }
 
 impl IntentStore {
-    /// Open (or start) the store for a user and database. Finished intents past their
-    /// retention are purged (and the purge persisted) on open.
+    /// Open (or start) the store for a user and database (see the module doc for what open
+    /// does besides reading the file). Finished intents past their retention are purged
+    /// and the purge persisted.
     pub fn open(
         state_root: &Path,
         user_id: &str,
@@ -338,11 +473,22 @@ impl IntentStore {
         now: DateTime<Utc>,
     ) -> Result<(Self, OpenOutcome), IntentError> {
         let path = intents_path(state_root, user_id, db_id)?;
-        let (mut store, outcome) = match read_file(&path) {
-            Ok(None) => (Self::empty(path), OpenOutcome::Fresh),
+        sweep_temp_files(state_root, user_id, db_id)?;
+        drop_old_quarantine(&path, now)?;
+        let empty = |path: PathBuf| Self {
+            path,
+            user_id: user_id.to_string(),
+            database_id: db_id.to_string(),
+            next_seq: 1,
+            intents: Vec::new(),
+        };
+        let (mut store, outcome) = match read_file(&path, user_id, db_id) {
+            Ok(None) => (empty(path), OpenOutcome::Fresh),
             Ok(Some(body)) => (
                 Self {
                     path,
+                    user_id: body.user_id,
+                    database_id: body.database_id,
                     next_seq: body.next_seq,
                     intents: body.intents,
                 },
@@ -353,19 +499,12 @@ impl IntentStore {
             Err(ReadError::Corrupt) => {
                 let aside = corrupt_path(&path);
                 std::fs::rename(&path, &aside).map_err(|e| io(&e))?;
-                (Self::empty(path), OpenOutcome::Quarantined(aside))
+                stamp_modified(&aside, now);
+                (empty(path), OpenOutcome::Quarantined(aside))
             }
         };
         store.purge(now)?;
         Ok((store, outcome))
-    }
-
-    fn empty(path: PathBuf) -> Self {
-        Self {
-            path,
-            next_seq: 1,
-            intents: Vec::new(),
-        }
     }
 
     /// All intents in enqueue order.
@@ -386,42 +525,58 @@ impl IntentStore {
     }
 
     /// Record an intent. Idempotent by `intent_id`: a second call with an id already in
-    /// the store (open or finished) returns the existing intent and changes nothing. The
-    /// returned flag is true when a record was created.
+    /// the store (open or finished) and the SAME change returns the existing intent and
+    /// changes nothing; the same id for a DIFFERENT change (kind, role, person id, author,
+    /// schema, or the address while it is still held) is refused. The returned flag is
+    /// true when a record was created.
     pub fn enqueue(
         &mut self,
         new: NewIntent,
         now: DateTime<Utc>,
     ) -> Result<(Intent, bool), IntentError> {
         if let Some(existing) = self.get(&new.intent_id) {
-            return Ok((existing.clone(), false));
+            return if same_change(existing, &new) {
+                Ok((existing.clone(), false))
+            } else {
+                Err(IntentError::Invalid(
+                    "intent id already used for a different change".into(),
+                ))
+            };
         }
-        validate(&new)?;
+        validate_new(&new)?;
         if self.open_count() >= MAX_OPEN_INTENTS {
             return Err(IntentError::QueueFull {
                 cap: MAX_OPEN_INTENTS,
             });
         }
+        let seq = self.next_seq;
+        let next_seq = seq
+            .checked_add(1)
+            .ok_or_else(|| IntentError::Invalid("sequence numbers are exhausted".into()))?;
         let intent = Intent {
             intent_id: new.intent_id,
-            seq: self.next_seq,
+            seq,
             kind: new.kind,
             target_address: new.target_address.map(|a| a.trim().to_string()),
             target_person_id: new.target_person_id,
             role: new.role,
             author_uid: new.author_uid,
+            author_person_id: new.author_person_id,
             schema: new.schema,
             base: new.base,
             created_at: now,
             state: IntentState::Pending,
             attempts: 0,
+            retries: 0,
             sent_at: None,
+            next_attempt_at: None,
+            last_error_kind: None,
             result: None,
             finished_at: None,
             result_shown_at: None,
         };
         let mut next = self.snapshot();
-        next.next_seq += 1;
+        next.next_seq = next_seq;
         next.intents.push(intent.clone());
         self.commit(next)?;
         Ok((intent, true))
@@ -432,9 +587,10 @@ impl IntentStore {
     /// - Moving to the state it is already in is a no-op returning the intent, never
     ///   overwriting the recorded result (a repeated report of the same outcome).
     /// - `Pending -> Sending` counts an attempt and stamps `sent_at`.
-    /// - A move to a finished state stamps `finished_at` and records `result`.
-    /// - `Sending -> Pending` (the outcome is unknown or transient) records `result` when
-    ///   given, so the last answer stays visible.
+    /// - A move to a finished state stamps `finished_at`, records `result`, and applies
+    ///   the retention rules in the same write.
+    /// - A move that leaves the intent open records `result` when given, so the last
+    ///   answer stays visible.
     pub fn transition(
         &mut self,
         intent_id: &str,
@@ -461,11 +617,53 @@ impl IntentStore {
             rec.sent_at = Some(now);
         }
         if result.is_some() {
-            rec.result = result.map(truncate_result);
+            rec.result = result.map(clamp_result);
         }
         if to.is_finished() {
             rec.finished_at = Some(now);
+            rec.next_attempt_at = None;
         }
+        let out = rec.clone();
+        if to.is_finished() {
+            apply_retention(&mut next.intents, now);
+        }
+        self.commit(next)?;
+        Ok(out)
+    }
+
+    /// Record a failed attempt on an OPEN intent without changing its state: the answer
+    /// (`result`), one more retry, the earliest time the next attempt may start and a
+    /// short error-kind token. Refused for a finished intent.
+    pub fn record_attempt_result(
+        &mut self,
+        intent_id: &str,
+        result: IntentResult,
+        next_attempt_at: Option<DateTime<Utc>>,
+        last_error_kind: Option<&str>,
+    ) -> Result<Intent, IntentError> {
+        let cur = self.get(intent_id).ok_or(IntentError::NotFound)?;
+        if cur.state.is_finished() {
+            return Err(IntentError::Invalid(
+                "an attempt cannot be recorded on a finished intent".into(),
+            ));
+        }
+        if let Some(k) = last_error_kind {
+            if !field_ok(k) {
+                return Err(IntentError::Invalid(
+                    "error kind is empty or too long".into(),
+                ));
+            }
+        }
+        let mut next = self.snapshot();
+        let rec = next
+            .intents
+            .iter_mut()
+            .find(|i| i.intent_id == intent_id)
+            .ok_or(IntentError::NotFound)?;
+        rec.result = Some(clamp_result(result));
+        rec.retries = rec.retries.saturating_add(1);
+        rec.next_attempt_at = next_attempt_at;
+        rec.last_error_kind = last_error_kind.map(str::to_string);
         let out = rec.clone();
         self.commit(next)?;
         Ok(out)
@@ -503,39 +701,13 @@ impl IntentStore {
         Ok(out)
     }
 
-    /// Drop finished intents older than [`RETENTION`], then the oldest finished beyond
+    /// Drop finished intents older than [`RETENTION`], then the earliest finished beyond
     /// [`MAX_FINISHED_INTENTS`]. Open intents are never purged. Persists only on change.
     /// Returns how many records were dropped.
     pub fn purge(&mut self, now: DateTime<Utc>) -> Result<usize, IntentError> {
-        let cutoff = now - RETENTION;
-        let mut keep: Vec<Intent> = self
-            .intents
-            .iter()
-            .filter(|i| match (i.state.is_finished(), i.finished_at) {
-                (false, _) => true,
-                (true, Some(at)) => at > cutoff,
-                // A finished record with no stamp cannot be aged: keep it for the cap.
-                (true, None) => true,
-            })
-            .cloned()
-            .collect();
-        let finished = keep.iter().filter(|i| i.state.is_finished()).count();
-        if finished > MAX_FINISHED_INTENTS {
-            // Intents are in seq order, so the oldest finished come first.
-            let mut drop_n = finished - MAX_FINISHED_INTENTS;
-            keep.retain(|i| {
-                if drop_n > 0 && i.state.is_finished() {
-                    drop_n -= 1;
-                    false
-                } else {
-                    true
-                }
-            });
-        }
-        let dropped = self.intents.len() - keep.len();
+        let mut next = self.snapshot();
+        let dropped = apply_retention(&mut next.intents, now);
         if dropped > 0 {
-            let mut next = self.snapshot();
-            next.intents = keep;
             self.commit(next)?;
         }
         Ok(dropped)
@@ -544,6 +716,8 @@ impl IntentStore {
     fn snapshot(&self) -> Self {
         Self {
             path: self.path.clone(),
+            user_id: self.user_id.clone(),
+            database_id: self.database_id.clone(),
             next_seq: self.next_seq,
             intents: self.intents.clone(),
         }
@@ -551,52 +725,167 @@ impl IntentStore {
 
     /// Persist `next`, and only then adopt it.
     fn commit(&mut self, next: Self) -> Result<(), IntentError> {
+        self.commit_via(next, write_private_atomic)
+    }
+
+    fn commit_via(
+        &mut self,
+        next: Self,
+        write: impl FnOnce(&Path, &[u8], &str, &str) -> std::io::Result<WriteOutcome>,
+    ) -> Result<(), IntentError> {
         let body = FileBody {
             version: FORMAT_VERSION,
+            user_id: next.user_id.clone(),
+            database_id: next.database_id.clone(),
             next_seq: next.next_seq,
             intents: next.intents.clone(),
         };
         let bytes = serde_json::to_vec(&body).map_err(|e| IntentError::Io(e.to_string()))?;
-        write_private_atomic(&self.path, &bytes).map_err(|e| io(&e))?;
+        if bytes.len() as u64 > MAX_FILE_BYTES {
+            return Err(IntentError::Invalid(
+                "the queue is too large to store; finish or cancel some changes".into(),
+            ));
+        }
+        match write(&self.path, &bytes, &next.user_id, &next.database_id) {
+            Ok(WriteOutcome::Durable) => {}
+            Ok(WriteOutcome::DirectorySyncFailed) => {
+                // The rename happened: disk now holds the new state, so memory must too.
+                tracing::warn!("membership intent store: directory fsync failed after rename");
+            }
+            Err(e) => return Err(io(&e)),
+        }
         self.next_seq = next.next_seq;
         self.intents = next.intents;
         Ok(())
     }
 }
 
-fn truncate_result(mut r: IntentResult) -> IntentResult {
+/// Drop finished intents past retention, then the earliest-finished beyond the cap.
+/// Returns how many were dropped.
+fn apply_retention(intents: &mut Vec<Intent>, now: DateTime<Utc>) -> usize {
+    let before = intents.len();
+    let cutoff = now - RETENTION;
+    intents.retain(|i| match (i.state.is_finished(), i.finished_at) {
+        (false, _) => true,
+        (true, Some(at)) => at > cutoff,
+        // A finished record with no stamp cannot be aged: keep it for the cap.
+        (true, None) => true,
+    });
+    let finished = intents.iter().filter(|i| i.state.is_finished()).count();
+    if finished > MAX_FINISHED_INTENTS {
+        let mut order: Vec<(DateTime<Utc>, u64)> = intents
+            .iter()
+            .filter(|i| i.state.is_finished())
+            .map(|i| (i.finished_at.unwrap_or(DateTime::<Utc>::MIN_UTC), i.seq))
+            .collect();
+        order.sort();
+        let doomed: HashSet<u64> = order
+            .into_iter()
+            .take(finished - MAX_FINISHED_INTENTS)
+            .map(|(_, seq)| seq)
+            .collect();
+        intents.retain(|i| !doomed.contains(&i.seq));
+    }
+    before - intents.len()
+}
+
+/// Whether `new` asks for the very change `existing` records. The address is compared
+/// only while the record still holds it (it is blanked after its result was shown).
+fn same_change(existing: &Intent, new: &NewIntent) -> bool {
+    let address_same = match &existing.target_address {
+        Some(a) => new.target_address.as_deref().map(str::trim) == Some(a.as_str()),
+        None => true,
+    };
+    existing.kind == new.kind
+        && existing.role == new.role
+        && existing.target_person_id == new.target_person_id
+        && existing.author_uid == new.author_uid
+        && existing.schema == new.schema
+        && address_same
+}
+
+fn clamp_chars(s: &mut String, max: usize) {
+    if s.chars().count() > max {
+        *s = s.chars().take(max).collect();
+    }
+}
+
+fn clamp_result(mut r: IntentResult) -> IntentResult {
+    for f in [&mut r.outcome, &mut r.code, &mut r.hint]
+        .into_iter()
+        .flatten()
+    {
+        clamp_chars(f, MAX_FIELD_LEN);
+    }
     if let Some(m) = r.message.as_mut() {
-        if m.chars().count() > MAX_MESSAGE_LEN {
-            *m = m.chars().take(MAX_MESSAGE_LEN).collect();
-        }
+        clamp_chars(m, MAX_MESSAGE_LEN);
     }
     r
 }
 
-fn validate(new: &NewIntent) -> Result<(), IntentError> {
-    let bad = |m: &str| Err(IntentError::Invalid(m.to_string()));
-    let field_ok = |v: &str| !v.trim().is_empty() && v.len() <= MAX_FIELD_LEN;
-    if !field_ok(&new.intent_id) {
-        return bad("intent id is empty or too long");
+fn clean(v: &str) -> bool {
+    !v.chars().any(char::is_control)
+}
+
+/// A non-empty, bounded, control-free text field.
+fn field_ok(v: &str) -> bool {
+    !v.trim().is_empty() && v.len() <= MAX_FIELD_LEN && clean(v)
+}
+
+fn address_ok(a: &str) -> bool {
+    let a = a.trim();
+    !a.is_empty() && a.len() <= MAX_ADDRESS_LEN && clean(a)
+}
+
+fn validate_base(base: &Option<IntentBase>) -> Result<(), IntentError> {
+    if let Some(b) = base {
+        if !field_ok(&b.status) || b.role.as_deref().is_some_and(|r| !field_ok(r)) {
+            return Err(IntentError::Invalid(
+                "base status or role is empty, too long or has control characters".into(),
+            ));
+        }
     }
-    if !field_ok(&new.author_uid) || !field_ok(&new.schema) {
+    Ok(())
+}
+
+/// The identifying fields of an intent, borrowed, for validation.
+struct Parts<'a> {
+    intent_id: &'a str,
+    author_uid: &'a str,
+    author_person_id: Option<&'a str>,
+    schema: &'a str,
+    role: Option<&'a str>,
+    person_id: Option<&'a str>,
+    address: Option<&'a str>,
+    base: &'a Option<IntentBase>,
+}
+
+/// Syntax of the identifying fields (not the kind's shape).
+fn validate_fields(p: &Parts<'_>) -> Result<(), IntentError> {
+    let bad = |m: &str| Err(IntentError::Invalid(m.to_string()));
+    if !field_ok(p.intent_id) {
+        return bad("intent id is empty, too long or has control characters");
+    }
+    if !field_ok(p.author_uid) || !field_ok(p.schema) {
         return bad("author and schema are required");
     }
-    for v in [&new.role, &new.target_person_id].into_iter().flatten() {
+    for v in [p.role, p.person_id, p.author_person_id]
+        .into_iter()
+        .flatten()
+    {
         if !field_ok(v) {
-            return bad("role or person id is empty or too long");
+            return bad("role or person id is empty, too long or has control characters");
         }
     }
-    if let Some(a) = &new.target_address {
-        let a = a.trim();
-        if a.is_empty() || a.len() > MAX_ADDRESS_LEN {
-            return bad("address is empty or too long");
-        }
+    if p.address.is_some_and(|a| !address_ok(a)) {
+        return bad("address is empty, too long or has control characters");
     }
-    let has_addr = new.target_address.is_some();
-    let has_pid = new.target_person_id.is_some();
-    let has_role = new.role.is_some();
-    let ok = match new.kind {
+    validate_base(p.base)
+}
+
+/// Which target fields the kind takes.
+fn shape_ok(kind: IntentKind, has_addr: bool, has_pid: bool, has_role: bool) -> bool {
+    match kind {
         IntentKind::AddPerson => has_addr && !has_pid && has_role,
         IntentKind::RemovePerson => has_addr && !has_pid && !has_role,
         IntentKind::RemovePersonById | IntentKind::RemoveFromTenant => {
@@ -604,9 +893,74 @@ fn validate(new: &NewIntent) -> Result<(), IntentError> {
         }
         IntentKind::SetTenantRole => has_pid && !has_addr && has_role,
         IntentKind::LeaveTenant => !has_pid && !has_addr && !has_role,
-    };
-    if !ok {
-        return bad("the target fields do not fit the kind of intent");
+    }
+}
+
+fn validate_new(new: &NewIntent) -> Result<(), IntentError> {
+    validate_fields(&Parts {
+        intent_id: &new.intent_id,
+        author_uid: &new.author_uid,
+        author_person_id: new.author_person_id.as_deref(),
+        schema: &new.schema,
+        role: new.role.as_deref(),
+        person_id: new.target_person_id.as_deref(),
+        address: new.target_address.as_deref(),
+        base: &new.base,
+    })?;
+    if !shape_ok(
+        new.kind,
+        new.target_address.is_some(),
+        new.target_person_id.is_some(),
+        new.role.is_some(),
+    ) {
+        return Err(IntentError::Invalid(
+            "the target fields do not fit the kind of intent".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Validate a record read back from disk. A finished intent whose address was blanked
+/// legitimately lacks the address its kind takes, so the shape is checked only while the
+/// address is held.
+fn validate_loaded(i: &Intent) -> Result<(), IntentError> {
+    validate_fields(&Parts {
+        intent_id: &i.intent_id,
+        author_uid: &i.author_uid,
+        author_person_id: i.author_person_id.as_deref(),
+        schema: &i.schema,
+        role: i.role.as_deref(),
+        person_id: i.target_person_id.as_deref(),
+        address: i.target_address.as_deref(),
+        base: &i.base,
+    })?;
+    if i.result_shown_at.is_none()
+        && !shape_ok(
+            i.kind,
+            i.target_address.is_some(),
+            i.target_person_id.is_some(),
+            i.role.is_some(),
+        )
+    {
+        return Err(IntentError::Invalid("shape".into()));
+    }
+    if i.last_error_kind.as_deref().is_some_and(|k| !field_ok(k)) {
+        return Err(IntentError::Invalid("error kind".into()));
+    }
+    if let Some(r) = &i.result {
+        let long = |v: &Option<String>| {
+            v.as_deref()
+                .is_some_and(|s| s.chars().count() > MAX_FIELD_LEN)
+        };
+        if long(&r.outcome)
+            || long(&r.code)
+            || long(&r.hint)
+            || r.message
+                .as_deref()
+                .is_some_and(|m| m.chars().count() > MAX_MESSAGE_LEN)
+        {
+            return Err(IntentError::Invalid("result".into()));
+        }
     }
     Ok(())
 }
@@ -617,16 +971,31 @@ enum ReadError {
     Io(IntentError),
 }
 
-fn read_file(path: &Path) -> Result<Option<FileBody>, ReadError> {
-    let meta = match std::fs::metadata(path) {
-        Ok(m) => m,
+/// Read and validate the file. Reads at most [`MAX_FILE_BYTES`] + 1 bytes from the open
+/// handle (no separate size check that could race the read) and tightens the file to
+/// `0600` on unix.
+fn read_file(path: &Path, user_id: &str, db_id: &str) -> Result<Option<FileBody>, ReadError> {
+    let file = match std::fs::File::open(path) {
+        Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(ReadError::Io(io(&e))),
     };
-    if meta.len() > MAX_FILE_BYTES {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = file.metadata().map_err(|e| ReadError::Io(io(&e)))?;
+        if meta.permissions().mode() & 0o777 != 0o600 {
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                .map_err(|e| ReadError::Io(io(&e)))?;
+        }
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| ReadError::Io(io(&e)))?;
+    if bytes.len() as u64 > MAX_FILE_BYTES {
         return Err(ReadError::Corrupt);
     }
-    let bytes = std::fs::read(path).map_err(|e| ReadError::Io(io(&e)))?;
     // Read the version alone first, so a newer format is refused rather than quarantined.
     #[derive(Deserialize)]
     struct Probe {
@@ -640,10 +1009,17 @@ fn read_file(path: &Path) -> Result<Option<FileBody>, ReadError> {
         return Err(ReadError::Corrupt);
     }
     let body: FileBody = serde_json::from_slice(&bytes).map_err(|_| ReadError::Corrupt)?;
+    if body.user_id != user_id || body.database_id != db_id {
+        return Err(ReadError::Corrupt);
+    }
     let mut ids = HashSet::new();
     let mut last_seq = 0u64;
     for i in &body.intents {
-        if !ids.insert(i.intent_id.as_str()) || i.seq <= last_seq || i.seq >= body.next_seq {
+        if !ids.insert(i.intent_id.as_str())
+            || i.seq <= last_seq
+            || i.seq >= body.next_seq
+            || validate_loaded(i).is_err()
+        {
             return Err(ReadError::Corrupt);
         }
         last_seq = i.seq;
@@ -651,13 +1027,71 @@ fn read_file(path: &Path) -> Result<Option<FileBody>, ReadError> {
     Ok(Some(body))
 }
 
+/// Stamp a file's modification time (the quarantine's age is measured from it).
+fn stamp_modified(path: &Path, at: DateTime<Utc>) {
+    let t: std::time::SystemTime = at.into();
+    if let Ok(f) = std::fs::OpenOptions::new().write(true).open(path) {
+        // Best effort: without a stamp the copy keeps its old mtime and goes sooner.
+        let _ = f.set_modified(t);
+    }
+}
+
+/// Remove a quarantined copy older than [`RETENTION`] (by its modification time).
+fn drop_old_quarantine(path: &Path, now: DateTime<Utc>) -> Result<(), IntentError> {
+    let corrupt = corrupt_path(path);
+    let modified = match std::fs::metadata(&corrupt).and_then(|m| m.modified()) {
+        Ok(m) => DateTime::<Utc>::from(m),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(io(&e)),
+    };
+    if modified <= now - RETENTION {
+        match std::fs::remove_file(&corrupt) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(io(&e)),
+        }
+    }
+    Ok(())
+}
+
 /// Write `data` to `path` atomically: temp file in the same directory (mode 0600),
-/// fsync, rename over the target, fsync the directory.
-fn write_private_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
+/// fsync, rename over the target, then fsync the directory (unix only; a directory cannot
+/// be opened for sync elsewhere). A failure before the rename is an error and changes
+/// nothing; a failure of the directory sync alone is reported as
+/// [`WriteOutcome::DirectorySyncFailed`].
+fn write_private_atomic(
+    path: &Path,
+    data: &[u8],
+    user_id: &str,
+    db_id: &str,
+) -> std::io::Result<WriteOutcome> {
+    write_private_atomic_with(path, data, user_id, db_id, sync_dir)
+}
+
+#[cfg(unix)]
+fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    std::fs::File::open(dir).and_then(|f| f.sync_all())
+}
+
+#[cfg(not(unix))]
+fn sync_dir(_dir: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
+fn write_private_atomic_with(
+    path: &Path,
+    data: &[u8],
+    user_id: &str,
+    db_id: &str,
+    sync_directory: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> std::io::Result<WriteOutcome> {
     let parent = path.parent().ok_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "no parent directory")
     })?;
-    let mut tmp = NamedTempFile::new_in(parent)?;
+    let mut tmp = tempfile::Builder::new()
+        .prefix(&temp_prefix(user_id, db_id))
+        .suffix(".tmp")
+        .tempfile_in(parent)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -667,7 +1101,10 @@ fn write_private_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
     tmp.write_all(data)?;
     tmp.as_file().sync_all()?;
     tmp.persist(path).map_err(|e| e.error)?;
-    std::fs::File::open(parent).and_then(|f| f.sync_all())
+    Ok(match sync_directory(parent) {
+        Ok(()) => WriteOutcome::Durable,
+        Err(_) => WriteOutcome::DirectorySyncFailed,
+    })
 }
 
 #[cfg(test)]
@@ -690,6 +1127,7 @@ mod tests {
             target_person_id: None,
             role: Some("member".into()),
             author_uid: "uid-1".into(),
+            author_person_id: None,
             schema: "tenant_a".into(),
             base: None,
         }
@@ -744,12 +1182,12 @@ mod tests {
     }
 
     #[test]
-    fn enqueue_is_idempotent_by_intent_id() {
+    fn enqueue_is_idempotent_by_intent_id_for_the_same_change() {
         let dir = tempdir().unwrap();
         let (mut s, _) = open(dir.path(), t(0));
         let (a, created_a) = s.enqueue(add("i1", "a@x.com"), t(0)).unwrap();
-        // Same id, different content: the original is returned, nothing is added.
-        let (b, created_b) = s.enqueue(add("i1", "other@x.com"), t(1)).unwrap();
+        // Same id, same change (the address compared trimmed): the original comes back.
+        let (b, created_b) = s.enqueue(add("i1", " a@x.com "), t(1)).unwrap();
         assert!(created_a && !created_b);
         assert_eq!(a, b);
         assert_eq!(s.list().len(), 1);
@@ -759,6 +1197,58 @@ mod tests {
         let (c, created_c) = s.enqueue(add("i1", "a@x.com"), t(2)).unwrap();
         assert!(!created_c);
         assert_eq!(c.state, IntentState::Cancelled);
+    }
+
+    #[test]
+    fn the_same_intent_id_for_a_different_change_is_refused() {
+        let dir = tempdir().unwrap();
+        let (mut s, _) = open(dir.path(), t(0));
+        let (first, _) = s.enqueue(add("i1", "a@x.com"), t(0)).unwrap();
+        let want = IntentError::Invalid("intent id already used for a different change".into());
+        let variants: Vec<NewIntent> = vec![
+            add("i1", "other@x.com"),
+            NewIntent {
+                role: Some("tenant_admin".into()),
+                ..add("i1", "a@x.com")
+            },
+            NewIntent {
+                kind: IntentKind::RemovePerson,
+                role: None,
+                ..add("i1", "a@x.com")
+            },
+            NewIntent {
+                author_uid: "uid-2".into(),
+                ..add("i1", "a@x.com")
+            },
+            NewIntent {
+                schema: "tenant_b".into(),
+                ..add("i1", "a@x.com")
+            },
+            NewIntent {
+                kind: IntentKind::SetTenantRole,
+                target_address: None,
+                target_person_id: Some("p1".into()),
+                ..add("i1", "a@x.com")
+            },
+        ];
+        for v in variants {
+            assert_eq!(s.enqueue(v.clone(), t(1)).unwrap_err(), want, "{v:?}");
+        }
+        assert_eq!(s.list(), &[first]);
+        // Once the address is blanked, only the other fields are compared.
+        s.transition("i1", IntentState::Cancelled, None, t(1))
+            .unwrap();
+        s.mark_result_shown("i1", t(2)).unwrap();
+        assert!(!s.enqueue(add("i1", "other@x.com"), t(3)).unwrap().1);
+        assert!(s
+            .enqueue(
+                NewIntent {
+                    schema: "tenant_b".into(),
+                    ..add("i1", "x@x.com")
+                },
+                t(3)
+            )
+            .is_err());
     }
 
     #[test]
@@ -834,7 +1324,7 @@ mod tests {
             .collect();
         assert_eq!(
             names,
-            vec!["membership-intents-uid-1-db-1.json".to_string()]
+            vec!["membership-intents-uid-1.db-1.json".to_string()]
         );
     }
 
@@ -877,16 +1367,30 @@ mod tests {
     #[test]
     fn legal_and_illegal_transitions() {
         use IntentState::*;
-        let all = [Pending, Sending, Applied, Refused, Cancelled, Expired];
+        let all = [
+            Pending,
+            Sending,
+            NeedsConfirmation,
+            Applied,
+            Refused,
+            Cancelled,
+            Expired,
+        ];
         let legal: &[(IntentState, IntentState)] = &[
             (Pending, Sending),
             (Pending, Applied),
             (Pending, Refused),
             (Pending, Cancelled),
             (Pending, Expired),
+            (Pending, NeedsConfirmation),
             (Sending, Pending),
+            (Sending, NeedsConfirmation),
             (Sending, Applied),
             (Sending, Refused),
+            (NeedsConfirmation, Pending),
+            (NeedsConfirmation, Cancelled),
+            (NeedsConfirmation, Expired),
+            (NeedsConfirmation, Refused),
         ];
         for from in all {
             for to in all {
@@ -1055,16 +1559,24 @@ mod tests {
     fn the_finished_history_is_capped_dropping_the_oldest() {
         let dir = tempdir().unwrap();
         let (mut s, _) = open(dir.path(), t(0));
-        let total = MAX_FINISHED_INTENTS + 5;
-        for n in 0..total {
+        for n in 0..MAX_FINISHED_INTENTS {
             let id = format!("i{n}");
             s.enqueue(add(&id, &format!("p{n}@x.com")), t(0)).unwrap();
             s.transition(&id, IntentState::Applied, None, t(0)).unwrap();
         }
         s.enqueue(add("open", "o@x.com"), t(0)).unwrap();
+        // Five finished records beyond the cap (injected: transitions already trim).
+        let template = s.get("i0").unwrap().clone();
+        for n in 0..5u64 {
+            let mut r = template.clone();
+            r.intent_id = format!("x{n}");
+            r.seq = 1000 + n;
+            s.intents.push(r);
+        }
+        s.next_seq = 2000;
         assert_eq!(s.purge(t(1)).unwrap(), 5);
         assert_eq!(s.list().len(), MAX_FINISHED_INTENTS + 1);
-        // The five oldest went; the open one stayed.
+        // The five earliest finished went (ties by seq); the open one stayed.
         assert!(s.get("i4").is_none());
         assert!(s.get("i5").is_some());
         assert!(s.get("open").is_some());
@@ -1073,8 +1585,8 @@ mod tests {
         s.enqueue(add("one-more", "m@x.com"), t(1)).unwrap();
         s.transition("one-more", IntentState::Applied, None, t(1))
             .unwrap();
-        assert_eq!(s.purge(t(1)).unwrap(), 1);
         assert!(s.get("i5").is_none() && s.get("i6").is_some());
+        assert_eq!(s.list().len(), MAX_FINISHED_INTENTS + 1);
     }
 
     #[test]
@@ -1142,7 +1654,9 @@ mod tests {
         let dir = tempdir().unwrap();
         let path = intents_path(dir.path(), "uid-1", "db-1").unwrap();
         // Valid JSON, padded past the cap: refused on size alone.
-        let mut big = br#"{"version":1,"next_seq":1,"intents":[]}"#.to_vec();
+        let mut big =
+            br#"{"version":1,"user_id":"uid-1","database_id":"db-1","next_seq":1,"intents":[]}"#
+                .to_vec();
         big.resize((MAX_FILE_BYTES + 1) as usize, b' ');
         std::fs::write(&path, &big).unwrap();
         let (_, outcome) = open(dir.path(), t(0));
@@ -1239,6 +1753,7 @@ mod tests {
             target_person_id: pid.map(Into::into),
             role: role.map(Into::into),
             author_uid: "uid-1".into(),
+            author_person_id: None,
             schema: "tenant_a".into(),
             base: None,
         };
@@ -1313,5 +1828,545 @@ mod tests {
         shown.push_str(&format!("{:?}", done.result));
         assert!(!shown.contains("secret@example.com"), "{shown}");
         assert!(!shown.contains("bob@example.com"), "{shown}");
+    }
+
+    fn raw(dir: &Path) -> String {
+        std::fs::read_to_string(intents_path(dir, "uid-1", "db-1").unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_write_that_would_exceed_the_file_cap_is_refused_before_anything_is_written() {
+        let dir = tempdir().unwrap();
+        let (mut s, _) = open(dir.path(), t(0));
+        let (first, _) = s.enqueue(add("i1", "a@x.com"), t(0)).unwrap();
+        let before = raw(dir.path());
+        // Inflate the in-memory history past the cap (finished records are not capped here).
+        let mut fat = first.clone();
+        fat.state = IntentState::Applied;
+        fat.finished_at = Some(t(0));
+        fat.target_address = Some("a".repeat(MAX_ADDRESS_LEN));
+        for n in 0..4000u64 {
+            let mut r = fat.clone();
+            r.intent_id = format!("fat{n}");
+            r.seq = 1000 + n;
+            s.intents.push(r);
+        }
+        s.next_seq = 10_000;
+        let err = s.enqueue(add("i2", "b@x.com"), t(0)).unwrap_err();
+        assert!(matches!(err, IntentError::Invalid(_)), "{err:?}");
+        assert!(s.get("i2").is_none());
+        assert_eq!(raw(dir.path()), before, "the file was not touched");
+        assert!(before.len() as u64 <= MAX_FILE_BYTES);
+    }
+
+    #[test]
+    fn a_move_to_a_finished_state_applies_the_retention_rules() {
+        let dir = tempdir().unwrap();
+        let (mut s, _) = open(dir.path(), t(0));
+        s.enqueue(add("old-seq", "o@x.com"), t(0)).unwrap();
+        for n in 0..MAX_FINISHED_INTENTS {
+            let id = format!("i{n}");
+            s.enqueue(add(&id, &format!("p{n}@x.com")), t(0)).unwrap();
+            s.transition(&id, IntentState::Applied, None, t(0)).unwrap();
+        }
+        assert_eq!(s.list().len(), MAX_FINISHED_INTENTS + 1);
+        // Finishing the lowest-seq intent makes 101 finished: the earliest finished goes,
+        // never the one just finished.
+        let done = s
+            .transition("old-seq", IntentState::Applied, None, t(1))
+            .unwrap();
+        assert_eq!(done.state, IntentState::Applied);
+        assert!(s.get("old-seq").is_some());
+        assert!(s.get("i0").is_none() && s.get("i1").is_some());
+        assert_eq!(s.list().len(), MAX_FINISHED_INTENTS);
+        // Aged-out records go on a finishing move too, in the same write.
+        s.enqueue(add("late", "l@x.com"), t(40)).unwrap();
+        s.transition("late", IntentState::Cancelled, None, t(40))
+            .unwrap();
+        assert_eq!(s.list().len(), 1);
+        assert!(!raw(dir.path()).contains("p5@x.com"));
+    }
+
+    #[test]
+    fn result_fields_are_clamped_and_text_fields_are_validated() {
+        let dir = tempdir().unwrap();
+        let (mut s, _) = open(dir.path(), t(0));
+        s.enqueue(add("i1", "a@x.com"), t(0)).unwrap();
+        let long = "z".repeat(MAX_FIELD_LEN + 40);
+        let r = IntentResult {
+            outcome: Some(long.clone()),
+            http_status: Some(400),
+            code: Some(long.clone()),
+            hint: Some(long.clone()),
+            message: None,
+            at: t(1),
+        };
+        let done = s
+            .transition("i1", IntentState::Refused, Some(r), t(1))
+            .unwrap()
+            .result
+            .unwrap();
+        for f in [done.outcome, done.code, done.hint] {
+            assert_eq!(f.unwrap().chars().count(), MAX_FIELD_LEN);
+        }
+        // Reopening accepts what the store itself wrote.
+        drop(s);
+        assert_eq!(open(dir.path(), t(1)).1, OpenOutcome::Loaded);
+
+        let (mut s, _) = IntentStore::open(dir.path(), "uid-2", "db-1", t(0)).unwrap();
+        let bad_base = |status: &str, role: Option<&str>| IntentBase {
+            status: status.into(),
+            role: role.map(Into::into),
+            claimed: false,
+            read_at: t(0),
+        };
+        for base in [
+            bad_base(&"s".repeat(MAX_FIELD_LEN + 1), None),
+            bad_base("", None),
+            bad_base("active", Some(&"r".repeat(MAX_FIELD_LEN + 1))),
+            bad_base("act\u{7}ive", None),
+        ] {
+            let n = NewIntent {
+                base: Some(base),
+                ..add("b1", "a@x.com")
+            };
+            assert!(matches!(s.enqueue(n, t(0)), Err(IntentError::Invalid(_))));
+        }
+        let ok = NewIntent {
+            base: Some(bad_base("active", Some("member"))),
+            ..add("b1", "a@x.com")
+        };
+        s.enqueue(ok, t(0)).unwrap();
+    }
+
+    #[test]
+    fn control_characters_are_rejected_in_every_text_field() {
+        let dir = tempdir().unwrap();
+        let (mut s, _) = open(dir.path(), t(0));
+        for n in [
+            add("i1", "a@x\n.com"),
+            add("i1", "a\u{0}@x.com"),
+            add("i\r1", "a@x.com"),
+            NewIntent {
+                role: Some("mem\tber".into()),
+                ..add("i1", "a@x.com")
+            },
+            NewIntent {
+                author_uid: "u\u{1b}".into(),
+                ..add("i1", "a@x.com")
+            },
+            NewIntent {
+                schema: "t\u{7f}".into(),
+                ..add("i1", "a@x.com")
+            },
+            NewIntent {
+                author_person_id: Some("p\n".into()),
+                ..add("i1", "a@x.com")
+            },
+            NewIntent {
+                kind: IntentKind::SetTenantRole,
+                target_address: None,
+                target_person_id: Some("p\u{0}1".into()),
+                ..add("i1", "a@x.com")
+            },
+        ] {
+            assert!(
+                matches!(s.enqueue(n.clone(), t(0)), Err(IntentError::Invalid(_))),
+                "{n:?}"
+            );
+        }
+        assert!(s.list().is_empty());
+    }
+
+    #[test]
+    fn a_directory_sync_failure_after_the_rename_keeps_the_new_state() {
+        let dir = tempdir().unwrap();
+        let path = intents_path(dir.path(), "uid-1", "db-1").unwrap();
+        // The primitive: the file is in place and the outcome says the sync failed.
+        let out = write_private_atomic_with(&path, b"{}", "uid-1", "db-1", |_| {
+            Err(std::io::Error::other("no dir sync"))
+        })
+        .unwrap();
+        assert_eq!(out, WriteOutcome::DirectorySyncFailed);
+        assert_eq!(std::fs::read(&path).unwrap(), b"{}");
+        std::fs::remove_file(&path).unwrap();
+
+        // Through the store: memory adopts what the rename put on disk.
+        let (mut s, _) = open(dir.path(), t(0));
+        let mut next = s.snapshot();
+        next.next_seq = 2;
+        let mut rec = add_record(&mut next);
+        rec.seq = 1;
+        next.intents.push(rec);
+        s.commit_via(next, |p, d, u, db| {
+            write_private_atomic_with(p, d, u, db, |_| Err(std::io::Error::other("no dir sync")))
+        })
+        .unwrap();
+        assert_eq!(s.list().len(), 1);
+        drop(s);
+        assert_eq!(open(dir.path(), t(0)).0.list().len(), 1);
+    }
+
+    /// A pending record built without going through enqueue.
+    fn add_record(next: &mut IntentStore) -> Intent {
+        let mut tmp = IntentStore {
+            path: next.path.clone(),
+            user_id: "uid-1".into(),
+            database_id: "db-1".into(),
+            next_seq: 1,
+            intents: Vec::new(),
+        };
+        let dir = tempdir().unwrap();
+        tmp.path = dir.path().join("x.json");
+        tmp.enqueue(add("direct", "d@x.com"), t(0)).unwrap().0
+    }
+
+    #[test]
+    fn a_failure_before_the_rename_changes_nothing() {
+        let dir = tempdir().unwrap();
+        let (mut s, _) = open(dir.path(), t(0));
+        s.enqueue(add("i1", "a@x.com"), t(0)).unwrap();
+        let before = raw(dir.path());
+        let mut next = s.snapshot();
+        next.next_seq = 9;
+        let err = s
+            .commit_via(next, |_, _, _, _| Err(std::io::Error::other("disk full")))
+            .unwrap_err();
+        assert!(matches!(err, IntentError::Io(_)));
+        assert_eq!(s.next_seq, 2);
+        assert_eq!(raw(dir.path()), before);
+    }
+
+    #[test]
+    fn path_parts_are_an_allow_list_and_names_never_collide() {
+        let dir = tempdir().unwrap();
+        for bad in [
+            "a b", "a.b", "é", "a:b", "a/b", "a\\b", "", ".", "..", "a\nb", "a\u{0}b",
+        ] {
+            assert!(intents_path(dir.path(), bad, "db").is_err(), "{bad:?}");
+            assert!(intents_path(dir.path(), "u", bad).is_err(), "{bad:?}");
+        }
+        let max = "a".repeat(MAX_PATH_PART_LEN);
+        assert!(intents_path(dir.path(), &max, "db").is_ok());
+        assert!(intents_path(dir.path(), &format!("{max}a"), "db").is_err());
+        assert!(intents_path(dir.path(), "AZaz09_-", "db").is_ok());
+        // ("a-b","c") and ("a","b-c") collided under a '-' separator.
+        assert_ne!(
+            intents_path(dir.path(), "a-b", "c").unwrap(),
+            intents_path(dir.path(), "a", "b-c").unwrap()
+        );
+    }
+
+    #[test]
+    fn a_file_for_another_user_or_database_is_quarantined() {
+        let dir = tempdir().unwrap();
+        let (mut s, _) = open(dir.path(), t(0));
+        s.enqueue(add("i1", "a@x.com"), t(0)).unwrap();
+        drop(s);
+        let src = intents_path(dir.path(), "uid-1", "db-1").unwrap();
+        for (u, d) in [("uid-1", "db-2"), ("uid-2", "db-1")] {
+            let dst = intents_path(dir.path(), u, d).unwrap();
+            std::fs::copy(&src, &dst).unwrap();
+            let (s2, outcome) = IntentStore::open(dir.path(), u, d, t(0)).unwrap();
+            assert!(matches!(outcome, OpenOutcome::Quarantined(_)), "{u} {d}");
+            assert!(s2.list().is_empty());
+        }
+        // The original is untouched.
+        assert_eq!(open(dir.path(), t(0)).1, OpenOutcome::Loaded);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_tightens_a_loose_file_to_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempdir().unwrap();
+        let (mut s, _) = open(dir.path(), t(0));
+        s.enqueue(add("i1", "a@x.com"), t(0)).unwrap();
+        drop(s);
+        let path = intents_path(dir.path(), "uid-1", "db-1").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let (_, outcome) = open(dir.path(), t(0));
+        assert_eq!(outcome, OpenOutcome::Loaded);
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    #[test]
+    fn a_quarantined_copy_is_removed_once_it_is_older_than_the_retention() {
+        let dir = tempdir().unwrap();
+        let path = intents_path(dir.path(), "uid-1", "db-1").unwrap();
+        std::fs::write(&path, b"junk").unwrap();
+        let (_, outcome) = open(dir.path(), t(0));
+        let aside = corrupt_path(&path);
+        assert_eq!(outcome, OpenOutcome::Quarantined(aside.clone()));
+        // Stamped at the quarantine time: kept just under the retention, gone at it.
+        open(dir.path(), t(30) - Duration::seconds(1));
+        assert!(aside.exists());
+        open(dir.path(), t(30));
+        assert!(!aside.exists());
+    }
+
+    #[test]
+    fn stale_temp_files_are_swept_on_open_and_discard_only_for_this_store() {
+        let dir = tempdir().unwrap();
+        let mine = dir
+            .path()
+            .join("membership-intents-tmp-uid-1.db-1.abc123.tmp");
+        // Another store whose database id starts with ours must not be touched.
+        let other = dir
+            .path()
+            .join("membership-intents-tmp-uid-1.db-1-x.abc123.tmp");
+        let unrelated = dir.path().join("sync-state-uid-1-db-1.json");
+        for p in [&mine, &other, &unrelated] {
+            std::fs::write(p, b"x").unwrap();
+        }
+        open(dir.path(), t(0));
+        assert!(!mine.exists() && other.exists() && unrelated.exists());
+        std::fs::write(&mine, b"x").unwrap();
+        discard_file(dir.path(), "uid-1", "db-1").unwrap();
+        assert!(!mine.exists() && other.exists() && unrelated.exists());
+    }
+
+    #[test]
+    fn writes_leave_no_temp_file_and_use_the_store_prefix() {
+        let dir = tempdir().unwrap();
+        let (mut s, _) = open(dir.path(), t(0));
+        s.enqueue(add("i1", "a@x.com"), t(0)).unwrap();
+        // Fail between create and rename: the temp file carries the store prefix, so the
+        // next open sweeps it.
+        let r = write_private_atomic_with(
+            &dir.path().join("no-such-dir").join("f.json"),
+            b"x",
+            "uid-1",
+            "db-1",
+            |_| Ok(()),
+        );
+        assert!(r.is_err());
+        let names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            names,
+            vec!["membership-intents-uid-1.db-1.json".to_string()]
+        );
+        assert!(temp_prefix("uid-1", "db-1").starts_with("membership-intents-tmp-"));
+    }
+
+    #[test]
+    fn sequence_exhaustion_is_an_error_not_a_wrap() {
+        let dir = tempdir().unwrap();
+        let (mut s, _) = open(dir.path(), t(0));
+        s.next_seq = u64::MAX;
+        let err = s.enqueue(add("i1", "a@x.com"), t(0)).unwrap_err();
+        assert!(matches!(err, IntentError::Invalid(_)));
+        assert!(s.list().is_empty());
+    }
+
+    #[test]
+    fn a_loaded_record_that_fails_validation_quarantines_the_file() {
+        let dir = tempdir().unwrap();
+        let (mut s, _) = open(dir.path(), t(0));
+        s.enqueue(add("i1", "a@x.com"), t(0)).unwrap();
+        drop(s);
+        let path = intents_path(dir.path(), "uid-1", "db-1").unwrap();
+        let good = std::fs::read_to_string(&path).unwrap();
+        for bad in [
+            good.replace("a@x.com", "a\\u0000@x.com"),
+            good.replace("\"role\":\"member\"", "\"role\":null"),
+            good.replace("\"role\":\"member\"", &format!("\"role\":\"{}\"", "r".repeat(200))),
+            good.replace("\"result\":null", "\"result\":{\"outcome\":null,\"http_status\":null,\"code\":\"ccc\",\"hint\":null,\"message\":null,\"at\":\"2026-11-01T00:00:00Z\"}")
+                .replace("\"code\":\"ccc\"", &format!("\"code\":\"{}\"", "c".repeat(200))),
+        ] {
+            assert_ne!(bad, good);
+            std::fs::write(&path, &bad).unwrap();
+            let (s, outcome) = open(dir.path(), t(0));
+            assert!(matches!(outcome, OpenOutcome::Quarantined(_)), "{bad}");
+            assert!(s.list().is_empty());
+        }
+    }
+
+    #[test]
+    fn a_finished_record_with_its_address_blanked_still_loads() {
+        let dir = tempdir().unwrap();
+        let (mut s, _) = open(dir.path(), t(0));
+        s.enqueue(add("i1", "a@x.com"), t(0)).unwrap();
+        s.transition("i1", IntentState::Refused, Some(refused(t(1))), t(1))
+            .unwrap();
+        s.mark_result_shown("i1", t(2)).unwrap();
+        drop(s);
+        let (s2, outcome) = open(dir.path(), t(2));
+        assert_eq!(outcome, OpenOutcome::Loaded);
+        assert_eq!(s2.get("i1").unwrap().target_address, None);
+    }
+
+    #[test]
+    fn needs_confirmation_is_open_counts_toward_the_cap_and_round_trips() {
+        let dir = tempdir().unwrap();
+        let (mut s, _) = open(dir.path(), t(0));
+        for n in 0..MAX_OPEN_INTENTS {
+            let id = format!("i{n}");
+            s.enqueue(add(&id, &format!("p{n}@x.com")), t(0)).unwrap();
+        }
+        s.transition("i0", IntentState::NeedsConfirmation, None, t(1))
+            .unwrap();
+        assert_eq!(s.open_count(), MAX_OPEN_INTENTS);
+        assert!(matches!(
+            s.enqueue(add("extra", "e@x.com"), t(1)),
+            Err(IntentError::QueueFull { .. })
+        ));
+        // Not purged however old, and no finished stamp.
+        assert_eq!(s.purge(t(1000)).unwrap(), 0);
+        assert_eq!(s.get("i0").unwrap().finished_at, None);
+        drop(s);
+        let (mut s2, _) = open(dir.path(), t(1000));
+        assert_eq!(s2.get("i0").unwrap().state, IntentState::NeedsConfirmation);
+        // Confirm sends it back to Pending; Applied is not reachable from here.
+        assert!(s2
+            .transition("i0", IntentState::Applied, None, t(1))
+            .is_err());
+        s2.transition("i0", IntentState::Pending, None, t(1))
+            .unwrap();
+        s2.transition("i0", IntentState::NeedsConfirmation, None, t(1))
+            .unwrap();
+        let done = s2
+            .transition("i0", IntentState::Cancelled, None, t(2))
+            .unwrap();
+        assert_eq!(done.finished_at, Some(t(2)));
+    }
+
+    #[test]
+    fn subject_key_names_the_person_not_the_request() {
+        let dir = tempdir().unwrap();
+        let (mut s, _) = open(dir.path(), t(0));
+        let (a, _) = s.enqueue(add("i1", "Bob@Example.com"), t(0)).unwrap();
+        let (b, _) = s
+            .enqueue(
+                NewIntent {
+                    kind: IntentKind::RemovePerson,
+                    role: None,
+                    ..add("i2", "bob@example.COM")
+                },
+                t(0),
+            )
+            .unwrap();
+        assert_eq!(a.subject_key(), b.subject_key());
+        assert!(a.subject_key().is_some());
+        let (c, _) = s
+            .enqueue(
+                NewIntent {
+                    kind: IntentKind::RemovePersonById,
+                    target_address: None,
+                    target_person_id: Some("p1".into()),
+                    role: None,
+                    ..add("i3", "x")
+                },
+                t(0),
+            )
+            .unwrap();
+        assert_eq!(c.subject_key().as_deref(), Some("person:p1"));
+        let (d, _) = s
+            .enqueue(
+                NewIntent {
+                    kind: IntentKind::LeaveTenant,
+                    target_address: None,
+                    role: None,
+                    ..add("i4", "x")
+                },
+                t(0),
+            )
+            .unwrap();
+        assert_eq!(d.subject_key(), None);
+        // A blanked address has no key.
+        s.transition("i1", IntentState::Cancelled, None, t(1))
+            .unwrap();
+        assert_eq!(s.mark_result_shown("i1", t(1)).unwrap().subject_key(), None);
+    }
+
+    #[test]
+    fn recording_an_attempt_keeps_the_state_and_counts_a_retry() {
+        let dir = tempdir().unwrap();
+        let (mut s, _) = open(dir.path(), t(0));
+        s.enqueue(add("i1", "a@x.com"), t(0)).unwrap();
+        s.transition("i1", IntentState::Sending, None, t(1))
+            .unwrap();
+        let r = IntentResult {
+            outcome: None,
+            http_status: Some(503),
+            code: None,
+            hint: None,
+            message: None,
+            at: t(1),
+        };
+        let rec = s
+            .record_attempt_result("i1", r.clone(), Some(t(2)), Some("transient"))
+            .unwrap();
+        assert_eq!(rec.state, IntentState::Sending);
+        assert_eq!((rec.attempts, rec.retries), (1, 1));
+        assert_eq!(rec.next_attempt_at, Some(t(2)));
+        assert_eq!(rec.last_error_kind.as_deref(), Some("transient"));
+        assert_eq!(rec.result.as_ref().unwrap().http_status, Some(503));
+        let rec = s
+            .record_attempt_result("i1", r.clone(), None, None)
+            .unwrap();
+        assert_eq!(rec.retries, 2);
+        assert_eq!((rec.next_attempt_at, rec.last_error_kind), (None, None));
+        // Survives a reopen.
+        drop(s);
+        let (mut s2, _) = open(dir.path(), t(1));
+        assert_eq!(s2.get("i1").unwrap().retries, 2);
+        // Bad kind, unknown id and a finished intent are refused.
+        assert!(s2
+            .record_attempt_result("i1", r.clone(), None, Some(""))
+            .is_err());
+        assert_eq!(
+            s2.record_attempt_result("nope", r.clone(), None, None)
+                .unwrap_err(),
+            IntentError::NotFound
+        );
+        s2.transition("i1", IntentState::Applied, None, t(3))
+            .unwrap();
+        assert!(s2.record_attempt_result("i1", r, None, None).is_err());
+        // Finishing clears the backoff time (set it on a fresh open intent first).
+        s2.enqueue(add("i2", "b@x.com"), t(3)).unwrap();
+        let r2 = IntentResult {
+            outcome: None,
+            http_status: Some(503),
+            code: None,
+            hint: None,
+            message: None,
+            at: t(3),
+        };
+        s2.record_attempt_result("i2", r2, Some(t(9)), Some("transient"))
+            .unwrap();
+        assert_eq!(s2.get("i2").unwrap().next_attempt_at, Some(t(9)));
+        let fin = s2
+            .transition("i2", IntentState::Refused, None, t(4))
+            .unwrap();
+        assert_eq!(fin.next_attempt_at, None);
+    }
+
+    #[test]
+    fn a_file_without_the_optional_fields_still_loads() {
+        let dir = tempdir().unwrap();
+        let (mut s, _) = open(dir.path(), t(0));
+        s.enqueue(add("i1", "a@x.com"), t(0)).unwrap();
+        drop(s);
+        let path = intents_path(dir.path(), "uid-1", "db-1").unwrap();
+        let mut v: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let rec = v["intents"][0].as_object_mut().unwrap();
+        for k in [
+            "author_person_id",
+            "retries",
+            "next_attempt_at",
+            "last_error_kind",
+        ] {
+            assert!(rec.remove(k).is_some(), "{k}");
+        }
+        std::fs::write(&path, serde_json::to_vec(&v).unwrap()).unwrap();
+        let (s2, outcome) = open(dir.path(), t(0));
+        assert_eq!(outcome, OpenOutcome::Loaded);
+        assert_eq!(s2.get("i1").unwrap().retries, 0);
     }
 }

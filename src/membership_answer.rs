@@ -12,11 +12,12 @@
 //! Order of decision:
 //! 1. 2xx is [`AnswerClass::Applied`].
 //! 2. 408, 429 and 5xx are [`AnswerClass::Transient`] (a refusal never rides on these).
-//! 3. A refusal hint that marks the caller's standing
+//! 3. 401 is [`AnswerClass::AuthExpired`]: the token, not the request, was refused. This
+//!    is decided before the body is read (the status comes first).
+//! 4. A refusal hint that marks the caller's standing
 //!    ([`crate::push::postgrest::is_standing_refusal_hint`]) is a standing refusal,
 //!    whatever the SQLSTATE or the remaining HTTP status, because the function itself
 //!    raised it.
-//! 4. 401 is [`AnswerClass::AuthExpired`]: the token, not the request, was refused.
 //! 5. The SQLSTATE: `42501` rule, `23514` precondition, `22023` invalid, `23505` already
 //!    exists, `P0002` not found.
 //! 6. Anything else is [`AnswerClass::Unclassified`].
@@ -35,6 +36,10 @@ pub const RETRY_AFTER_MAX: Duration = Duration::from_secs(300);
 
 /// The longest hint carried (matches the daemon's gRPC hint cap).
 const HINT_MAX_LEN: usize = 64;
+/// The longest code carried (characters).
+const CODE_MAX_LEN: usize = 64;
+/// The longest message carried (characters).
+const MESSAGE_MAX_LEN: usize = 500;
 
 /// Why the cloud refused. A refusal is final for the request that drew it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,7 +77,7 @@ pub enum AnswerClass {
 }
 
 /// A classified answer with the parts a caller records.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct MembershipAnswer {
     pub class: AnswerClass,
     /// `None` for a transport failure (no response arrived).
@@ -81,8 +86,19 @@ pub struct MembershipAnswer {
     pub code: Option<String>,
     /// The error's hint when it is a stable token (lowercase ASCII, digits, underscore).
     pub hint: Option<String>,
-    /// The error's message text.
+    /// The error's message text (capped). It can echo an address, so `Debug` omits it.
     pub message: Option<String>,
+}
+
+impl std::fmt::Debug for MembershipAnswer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MembershipAnswer")
+            .field("class", &self.class)
+            .field("http_status", &self.http_status)
+            .field("code", &self.code)
+            .field("hint", &self.hint)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Classify a transport failure (no HTTP response: offline, DNS, timeout, reset).
@@ -102,28 +118,46 @@ pub fn classify_membership_answer(
     body: &str,
     retry_after: Option<&str>,
 ) -> MembershipAnswer {
+    // The status decides these without the body, which is then not parsed (a 2xx body can
+    // be large, and a transient or token answer carries nothing a caller records).
+    let by_status = if (200..300).contains(&http_status) {
+        Some(AnswerClass::Applied)
+    } else if http_status == 408 || http_status == 429 || (500..600).contains(&http_status) {
+        Some(AnswerClass::Transient {
+            retry_after: retry_after.and_then(parse_retry_after),
+        })
+    } else if http_status == 401 {
+        Some(AnswerClass::AuthExpired)
+    } else {
+        None
+    };
+    if let Some(class) = by_status {
+        return MembershipAnswer {
+            class,
+            http_status: Some(http_status),
+            code: None,
+            hint: None,
+            message: None,
+        };
+    }
+
     let err: Value = serde_json::from_str(body).unwrap_or_default();
     let code = err
         .get("code")
         .and_then(Value::as_str)
-        .filter(|c| !c.is_empty())
+        .filter(|c| !c.is_empty() && c.chars().count() <= CODE_MAX_LEN)
         .map(str::to_string);
     let hint = stable_hint(&err).map(str::to_string);
-    let message = err
-        .get("message")
-        .and_then(Value::as_str)
-        .map(str::to_string);
-
-    let class = if (200..300).contains(&http_status) {
-        AnswerClass::Applied
-    } else if http_status == 408 || http_status == 429 || (500..600).contains(&http_status) {
-        AnswerClass::Transient {
-            retry_after: retry_after.and_then(parse_retry_after),
+    let message = err.get("message").and_then(Value::as_str).map(|m| {
+        if m.chars().count() > MESSAGE_MAX_LEN {
+            m.chars().take(MESSAGE_MAX_LEN).collect()
+        } else {
+            m.to_string()
         }
-    } else if hint.as_deref().is_some_and(is_standing_refusal_hint) {
+    });
+
+    let class = if hint.as_deref().is_some_and(is_standing_refusal_hint) {
         AnswerClass::Refused(Refusal::Standing)
-    } else if http_status == 401 {
-        AnswerClass::AuthExpired
     } else {
         match code.as_deref() {
             Some("42501") => AnswerClass::Refused(Refusal::Rule),
@@ -144,10 +178,16 @@ pub fn classify_membership_answer(
     }
 }
 
-/// A `Retry-After` in delta-seconds, clamped to [`RETRY_AFTER_MIN`]..=[`RETRY_AFTER_MAX`].
-/// The HTTP-date form is not honoured (returns `None`, so the caller's own backoff applies).
+/// A `Retry-After` in delta-seconds (ASCII digits only; no sign), clamped to
+/// [`RETRY_AFTER_MIN`]..=[`RETRY_AFTER_MAX`]; a number too large for `u64` saturates to the
+/// maximum. The HTTP-date form is not honoured (returns `None`, so the caller's own backoff
+/// applies).
 fn parse_retry_after(value: &str) -> Option<Duration> {
-    let secs: u64 = value.trim().parse().ok()?;
+    let v = value.trim();
+    if v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let secs = v.parse::<u64>().unwrap_or(u64::MAX);
     Some(Duration::from_secs(secs).clamp(RETRY_AFTER_MIN, RETRY_AFTER_MAX))
 }
 
@@ -255,7 +295,22 @@ mod tests {
             }
         );
         // The HTTP-date form and junk are not honoured.
-        for junk in ["Wed, 21 Oct 2026 07:28:00 GMT", "soon", "-5", ""] {
+        // Digits only: a sign is not a delta-seconds value. An overflowing number saturates.
+        assert_eq!(
+            ans(Some("99999999999999999999999999")),
+            AnswerClass::Transient {
+                retry_after: Some(RETRY_AFTER_MAX)
+            }
+        );
+        for junk in [
+            "Wed, 21 Oct 2026 07:28:00 GMT",
+            "soon",
+            "-5",
+            "+30",
+            "",
+            "1e3",
+            "3.5",
+        ] {
             assert_eq!(
                 ans(Some(junk)),
                 AnswerClass::Transient { retry_after: None },
@@ -287,8 +342,13 @@ mod tests {
         let jwt = r#"{"code":"PGRST301","message":"JWT expired"}"#;
         assert_eq!(class(401, jwt), AnswerClass::AuthExpired);
         assert_eq!(class(401, ""), AnswerClass::AuthExpired);
-        // Even when the body carries a refusal SQLSTATE (anon role), the token is the fault.
+        // Even when the body carries a refusal SQLSTATE (anon role), the token is the fault,
+        // and a standing hint does not override the status.
         assert_eq!(class(401, &body("42501", None)), AnswerClass::AuthExpired);
+        assert_eq!(
+            class(401, &body("42501", Some("access_refused"))),
+            AnswerClass::AuthExpired
+        );
     }
 
     #[test]
@@ -340,5 +400,44 @@ mod tests {
         // A hint that is not a string is not carried.
         let ans = classify_membership_answer(400, r#"{"code":"22023","hint":5}"#, None);
         assert_eq!(ans.hint, None);
+    }
+
+    #[test]
+    fn the_body_is_not_read_when_the_status_decides() {
+        let b = body("42501", Some("access_refused"));
+        for status in [200u16, 204, 401, 408, 429, 503] {
+            let ans = classify_membership_answer(status, &b, None);
+            assert_eq!(ans.http_status, Some(status));
+            assert!(
+                ans.code.is_none() && ans.hint.is_none() && ans.message.is_none(),
+                "{status}: {ans:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn code_and_message_are_capped() {
+        let long_msg = "m".repeat(MESSAGE_MAX_LEN + 100);
+        let b = serde_json::json!({"code": "22023", "message": long_msg}).to_string();
+        let ans = classify_membership_answer(400, &b, None);
+        assert_eq!(ans.message.unwrap().chars().count(), MESSAGE_MAX_LEN);
+        // An over-long code is dropped, so the answer is not classified by it.
+        let b = serde_json::json!({"code": "4".repeat(CODE_MAX_LEN + 1)}).to_string();
+        let ans = classify_membership_answer(400, &b, None);
+        assert_eq!(ans.code, None);
+        assert_eq!(ans.class, AnswerClass::Unclassified);
+        let b = serde_json::json!({"code": "4".repeat(CODE_MAX_LEN)}).to_string();
+        assert!(classify_membership_answer(400, &b, None).code.is_some());
+    }
+
+    #[test]
+    fn debug_omits_the_message() {
+        let ans = classify_membership_answer(
+            400,
+            r#"{"code":"22023","message":"bob@example.com is not valid"}"#,
+            None,
+        );
+        assert!(ans.message.is_some());
+        assert!(!format!("{ans:?}").contains("bob@example.com"));
     }
 }

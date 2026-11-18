@@ -3986,6 +3986,11 @@ mod tests {
     /// The classifier and the gRPC mapping agree on what a refusal is: every body the
     /// mapping names (not INTERNAL) is a refusal to the classifier, and the reverse, for
     /// the statuses a refusal can arrive with.
+    ///
+    /// Only 4xx statuses other than 401, 408 and 429 are compared. A 429 or a 5xx with a
+    /// refusal-shaped body is Transient to the classifier (the status is read first, so a
+    /// gateway error page or a rate limit is never recorded as a refusal) while this gRPC
+    /// mapping, which reads the code alone, would name it; the two intentionally differ there.
     #[test]
     fn the_classifier_and_the_status_mapping_agree_on_refusals() {
         use nodespace_sync::membership_answer::{classify_membership_answer, AnswerClass};
