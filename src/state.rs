@@ -1406,6 +1406,11 @@ impl SyncStateManager {
         self.state.bound_at
     }
 
+    /// The path of the metadata file this state is saved to.
+    pub fn file_path(&self) -> &Path {
+        &self.file_path
+    }
+
     /// The persisted stop state (suspended or removed), `None` while active.
     pub fn workspace_terminal(&self) -> Option<WorkspaceTerminal> {
         self.state.workspace_terminal

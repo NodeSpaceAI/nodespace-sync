@@ -172,6 +172,97 @@ fn check_account(account: &str) -> Result<(), CacheError> {
     Ok(())
 }
 
+/// Remove the cache files of every account for database `db_id` (unbind, removal, a deleted
+/// database): the cache file names end in `.{db_id}.json` and an account part never holds a
+/// `.`, so only this database's files match. Returns how many files were removed.
+pub fn discard_database(state_root: &Path, db_id: &str) -> Result<usize, CacheError> {
+    if !path_part_ok(db_id) {
+        return Err(CacheError::Invalid(
+            "database id is not a safe file name part".into(),
+        ));
+    }
+    let suffix = format!(".{db_id}.json");
+    let rd = match std::fs::read_dir(state_root) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(io(&e)),
+    };
+    let mut removed = 0;
+    for entry in rd.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let Some(account) = name
+            .strip_prefix("membership-reads-")
+            .and_then(|r| r.strip_suffix(&suffix))
+        else {
+            continue;
+        };
+        // A regular file with an account part that is itself safe (no `.`).
+        if !path_part_ok(account) || !entry.file_type().is_ok_and(|t| t.is_file()) {
+            continue;
+        }
+        match std::fs::remove_file(entry.path()) {
+            Ok(()) => removed += 1,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(io(&e)),
+        }
+        private_file::sweep_temp(state_root, &temp_prefix(account, db_id)).map_err(|e| io(&e))?;
+    }
+    sweep_orphaned_temp(state_root, db_id)?;
+    Ok(removed)
+}
+
+/// Remove the temp files of database `db_id` whose account has no main file (a first write
+/// that crashed): `membership-reads-tmp-{account}.{db_id}.{random}.tmp`, regular files only.
+fn sweep_orphaned_temp(state_root: &Path, db_id: &str) -> Result<(), CacheError> {
+    let rd = match std::fs::read_dir(state_root) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(io(&e)),
+    };
+    for entry in rd.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let Some(rest) = name
+            .strip_prefix("membership-reads-tmp-")
+            .and_then(|r| r.strip_suffix(".tmp"))
+        else {
+            continue;
+        };
+        let parts: Vec<&str> = rest.split('.').collect();
+        if parts.len() != 3 || parts[1] != db_id || !path_part_ok(parts[0]) {
+            continue;
+        }
+        if !entry.file_type().is_ok_and(|t| t.is_file()) {
+            continue;
+        }
+        match std::fs::remove_file(entry.path()) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(io(&e)),
+        }
+    }
+    Ok(())
+}
+
+/// Remove one account's cache file for database `db_id`, and its temp files (the account was
+/// removed from the workspace: the lists hold other people's addresses). Both parts are the
+/// file-name parts used by [`cache_path`]. `true` when a file was removed.
+pub fn discard_account_database(
+    state_root: &Path,
+    account: &str,
+    db_id: &str,
+) -> Result<bool, CacheError> {
+    let path = cache_path(state_root, account, db_id)?;
+    let removed = match std::fs::remove_file(&path) {
+        Ok(()) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(io(&e)),
+    };
+    private_file::sweep_temp(state_root, &temp_prefix(account, db_id)).map_err(|e| io(&e))?;
+    Ok(removed)
+}
+
 fn temp_prefix(user_id: &str, db_id: &str) -> String {
     format!("membership-reads-tmp-{user_id}.{db_id}.")
 }
@@ -969,5 +1060,118 @@ mod tests {
                 Err(CacheError::Invalid(_))
             ));
         }
+    }
+
+    #[test]
+    fn the_random_part_of_a_temp_file_name_never_contains_a_dot() {
+        // The orphan sweep reads `{account}.{db}.{random}` as exactly three dot-separated parts.
+        let dir = tempdir().unwrap();
+        for _ in 0..500 {
+            let f = tempfile::Builder::new()
+                .prefix(&temp_prefix("acct", "db-1"))
+                .suffix(".tmp")
+                .tempfile_in(dir.path())
+                .unwrap();
+            let name = f.path().file_name().unwrap().to_string_lossy().into_owned();
+            let rest = name
+                .strip_prefix("membership-reads-tmp-")
+                .and_then(|r| r.strip_suffix(".tmp"))
+                .unwrap();
+            assert_eq!(rest.split('.').count(), 3, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_crashed_first_write_leaves_no_temp_file_behind_a_database_discard() {
+        let dir = tempdir().unwrap();
+        // An account whose first write crashed: a temp file and no main file.
+        let orphan = dir
+            .path()
+            .join("membership-reads-tmp-ghost.db-1.abc123.tmp");
+        let other_db = dir
+            .path()
+            .join("membership-reads-tmp-ghost.db-2.abc123.tmp");
+        let not_ours = dir
+            .path()
+            .join("membership-reads-tmp-ghost.db-1.abc123.keep");
+        // A name with more parts is not a temp file of this cache.
+        let longer = dir.path().join("membership-reads-tmp-ghost.db-1.a.b.tmp");
+        for f in [&orphan, &other_db, &not_ours, &longer] {
+            std::fs::write(f, b"x").unwrap();
+        }
+        let dir_named_like_temp = dir.path().join("membership-reads-tmp-d.db-1.zz.tmp");
+        std::fs::create_dir(&dir_named_like_temp).unwrap();
+        assert_eq!(discard_database(dir.path(), "db-1").unwrap(), 0);
+        assert!(!orphan.exists(), "the orphaned temp file is swept");
+        assert!(other_db.exists() && not_ours.exists() && longer.exists());
+        assert!(
+            dir_named_like_temp.is_dir(),
+            "only regular files are removed"
+        );
+    }
+
+    #[test]
+    fn discarding_one_accounts_database_removes_its_file_and_temp_files_and_no_other() {
+        let dir = tempdir().unwrap();
+        let rec = |u: &str, d: &str| {
+            super::record_people(dir.path(), u, d, SCHEMA, "a", vec![], t(1)).unwrap()
+        };
+        rec("acct-1", "db-1");
+        rec("acct-2", "db-1");
+        rec("acct-1", "db-2");
+        let stale = dir.path().join("membership-reads-tmp-acct-1.db-1.zz.tmp");
+        std::fs::write(&stale, b"x").unwrap();
+        assert!(discard_account_database(dir.path(), "acct-1", "db-1").unwrap());
+        assert!(!cache_path(dir.path(), "acct-1", "db-1").unwrap().exists());
+        assert!(!stale.exists());
+        assert!(cache_path(dir.path(), "acct-2", "db-1").unwrap().exists());
+        assert!(cache_path(dir.path(), "acct-1", "db-2").unwrap().exists());
+        assert!(!discard_account_database(dir.path(), "acct-1", "db-1").unwrap());
+        assert!(discard_account_database(dir.path(), "a.b", "db-1").is_err());
+    }
+
+    #[test]
+    fn discarding_a_database_removes_every_accounts_cache_for_it_and_no_other() {
+        let dir = tempdir().unwrap();
+        let rec = |u: &str, d: &str| {
+            super::record_people(
+                dir.path(),
+                u,
+                d,
+                SCHEMA,
+                "acct-1",
+                vec![person("a@x.com", "owner")],
+                t(1),
+            )
+            .unwrap()
+        };
+        rec("acct-1", "db-1");
+        rec("acct-2", "db-1");
+        rec("tmp-acct", "db-1");
+        rec("acct-1", "db-2");
+        rec("acct-1", "db-1x");
+        let stale = dir.path().join("membership-reads-tmp-acct-1.db-1.zz.tmp");
+        std::fs::write(&stale, b"x").unwrap();
+        assert_eq!(discard_database(dir.path(), "db-1").unwrap(), 3);
+        for (u, d, gone) in [
+            ("acct-1", "db-1", true),
+            ("acct-2", "db-1", true),
+            ("tmp-acct", "db-1", true),
+            ("acct-1", "db-2", false),
+            ("acct-1", "db-1x", false),
+        ] {
+            assert_eq!(
+                !cache_path(dir.path(), u, d).unwrap().exists(),
+                gone,
+                "{u} {d}"
+            );
+        }
+        assert!(!stale.exists(), "its stale temp file goes too");
+        assert_eq!(discard_database(dir.path(), "db-1").unwrap(), 0);
+        assert!(discard_database(dir.path(), "a.b").is_err());
+        assert_eq!(
+            discard_database(&dir.path().join("nope"), "db-1").unwrap(),
+            0
+        );
     }
 }

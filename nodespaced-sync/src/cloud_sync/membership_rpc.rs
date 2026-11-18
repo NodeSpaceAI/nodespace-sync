@@ -22,6 +22,8 @@ use tokio::time::Instant;
 use tonic::Status;
 
 use super::grpc::{membership_error_status, people_status, MSG_ALREADY_IN_WORKSPACE};
+use nodespace_sync::private_file::safe_key;
+
 use super::identity::jwt_subject;
 use super::CloudSyncSvc;
 use crate::pb::{
@@ -288,8 +290,8 @@ impl CloudSyncSvc {
     ) -> Option<membership_read_cache::CachedRead<PersonRow>> {
         let (root, user, db, schema, account) = (
             self.state_root.clone(),
-            self.config.user_id.clone(),
-            db_id.to_string(),
+            safe_key(account),
+            safe_key(db_id),
             schema.to_string(),
             account.to_string(),
         );
@@ -576,8 +578,35 @@ impl CloudSyncSvc {
             .await
             .ok_or_else(|| Status::unauthenticated("Sign in to see the saved people list."))?;
         let schema = self.active_schema().await;
-        let db_id = self.active_or_default_db_id().await;
-        let (root, user) = (self.state_root.clone(), self.config.user_id.clone());
+        let raw_db_id = self.active_or_default_db_id().await;
+        // Whether the account was removed is read from the state of the database being read:
+        // the boot database's state says nothing about another one.
+        let state = self
+            .sync_state_of(&raw_db_id)
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?;
+        let removed = matches!(
+            state.lock().await.workspace_terminal(),
+            Some(
+                nodespace_sync::state::WorkspaceTerminal::Removed
+                    | nodespace_sync::state::WorkspaceTerminal::RemovedPendingWipe
+            )
+        );
+        let (root, user, db_id) = (
+            self.state_root.clone(),
+            nodespace_sync::private_file::safe_key(&account),
+            nodespace_sync::private_file::safe_key(&raw_db_id),
+        );
+        // An account that was removed from the workspace sees nothing of it: the lists are
+        // dropped (best effort) and nothing is served, whatever the file still held.
+        if removed {
+            let (root, user, db_id) = (root.clone(), user.clone(), db_id.clone());
+            let _ = tokio::task::spawn_blocking(move || {
+                membership_read_cache::discard_account_database(&root, &user, &db_id)
+            })
+            .await;
+            return Ok(GetCachedPeopleResponse::default());
+        }
         let cache = tokio::task::spawn_blocking(move || {
             membership_read_cache::load(&root, &user, &db_id, &schema, &account)
         })

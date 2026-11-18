@@ -141,7 +141,9 @@ impl QueueHandle {
     pub fn new(state_root: PathBuf, user_id: String) -> Self {
         Self {
             root: state_root,
-            user_id,
+            // The local user name goes into a file name: a name that is not a safe file-name
+            // part is mapped to one that is, so the queue works for any user name.
+            user_id: crate::private_file::safe_key(&user_id),
             slot: Mutex::new(None),
             wake: Notify::new(),
             changed: tokio::sync::watch::channel(0).0,
@@ -157,7 +159,8 @@ impl QueueHandle {
     ) -> Result<StoreGuard<'_>, IntentError> {
         let mut guard = self.slot.lock().await;
         if guard.as_ref().map(|(d, _)| d.as_str()) != Some(db_id) {
-            let (store, outcome) = IntentStore::open(&self.root, &self.user_id, db_id, now)?;
+            let key = crate::private_file::safe_key(db_id);
+            let (store, outcome) = IntentStore::open(&self.root, &self.user_id, &key, now)?;
             if let OpenOutcome::Quarantined(_) = outcome {
                 warn!("membership intents: an unreadable queue file was set aside; starting empty");
             }
@@ -165,6 +168,24 @@ impl QueueHandle {
         }
         MutexGuard::try_map(guard, |slot| slot.as_mut().map(|(_, s)| s))
             .map_err(|_| IntentError::Io("the queue is not open".into()))
+    }
+
+    /// Forget the queue of database `db_id` for good: the open store is dropped (so nothing
+    /// rewrites it) and its file goes, with the other person's addresses in it (unbind,
+    /// removal, a deleted database).
+    pub async fn discard_database(&self, db_id: &str) -> Result<(), IntentError> {
+        let mut guard = self.slot.lock().await;
+        if guard.as_ref().map(|(d, _)| d.as_str()) == Some(db_id) {
+            *guard = None;
+        }
+        crate::membership_intents::discard_file(
+            &self.root,
+            &self.user_id,
+            &crate::private_file::safe_key(db_id),
+        )?;
+        drop(guard);
+        self.notify_changed();
+        Ok(())
     }
 
     /// Say the queue changed (a watcher looks again).
@@ -395,7 +416,9 @@ impl Worker {
         };
         let intent: Intent = match plan(&intents, &session, now, queue_wait) {
             Plan::Idle => return Ok(Step::Idle),
-            Plan::Waiting(Hold::Removed) => return Ok(Step::Paused),
+            Plan::Waiting(Hold::Removed) => {
+                return self.paused_removed(queue, &db, &view, now).await;
+            }
             Plan::Waiting(h) => return Ok(Step::Waiting(h)),
             Plan::WaitUntil(at) => return Ok(Step::Sleep(at)),
             Plan::InFlight(id) => {
@@ -481,7 +504,9 @@ impl Worker {
         };
         match gate(&fresh, &session2, now2) {
             Gate::Proceed => {}
-            Gate::Hold(Hold::Removed) => return Ok(Step::Paused),
+            Gate::Hold(Hold::Removed) => {
+                return self.paused_removed(queue, &db, &view2, now2).await;
+            }
             Gate::Hold(h) => return Ok(Step::Waiting(h)),
             Gate::WaitUntil(at) => return Ok(Step::Sleep(at)),
             Gate::NeedsConfirmation(r) => {
@@ -545,6 +570,36 @@ impl Worker {
         }
         self.apply(queue, env, &db, &intent, verdict, Some(&shown))
             .await
+    }
+
+    /// The account was removed from the workspace: nothing is sent, and the changes it queued
+    /// for that workspace are dropped with the workspace's other data (they can never be
+    /// sent, and they hold other people's addresses).
+    async fn paused_removed(
+        &mut self,
+        queue: &QueueHandle,
+        db: &str,
+        view: &SessionView,
+        now: DateTime<Utc>,
+    ) -> Result<Step, IntentError> {
+        if let Some(uid) = view.signed_in_uid.as_deref() {
+            let dropped = queue
+                .lock(db, now)
+                .await?
+                .discard_for(&view.bound_schema, uid)?;
+            if dropped > 0 {
+                queue.notify_changed();
+            }
+            // The people lists cached for this account hold other people's addresses too.
+            if let Err(e) = crate::membership_read_cache::discard_account_database(
+                &queue.root,
+                &crate::private_file::safe_key(uid),
+                &crate::private_file::safe_key(db),
+            ) {
+                warn!(error = %e, "could not remove the cached people lists of a removed account");
+            }
+        }
+        Ok(Step::Paused)
     }
 
     /// Nothing went out because the session is not the author's: take a short breath so the
@@ -1240,7 +1295,8 @@ mod tests {
         r.env
             .push(err(403, &pg("42501", Some("access_refused"), "no")));
         assert_eq!(r.settle().await, Step::Paused);
-        assert_eq!(r.get("b").await.state, IntentState::Pending);
+        // The account lost its place: what it queued for the workspace goes with it.
+        assert!(r.queue.lock(DB, t0()).await.unwrap().list().is_empty());
         assert_eq!(r.env.calls().len(), 1);
     }
 
@@ -1500,9 +1556,12 @@ mod tests {
             bound_schema: "tenant_a".into(),
             workspace: WorkspaceState::Active,
         };
+        // The removed account's change was dropped; a new one is sent now.
+        assert!(r.queue.lock(DB, t0()).await.unwrap().list().is_empty());
+        r.add("again", "again@x.com").await;
         r.env.push(ok(ADDED));
         r.step().await;
-        assert_eq!(r.get("a").await.state, IntentState::Applied);
+        assert_eq!(r.get("again").await.state, IntentState::Applied);
     }
 
     #[tokio::test]
@@ -1650,6 +1709,12 @@ mod tests {
             assert!(matches!(r.step().await, Step::Sleep(_)));
             r.env.advance(secs(1));
             assert_eq!(r.step().await, want);
+            if want == Step::Paused {
+                // Removed: the account's queued change is dropped with the workspace.
+                assert!(r.queue.lock(DB, t0()).await.unwrap().list().is_empty());
+                assert_eq!(r.env.calls(), vec!["list_people"]);
+                continue;
+            }
             assert_eq!(
                 r.env.calls(),
                 vec!["list_people"],
@@ -1748,6 +1813,183 @@ mod tests {
         r.env.push(ok(ADDED));
         assert_eq!(r.step().await, Step::Worked);
         assert!(changes.has_changed().unwrap(), "a worked step is announced");
+    }
+
+    #[tokio::test]
+    async fn a_removed_account_loses_only_its_own_changes_for_that_workspace() {
+        let mut r = rig();
+        r.add("mine", "a@x.com").await;
+        r.add("also-mine", "b@x.com").await;
+        // Another account's change for the same workspace, and the same account's change for
+        // another workspace, are not this removal's business.
+        let mut other = new_intent(
+            "other-account",
+            IntentKind::AddPerson,
+            Some("c@x.com"),
+            None,
+            Some("member"),
+        );
+        other.author_uid = "uid-2".into();
+        r.enqueue(other).await;
+        let mut elsewhere = new_intent(
+            "elsewhere",
+            IntentKind::AddPerson,
+            Some("d@x.com"),
+            None,
+            Some("member"),
+        );
+        elsewhere.schema = "tenant_b".into();
+        r.enqueue(elsewhere).await;
+        // The people lists cached for the removed account go with its changes; another
+        // account's cache for the same database stays.
+        for account in ["uid-1", "uid-2"] {
+            crate::membership_read_cache::record_people(
+                &r.env.root,
+                account,
+                DB,
+                "tenant_a",
+                account,
+                vec![],
+                t0(),
+            )
+            .unwrap();
+        }
+        let root = r.env.root.clone();
+        let cache_of =
+            |account: &str| crate::membership_read_cache::cache_path(&root, account, DB).unwrap();
+        r.env.set_workspace(WorkspaceState::Removed);
+        let mut changes = r.queue.subscribe();
+        changes.mark_unchanged();
+        assert_eq!(r.step().await, Step::Paused);
+        assert!(
+            !cache_of("uid-1").exists(),
+            "the removed account's cache is gone"
+        );
+        assert!(cache_of("uid-2").exists(), "another account's cache stays");
+        assert!(changes.has_changed().unwrap(), "watchers are told");
+        let ids: Vec<String> = r
+            .queue
+            .lock(DB, t0())
+            .await
+            .unwrap()
+            .list()
+            .iter()
+            .map(|i| i.intent_id.clone())
+            .collect();
+        assert_eq!(
+            ids,
+            vec!["other-account".to_string(), "elsewhere".to_string()]
+        );
+        assert!(
+            r.env.calls().is_empty(),
+            "nothing is sent for a removed account"
+        );
+        // It is persisted: a fresh open sees the same.
+        drop(r.queue.lock(DB, t0()).await.unwrap());
+        let (s, _) = IntentStore::open(&r.env.root, "uid", DB, t0()).unwrap();
+        assert_eq!(s.list().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn discarding_a_database_drops_its_queue_and_file_and_nothing_else() {
+        let dir = tempdir().unwrap();
+        let q = QueueHandle::new(dir.path().to_path_buf(), "uid".into());
+        for db in ["db-1", "db-2"] {
+            let mut s = q.lock(db, t0()).await.unwrap();
+            s.enqueue(
+                new_intent(
+                    "a",
+                    IntentKind::AddPerson,
+                    Some("a@x.com"),
+                    None,
+                    Some("member"),
+                ),
+                t0(),
+            )
+            .unwrap();
+        }
+        // db-2 is the open one; discarding db-1 leaves it alone.
+        q.discard_database("db-1").await.unwrap();
+        assert!(
+            !crate::membership_intents::intents_path(dir.path(), "uid", "db-1")
+                .unwrap()
+                .exists()
+        );
+        assert!(
+            crate::membership_intents::intents_path(dir.path(), "uid", "db-2")
+                .unwrap()
+                .exists()
+        );
+        assert_eq!(q.lock("db-2", t0()).await.unwrap().list().len(), 1);
+        // Discarding the open one drops it from memory too: nothing rewrites the file.
+        q.discard_database("db-2").await.unwrap();
+        assert!(
+            !crate::membership_intents::intents_path(dir.path(), "uid", "db-2")
+                .unwrap()
+                .exists()
+        );
+        assert!(q.lock("db-2", t0()).await.unwrap().list().is_empty());
+        assert!(
+            !crate::membership_intents::intents_path(dir.path(), "uid", "db-2")
+                .unwrap()
+                .exists(),
+            "an empty queue writes no file"
+        );
+        // Absent is fine.
+        q.discard_database("db-9").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn any_local_user_name_and_database_id_gets_its_own_queue() {
+        let dir = tempdir().unwrap();
+        let mk = |user: &str| QueueHandle::new(dir.path().to_path_buf(), user.into());
+        for (user, db) in [
+            ("bob.smith", "db-1"),
+            ("bob/../x", "db-1"),
+            ("bob.smith", "d.b/1"),
+        ] {
+            let q = mk(user);
+            let mut s = q.lock(db, t0()).await.expect("the queue opens");
+            s.enqueue(
+                new_intent(
+                    &format!("{user}{db}").replace(['/', '.'], "_"),
+                    IntentKind::AddPerson,
+                    Some("a@x.com"),
+                    None,
+                    Some("member"),
+                ),
+                t0(),
+            )
+            .unwrap();
+        }
+        // Different names do not share a queue.
+        assert_eq!(
+            mk("bob.smith")
+                .lock("db-1", t0())
+                .await
+                .unwrap()
+                .list()
+                .len(),
+            1
+        );
+        assert_eq!(
+            mk("bob/../x")
+                .lock("db-1", t0())
+                .await
+                .unwrap()
+                .list()
+                .len(),
+            1
+        );
+        assert!(mk("bob.smith")
+            .lock("db-7", t0())
+            .await
+            .unwrap()
+            .list()
+            .is_empty());
+        // And a safe name is used as it is.
+        assert_eq!(crate::private_file::safe_key("uid-1_A"), "uid-1_A");
+        mk("bob.smith").discard_database("d.b/1").await.unwrap();
     }
 
     #[tokio::test]

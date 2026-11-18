@@ -33,7 +33,7 @@ pub mod merge;
 pub mod migration;
 pub mod node_kinds;
 mod postgrest_filter;
-mod private_file;
+pub mod private_file;
 pub mod pull;
 pub mod push;
 pub mod state;
