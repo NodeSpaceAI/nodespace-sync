@@ -189,15 +189,33 @@ describe('the commands', () => {
   test('people commands map the fields as the plugin does', async () => {
     daemon.unary.ListPeople = () => ({ people: [{ email: 'a@b.test', role: 'member', status: 'active', claimed: false, personNodeId: 'n7' }] });
     daemon.unary.ListTenantMembers = () => ({ members: [{ personId: 'p1', email: 'a@b.test', role: 'owner', status: 'active' }] });
-    daemon.unary.AddPerson = (r: any) => ({ outcome: 'added', email: r.email, role: r.role, personNodeId: 'n1' });
-    daemon.unary.RemovePerson = (r: any) => ({ outcome: 'removed', email: r.email, personNodeId: 'n1' });
-    daemon.unary.SetPersonRole = () => ({});
+    daemon.unary.AddPerson = (r: any) => ({ outcome: 'added', email: r.email, role: r.role, personNodeId: 'n1', intentId: 'i1', intentState: 'applied' });
+    daemon.unary.RemovePerson = (r: any) => ({ outcome: 'queued', email: r.email, personNodeId: 'n1', intentId: 'i2', intentState: 'pending' });
+    daemon.unary.SetPersonRole = () => ({ intentId: 'i3', intentState: 'needs_confirmation' });
     expect((await invoke('list_people')).body).toEqual([{ email: 'a@b.test', role: 'member', status: 'active', claimed: false, person_node_id: 'n7' }]);
     expect((await invoke('list_tenant_members')).body).toEqual([{ person_id: 'p1', email: 'a@b.test', role: 'owner', status: 'active' }]);
-    expect((await invoke('add_person', { email: 'n@b.test', role: 'member' })).body).toEqual({ outcome: 'added', email: 'n@b.test', role: 'member', person_node_id: 'n1' });
-    expect((await invoke('remove_person', { email: 'n@b.test' })).body).toEqual({ outcome: 'removed', email: 'n@b.test', person_node_id: 'n1' });
-    expect(await invoke('set_person_role', { personId: 'p1', role: 'tenant_admin' })).toEqual({ status: 200, body: null });
-    expect(daemon.requests.at(-1)).toEqual({ method: 'SetPersonRole', request: { personId: 'p1', role: 'tenant_admin' } });
+    expect((await invoke('add_person', { email: 'n@b.test', role: 'member' })).body).toEqual({ outcome: 'added', email: 'n@b.test', role: 'member', person_node_id: 'n1', intent_id: 'i1', intent_state: 'applied' });
+    expect((await invoke('remove_person', { email: 'n@b.test' })).body).toEqual({ outcome: 'queued', email: 'n@b.test', person_node_id: 'n1', intent_id: 'i2', intent_state: 'pending' });
+    expect(await invoke('set_person_role', { personId: 'p1', role: 'tenant_admin' })).toEqual({ status: 200, body: { intent_id: 'i3', intent_state: 'needs_confirmation' } });
+    expect(daemon.requests.at(-1)).toEqual({ method: 'SetPersonRole', request: { personId: 'p1', role: 'tenant_admin', intentId: '' } });
+  });
+  test('the saved-change commands map the daemon fields with snake_case names and numeric counts and times', async () => {
+    const wire = { intentId: 'i1', kind: 'add_person', targetAddress: 'a@b.test', targetPersonId: '', role: 'member', state: 'pending', attempts: 2, retries: 1, lastErrorKind: 'transient', resultOutcome: '', resultHttpStatus: 0, resultCode: '', resultHint: '', resultMessage: '', createdAtMs: '5', finishedAtMs: '0', nextAttemptAtMs: '9', resultShown: false };
+    const plain = { intent_id: 'i1', kind: 'add_person', target_address: 'a@b.test', target_person_id: '', role: 'member', state: 'pending', attempts: 2, retries: 1, last_error_kind: 'transient', result_outcome: '', result_http_status: 0, result_code: '', result_hint: '', result_message: '', created_at_ms: 5, finished_at_ms: 0, next_attempt_at_ms: 9, result_shown: false };
+    daemon.unary.ListIntents = () => ({ intents: [wire] });
+    daemon.unary.CancelIntent = () => ({ ...wire, state: 'cancelled' });
+    daemon.unary.ConfirmIntent = () => wire;
+    daemon.unary.DiscardIntent = () => wire;
+    daemon.unary.GetCachedPeople = () => ({ hasPeople: true, peopleReadAtMs: '1700', people: [{ email: 'a@b.test', role: 'member', status: 'active', claimed: false, personNodeId: 'n7' }], hasRoster: false, rosterReadAtMs: '0', roster: [] });
+    expect((await invoke('list_intents')).body).toEqual([plain]);
+    expect((await invoke('cancel_intent', { intentId: 'i1' })).body).toEqual({ ...plain, state: 'cancelled' });
+    expect(daemon.requests.at(-1)).toEqual({ method: 'CancelIntent', request: { intentId: 'i1' } });
+    expect((await invoke('confirm_intent', { intentId: 'i1' })).body).toEqual(plain);
+    expect((await invoke('discard_intent', { intentId: 'i1' })).body).toEqual(plain);
+    expect((await invoke('get_cached_people')).body).toEqual({
+      people: { read_at_ms: 1700, rows: [{ email: 'a@b.test', role: 'member', status: 'active', claimed: false, person_node_id: 'n7' }] },
+      roster: null
+    });
   });
   test('list_workspaces marks the bound workspace current, and none when the identity read fails', async () => {
     daemon.unary.ListWorkspaces = () => ({ workspaces: [

@@ -18,9 +18,10 @@ use tonic::{Request, Response, Status};
 use tower::service_fn;
 
 use crate::pb::{
-    AddPersonRequest, AddPersonResponse, ListPeopleRequest, ListPeopleResponse,
-    ListTenantMembersRequest, ListTenantMembersResponse, MembershipAck, PersonEntry,
-    RemovePersonRequest, RemovePersonResponse, SetPersonRoleRequest, TenantMember,
+    AddPersonRequest, AddPersonResponse, GetCachedPeopleRequest, GetCachedPeopleResponse,
+    IntentInfo, IntentRef, ListIntentsRequest, ListIntentsResponse, ListPeopleRequest,
+    ListPeopleResponse, ListTenantMembersRequest, ListTenantMembersResponse, MembershipAck,
+    PersonEntry, RemovePersonRequest, RemovePersonResponse, SetPersonRoleRequest, TenantMember,
 };
 use crate::people;
 
@@ -134,8 +135,8 @@ impl tower::Service<http::Request<tonic::body::BoxBody>> for FakeService {
                         email: r.email.to_lowercase(),
                         role: r.role,
                         person_node_id: "p-2".into(),
+                        intent_id: format!("i-{}", r.email),
                         intent_state: state_of(&r.email),
-                        ..Default::default()
                     }
                 ))
             }
@@ -150,10 +151,10 @@ impl tower::Service<http::Request<tonic::body::BoxBody>> for FakeService {
                         r.email.clone(),
                         RemovePersonResponse {
                             outcome: state_outcome(&r.email, "removed"),
+                            intent_id: format!("i-{}", r.email),
                             intent_state: state_of(&r.email),
                             email: r.email,
                             person_node_id: "p-2".into(),
-                            ..Default::default()
                         }
                     )
                 )
@@ -164,10 +165,71 @@ impl tower::Service<http::Request<tonic::body::BoxBody>> for FakeService {
                     format!("{}|{}", r.person_id, r.role),
                     MembershipAck {
                         detail: "ok".into(),
+                        intent_id: format!("i-{}", r.person_id),
                         intent_state: state_of(&r.person_id),
-                        ..Default::default()
                     }
                 ))
+            }
+            "/nodespace.sync.v1.CloudSyncService/ListIntents" => {
+                unary!(
+                    fake,
+                    request,
+                    ListIntentsRequest,
+                    ListIntentsResponse,
+                    |_r| (
+                        "list_intents",
+                        String::new(),
+                        ListIntentsResponse {
+                            intents: vec![intent("i-1", "pending")],
+                        }
+                    )
+                )
+            }
+            "/nodespace.sync.v1.CloudSyncService/CancelIntent" => {
+                unary!(fake, request, IntentRef, IntentInfo, |r| (
+                    "cancel_intent",
+                    r.intent_id.clone(),
+                    intent(&r.intent_id, "cancelled")
+                ))
+            }
+            "/nodespace.sync.v1.CloudSyncService/ConfirmIntent" => {
+                unary!(fake, request, IntentRef, IntentInfo, |r| (
+                    "confirm_intent",
+                    r.intent_id.clone(),
+                    intent(&r.intent_id, "pending")
+                ))
+            }
+            "/nodespace.sync.v1.CloudSyncService/DiscardIntent" => {
+                unary!(fake, request, IntentRef, IntentInfo, |r| (
+                    "discard_intent",
+                    r.intent_id.clone(),
+                    intent(&r.intent_id, "cancelled")
+                ))
+            }
+            "/nodespace.sync.v1.CloudSyncService/GetCachedPeople" => {
+                unary!(
+                    fake,
+                    request,
+                    GetCachedPeopleRequest,
+                    GetCachedPeopleResponse,
+                    |_r| (
+                        "get_cached_people",
+                        String::new(),
+                        GetCachedPeopleResponse {
+                            has_people: true,
+                            people_read_at_ms: 1_700_000_000_000,
+                            people: vec![PersonEntry {
+                                email: "a@example.com".into(),
+                                role: "member".into(),
+                                status: "active".into(),
+                                claimed: false,
+                                person_node_id: "p-a".into(),
+                            }],
+                            has_roster: false,
+                            ..Default::default()
+                        }
+                    )
+                )
             }
             other => {
                 let other = other.to_string();
@@ -176,6 +238,22 @@ impl tower::Service<http::Request<tonic::body::BoxBody>> for FakeService {
                 })
             }
         }
+    }
+}
+
+fn intent(id: &str, state: &str) -> IntentInfo {
+    IntentInfo {
+        intent_id: id.into(),
+        kind: "add_person".into(),
+        target_address: "a@example.com".into(),
+        role: "member".into(),
+        state: state.into(),
+        attempts: 2,
+        retries: 1,
+        last_error_kind: "transient".into(),
+        created_at_ms: 5,
+        next_attempt_at_ms: 9,
+        ..Default::default()
     }
 }
 
@@ -337,59 +415,114 @@ async fn every_people_command_fails_cleanly_before_the_daemon_is_connected() {
         Err(none.clone())
     );
     assert_eq!(
-        people::set_person_role(handle, "p".into(), "member".into()).await,
-        Err(none)
+        people::set_person_role(handle.clone(), "p".into(), "member".into()).await,
+        Err(none.clone())
+    );
+    assert_eq!(
+        people::list_intents(handle.clone()).await,
+        Err(none.clone())
+    );
+    assert_eq!(
+        people::cancel_intent(handle.clone(), "i".into()).await,
+        Err(none.clone())
+    );
+    assert_eq!(people::get_cached_people(handle).await, Err(none));
+}
+
+#[tokio::test]
+async fn a_change_that_was_only_saved_comes_back_as_such_with_its_state_never_as_done() {
+    let (_fake, app) = connected();
+    for (target, state, outcome) in [
+        ("pending@example.com", "pending", "queued"),
+        ("sending@example.com", "sending", "queued"),
+        (
+            "held@example.com",
+            "needs_confirmation",
+            "needs_confirmation",
+        ),
+        ("cancelled@example.com", "cancelled", "cancelled"),
+        ("ok@example.com", "applied", "added"),
+    ] {
+        let added = people::add_person(app.clone(), target.into(), "member".into())
+            .await
+            .unwrap();
+        assert_eq!(added.intent_state, state, "add {target}");
+        assert_eq!(added.outcome, outcome, "add {target}");
+        assert_eq!(added.intent_id, format!("i-{target}"));
+        let removed = people::remove_person(app.clone(), target.into())
+            .await
+            .unwrap();
+        assert_eq!(removed.intent_state, state, "remove {target}");
+        assert_eq!(removed.intent_id, format!("i-{target}"));
+        let role = people::set_person_role(app.clone(), target.into(), "member".into())
+            .await
+            .unwrap();
+        assert_eq!(role.intent_state, state, "role {target}");
+        assert_eq!(role.intent_id, format!("i-{target}"));
+    }
+}
+
+#[tokio::test]
+async fn the_saved_change_commands_pass_the_id_through_and_return_the_daemons_description() {
+    let (fake, app) = connected();
+    let list = people::list_intents(app.clone()).await.unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].intent_id, "i-1");
+    assert_eq!(list[0].state, "pending");
+    assert_eq!(list[0].last_error_kind, "transient");
+    assert_eq!((list[0].attempts, list[0].retries), (2, 1));
+    assert_eq!(list[0].next_attempt_at_ms, 9);
+    let c = people::cancel_intent(app.clone(), "i-7".into())
+        .await
+        .unwrap();
+    assert_eq!(
+        (c.intent_id.as_str(), c.state.as_str()),
+        ("i-7", "cancelled")
+    );
+    let c = people::confirm_intent(app.clone(), "i-8".into())
+        .await
+        .unwrap();
+    assert_eq!((c.intent_id.as_str(), c.state.as_str()), ("i-8", "pending"));
+    people::discard_intent(app, "i-9".into()).await.unwrap();
+    assert_eq!(
+        fake.seen(),
+        vec![
+            "list_intents:",
+            "cancel_intent:i-7",
+            "confirm_intent:i-8",
+            "discard_intent:i-9"
+        ]
     );
 }
 
 #[tokio::test]
-async fn a_change_that_was_only_saved_held_or_cancelled_is_an_error_not_a_success() {
+async fn the_cached_people_carry_their_read_time_and_a_list_never_read_is_none() {
     let (_fake, app) = connected();
-    for (target, want) in [
-        ("pending@example.com", "not been sent yet"),
-        ("sending@example.com", "not been sent yet"),
-        ("held@example.com", "needs your confirmation"),
-        ("cancelled@example.com", "cancelled"),
-    ] {
-        let e = crate::people::add_person(app.clone(), target.into(), "member".into())
+    let cached = people::get_cached_people(app).await.unwrap();
+    let list = cached.people.expect("people were read");
+    assert_eq!(list.read_at_ms, 1_700_000_000_000);
+    assert_eq!(list.rows[0].email, "a@example.com");
+    assert!(!list.rows[0].claimed);
+    assert!(cached.roster.is_none());
+}
+
+#[tokio::test]
+async fn a_refused_saved_change_call_is_the_daemons_message() {
+    let (fake, app) = connected();
+    *fake.refuse.lock().unwrap() = Some(Status::failed_precondition(
+        "It is being sent; you can undo it afterwards.",
+    ));
+    assert_eq!(
+        people::cancel_intent(app.clone(), "i-1".into())
             .await
-            .unwrap_err();
-        assert!(e.contains(want), "add {target}: {e}");
-        assert!(
-            target != "pending@example.com" || e.contains("not in the workspace yet"),
-            "{e}"
-        );
-        let e = crate::people::remove_person(app.clone(), target.into())
-            .await
-            .unwrap_err();
-        assert!(e.contains(want), "remove {target}: {e}");
-        assert!(
-            target != "pending@example.com" || e.contains("still has access"),
-            "{e}"
-        );
-        let e = crate::people::set_person_role(app.clone(), target.into(), "member".into())
-            .await
-            .unwrap_err();
-        assert!(e.contains(want), "role {target}: {e}");
-        assert!(
-            target != "pending@example.com" || e.contains("role has not changed"),
-            "{e}"
-        );
-    }
-    // An applied change is a success, as before.
-    assert!(
-        crate::people::add_person(app.clone(), "ok@example.com".into(), "member".into())
-            .await
-            .is_ok()
+            .unwrap_err(),
+        "It is being sent; you can undo it afterwards."
     );
-    assert!(
-        crate::people::remove_person(app.clone(), "ok@example.com".into())
-            .await
-            .is_ok()
-    );
-    assert!(
-        crate::people::set_person_role(app, "p-1".into(), "member".into())
-            .await
-            .is_ok()
+    *fake.refuse.lock().unwrap() = Some(Status::unauthenticated(
+        "Sign in to see the saved people list.",
+    ));
+    assert_eq!(
+        people::get_cached_people(app).await.unwrap_err(),
+        "Sign in to see the saved people list."
     );
 }

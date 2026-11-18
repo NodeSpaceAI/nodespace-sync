@@ -160,7 +160,12 @@ async function expectConsentFocus(page: Page, dialog: Locator, secondary: string
   expect(await fill(btn(dialog, secondary))).not.toBe(await fill(btn(dialog, primary)));
   // Tab reaches the buttons in order, so the keyboard path is intact.
   await page.keyboard.press('Tab');
-  const first = await page.evaluate(() => document.activeElement?.textContent?.trim());
+  let first = await page.evaluate(() => document.activeElement?.textContent?.trim());
+  // The prompt's link to core's download comes before the buttons in the tab order.
+  if (first === 'Download NodeSpace') {
+    await page.keyboard.press('Tab');
+    first = await page.evaluate(() => document.activeElement?.textContent?.trim());
+  }
   expect([secondary, 'Close']).toContain(first);
 }
 
@@ -667,6 +672,70 @@ describe('people', () => {
     for (const b of await section.locator('[data-testid=people-row] button').all()) expect(await b.isDisabled()).toBe(true);
     await mock(s.page, 'release', 'add_person');
     await text(s.page.getByTestId('people-notice'), 'slow@acme.test was added.');
+    await finish(s);
+  });
+});
+
+describe('changes saved on this device', () => {
+  const saved = (over: Record<string, unknown>) => ({
+    intent_id: 'i1', kind: 'add_person', target_address: 'x@acme.test', target_person_id: '', role: 'member', state: 'pending', attempts: 0, retries: 0, last_error_kind: '',
+    result_outcome: '', result_http_status: 0, result_code: '', result_hint: '', result_message: '', created_at_ms: 1, finished_at_ms: 0, next_attempt_at_ms: 0, result_shown: false, ...over
+  });
+
+  test('a saved removal says the person still has access; cancel, send anyway and dismiss work; unbind says what it discards', async () => {
+    const s = await open();
+    await mock(s.page, 'seed', {
+      intents: [
+        saved({ intent_id: 'rm', kind: 'remove_person', target_address: MEMBER, created_at_ms: 1 }),
+        saved({ intent_id: 'held', target_address: 'late@acme.test', state: 'needs_confirmation', last_error_kind: 'too_old', created_at_ms: 2 }),
+        saved({ intent_id: 'no', target_address: 'nope@acme.test', state: 'refused', result_hint: 'access_refused', result_message: 'permission denied', finished_at_ms: 3, created_at_ms: 3 })
+      ]
+    });
+    await connectAs(s, OWNER, 'owner');
+    const section = s.page.getByTestId('people-section');
+    await visible(section);
+    const changes = section.getByTestId('people-changes');
+    await text(changes, 'Remove mia@acme.test');
+    await text(changes, 'mia@acme.test still has access until this is sent.');
+    await text(changes, 'waited more than 7 days');
+    await text(changes, 'Not sent: you no longer have permission to do this.');
+    const row = (email: string) => section.locator(`[data-testid=people-row][data-email="${email}"]`);
+    await text(row(MEMBER), 'Removal not sent yet: this person still has access.');
+    expect(await btn(row(MEMBER), 'Remove').isDisabled()).toBe(true);
+    await shot(s.page, 'people-queue', 'Saved changes');
+
+    const line = (id: string) => changes.locator('[data-testid=people-change]', { hasText: id });
+    await btn(line('Remove mia@acme.test'), 'Cancel change').click();
+    await text(line('Remove mia@acme.test'), 'Cancelled. Nothing was sent.');
+    await gone(row(MEMBER).getByTestId('people-row-pending'));
+    await btn(line('late@acme.test'), 'Send anyway').click();
+    await text(line('late@acme.test'), 'Waiting to be sent.');
+    await text(line('late@acme.test'), 'late@acme.test is not in the workspace yet.');
+    await text(row('late@acme.test'), 'Not in the workspace yet');
+    await btn(line('nope@acme.test'), 'Dismiss').click();
+    await gone(line('nope@acme.test'));
+
+    await btn(s.page.getByTestId('sync-account-card'), 'Sign out and unbind').click();
+    await text(s.page.getByTestId('unbind-unsent'), '1 change to the workspace has not been sent. Unbinding discards it: it will never be sent.');
+    await shot(s.page, 'people-queue', 'Unbind warning');
+    await finish(s);
+  });
+
+  test('with the workspace unreachable the last good list is shown with its age, and the unbind warning is absent with nothing saved', async () => {
+    const s = await open();
+    await mock(s.page, 'seed', { cached: { people: { read_at_ms: 1_700_000_000_000, rows: peopleList }, roster: { read_at_ms: 1_700_000_060_000, rows: roster } } });
+    await mock(s.page, 'reject', 'list_tenant_members', 'list_tenant_members: connection refused');
+    await connectAs(s, OWNER, 'owner');
+    const section = s.page.getByTestId('people-section');
+    await visible(section);
+    await text(section.getByTestId('people-offline'), 'The workspace could not be reached. This list is as of');
+    await text(section.getByTestId('people-offline'), 'not in effect until then');
+    await visible(section.locator(`[data-testid=people-row][data-email="${MEMBER}"]`));
+    await visible(btn(section, 'Add person'));
+    await shot(s.page, 'people-queue', 'Offline list');
+    await btn(s.page.getByTestId('sync-account-card'), 'Sign out and unbind').click();
+    await visible(s.page.getByTestId('unbind-confirm'));
+    expect(await s.page.getByTestId('unbind-unsent').count()).toBe(0);
     await finish(s);
   });
 });

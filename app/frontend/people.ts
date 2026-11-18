@@ -23,8 +23,17 @@ export type PersonEntry = { email: string; role: string; status: string; claimed
 /** One entry of the plugin's `list_tenant_members`: the roster, read for the viewer's own role. */
 export type Member = { person_id: string; email: string; role: string; status: string };
 
-/** The plugin's `add_person` reply. */
-export type AddedPerson = { outcome: string; email: string; role: string; person_node_id: string };
+/**
+ * The plugin's `add_person` reply. `intent_state` is `applied` (or empty, an older daemon) when the cloud
+ * answered; any other state means the change is only saved on this device and nothing has happened yet.
+ */
+export type AddedPerson = { outcome: string; email: string; role: string; person_node_id: string; intent_id?: string; intent_state?: string };
+
+/** The plugin's `remove_person` reply (see {@link AddedPerson} for the state). */
+export type RemovedPerson = { outcome: string; email: string; person_node_id: string; intent_id?: string; intent_state?: string };
+
+/** The plugin's `set_person_role` reply. */
+export type RoleChanged = { intent_id?: string; intent_state?: string };
 
 // ─── Roles and what each may see ─────────────────────────────────────────────────────────
 
@@ -217,15 +226,39 @@ export function roleConfirmation(email: string, to: AddableRole): string {
     : `Make ${email} a member? They can no longer add or remove people.`;
 }
 
-/** After a successful add; `reactivated` is an address that was removed before. */
+/** Whether the cloud answered: a change in any other state has NOT happened yet. */
+export function wasApplied(state: string | undefined): boolean {
+  return state === undefined || state === '' || state === 'applied';
+}
+
+/** What a saved, held or cancelled change says to the person; the sentence for what is still true is the point. */
+export function savedNotice(kind: 'add' | 'remove' | 'role', who: string, state: string | undefined): string {
+  if (state === 'needs_confirmation') return 'This change needs your confirmation before it is sent. See the changes below.';
+  if (state === 'cancelled') return 'The change was cancelled before it was sent. Nothing was changed.';
+  if (state !== 'pending' && state !== 'sending') return 'The change was not applied. Nothing was changed.';
+  const still =
+    kind === 'add' ? `${who} is not in the workspace yet.` : kind === 'remove' ? `${who} still has access until this is sent.` : `${who} keeps the current role until this is sent.`;
+  return `Saved on this device. ${still} It is sent when the workspace can be reached.`;
+}
+
+/** After an add; `reactivated` is an address that was removed before. A change only saved here says what is not true yet. */
 export function addedNotice(result: AddedPerson): string {
+  if (!wasApplied(result.intent_state)) return savedNotice('add', result.email, result.intent_state);
   return result.outcome === 'reactivated'
     ? `${result.email} was added again. If they signed in before, they regain access the next time they sign in.`
     : `${result.email} was added. They can now sign in with that address.`;
 }
 
-export const REMOVED_NOTICE = (email: string) => `${email} was removed.`;
-export const ROLE_CHANGED_NOTICE = (email: string, to: AddableRole) => `${email} is now ${to === 'tenant_admin' ? 'an admin' : 'a member'}.`;
+export const REMOVED_NOTICE = (email: string, result?: RemovedPerson) =>
+  result && !wasApplied(result.intent_state)
+    ? savedNotice('remove', email, result.intent_state)
+    : result?.outcome === 'already_removed'
+      ? `${email} was already removed.`
+      : `${email} was removed.`;
+export const ROLE_CHANGED_NOTICE = (email: string, to: AddableRole, result?: RoleChanged) =>
+  result && !wasApplied(result.intent_state)
+    ? savedNotice('role', email, result.intent_state)
+    : `${email} is now ${to === 'tenant_admin' ? 'an admin' : 'a member'}.`;
 
 // ─── The list follows the database ───────────────────────────────────────────────────────
 
@@ -236,7 +269,8 @@ export type PeopleView =
   | { kind: 'hidden' }
   /** The role is known but the list could not be read; `message` is the database's or the daemon's text. */
   | { kind: 'failed'; viewer: Role; message: string }
-  | { kind: 'ready'; viewer: Role; rows: PersonRow[] };
+  /** `asOf` (ms) is set when the rows are the last good read, shown because the workspace could not be reached. */
+  | { kind: 'ready'; viewer: Role; rows: PersonRow[]; asOf?: number };
 
 export type Loaded<T> = { ok: true; value: T } | { ok: false; message: string };
 
@@ -252,6 +286,21 @@ export function composeView(signedInEmail: string, members: Loaded<readonly Memb
   if (people === null) return { kind: 'loading' };
   if (!people.ok) return { kind: 'failed', viewer, message: people.message };
   return { kind: 'ready', viewer, rows: buildRows(people.value, signedInEmail) };
+}
+
+/** The plugin's `get_cached_people`. */
+export type CachedPeople = { people: { read_at_ms: number; rows: PersonEntry[] } | null; roster: { read_at_ms: number; rows: Member[] } | null };
+
+/**
+ * The view from the last good read, for when the workspace cannot be reached: the viewer's role comes from the cached
+ * roster (a display hint only: the cloud still decides when a change is sent). `null` when either list was never read or
+ * the cached role may not see the section.
+ */
+export function composeCachedView(signedInEmail: string, cached: CachedPeople | null): PeopleView | null {
+  if (!cached || !cached.people || !cached.roster) return null;
+  const viewer = viewerRole(cached.roster.rows, signedInEmail);
+  if (!rightsOf(viewer).visible || viewer === null) return null;
+  return { kind: 'ready', viewer, rows: buildRows(cached.people.rows, signedInEmail), asOf: Math.min(cached.people.read_at_ms, cached.roster.read_at_ms) };
 }
 
 /**
@@ -275,6 +324,9 @@ export function mayRefresh(state: PeopleState, inFlight: boolean, visible: boole
   const shown = state.view.kind === 'ready' || state.view.kind === 'failed';
   return shown && !inFlight && visible && !isBusy(state) && signedInEmail !== '';
 }
+
+/** Milliseconds between reads of the saved changes (a local call to the daemon) while the section is open. */
+export const INTENT_POLL_MS = 5_000;
 
 /** Seconds between background re-reads while the window is visible. */
 export const REFRESH_INTERVAL_MS = 20_000;

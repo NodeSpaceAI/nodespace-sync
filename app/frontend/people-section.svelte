@@ -16,12 +16,14 @@
     addableRoles,
     addedNotice,
     checkEmail,
+    composeCachedView,
     composeRefresh,
     composeView,
     mayRefresh,
     readdRole,
     REFRESH_INTERVAL_MS,
     initialPeopleState,
+    INTENT_POLL_MS,
     isBusy,
     onActionDone,
     onActionRefused,
@@ -41,8 +43,25 @@
     type PersonRow
   } from './people';
   import {
+    autoDismiss,
+    describeIntent,
+    needsAttention,
+    newlyApplied,
+    offlineBanner,
+    overlayFor,
+    overlayNote,
+    pendingAdds,
+    visibleIntents,
+    type IntentEntry
+  } from './people-queue';
+  import {
     addPerson,
+    cancelIntent,
+    confirmIntent,
     currentStatus,
+    discardIntent,
+    getCachedPeople,
+    listIntents,
     failureText,
     listPeople,
     listTenantMembers,
@@ -59,6 +78,10 @@
   let emailError = $state('');
   let confirming = $state<{ kind: 'remove' | 'role'; row: PersonRow; to?: AddableRole } | null>(null);
   let confirmBox = $state<HTMLElement | null>(null);
+  /** The changes saved on this device, read from the daemon (never edited here). */
+  let intents = $state<IntentEntry[]>([]);
+  /** Applied changes already on screen for one read: marked as seen on the next. */
+  let shownApplied = new Set<string>();
 
   const accountView = $derived(viewOf(account));
   const signedInEmail = $derived(accountView.kind === 'signed-in' ? accountView.email : '');
@@ -124,6 +147,10 @@
       if (first.kind === 'loading') {
         list = asList(await attempt(listPeople));
         next = composeView(email, members, list);
+      } else if (!members.ok && !background) {
+        // The workspace could not be reached: the last good read, with its age, if there is one.
+        const cachedRead = await attempt(getCachedPeople);
+        next = (cachedRead.ok ? composeCachedView(email, cachedRead.value) : null) ?? first;
       }
       if (mine === generation) {
         if (background) {
@@ -140,6 +167,52 @@
     }
   }
 
+  let intentsInFlight = false;
+
+  /** Reads the saved changes; a change that just went through brings a re-read of the list, and an applied one already shown is marked as seen. */
+  async function loadIntents() {
+    if (intentsInFlight || !signedInEmail) return;
+    intentsInFlight = true;
+    try {
+      const read = await attempt(listIntents);
+      if (!read.ok || !Array.isArray(read.value)) return;
+      const before = intents;
+      intents = read.value;
+      if (newlyApplied(before, intents)) refresh();
+      for (const id of autoDismiss(intents, shownApplied)) {
+        shownApplied.delete(id);
+        try {
+          await discardIntent(id);
+        } catch {
+          // Seen again on the next read.
+        }
+      }
+      for (const i of intents) if (i.state === 'applied' && !i.result_shown) shownApplied.add(i.intent_id);
+    } finally {
+      intentsInFlight = false;
+    }
+  }
+
+  /** Cancel, send anyway, drop or dismiss one saved change; the daemon's refusal text is shown as it is. */
+  async function intentAction(call: (id: string) => Promise<unknown>, id: string) {
+    people = { ...people, error: null, notice: null };
+    try {
+      await call(id);
+    } catch (error) {
+      people = onActionRefused(people, failureText(error));
+    }
+    await loadIntents();
+    refresh();
+  }
+
+  const nameOf = (i: IntentEntry): string => {
+    const row = view.kind === 'ready' ? view.rows.find((r) => r.personId !== null && r.personId === i.target_person_id) : undefined;
+    return row?.email ? row.email : 'this person';
+  };
+  const lines = $derived(visibleIntents(intents).map((i) => ({ intent: i, line: describeIntent(i, nameOf, Date.now()) })));
+  const attention = $derived(needsAttention(intents));
+  const adds = $derived(view.kind === 'ready' ? pendingAdds(view.rows, intents) : []);
+
   /** Reads the list again while the section is open, so a person who signed in shows as active. */
   function refresh() {
     const visible = typeof document === 'undefined' || document.visibilityState !== 'hidden';
@@ -149,10 +222,12 @@
 
   onMount(() => {
     const timer = setInterval(refresh, REFRESH_INTERVAL_MS);
+    const intentTimer = setInterval(() => void loadIntents(), INTENT_POLL_MS);
     window.addEventListener('focus', refresh);
     document.addEventListener('visibilitychange', refresh);
     return () => {
       clearInterval(timer);
+      clearInterval(intentTimer);
       window.removeEventListener('focus', refresh);
       document.removeEventListener('visibilitychange', refresh);
     };
@@ -166,7 +241,10 @@
       confirming = null;
       emailInput = '';
       emailError = '';
+      intents = [];
+      shownApplied = new Set();
       load(email);
+      void loadIntents();
     });
   });
 
@@ -188,11 +266,13 @@
       onOk?.();
       // Confirmed by the database, then shown: the list is read again, not edited.
       await load(signedInEmail);
+      await loadIntents();
     } catch (error) {
       if (who !== signedInEmail) return;
       people = onActionRefused(people, failureText(error));
       // A refusal may mean the rules changed since the list was read: read it again.
       await load(signedInEmail);
+      await loadIntents();
     }
   }
 
@@ -236,11 +316,11 @@
     const offered = rowActions(view.viewer, current);
     if (pending.kind === 'remove' ? !offered.remove : !offered.changeRole) return;
     if (pending.kind === 'remove') {
-      await act('remove', pending.row.email, () => removePerson(pending.row.email), () => REMOVED_NOTICE(pending.row.email));
+      await act('remove', pending.row.email, () => removePerson(pending.row.email), (r) => REMOVED_NOTICE(pending.row.email, r));
     } else if (pending.to && pending.row.personId) {
       const to = pending.to;
       const personId = pending.row.personId;
-      await act('role', pending.row.email, () => setPersonRole(personId, to), () => ROLE_CHANGED_NOTICE(pending.row.email, to));
+      await act('role', pending.row.email, () => setPersonRole(personId, to), (r) => ROLE_CHANGED_NOTICE(pending.row.email, to, r));
     }
   }
 </script>
@@ -260,6 +340,45 @@
     {/if}
     {#if people.error}
       <p class="text-destructive m-0 mb-3 text-sm" role="alert" data-testid="people-error">{people.error}</p>
+    {/if}
+
+    {#if view.kind === 'ready' && view.asOf !== undefined}
+      <p class="border-border text-foreground m-0 mb-3 rounded-md border p-2 text-sm" role="status" data-testid="people-offline">{offlineBanner(view.asOf)}</p>
+    {/if}
+
+    {#if lines.length > 0}
+      <div class="mb-4" data-testid="people-changes">
+        <h4 class="text-foreground m-0 mb-1 text-sm font-semibold">
+          Changes on this device{#if attention > 0}<span class="text-destructive ml-2 text-xs" data-testid="people-attention">{attention} need{attention === 1 ? 's' : ''} your attention</span>{/if}
+        </h4>
+        <ul class="m-0 list-none p-0">
+          {#each lines as { intent, line } (intent.intent_id)}
+            <li class="border-border border-b py-2 text-sm last:border-b-0" data-testid="people-change" data-state={intent.state} data-tone={line.tone}>
+              <p class="text-foreground m-0 font-medium">{line.title}</p>
+              <p class="m-0 text-xs leading-relaxed {line.tone === 'refused' ? 'text-destructive' : 'text-muted-foreground'}" data-testid="people-change-detail">{line.detail}</p>
+              {#if line.cloudText}
+                <p class="text-muted-foreground m-0 text-xs" data-testid="people-change-cloud">The cloud said: {line.cloudText}</p>
+              {/if}
+              {#if line.canCancel || line.canConfirm || line.canDiscard || line.canDismiss}
+                <div class="mt-1 flex flex-wrap gap-2">
+                  {#if line.canConfirm}
+                    <Button size="sm" variant="default" onclick={() => intentAction(confirmIntent, line.id)}>Send anyway</Button>
+                  {/if}
+                  {#if line.canCancel}
+                    <Button size="sm" variant="outline" onclick={() => intentAction(cancelIntent, line.id)}>Cancel change</Button>
+                  {/if}
+                  {#if line.canDiscard}
+                    <Button size="sm" variant="outline" onclick={() => intentAction(discardIntent, line.id)}>Discard</Button>
+                  {/if}
+                  {#if line.canDismiss}
+                    <Button size="sm" variant="outline" onclick={() => intentAction(discardIntent, line.id)}>Dismiss</Button>
+                  {/if}
+                </div>
+              {/if}
+            </li>
+          {/each}
+        </ul>
+      </div>
     {/if}
 
     {#if roles.length > 0}
@@ -322,6 +441,8 @@
       <ul class="m-0 list-none p-0" data-testid="people-list">
         {#each view.rows as row, i (`${row.email}|${row.personId ?? ''}|${row.email || row.personId ? '' : i}`)}
           {@const actions = rowActions(view.viewer, row)}
+          {@const overlay = overlayFor(row, intents)}
+          {@const note = overlayNote(overlay)}
           <li
             class="border-border grid grid-cols-[minmax(0,1fr)_4rem_11rem] items-center gap-x-3 gap-y-2 border-b py-2 text-sm last:border-b-0 {row.status === 'removed' ? 'opacity-60' : ''}"
             data-testid="people-row"
@@ -337,11 +458,14 @@
               {row.status === 'removed' ? 'Removed' : row.claimed ? 'Active, signed in' : 'Added, not signed in yet'}
             </span>
             <span class="col-span-full flex flex-wrap items-center justify-end gap-2 empty:hidden" data-testid="people-row-actions">
+              {#if note}
+                <span class="text-destructive text-xs" data-testid="people-row-pending">{note}</span>
+              {/if}
               {#if actions.changeRole}
                 <Button
                   variant="outline"
                   size="sm"
-                  disabled={busy}
+                  disabled={busy || overlay.role !== null || overlay.removal !== null}
                   onclick={() => (confirming = { kind: 'role', row, to: otherRole(row.role) })}
                 >
                   {otherRole(row.role) === 'tenant_admin' ? 'Make admin' : 'Make member'}
@@ -350,12 +474,25 @@
                 <span class="text-muted-foreground text-xs" data-testid="people-role-note">{actions.roleChangeNote}</span>
               {/if}
               {#if actions.remove}
-                <Button variant="outline" size="sm" disabled={busy} onclick={() => (confirming = { kind: 'remove', row })}>Remove</Button>
+                <Button variant="outline" size="sm" disabled={busy || overlay.removal !== null} onclick={() => (confirming = { kind: 'remove', row })}>Remove</Button>
               {/if}
               {#if actions.readd}
-                <Button variant="outline" size="sm" disabled={busy} onclick={() => addAgain(row)}>Add again</Button>
+                <Button variant="outline" size="sm" disabled={busy || adds.some((a) => a.target_address.trim().toLowerCase() === row.email)} onclick={() => addAgain(row)}>Add again</Button>
               {/if}
             </span>
+          </li>
+        {/each}
+        {#each adds as add (add.intent_id)}
+          <li
+            class="border-border grid grid-cols-[minmax(0,1fr)_4rem_11rem] items-center gap-x-3 border-b py-2 text-sm last:border-b-0"
+            data-testid="people-row"
+            data-email={add.target_address}
+            data-status="queued"
+            data-role={add.role}
+          >
+            <span class="text-foreground break-all">{add.target_address}</span>
+            <span class="text-foreground" data-testid="people-row-role">{roleName(add.role)}</span>
+            <span class="text-muted-foreground text-xs" data-testid="people-row-status">Not in the workspace yet</span>
           </li>
         {/each}
       </ul>

@@ -242,8 +242,12 @@ impl CloudSyncSvc {
             if !on_disk {
                 continue;
             }
-            let Ok(state) = self.sync_state_of(&id).await else {
-                continue;
+            let state = match self.sync_state_of(&id).await {
+                Ok(state) => state,
+                Err(e) => {
+                    warn!(error = %e, "could not read a database's workspace state to sweep its membership files");
+                    continue;
+                }
             };
             let removed = matches!(
                 state.lock().await.workspace_terminal(),
