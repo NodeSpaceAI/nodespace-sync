@@ -1750,7 +1750,10 @@ impl SyncStateManager {
     /// last call (a database change, a restore, an unbind, a reset). Call it after the
     /// cleared state is saved: a state that could not be saved still lists them, and
     /// their protection must stay. Only this database's removals are released: the journal
-    /// file is shared with the user's other databases.
+    /// file is shared with the user's other databases. Two accepted edge cases: a crash
+    /// between the save and this call leaves a group held (text is never lost, only kept),
+    /// and removals are matched by root id alone, so two databases holding the same root id
+    /// share one hold.
     pub fn release_dropped_held_removals(
         &mut self,
         journal: &crate::conflict_journal::ConflictJournal,
@@ -4715,6 +4718,35 @@ mod tests {
         reloaded.hold_tombstone("d");
         assert!(reloaded.reset_cursors_if_db_changed("epoch-2"));
         assert!(reloaded.held_tombstones().is_empty(), "changed database");
+    }
+
+    /// A removal that is held again after its entry was dropped is no longer waiting to be
+    /// released: hold, drop, re-hold, release must leave its journal group held.
+    #[test]
+    fn a_removal_held_again_after_a_drop_keeps_its_journal_group() {
+        use crate::conflict_journal::{notice_channel, ConflictJournal};
+        let dir = tempfile::tempdir().unwrap();
+        let journal = ConflictJournal::at(
+            dir.path().join("j.jsonl"),
+            ConflictJournal::DEFAULT_MAX_BYTES,
+            notice_channel(),
+        );
+        for (root, leaf) in [("a", "la"), ("b", "lb")] {
+            let group = format!("tombstone:{root}");
+            journal.protect(&group, [leaf.to_string()]).unwrap();
+            journal.hold(&group).unwrap();
+        }
+        let mut mgr = SyncStateManager::load(dir.path().join("state.json")).unwrap();
+        mgr.hold_tombstone("a");
+        mgr.hold_tombstone("b");
+        mgr.clear_workspace_binding(); // drops both entries
+        mgr.hold_tombstone("a"); // the retry holds "a" again
+        mgr.release_dropped_held_removals(&journal);
+        assert!(journal.is_held("tombstone:a"), "re-held removal stays held");
+        assert!(
+            !journal.is_held("tombstone:b"),
+            "the dropped one is released"
+        );
     }
 
     /// A removal owed to the cloud is the only record that a membership was taken away
