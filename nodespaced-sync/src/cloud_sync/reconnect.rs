@@ -337,7 +337,11 @@ pub async fn run_catch_up_cycle(
         let http = match super::bounded_http_client() {
             Ok(c) => c,
             Err(e) => {
-                warn!(error = %e, "held hard deletes: no bounded HTTP client — retried next cycle");
+                // Returning here also skips the held-tombstone and held-refetch retries
+                // below, on purpose: they build the same client with the same builder, so
+                // a failure here is a failure there too (nothing they would do is lost),
+                // and all three are retried next cycle.
+                warn!(error = %e, "held hard deletes: no bounded HTTP client — held tombstone and refetch retries skipped too; all retried next cycle");
                 return true;
             }
         };
