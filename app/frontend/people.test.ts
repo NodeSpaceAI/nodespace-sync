@@ -14,6 +14,7 @@ import {
   addedNotice,
   buildRows,
   checkEmail,
+  composeCachedView,
   composeRefresh,
   composeView,
   mayRefresh,
@@ -32,7 +33,9 @@ import {
   roleConfirmation,
   roleName,
   rowActions,
+  savedNotice,
   viewerRole,
+  wasApplied,
   type Member,
   type PersonEntry,
   type PersonRow,
@@ -388,5 +391,54 @@ describe('the background refresh', () => {
     expect(mayRefresh(onActionStarted(state, 'add', 'a@x.test'), false, true, 'o@x.test')).toBe(false);
     expect(REFRESH_INTERVAL_MS).toBeGreaterThanOrEqual(15_000);
     expect(REFRESH_INTERVAL_MS).toBeLessThanOrEqual(30_000);
+  });
+});
+
+describe('a change that was only saved is never worded as done', () => {
+  it('an applied or state-less (older daemon) answer is a success; every other state is not', () => {
+    expect(wasApplied(undefined)).toBe(true);
+    expect(wasApplied('')).toBe(true);
+    expect(wasApplied('applied')).toBe(true);
+    for (const s of ['pending', 'sending', 'needs_confirmation', 'cancelled', 'refused']) expect(wasApplied(s)).toBe(false);
+  });
+
+  it('says what is still true: the person is not in, still has access, keeps the role', () => {
+    expect(savedNotice('add', 'a@x.com', 'pending')).toContain('Saved on this device. a@x.com is not in the workspace yet.');
+    expect(savedNotice('remove', 'a@x.com', 'sending')).toContain('a@x.com still has access until this is sent.');
+    expect(savedNotice('role', 'a@x.com', 'pending')).toContain('keeps the current role until this is sent.');
+    expect(savedNotice('add', 'a@x.com', 'needs_confirmation')).toContain('needs your confirmation');
+    expect(savedNotice('remove', 'a@x.com', 'cancelled')).toContain('Nothing was changed');
+    expect(savedNotice('add', 'a@x.com', 'weird')).toContain('not applied');
+  });
+
+  it('the three notices use the saved wording when the state is not applied, and the usual one when it is', () => {
+    expect(addedNotice({ outcome: 'queued', email: 'a@x.com', role: 'member', person_node_id: '', intent_state: 'pending' })).toContain('not in the workspace yet');
+    expect(addedNotice({ outcome: 'added', email: 'a@x.com', role: 'member', person_node_id: 'p', intent_state: 'applied' })).toContain('was added.');
+    expect(REMOVED_NOTICE('a@x.com', { outcome: 'queued', email: 'a@x.com', person_node_id: '', intent_state: 'pending' })).toContain('still has access');
+    expect(REMOVED_NOTICE('a@x.com', { outcome: 'removed', email: 'a@x.com', person_node_id: '', intent_state: 'applied' })).toBe('a@x.com was removed.');
+    expect(REMOVED_NOTICE('a@x.com', { outcome: 'already_removed', email: 'a@x.com', person_node_id: '' })).toBe('a@x.com was already removed.');
+    expect(REMOVED_NOTICE('a@x.com')).toBe('a@x.com was removed.');
+    expect(ROLE_CHANGED_NOTICE('a@x.com', 'tenant_admin', { intent_state: 'pending' })).toContain('keeps the current role');
+    expect(ROLE_CHANGED_NOTICE('a@x.com', 'tenant_admin', { intent_state: 'applied' })).toBe('a@x.com is now an admin.');
+    expect(ROLE_CHANGED_NOTICE('a@x.com', 'member')).toBe('a@x.com is now a member.');
+  });
+});
+
+describe('the view from the last good read', () => {
+  const cached = (role: string, over: Partial<{ people: boolean; roster: boolean }> = {}) => ({
+    people: over.people === false ? null : { read_at_ms: 2000, rows: [entry({ email: 'a@example.com' })] },
+    roster: over.roster === false ? null : { read_at_ms: 1000, rows: [member({ email: 'me@example.com', role })] }
+  });
+  it('is the rows of the cached list, for the cached role, as of the older read', () => {
+    const v = composeCachedView('me@example.com', cached('tenant_admin'));
+    expect(v).toMatchObject({ kind: 'ready', viewer: 'tenant_admin', asOf: 1000 });
+    expect(v && v.kind === 'ready' && v.rows.map((r) => r.email)).toEqual(['a@example.com']);
+  });
+  it('shows nothing for a member, an unknown address, a list never read, or no cache', () => {
+    expect(composeCachedView('me@example.com', cached('member'))).toBeNull();
+    expect(composeCachedView('other@example.com', cached('owner'))).toBeNull();
+    expect(composeCachedView('me@example.com', cached('owner', { people: false }))).toBeNull();
+    expect(composeCachedView('me@example.com', cached('owner', { roster: false }))).toBeNull();
+    expect(composeCachedView('me@example.com', null)).toBeNull();
   });
 });

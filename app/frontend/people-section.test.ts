@@ -4,7 +4,8 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, mockTauriCore, render, screen, waitFor } from '@nodespace/extension-api/testing';
 import PeopleSection from './people-section.svelte';
 import type { SyncStatus } from './account';
-import { REFRESH_INTERVAL_MS, type Member, type PersonEntry } from './people';
+import { INTENT_POLL_MS, REFRESH_INTERVAL_MS, type Member, type PersonEntry } from './people';
+import type { IntentEntry } from './people-queue';
 
 const mockInvoke = vi.fn();
 vi.mock('@tauri-apps/api/core', () => mockTauriCore({ invoke: (...args: unknown[]) => mockInvoke(...args) }));
@@ -572,5 +573,199 @@ describe('the People section', () => {
     render(PeopleSection);
     await screen.findByTestId('people-load-failed');
     expect(screen.queryByTestId('people-add-form')).toBeNull();
+  });
+
+  describe('changes saved on this device', () => {
+    const intent = (over: Partial<IntentEntry>): IntentEntry => ({
+      intent_id: 'i1', kind: 'add_person', target_address: 'ann@example.com', target_person_id: '', role: 'member', state: 'pending', attempts: 0, retries: 0,
+      last_error_kind: '', result_outcome: '', result_http_status: 0, result_code: '', result_hint: '', result_message: '', created_at_ms: 1, finished_at_ms: 0,
+      next_attempt_at_ms: 0, result_shown: false, ...over
+    });
+    const queued = (intents: IntentEntry[], extra: Record<string, (args?: unknown) => unknown> = {}): World => ({
+      me: 'owner@example.com', roster: ROSTER, people: LIST,
+      overrides: { [`${P}list_intents`]: () => intents, ...extra }
+    });
+    const press = async (root: HTMLElement, name: string) => fireEvent.click(Array.from(root.querySelectorAll('button')).find((b) => (b.textContent ?? '').trim() === name)!);
+
+    it('shows a waiting add as a row that is not in the workspace yet, with a Cancel that calls cancel_intent', async () => {
+      const w = queued([intent({})], { [`${P}cancel_intent`]: () => intent({ state: 'cancelled' }) });
+      plugin(w);
+      render(PeopleSection);
+      const line = await screen.findByTestId('people-change');
+      expect(line.textContent).toContain('Add ann@example.com as a member');
+      expect(line.textContent).toContain('ann@example.com is not in the workspace yet.');
+      const row = rowFor('ann@example.com');
+      expect(row.getAttribute('data-status')).toBe('queued');
+      expect(within(row).getByTestId('people-row-status').textContent).toBe('Not in the workspace yet');
+      await press(line, 'Cancel change');
+      await waitFor(() => expect(calls('cancel_intent')).toEqual([[`${P}cancel_intent`, { intentId: 'i1' }]]));
+    });
+
+    it('an open removal says the person still has access and disables Remove on their row', async () => {
+      plugin(queued([intent({ kind: 'remove_person', target_address: 'bound@example.com' })]));
+      render(PeopleSection);
+      await screen.findByTestId('people-change');
+      const row = rowFor('bound@example.com');
+      expect(within(row).getByTestId('people-row-pending').textContent).toContain('still has access');
+      expect((within(row).getByRole('button', { name: 'Remove' }) as HTMLButtonElement).disabled).toBe(true);
+      expect(screen.getByTestId('people-change').textContent).toContain('bound@example.com still has access until this is sent.');
+    });
+
+    it('a change being sent has no cancel', async () => {
+      plugin(queued([intent({ state: 'sending' })]));
+      render(PeopleSection);
+      const line = await screen.findByTestId('people-change');
+      expect(line.textContent).toContain('cannot be cancelled now');
+      expect(line.querySelectorAll('button')).toHaveLength(0);
+    });
+
+    it('a held change offers Send anyway and Discard, and says it needs the person', async () => {
+      const w = queued([intent({ state: 'needs_confirmation', last_error_kind: 'target_changed' })], {
+        [`${P}confirm_intent`]: () => intent({}), [`${P}discard_intent`]: () => intent({ state: 'cancelled' })
+      });
+      plugin(w);
+      render(PeopleSection);
+      const line = await screen.findByTestId('people-change');
+      expect(line.textContent).toContain('has changed since you asked');
+      expect(screen.getByTestId('people-attention').textContent).toContain('1 needs your attention');
+      await press(line, 'Send anyway');
+      await waitFor(() => expect(calls('confirm_intent')).toEqual([[`${P}confirm_intent`, { intentId: 'i1' }]]));
+      await press(line, 'Discard');
+      await waitFor(() => expect(calls('discard_intent')).toEqual([[`${P}discard_intent`, { intentId: 'i1' }]]));
+    });
+
+    it('a refusal stays on screen with its reason and the cloud text until it is dismissed', async () => {
+      plugin(queued([intent({ state: 'refused', result_hint: 'access_refused', result_message: 'permission denied for function add_person' })], { [`${P}discard_intent`]: () => intent({ state: 'refused', result_shown: true }) }));
+      render(PeopleSection);
+      const line = await screen.findByTestId('people-change');
+      expect(screen.getByTestId('people-change-detail').textContent).toContain('Not sent: you no longer have permission to do this. ann@example.com was not added.');
+      expect(screen.getByTestId('people-change-cloud').textContent).toContain('permission denied for function add_person');
+      // Not an add row: a refused add is not pending.
+      expect(document.querySelector('[data-status="queued"]')).toBeNull();
+      await new Promise((r) => setTimeout(r, 30));
+      expect(calls('discard_intent')).toHaveLength(0);
+      await press(line, 'Dismiss');
+      await waitFor(() => expect(calls('discard_intent')).toHaveLength(1));
+    });
+
+    it('shows an error from a refused cancel as the daemon said it', async () => {
+      plugin(queued([intent({})], { [`${P}cancel_intent`]: () => { throw 'It is being sent; you can undo it afterwards.'; } }));
+      render(PeopleSection);
+      const line = await screen.findByTestId('people-change');
+      await press(line, 'Cancel change');
+      await waitFor(() => expect(screen.getByTestId('people-error').textContent).toBe('It is being sent; you can undo it afterwards.'));
+    });
+
+    it('Add person that is only saved is not announced as added: the notice says the person is not in yet', async () => {
+      plugin(queued([], { [`${P}add_person`]: () => ({ outcome: 'queued', email: 'new@example.com', role: 'member', person_node_id: '', intent_id: 'i9', intent_state: 'pending' }) }));
+      render(PeopleSection);
+      await screen.findAllByTestId('people-row');
+      await fireEvent.input(screen.getByLabelText('Email address'), { target: { value: 'new@example.com' } });
+      await fireEvent.click(screen.getByRole('button', { name: 'Add person' }));
+      await waitFor(() => expect(screen.getByTestId('people-notice').textContent).toContain('Saved on this device. new@example.com is not in the workspace yet.'));
+      expect(screen.getByTestId('people-notice').textContent).not.toContain('was added');
+    });
+
+    it('a removal that is only saved is not announced as removed', async () => {
+      plugin(queued([], { [`${P}remove_person`]: () => ({ outcome: 'queued', email: 'bound@example.com', person_node_id: '', intent_id: 'i9', intent_state: 'pending' }) }));
+      render(PeopleSection);
+      await screen.findAllByTestId('people-row');
+      await fireEvent.click(within(rowFor('bound@example.com')).getByRole('button', { name: 'Remove' }));
+      await fireEvent.click(within(await screen.findByTestId('people-confirm')).getByRole('button', { name: 'Remove' }));
+      await waitFor(() => expect(screen.getByTestId('people-notice').textContent).toContain('bound@example.com still has access until this is sent.'));
+      expect(screen.getByTestId('people-notice').textContent).not.toContain('was removed');
+    });
+
+    it('a role change that is only saved says the role has not changed', async () => {
+      plugin(queued([], { [`${P}set_person_role`]: () => ({ intent_id: 'i9', intent_state: 'pending' }) }));
+      render(PeopleSection);
+      await screen.findAllByTestId('people-row');
+      await fireEvent.click(within(rowFor('bound@example.com')).getByRole('button', { name: 'Make admin' }));
+      await fireEvent.click(await screen.findByRole('button', { name: 'Change role' }));
+      await waitFor(() => expect(screen.getByTestId('people-notice').textContent).toContain('keeps the current role until this is sent.'));
+    });
+
+    it('with the workspace unreachable, shows the last good list with its age, from the cached role, and still takes a change', async () => {
+      const w: World = {
+        me: 'owner@example.com', roster: ROSTER, people: LIST,
+        overrides: {
+          [`${P}list_tenant_members`]: () => { throw 'list_tenant_members: connection refused'; },
+          [`${P}get_cached_people`]: () => ({ people: { read_at_ms: 1_700_000_000_000, rows: LIST }, roster: { read_at_ms: 1_700_000_100_000, rows: ROSTER } }),
+          [`${P}add_person`]: () => ({ outcome: 'queued', email: 'new@example.com', role: 'member', person_node_id: '', intent_id: 'i9', intent_state: 'pending' })
+        }
+      };
+      plugin(w);
+      render(PeopleSection);
+      await screen.findAllByTestId('people-row');
+      expect(screen.getByTestId('people-offline').textContent).toContain('could not be reached');
+      expect(screen.getByTestId('people-offline').textContent).toContain('not in effect until then');
+      expect(rowFor('bound@example.com')).toBeTruthy();
+      expect(calls('list_people')).toHaveLength(0);
+      await fireEvent.input(screen.getByLabelText('Email address'), { target: { value: 'new@example.com' } });
+      await fireEvent.click(screen.getByRole('button', { name: 'Add person' }));
+      await waitFor(() => expect(calls('add_person')).toHaveLength(1));
+      await waitFor(() => expect(screen.getByTestId('people-notice').textContent).toContain('not in the workspace yet'));
+    });
+
+    it('offline with no cached list shows nothing; a member in the cache shows nothing', async () => {
+      const down = { [`${P}list_tenant_members`]: () => { throw 'down'; } };
+      plugin({ me: 'owner@example.com', roster: ROSTER, people: LIST, overrides: { ...down, [`${P}get_cached_people`]: () => ({ people: null, roster: null }) } });
+      const first = render(PeopleSection);
+      await waitFor(() => expect(calls('get_cached_people')).toHaveLength(1));
+      await new Promise((r) => setTimeout(r, 20));
+      expect(screen.queryByTestId('people-section')).toBeNull();
+      first.unmount();
+      mockInvoke.mockReset();
+      plugin({ me: 'bound@example.com', roster: ROSTER, people: LIST, overrides: { ...down, [`${P}get_cached_people`]: () => ({ people: { read_at_ms: 1, rows: LIST }, roster: { read_at_ms: 1, rows: ROSTER } }) } });
+      render(PeopleSection);
+      await waitFor(() => expect(calls('get_cached_people')).toHaveLength(1));
+      await new Promise((r) => setTimeout(r, 20));
+      expect(screen.queryByTestId('people-section')).toBeNull();
+    });
+
+    it('a live read replaces the cached view and drops the banner', async () => {
+      let up = false;
+      const w: World = {
+        me: 'owner@example.com', roster: ROSTER, people: LIST,
+        overrides: {
+          [`${P}list_tenant_members`]: () => { if (!up) throw 'down'; return ROSTER; },
+          [`${P}get_cached_people`]: () => ({ people: { read_at_ms: 1, rows: LIST }, roster: { read_at_ms: 1, rows: ROSTER } })
+        }
+      };
+      plugin(w);
+      render(PeopleSection);
+      await screen.findByTestId('people-offline');
+      up = true;
+      window.dispatchEvent(new Event('focus'));
+      await waitFor(() => expect(screen.queryByTestId('people-offline')).toBeNull());
+      expect(calls('list_people').length).toBeGreaterThan(0);
+    });
+
+    it('re-reads the list when a change that was open has been applied, and marks an applied change seen on the next read', async () => {
+      const real = globalThis.setInterval;
+      const ticks: Array<() => void> = [];
+      const set = vi.spyOn(globalThis, 'setInterval').mockImplementation(((run: () => void, ms: number) => {
+        if (ms !== INTENT_POLL_MS) return real(run, ms);
+        ticks.push(run);
+        return ticks.length as unknown as ReturnType<typeof setInterval>;
+      }) as typeof setInterval);
+      try {
+        let current: IntentEntry[] = [intent({ state: 'sending' })];
+        plugin(queued([], { [`${P}list_intents`]: () => current, [`${P}discard_intent`]: () => intent({ state: 'applied', result_shown: true }) }));
+        render(PeopleSection);
+        await screen.findByTestId('people-change');
+        await waitFor(() => expect(ticks.length).toBeGreaterThan(0));
+        const reads = calls('list_people').length;
+        current = [intent({ state: 'applied', result_outcome: 'added' })];
+        ticks.forEach((t) => t());
+        await waitFor(() => expect(calls('list_people').length).toBeGreaterThan(reads));
+        await waitFor(() => expect(screen.getByTestId('people-change-detail').textContent).toContain('Added ann@example.com.'));
+        expect(calls('discard_intent')).toHaveLength(0);
+        ticks.forEach((t) => t());
+        await waitFor(() => expect(calls('discard_intent')).toEqual([[`${P}discard_intent`, { intentId: 'i1' }]]));
+      } finally {
+        set.mockRestore();
+      }
+    });
   });
 });

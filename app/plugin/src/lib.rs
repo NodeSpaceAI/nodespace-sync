@@ -7,8 +7,9 @@
 //!
 //! The commands today are the status read, the status subscription, sign-in (the browser flow of
 //! ADR-096, started by the daemon), sign-out, and sign-out-and-unbind, plus the People commands
-//! (`list_people`, `list_tenant_members`, `add_person`, `remove_person`, `set_person_role`; see
-//! `people.rs`), `list_workspaces` (the person's workspaces from discovery, with the one this
+//! (`list_people`, `list_tenant_members`, `add_person`, `remove_person`, `set_person_role`, and the
+//! saved-change commands `list_intents`, `cancel_intent`, `confirm_intent`, `discard_intent` and
+//! `get_cached_people`; see `people.rs`), `list_workspaces` (the person's workspaces from discovery, with the one this
 //! device is bound to marked; see `workspaces.rs`), `switch_workspace` (activates the database of another
 //! workspace the person already signed in to here), `confirm_first_sync` (the person's go-ahead for the first push of a freshly bound
 //! workspace) and `uninstall_sync` (signs out, then runs the bundled uninstall script as administrator; see
@@ -66,6 +67,11 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
             people::add_person,
             people::remove_person,
             people::set_person_role,
+            people::list_intents,
+            people::cancel_intent,
+            people::confirm_intent,
+            people::discard_intent,
+            people::get_cached_people,
             workspaces::list_workspaces,
             chat_sync::get_chat_sync,
             chat_sync::set_chat_sync,

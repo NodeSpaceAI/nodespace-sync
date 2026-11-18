@@ -70,6 +70,16 @@ async function people<T>(ctx: Ctx, method: string, request: object = {}, asColle
   }
 }
 
+/** people.rs `Intent`: the daemon's `IntentInfo` with snake_case names (counts and times as numbers). */
+function intentOf(i: any) {
+  return {
+    intent_id: i.intentId ?? '', kind: i.kind ?? '', target_address: i.targetAddress ?? '', target_person_id: i.targetPersonId ?? '', role: i.role ?? '', state: i.state ?? '',
+    attempts: Number(i.attempts ?? 0), retries: Number(i.retries ?? 0), last_error_kind: i.lastErrorKind ?? '', result_outcome: i.resultOutcome ?? '',
+    result_http_status: Number(i.resultHttpStatus ?? 0), result_code: i.resultCode ?? '', result_hint: i.resultHint ?? '', result_message: i.resultMessage ?? '',
+    created_at_ms: Number(i.createdAtMs ?? 0), finished_at_ms: Number(i.finishedAtMs ?? 0), next_attempt_at_ms: Number(i.nextAttemptAtMs ?? 0), result_shown: Boolean(i.resultShown)
+  };
+}
+
 /** commands.rs: `<Rpc> failed: <message>` or `<Rpc> timed out`. */
 async function timed<T>(ctx: Ctx, method: string, request: object, ms: number, label = method): Promise<T> {
   try {
@@ -171,21 +181,40 @@ export const COMMANDS: Record<string, Command> = {
     args: { email: 'string', role: 'string' },
     run: async (ctx, a) => {
       const r = await people<any>(ctx, 'AddPerson', { email: a.email, role: a.role });
-      return { outcome: r.outcome, email: r.email, role: r.role, person_node_id: r.personNodeId };
+      return { outcome: r.outcome, email: r.email, role: r.role, person_node_id: r.personNodeId, intent_id: r.intentId ?? '', intent_state: r.intentState ?? '' };
     }
   },
   remove_person: {
     args: { email: 'string' },
     run: async (ctx, a) => {
       const r = await people<any>(ctx, 'RemovePerson', { email: a.email });
-      return { outcome: r.outcome, email: r.email, person_node_id: r.personNodeId };
+      return { outcome: r.outcome, email: r.email, person_node_id: r.personNodeId, intent_id: r.intentId ?? '', intent_state: r.intentState ?? '' };
     }
   },
   set_person_role: {
     args: { personId: 'string', role: 'string' },
     run: async (ctx, a) => {
-      await people(ctx, 'SetPersonRole', { personId: a.personId, role: a.role });
-      return null;
+      const r = await people<any>(ctx, 'SetPersonRole', { personId: a.personId, role: a.role });
+      return { intent_id: r.intentId ?? '', intent_state: r.intentState ?? '' };
+    }
+  },
+  // people.rs: the changes saved on this device, and the last good lists for when the workspace cannot be reached.
+  list_intents: { args: {}, run: async (ctx) => (await people<any>(ctx, 'ListIntents')).intents.map(intentOf) },
+  cancel_intent: { args: { intentId: 'string' }, run: async (ctx, a) => intentOf(await people(ctx, 'CancelIntent', { intentId: a.intentId })) },
+  confirm_intent: { args: { intentId: 'string' }, run: async (ctx, a) => intentOf(await people(ctx, 'ConfirmIntent', { intentId: a.intentId })) },
+  discard_intent: { args: { intentId: 'string' }, run: async (ctx, a) => intentOf(await people(ctx, 'DiscardIntent', { intentId: a.intentId })) },
+  get_cached_people: {
+    args: {},
+    run: async (ctx) => {
+      const r = await people<any>(ctx, 'GetCachedPeople');
+      return {
+        people: r.hasPeople
+          ? { read_at_ms: Number(r.peopleReadAtMs), rows: (r.people ?? []).map((p: any) => ({ email: p.email, role: p.role, status: p.status, claimed: Boolean(p.claimed), person_node_id: String(p.personNodeId ?? '') })) }
+          : null,
+        roster: r.hasRoster
+          ? { read_at_ms: Number(r.rosterReadAtMs), rows: (r.roster ?? []).map((m: any) => ({ person_id: m.personId, email: m.email, role: m.role, status: m.status })) }
+          : null
+      };
     }
   },
   // collections.rs: the collection admin commands; the same JSON shapes (snake_case) and the daemon's own refusal text.

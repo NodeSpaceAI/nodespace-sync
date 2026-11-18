@@ -5882,6 +5882,17 @@ mod tests {
             )
             .unwrap();
             let (second, cache) = second_active_database_with_a_cache(&svc).await;
+            // A third database that never had a sync state: the sweep must not create one.
+            let third = svc
+                .manager
+                .create("Third".into(), Some(svc.state_root.join("third.db")))
+                .await
+                .unwrap()
+                .id
+                .to_string();
+            let third_state =
+                super::super::sync_state_path(&svc.state_root, &svc.config.user_id, &third);
+            assert!(!third_state.exists());
             let queue_file = nodespace_sync::membership_intents::intents_path(
                 &svc.state_root,
                 &nodespace_sync::private_file::safe_key(&svc.config.user_id),
@@ -5926,6 +5937,10 @@ mod tests {
             .await
             .expect("starting the worker sweeps the removed database's files");
             again.cancel.cancel();
+            assert!(
+                !third_state.exists(),
+                "the sweep creates no state file for a database without one"
+            );
             assert!(
                 !cache.exists(),
                 "{terminal:?}: the removed database's cache is gone"

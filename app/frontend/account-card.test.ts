@@ -410,6 +410,34 @@ describe('the Sync account card', () => {
     await waitFor(() => expect(calls('sign_out_and_unbind')).toHaveLength(1));
   });
 
+  it('Sign out and unbind says how many unsent changes it will discard, and says nothing when there are none or the count cannot be read', async () => {
+    const open = [{ state: 'pending' }, { state: 'needs_confirmation' }, { state: 'sending' }, { state: 'applied' }, { state: 'refused' }];
+    plugin(status('CONNECTED', { user_email: 'me@example.com' }), { [`${P}list_intents`]: () => open });
+    const first = render(AccountCard);
+    await fireEvent.click(await screen.findByRole('button', { name: 'Sign out and unbind' }));
+    await waitFor(() => expect(screen.getByTestId('unbind-unsent').textContent).toBe('3 changes to the workspace have not been sent. Unbinding discards them: they will never be sent.'));
+    first.unmount();
+    cleanup();
+
+    plugin(status('CONNECTED', { user_email: 'me@example.com' }), { [`${P}list_intents`]: () => [{ state: 'pending' }] });
+    const second = render(AccountCard);
+    await fireEvent.click(await screen.findByRole('button', { name: 'Sign out and unbind' }));
+    await waitFor(() => expect(screen.getByTestId('unbind-unsent').textContent).toContain('1 change to the workspace has not been sent.'));
+    second.unmount();
+    cleanup();
+
+    for (const answer of [() => [{ state: 'applied' }], () => { throw 'no daemon'; }]) {
+      plugin(status('CONNECTED', { user_email: 'me@example.com' }), { [`${P}list_intents`]: answer });
+      const again = render(AccountCard);
+      await fireEvent.click(await screen.findByRole('button', { name: 'Sign out and unbind' }));
+      await screen.findByTestId('unbind-confirm');
+      await new Promise((r) => setTimeout(r, 20));
+      expect(screen.queryByTestId('unbind-unsent')).toBeNull();
+      again.unmount();
+      cleanup();
+    }
+  });
+
   it('a refused unbind is shown and nothing else happens', async () => {
     plugin(status('CONNECTED', { user_email: 'me@example.com' }), {
       [`${P}sign_out_and_unbind`]: () => {

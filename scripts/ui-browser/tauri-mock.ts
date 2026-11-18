@@ -6,7 +6,8 @@
 // the journeys test also requires a default handler for every registered command and nothing
 // else. The list_workspaces reply is the shared fixture the plugin crate's own test pins.
 import type { SyncStatus, Workspace } from '../../app/frontend/account';
-import type { AddedPerson, Member, PersonEntry } from '../../app/frontend/people';
+import type { AddedPerson, CachedPeople, Member, PersonEntry } from '../../app/frontend/people';
+import type { IntentEntry } from '../../app/frontend/people-queue';
 import type { ConflictEvent } from '../../app/frontend/workspace-state';
 import type { UninstallReport } from '../../app/frontend/uninstall';
 import type { ChatSyncInfo } from '../../app/frontend/chat-sync';
@@ -20,8 +21,12 @@ declare const __EVENTS__: { status: string; conflict: string };
 /** The argument keys each command takes (the plugin's `person_id` arrives as `personId`). */
 const ARG_KEYS: Record<string, string> = {
   add_person: 'email,role',
+  confirm_bind: 'choice',
   remove_person: 'email',
   set_person_role: 'personId,role',
+  cancel_intent: 'intentId',
+  confirm_intent: 'intentId',
+  discard_intent: 'intentId',
   set_chat_sync: 'confirmedUploadCount,enabled',
   switch_workspace: 'databaseId',
   list_members: 'collectionId',
@@ -51,6 +56,9 @@ let beforeSignIn: SyncStatus | null = null;
 let workspaces: Workspace[] = structuredClone(listWorkspacesFixture) as Workspace[];
 let members: Member[] = [];
 let people: PersonEntry[] = [];
+/** The changes saved on this device and the last good lists, as the daemon would report them (a journey seeds both). */
+let intents: IntentEntry[] = [];
+let cached: CachedPeople = { people: null, roster: null };
 /**
  * The collections of the fake workspace and who holds which tier on them. A collection with
  * members is restricted (there is no flag); `creator` is the person node that created it. The
@@ -216,6 +224,31 @@ const handlers: Record<string, Handler> = {
     members = members.map((m) => (m.person_id === id ? { ...m, role: next } : m));
     people = people.map((p) => (p.person_node_id === id ? { ...p, role: next } : p));
   },
+  // The People calls are answered by the simulated cloud at once; a journey seeds saved changes to see how they read.
+  list_intents: () => structuredClone(intents),
+  cancel_intent: (args) => {
+    const i = intents.find((x) => x.intent_id === String(args?.intentId));
+    if (!i) return refuse('There is no such change.');
+    if (i.state === 'sending') return refuse('It is being sent; you can undo it afterwards.');
+    if (i.state !== 'pending' && i.state !== 'needs_confirmation') return refuse('Only a change that has not been sent can be cancelled.');
+    i.state = 'cancelled';
+    return structuredClone(i);
+  },
+  confirm_intent: (args) => {
+    const i = intents.find((x) => x.intent_id === String(args?.intentId));
+    if (!i || i.state !== 'needs_confirmation') return refuse('There is no such held change.');
+    i.state = 'pending';
+    i.last_error_kind = '';
+    return structuredClone(i);
+  },
+  discard_intent: (args) => {
+    const i = intents.find((x) => x.intent_id === String(args?.intentId));
+    if (!i) return refuse('There is no such change.');
+    if (i.state === 'needs_confirmation') intents = intents.filter((x) => x !== i);
+    else i.result_shown = true;
+    return structuredClone(i);
+  },
+  get_cached_people: () => structuredClone(cached),
   list_members: (args) => {
     const c = collectionOf(args);
     if (!c) return refuse('no such collection');
@@ -355,16 +388,20 @@ const control = {
     workspaces = structuredClone(listWorkspacesFixture) as Workspace[];
     members = [];
     people = [];
+    intents = [];
+    cached = { people: null, roster: null };
     collections = [];
     uninstallReport = { outcome: 'removed', signed_out: true, sign_out_error: null, detail: '' };
     chatSync = { ...CHAT_SYNC_DEFAULT };
   },
   /** Merges onto the current status and emits it, as the plugin's forwarder does. */
   setStatus,
-  seed(data: { workspaces?: Workspace[]; members?: Member[]; people?: PersonEntry[]; collections?: FakeCollection[]; uninstall?: UninstallReport; chatSync?: Partial<ChatSyncInfo> }) {
+  seed(data: { workspaces?: Workspace[]; members?: Member[]; people?: PersonEntry[]; intents?: IntentEntry[]; cached?: CachedPeople; collections?: FakeCollection[]; uninstall?: UninstallReport; chatSync?: Partial<ChatSyncInfo> }) {
     if (data.workspaces) workspaces = data.workspaces;
     if (data.members) members = data.members;
     if (data.people) people = data.people;
+    if (data.intents) intents = structuredClone(data.intents);
+    if (data.cached) cached = structuredClone(data.cached);
     if (data.collections) collections = structuredClone(data.collections);
     if (data.uninstall) uninstallReport = data.uninstall;
     if (data.chatSync) chatSync = { ...chatSync, ...data.chatSync };
