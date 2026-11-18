@@ -22,6 +22,7 @@ use std::time::Duration;
 use anyhow::anyhow;
 use nodespace_sync::SyncStatus;
 use std::collections::BTreeSet;
+use std::path::Path;
 use std::sync::Arc;
 use tokio_stream::wrappers::WatchStream;
 use tokio_stream::StreamExt;
@@ -51,6 +52,7 @@ use crate::pb::{
     WatchConflictsRequest, WatchSyncStatusRequest, WorkspaceInfo,
 };
 use chrono::{Duration as ChronoDuration, Utc};
+use nodespace_sync::membership_read_cache::{self, PersonRow, RosterRow};
 use nodespace_sync::pull::membership::{
     fetch_my_tenant_memberships, select_tenant, TenantMembership, TenantSelection,
 };
@@ -572,12 +574,27 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
         // Tenant-wide roster (#284): all users of the active tenant with their
         // tenant role + status. A thin pass-through over the cloud
         // `list_tenant_members` RPC — the cloud gates who may read it.
+        let schema = self.active_schema().await;
         let body = self
-            .membership_call("list_tenant_members", serde_json::json!({}))
+            .membership_call_for_schema(&schema, "list_tenant_members", serde_json::json!({}))
             .await?;
         let rows: Vec<serde_json::Value> = serde_json::from_str(&body)
             .map_err(|e| Status::internal(format!("decode list_tenant_members: {e}")))?;
-        let members = rows.iter().map(tenant_member_from_row).collect();
+        let members: Vec<TenantMember> = rows.iter().map(tenant_member_from_row).collect();
+        // Keep the last good read (best effort; the answer does not depend on it).
+        let cached: Vec<RosterRow> = members
+            .iter()
+            .map(|m| RosterRow {
+                person_id: m.person_id.clone(),
+                email: m.email.clone(),
+                role: m.role.clone(),
+                status: m.status.clone(),
+            })
+            .collect();
+        self.cache_read(&schema, move |root, user, db, schema| {
+            membership_read_cache::record_roster(root, user, db, schema, cached, Utc::now())
+        })
+        .await;
         Ok(Response::new(ListTenantMembersResponse { members }))
     }
 
@@ -718,12 +735,13 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
         &self,
         _req: Request<ListPeopleRequest>,
     ) -> Result<Response<ListPeopleResponse>, Status> {
+        let schema = self.active_schema().await;
         let body = self
-            .membership_call("list_people", serde_json::json!({}))
+            .membership_call_for_schema(&schema, "list_people", serde_json::json!({}))
             .await?;
         let rows: Vec<serde_json::Value> = serde_json::from_str(&body)
             .map_err(|e| Status::internal(format!("decode list_people: {e}")))?;
-        let people = rows
+        let people: Vec<PersonEntry> = rows
             .iter()
             .map(|p| PersonEntry {
                 email: json_str(p, "email"),
@@ -734,6 +752,21 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
                 person_node_id: json_str(p, "person_node_id"),
             })
             .collect();
+        // Keep the last good read (best effort; the answer does not depend on it).
+        let cached: Vec<PersonRow> = people
+            .iter()
+            .map(|p| PersonRow {
+                email: p.email.clone(),
+                role: p.role.clone(),
+                status: p.status.clone(),
+                claimed: p.claimed,
+                person_node_id: p.person_node_id.clone(),
+            })
+            .collect();
+        self.cache_read(&schema, move |root, user, db, schema| {
+            membership_read_cache::record_people(root, user, db, schema, cached, Utc::now())
+        })
+        .await;
         Ok(Response::new(ListPeopleResponse { people }))
     }
 
@@ -2305,6 +2338,29 @@ impl CloudSyncSvc {
     /// `22023`→INVALID_ARGUMENT (bad argument, such as an invalid permission),
     /// `23505`→ALREADY_EXISTS, `P0002`→NOT_FOUND (no such tenant identity); anything
     /// else → INTERNAL. On success returns the raw body.
+    /// Write one snapshot into the membership read cache, for the signed-in user, the
+    /// active database and `schema` (the one the read was made against). Best effort: a
+    /// failure is logged (no addresses) and never fails the read it follows. Call it only
+    /// after a read that succeeded and decoded.
+    async fn cache_read<F>(&self, schema: &str, write: F)
+    where
+        F: FnOnce(&Path, &str, &str, &str) -> Result<(), membership_read_cache::CacheError>
+            + Send
+            + 'static,
+    {
+        let db_id = self.active_or_default_db_id().await;
+        let user_id = self.config.user_id.clone();
+        let root = self.state_root.clone();
+        let schema = schema.to_string();
+        let done =
+            tokio::task::spawn_blocking(move || write(&root, &user_id, &db_id, &schema)).await;
+        match done {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => warn!(error = %e, "membership read cache not updated"),
+            Err(e) => warn!(error = %e, "membership read cache task failed"),
+        }
+    }
+
     pub(super) async fn membership_call(
         &self,
         rpc: &str,
@@ -3946,6 +4002,181 @@ mod tests {
         .await;
         assert_eq!(e.code(), tonic::Code::InvalidArgument);
         assert_eq!(e.message(), "role must be member or tenant_admin");
+    }
+
+    // ---- membership read cache (written from successful reads only) ----
+
+    fn people_body() -> String {
+        serde_json::json!([
+            {"email": "owner@x.com", "role": "owner", "status": "active", "claimed": true, "person_node_id": "p-1"},
+            {"email": "new@x.com", "role": "member", "status": "pending", "claimed": false}
+        ])
+        .to_string()
+    }
+
+    async fn cache_of(svc: &CloudSyncSvc) -> nodespace_sync::membership_read_cache::ReadCache {
+        let db = svc.active_or_default_db_id().await;
+        membership_read_cache::load(
+            &svc.state_root,
+            &svc.config.user_id,
+            &db,
+            &svc.active_schema().await,
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_successful_list_people_is_cached_with_its_read_time() {
+        let (svc, _d, _rx) = people_svc("200 OK", people_body()).await;
+        let before = Utc::now();
+        svc.list_people(Request::new(ListPeopleRequest {}))
+            .await
+            .unwrap();
+        let c = cache_of(&svc).await;
+        let people = c.people.expect("people snapshot");
+        assert!(people.read_at >= before && people.read_at <= Utc::now());
+        assert_eq!(people.rows.len(), 2);
+        assert_eq!(people.rows[0].email, "owner@x.com");
+        assert!(people.rows[0].claimed && !people.rows[1].claimed);
+        assert_eq!(people.rows[1].person_node_id, "");
+        assert!(c.roster.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_successful_list_tenant_members_is_cached_and_keeps_the_people_snapshot() {
+        let (svc, _d, _rx) = people_svc(
+            "200 OK",
+            serde_json::json!([{"person_node_id": "p-1", "email": "a@x.com", "role": "owner", "status": "active"}]).to_string(),
+        )
+        .await;
+        let db = svc.active_or_default_db_id().await;
+        let schema = svc.active_schema().await;
+        let old = Utc::now() - chrono::Duration::hours(3);
+        membership_read_cache::record_people(
+            &svc.state_root,
+            &svc.config.user_id,
+            &db,
+            &schema,
+            vec![PersonRow {
+                email: "o@x.com".into(),
+                role: "owner".into(),
+                status: "active".into(),
+                claimed: true,
+                person_node_id: "p-9".into(),
+            }],
+            old,
+        )
+        .unwrap();
+        svc.list_tenant_members(Request::new(ListTenantMembersRequest {}))
+            .await
+            .unwrap();
+        let c = cache_of(&svc).await;
+        assert_eq!(c.roster.unwrap().rows[0].person_id, "p-1");
+        assert_eq!(c.people.unwrap().read_at, old);
+    }
+
+    #[tokio::test]
+    async fn a_failed_read_leaves_the_last_good_snapshot_and_its_age_alone() {
+        for (line, body) in [
+            ("500 Internal Server Error", String::new()),
+            ("503 Service Unavailable", String::new()),
+            ("401 Unauthorized", pg_error("PGRST301", "JWT expired")),
+            ("403 Forbidden", pg_error("42501", "not allowed")),
+            ("200 OK", "this is not json".to_string()),
+        ] {
+            let (svc, _d, _rx) = people_svc(line, body).await;
+            let db = svc.active_or_default_db_id().await;
+            let schema = svc.active_schema().await;
+            let old = Utc::now() - chrono::Duration::hours(3);
+            membership_read_cache::record_people(
+                &svc.state_root,
+                &svc.config.user_id,
+                &db,
+                &schema,
+                vec![],
+                old,
+            )
+            .unwrap();
+            let before = std::fs::read(
+                membership_read_cache::cache_path(&svc.state_root, &svc.config.user_id, &db)
+                    .unwrap(),
+            )
+            .unwrap();
+            assert!(
+                svc.list_people(Request::new(ListPeopleRequest {}))
+                    .await
+                    .is_err(),
+                "{line}"
+            );
+            let after = std::fs::read(
+                membership_read_cache::cache_path(&svc.state_root, &svc.config.user_id, &db)
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(before, after, "{line}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_read_with_no_cache_creates_none() {
+        let (svc, _d, _rx) = people_svc("500 Internal Server Error", String::new()).await;
+        svc.list_people(Request::new(ListPeopleRequest {}))
+            .await
+            .unwrap_err();
+        svc.list_tenant_members(Request::new(ListTenantMembersRequest {}))
+            .await
+            .unwrap_err();
+        let db = svc.active_or_default_db_id().await;
+        let path =
+            membership_read_cache::cache_path(&svc.state_root, &svc.config.user_id, &db).unwrap();
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn a_cache_write_failure_does_not_fail_the_read() {
+        // An id that is not a safe file name part: the cache refuses it, the read still answers.
+        let mut config = make_test_config();
+        config.user_id = "../not-safe".into();
+        let (base, _rx) = mock_http_once("200 OK", people_body()).await;
+        let (mut svc, _dir) = make_test_svc_with(config).await;
+        svc.config.base_url = base;
+        svc.token_store
+            .set(TokenEntry {
+                access_token: "jwt-abc".into(),
+                refresh_token: Some("rt".into()),
+                expires_at: Utc::now() + ChronoDuration::hours(1),
+            })
+            .await;
+        let resp = svc
+            .list_people(Request::new(ListPeopleRequest {}))
+            .await
+            .unwrap();
+        assert_eq!(resp.into_inner().people.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn the_cache_follows_the_schema_the_read_was_made_against() {
+        let (svc, _d, _rx) = people_svc("200 OK", people_body()).await;
+        svc.list_people(Request::new(ListPeopleRequest {}))
+            .await
+            .unwrap();
+        let db = svc.active_or_default_db_id().await;
+        let schema = svc.active_schema().await;
+        assert!(
+            membership_read_cache::load(&svc.state_root, &svc.config.user_id, &db, &schema)
+                .unwrap()
+                .people
+                .is_some()
+        );
+        assert!(membership_read_cache::load(
+            &svc.state_root,
+            &svc.config.user_id,
+            &db,
+            "another_tenant"
+        )
+        .unwrap()
+        .people
+        .is_none());
     }
 
     /// The gRPC mapping of a membership answer is unchanged by the classifier: the named
