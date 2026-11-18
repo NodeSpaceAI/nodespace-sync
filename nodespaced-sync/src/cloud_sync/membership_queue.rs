@@ -17,6 +17,7 @@ use tracing::warn;
 use super::identity::jwt_subject;
 use super::status::{check_workspace_status, WorkspaceStatus};
 use super::CloudSyncSvc;
+use crate::auth::TokenStore;
 
 /// How long a read of the workspace status is trusted when no refusal asks for a new one.
 const STATUS_TTL: Duration = Duration::from_secs(60);
@@ -79,6 +80,27 @@ impl SvcEnv {
             WorkspaceStatus::Unverified => WorkspaceState::Unverified,
         }
     }
+}
+
+/// Mark the stored token due for a refresh (its recorded expiry becomes `now`), only if the
+/// store still holds the session that was read: a sign-out or a sign-in as another account
+/// that lands in between must stand, so the write is a compare-and-set on the refresh token.
+/// Without a refresh token there is nothing to refresh with and nothing is written.
+/// `between` runs after the read and before the write (a seam for the test).
+async fn mark_token_due<F, Fut>(store: &TokenStore, now: DateTime<Utc>, between: F) -> bool
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    let Some(mut entry) = store.current().await else {
+        return false;
+    };
+    let Some(refresh_token) = entry.refresh_token.clone() else {
+        return false;
+    };
+    entry.expires_at = now;
+    between().await;
+    store.set_if_refresh_token(&refresh_token, entry).await
 }
 
 impl ReplayEnv for SvcEnv {
@@ -176,10 +198,7 @@ impl ReplayEnv for SvcEnv {
         // The cloud rejected the token, so it is no good whatever its recorded expiry says:
         // mark it due, then refresh (a still-fresh-looking token would otherwise be skipped
         // and the same rejection would repeat).
-        if let Some(mut entry) = self.svc.token_store.current().await {
-            entry.expires_at = Utc::now();
-            self.svc.token_store.set(entry).await;
-        }
+        mark_token_due(&self.svc.token_store, Utc::now(), || async {}).await;
         let _ = self
             .svc
             .handles()
@@ -225,5 +244,67 @@ mod tests {
         m.put("u2", "a", t0, WorkspaceState::Removed);
         assert_eq!(m.get("u2", "a", t0), Some(WorkspaceState::Removed));
         assert_eq!(m.get("u1", "a", t0), None);
+    }
+
+    fn entry(
+        access: &str,
+        refresh: Option<&str>,
+        expires_in_hours: i64,
+    ) -> crate::auth::TokenEntry {
+        crate::auth::TokenEntry {
+            access_token: access.into(),
+            refresh_token: refresh.map(Into::into),
+            expires_at: Utc::now() + chrono::Duration::hours(expires_in_hours),
+        }
+    }
+
+    #[tokio::test]
+    async fn marking_the_token_due_changes_only_its_expiry_and_only_if_it_is_still_the_same_session(
+    ) {
+        let now = Utc::now();
+        // The session is still there: only the expiry moves.
+        let store = TokenStore::new();
+        store.set(entry("a1", Some("rt1"), 1)).await;
+        assert!(mark_token_due(&store, now, || async {}).await);
+        let cur = store.current().await.unwrap();
+        assert_eq!(
+            (cur.access_token.as_str(), cur.refresh_token.as_deref()),
+            ("a1", Some("rt1"))
+        );
+        assert_eq!(cur.expires_at, now);
+        // A sign-out lands between the read and the write: it stands.
+        let store = TokenStore::new();
+        store.set(entry("a1", Some("rt1"), 1)).await;
+        let s2 = store.clone();
+        assert!(!mark_token_due(&store, now, || async move { s2.clear().await }).await);
+        assert!(
+            store.current().await.is_none(),
+            "the sign-out was not undone"
+        );
+        // A sign-in as another account lands in between: the new session is kept.
+        let store = TokenStore::new();
+        store.set(entry("a1", Some("rt1"), 1)).await;
+        let s2 = store.clone();
+        let later = now + chrono::Duration::hours(5);
+        assert!(
+            !mark_token_due(&store, now, || async move {
+                s2.set(entry("b9", Some("rt-other"), 9)).await;
+            })
+            .await
+        );
+        let cur = store.current().await.unwrap();
+        assert_eq!(cur.access_token, "b9");
+        assert!(
+            cur.expires_at > later,
+            "the new account's expiry was not touched"
+        );
+        // No refresh token: nothing to force, nothing written.
+        let store = TokenStore::new();
+        store.set(entry("a1", None, 1)).await;
+        let before = store.current().await.unwrap().expires_at;
+        assert!(!mark_token_due(&store, now, || async {}).await);
+        assert_eq!(store.current().await.unwrap().expires_at, before);
+        // Signed out: nothing.
+        assert!(!mark_token_due(&TokenStore::new(), now, || async {}).await);
     }
 }
