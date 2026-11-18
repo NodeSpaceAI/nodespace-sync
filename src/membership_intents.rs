@@ -689,6 +689,21 @@ impl IntentStore {
         Ok(out)
     }
 
+    /// Drop every record (open and finished) made by `author_uid` for `schema`, and persist.
+    /// Used when the account is removed from the workspace: its queued changes can never be
+    /// sent and are not shown again. Returns how many records were dropped.
+    pub fn discard_for(&mut self, schema: &str, author_uid: &str) -> Result<usize, IntentError> {
+        let before = self.intents.len();
+        let mut next = self.snapshot();
+        next.intents
+            .retain(|i| !(i.schema == schema && i.author_uid == author_uid));
+        let dropped = before - next.intents.len();
+        if dropped > 0 {
+            self.commit(next)?;
+        }
+        Ok(dropped)
+    }
+
     /// Hold an open intent for the author's confirmation, recording why (a short token such
     /// as `too_old`). Unlike a failed attempt this does not count as a retry. A held intent
     /// stays held (a repeated hold is a no-op that keeps the first reason).
@@ -2955,5 +2970,42 @@ mod tests {
             s.record_cloud_identity("nope", None, None).unwrap_err(),
             IntentError::NotFound
         );
+    }
+
+    #[test]
+    fn discard_for_drops_one_accounts_records_for_one_workspace_and_persists() {
+        let dir = tempdir().unwrap();
+        let (mut s, _) = open(dir.path(), t(0));
+        s.enqueue(add("mine-open", "a@x.com"), t(0)).unwrap();
+        s.enqueue(add("mine-done", "b@x.com"), t(0)).unwrap();
+        s.transition("mine-done", IntentState::Applied, None, t(0))
+            .unwrap();
+        s.enqueue(
+            NewIntent {
+                author_uid: "uid-2".into(),
+                ..add("theirs", "c@x.com")
+            },
+            t(0),
+        )
+        .unwrap();
+        s.enqueue(
+            NewIntent {
+                schema: "tenant_b".into(),
+                ..add("elsewhere", "d@x.com")
+            },
+            t(0),
+        )
+        .unwrap();
+        assert_eq!(s.discard_for("tenant_a", "uid-1").unwrap(), 2);
+        let ids: Vec<_> = s.list().iter().map(|i| i.intent_id.as_str()).collect();
+        assert_eq!(ids, vec!["theirs", "elsewhere"]);
+        // Nothing to drop: no write, no error.
+        assert_eq!(s.discard_for("tenant_a", "uid-1").unwrap(), 0);
+        drop(s);
+        let (s2, _) = open(dir.path(), t(1));
+        assert_eq!(s2.list().len(), 2);
+        let raw =
+            std::fs::read_to_string(intents_path(dir.path(), "uid-1", "db-1").unwrap()).unwrap();
+        assert!(!raw.contains("a@x.com") && !raw.contains("b@x.com"));
     }
 }

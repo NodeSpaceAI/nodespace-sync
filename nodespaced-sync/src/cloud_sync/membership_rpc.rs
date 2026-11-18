@@ -22,6 +22,8 @@ use tokio::time::Instant;
 use tonic::Status;
 
 use super::grpc::{membership_error_status, people_status, MSG_ALREADY_IN_WORKSPACE};
+use nodespace_sync::private_file::safe_key;
+
 use super::identity::jwt_subject;
 use super::CloudSyncSvc;
 use crate::pb::{
@@ -288,8 +290,8 @@ impl CloudSyncSvc {
     ) -> Option<membership_read_cache::CachedRead<PersonRow>> {
         let (root, user, db, schema, account) = (
             self.state_root.clone(),
-            self.config.user_id.clone(),
-            db_id.to_string(),
+            safe_key(account),
+            safe_key(db_id),
             schema.to_string(),
             account.to_string(),
         );
@@ -577,7 +579,11 @@ impl CloudSyncSvc {
             .ok_or_else(|| Status::unauthenticated("Sign in to see the saved people list."))?;
         let schema = self.active_schema().await;
         let db_id = self.active_or_default_db_id().await;
-        let (root, user) = (self.state_root.clone(), self.config.user_id.clone());
+        let (root, user, db_id) = (
+            self.state_root.clone(),
+            nodespace_sync::private_file::safe_key(&account),
+            nodespace_sync::private_file::safe_key(&db_id),
+        );
         let cache = tokio::task::spawn_blocking(move || {
             membership_read_cache::load(&root, &user, &db_id, &schema, &account)
         })

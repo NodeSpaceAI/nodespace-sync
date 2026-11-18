@@ -1187,6 +1187,20 @@ pub async fn load_sync_state_for_db(
 /// Delete `db_id`'s sync-state files: the JSON file, the node table beside it and their
 /// WAL files all start with the JSON file's stem.
 pub(crate) async fn remove_sync_state_files(state_root: &Path, user_id: &str, db_id: &str) {
+    // The database's queued membership changes and cached people lists go with it.
+    {
+        use nodespace_sync::private_file::safe_key;
+        let (root, user, db) = (state_root.to_path_buf(), safe_key(user_id), safe_key(db_id));
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Err(e) = nodespace_sync::membership_intents::discard_file(&root, &user, &db) {
+                warn!(error = %e, "could not remove a database's queued membership changes");
+            }
+            if let Err(e) = nodespace_sync::membership_read_cache::discard_database(&root, &db) {
+                warn!(error = %e, "could not remove a database's cached people lists");
+            }
+        })
+        .await;
+    }
     let json = sync_state_path(state_root, user_id, db_id);
     let (Some(dir), Some(stem)) = (json.parent(), json.file_stem().and_then(|s| s.to_str())) else {
         return;

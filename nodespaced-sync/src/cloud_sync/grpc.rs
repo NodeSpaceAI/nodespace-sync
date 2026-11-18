@@ -582,9 +582,8 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
         // `list_tenant_members` RPC — the cloud gates who may read it.
         let schema = self.active_schema().await;
         let db_id = self.active_or_default_db_id().await;
-        let account = self.caller_uid().await;
-        let body = self
-            .membership_call_for_schema(&schema, "list_tenant_members", serde_json::json!({}))
+        let (body, account) = self
+            .membership_call_as(&schema, "list_tenant_members", serde_json::json!({}))
             .await?;
         let rows: Vec<serde_json::Value> = serde_json::from_str(&body)
             .map_err(|e| Status::internal(format!("decode list_tenant_members: {e}")))?;
@@ -835,9 +834,8 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
     ) -> Result<Response<ListPeopleResponse>, Status> {
         let schema = self.active_schema().await;
         let db_id = self.active_or_default_db_id().await;
-        let account = self.caller_uid().await;
-        let body = self
-            .membership_call_for_schema(&schema, "list_people", serde_json::json!({}))
+        let (body, account) = self
+            .membership_call_as(&schema, "list_people", serde_json::json!({}))
             .await?;
         let rows: Vec<serde_json::Value> = serde_json::from_str(&body)
             .map_err(|e| Status::internal(format!("decode list_people: {e}")))?;
@@ -1286,8 +1284,35 @@ impl CloudSyncSvc {
             // so nothing waits on the protection of their journaled text any more.
             st.release_dropped_held_removals(&journal);
         }
+        // What the workspace being left queued (other people's addresses among it) and the
+        // people lists cached from it go with it.
+        self.discard_membership_data(db_id).await;
         self.activate_locked(db_id.to_string()).await?;
         Ok(())
+    }
+
+    /// Drop the queued membership changes and the cached people lists of database `db_id`
+    /// (unbind, a deleted database). A failure is logged, without any address, and does not
+    /// stop what the caller is doing: the data is a courtesy copy, never the authority.
+    pub(super) async fn discard_membership_data(&self, db_id: &str) {
+        if let Err(e) = self.membership_queue.discard_database(db_id).await {
+            warn!(error = %e, "could not discard the queued membership changes of a database");
+        }
+        let (root, db) = (
+            self.state_root.clone(),
+            nodespace_sync::private_file::safe_key(db_id),
+        );
+        match tokio::task::spawn_blocking(move || {
+            membership_read_cache::discard_database(&root, &db)
+        })
+        .await
+        {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => {
+                warn!(error = %e, "could not discard the cached people lists of a database")
+            }
+            Err(e) => warn!(error = %e, "discarding the cached people lists failed"),
+        }
     }
 }
 
@@ -2457,8 +2482,9 @@ impl CloudSyncSvc {
         let Some(account) = account.map(str::to_string) else {
             return;
         };
-        let db_id = db_id.to_string();
-        let user_id = self.config.user_id.clone();
+        // The file is the account's: its name part is the account id mapped to a safe name.
+        let db_id = nodespace_sync::private_file::safe_key(db_id);
+        let user_id = nodespace_sync::private_file::safe_key(&account);
         let root = self.state_root.clone();
         let schema = schema.to_string();
         let done =
@@ -2510,12 +2536,28 @@ impl CloudSyncSvc {
         rpc: &str,
         args: serde_json::Value,
     ) -> Result<String, Status> {
+        self.membership_call_as(schema, rpc, args)
+            .await
+            .map(|(body, _)| body)
+    }
+
+    /// [`Self::membership_call_for_schema`], also returning the account (the subject of the
+    /// token the call was made with). A read that is cached must be filed under this
+    /// account: asking for the signed-in account separately, before or after the call, could
+    /// name another account if a sign-in lands while the call is in flight.
+    pub(super) async fn membership_call_as(
+        &self,
+        schema: &str,
+        rpc: &str,
+        args: serde_json::Value,
+    ) -> Result<(String, Option<String>), Status> {
         let jwt = self
             .token_store
             .current()
             .await
             .map(|t| t.access_token)
             .ok_or_else(|| Status::unauthenticated("not signed in"))?;
+        let account = super::identity::jwt_subject(&jwt);
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(30))
             .build()
@@ -2532,7 +2574,7 @@ impl CloudSyncSvc {
         .await
         .map_err(|e| Status::unavailable(format!("{rpc}: {e}")))?;
         if (200..300).contains(&status) {
-            return Ok(body);
+            return Ok((body, account));
         }
         Err(membership_error_status(rpc, status, &body))
     }
@@ -3864,7 +3906,7 @@ mod tests {
         let db = svc.active_or_default_db_id().await;
         membership_read_cache::load(
             &svc.state_root,
-            &svc.config.user_id,
+            "uid-1",
             &db,
             &svc.active_schema().await,
             "uid-1",
@@ -3901,7 +3943,7 @@ mod tests {
         let old = Utc::now() - chrono::Duration::hours(3);
         membership_read_cache::record_people(
             &svc.state_root,
-            &svc.config.user_id,
+            "uid-1",
             &db,
             &schema,
             "uid-1",
@@ -3938,7 +3980,7 @@ mod tests {
             let old = Utc::now() - chrono::Duration::hours(3);
             membership_read_cache::record_people(
                 &svc.state_root,
-                &svc.config.user_id,
+                "uid-1",
                 &db,
                 &schema,
                 "uid-1",
@@ -3947,8 +3989,7 @@ mod tests {
             )
             .unwrap();
             let before = std::fs::read(
-                membership_read_cache::cache_path(&svc.state_root, &svc.config.user_id, &db)
-                    .unwrap(),
+                membership_read_cache::cache_path(&svc.state_root, "uid-1", &db).unwrap(),
             )
             .unwrap();
             assert!(
@@ -3958,8 +3999,7 @@ mod tests {
                 "{line}"
             );
             let after = std::fs::read(
-                membership_read_cache::cache_path(&svc.state_root, &svc.config.user_id, &db)
-                    .unwrap(),
+                membership_read_cache::cache_path(&svc.state_root, "uid-1", &db).unwrap(),
             )
             .unwrap();
             assert_eq!(before, after, "{line}");
@@ -3976,8 +4016,7 @@ mod tests {
             .await
             .unwrap_err();
         let db = svc.active_or_default_db_id().await;
-        let path =
-            membership_read_cache::cache_path(&svc.state_root, &svc.config.user_id, &db).unwrap();
+        let path = membership_read_cache::cache_path(&svc.state_root, "uid-1", &db).unwrap();
         assert!(!path.exists());
     }
 
@@ -4011,19 +4050,15 @@ mod tests {
             .unwrap();
         let db = svc.active_or_default_db_id().await;
         let schema = svc.active_schema().await;
+        assert!(
+            membership_read_cache::load(&svc.state_root, "uid-1", &db, &schema, "uid-1")
+                .unwrap()
+                .people
+                .is_some()
+        );
         assert!(membership_read_cache::load(
             &svc.state_root,
-            &svc.config.user_id,
-            &db,
-            &schema,
-            "uid-1"
-        )
-        .unwrap()
-        .people
-        .is_some());
-        assert!(membership_read_cache::load(
-            &svc.state_root,
-            &svc.config.user_id,
+            "uid-1",
             &db,
             "another_tenant",
             "uid-1"
@@ -4067,6 +4102,10 @@ mod tests {
     }
 
     async fn queue_add(svc: &CloudSyncSvc, author: &str) {
+        queue_add_for(svc, author, "new@x.com").await;
+    }
+
+    async fn queue_add_for(svc: &CloudSyncSvc, author: &str, address: &str) {
         use nodespace_sync::membership_intents::{IntentKind, NewIntent};
         let schema = svc.active_schema().await;
         let db = svc.active_or_default_db_id().await;
@@ -4077,7 +4116,7 @@ mod tests {
                 NewIntent {
                     intent_id: "i1".into(),
                     kind: IntentKind::AddPerson,
-                    target_address: Some("new@x.com".into()),
+                    target_address: Some(address.into()),
                     target_person_id: None,
                     role: Some("member".into()),
                     author_uid: author.into(),
@@ -4186,6 +4225,9 @@ mod tests {
         let queue = svc.membership_queue.clone();
         let mut worker = Worker::default();
         assert_eq!(worker.step(&queue, &env).await, Step::Paused);
+        // The removed account's change is gone; a new one is held the same way, from the
+        // remembered status.
+        queue_add(&svc, "uid-1").await;
         assert_eq!(worker.step(&queue, &env).await, Step::Paused);
         let mut status_reads = 0;
         while let Ok(r) = rx.try_recv() {
@@ -4684,7 +4726,7 @@ mod tests {
         let schema = svc.active_schema().await;
         membership_read_cache::record_people(
             &svc.state_root,
-            &svc.config.user_id,
+            "uid-1",
             &db,
             &schema,
             "uid-1",
@@ -4778,7 +4820,7 @@ mod tests {
         );
         membership_read_cache::record_people(
             &svc.state_root,
-            &svc.config.user_id,
+            "uid-1",
             &db,
             &schema,
             "uid-1",
@@ -5278,6 +5320,119 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_same_change_from_another_account_is_its_own_change() {
+        let (svc, _rx, _d) = replay_svc(vec![], Some("uid-1")).await;
+        let first = svc
+            .add_person(add_req("bob@x.com", "member"))
+            .await
+            .unwrap()
+            .into_inner();
+        svc.token_store
+            .set(TokenEntry {
+                access_token: signed_jwt("uid-2"),
+                refresh_token: Some("rt".into()),
+                expires_at: Utc::now() + ChronoDuration::hours(1),
+            })
+            .await;
+        let second = svc
+            .add_person(add_req("bob@x.com", "member"))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_ne!(
+            first.intent_id, second.intent_id,
+            "another account's identical change is not folded into the first account's"
+        );
+    }
+
+    /// A one-shot mock that holds its answer until `release` fires.
+    async fn mock_http_held(
+        body: String,
+    ) -> (
+        String,
+        tokio::sync::oneshot::Sender<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let (seen_tx, seen_rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let _ = seen_tx.send(());
+                let _ = release_rx.await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        (format!("http://{addr}"), release_tx, seen_rx)
+    }
+
+    #[tokio::test]
+    async fn a_read_is_cached_under_the_account_whose_token_made_it_even_if_another_signs_in_mid_read(
+    ) {
+        for roster in [false, true] {
+            let (base, release, seen) = mock_http_held(people_body()).await;
+            let (mut svc, _dir) = make_test_svc().await;
+            svc.config.base_url = base;
+            svc.token_store
+                .set(TokenEntry {
+                    access_token: signed_jwt("uid-1"),
+                    refresh_token: Some("rt".into()),
+                    expires_at: Utc::now() + ChronoDuration::hours(1),
+                })
+                .await;
+            let svc = std::sync::Arc::new(svc);
+            let call = {
+                let svc = svc.clone();
+                tokio::spawn(async move {
+                    if roster {
+                        svc.list_tenant_members(Request::new(ListTenantMembersRequest {}))
+                            .await
+                            .map(|_| ())
+                    } else {
+                        svc.list_people(Request::new(ListPeopleRequest {}))
+                            .await
+                            .map(|_| ())
+                    }
+                })
+            };
+            seen.await.unwrap();
+            // Another account signs in while the call is in flight.
+            svc.token_store
+                .set(TokenEntry {
+                    access_token: signed_jwt("uid-2"),
+                    refresh_token: Some("rt".into()),
+                    expires_at: Utc::now() + ChronoDuration::hours(1),
+                })
+                .await;
+            release.send(()).unwrap();
+            // The roster body is a people-shaped list; it decodes either way.
+            let _ = call.await.unwrap();
+            let db = svc.active_or_default_db_id().await;
+            let schema = svc.active_schema().await;
+            let load = |acct: &str| {
+                membership_read_cache::load(&svc.state_root, acct, &db, &schema, acct).unwrap()
+            };
+            let (one, two) = (load("uid-1"), load("uid-2"));
+            assert!(
+                one.people.is_some() || one.roster.is_some(),
+                "filed under the account that made the read (roster={roster})"
+            );
+            assert!(
+                two.people.is_none() && two.roster.is_none(),
+                "nothing filed under the account that signed in later (roster={roster})"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn a_repeat_of_a_refused_call_after_its_result_was_seen_is_refused_the_same_way() {
         let (svc, _rx, _d) = queue_rig(
             &[],
@@ -5468,6 +5623,298 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(e.code(), tonic::Code::Unauthenticated);
+    }
+
+    // ---- lifecycle: discard, account-keyed cache, logs, file names ----
+
+    fn queue_files(dir: &Path) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("membership-"))
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[tokio::test]
+    async fn unbinding_a_database_discards_its_queued_changes_and_cached_lists_and_only_those() {
+        use nodespace_sync::membership_intents::IntentState as S;
+        let (svc, _rx, dir) = replay_svc(vec![], Some("uid-1")).await;
+        let db = svc.active_or_default_db_id().await;
+        let schema = svc.active_schema().await;
+        put_intent(&svc, "mine", "uid-1", "a@b.com", S::Pending).await;
+        // Another database's queue and an account's cache for each database.
+        {
+            let mut other = svc
+                .membership_queue
+                .lock("other-db", Utc::now())
+                .await
+                .unwrap();
+            other
+                .enqueue(
+                    nodespace_sync::membership_intents::NewIntent {
+                        intent_id: "o".into(),
+                        kind: nodespace_sync::membership_intents::IntentKind::LeaveTenant,
+                        target_address: None,
+                        target_person_id: None,
+                        role: None,
+                        author_uid: "uid-1".into(),
+                        author_person_id: None,
+                        subject_person_id: None,
+                        schema: "tenant_x".into(),
+                        base: None,
+                    },
+                    Utc::now(),
+                )
+                .unwrap();
+        }
+        for account in ["uid-1", "uid-2"] {
+            for d in [db.as_str(), "other-db"] {
+                membership_read_cache::record_people(
+                    dir.path(),
+                    account,
+                    d,
+                    &schema,
+                    account,
+                    vec![],
+                    Utc::now(),
+                )
+                .unwrap();
+            }
+        }
+        assert_eq!(queue_files(dir.path()).len(), 6);
+        svc.bind_workspace_rpc(String::new(), String::new())
+            .await
+            .expect("the unbind succeeds");
+        let left = queue_files(dir.path());
+        assert_eq!(
+            left,
+            vec![
+                "membership-intents-alice.other-db.json".to_string(),
+                "membership-reads-uid-1.other-db.json".to_string(),
+                "membership-reads-uid-2.other-db.json".to_string(),
+            ],
+            "only the other database's files remain: {left:?}"
+        );
+        // The open store was dropped too: nothing is listed and nothing is rewritten.
+        let list = svc
+            .list_intents(Request::new(ListIntentsRequest {}))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(list.intents.is_empty());
+        assert!(queue_files(dir.path())
+            .iter()
+            .all(|n| !n.contains(&format!(".{db}."))));
+    }
+
+    #[tokio::test]
+    async fn deleting_a_databases_sync_files_deletes_its_queue_and_cache_too() {
+        use nodespace_sync::membership_intents::IntentStore;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for db in ["db-1", "db-2"] {
+            let (mut s, _) = IntentStore::open(root, "alice", db, Utc::now()).unwrap();
+            s.enqueue(
+                nodespace_sync::membership_intents::NewIntent {
+                    intent_id: "i".into(),
+                    kind: nodespace_sync::membership_intents::IntentKind::LeaveTenant,
+                    target_address: None,
+                    target_person_id: None,
+                    role: None,
+                    author_uid: "uid-1".into(),
+                    author_person_id: None,
+                    subject_person_id: None,
+                    schema: "t".into(),
+                    base: None,
+                },
+                Utc::now(),
+            )
+            .unwrap();
+            membership_read_cache::record_people(
+                root,
+                "uid-1",
+                db,
+                "t",
+                "uid-1",
+                vec![],
+                Utc::now(),
+            )
+            .unwrap();
+        }
+        crate::cloud_sync::remove_sync_state_files(root, "alice", "db-1").await;
+        assert_eq!(
+            queue_files(root),
+            vec![
+                "membership-intents-alice.db-2.json".to_string(),
+                "membership-reads-uid-1.db-2.json".to_string()
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn the_cached_lists_belong_to_the_account_that_read_them() {
+        let (svc, _rx, _d) = people_svc("200 OK", people_body()).await;
+        svc.list_people(Request::new(ListPeopleRequest {}))
+            .await
+            .unwrap();
+        let mine = svc
+            .get_cached_people(Request::new(GetCachedPeopleRequest {}))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(mine.has_people);
+        // Another account signs in on the same device: it does not see the first one's lists.
+        svc.token_store
+            .set(TokenEntry {
+                access_token: signed_jwt("uid-2"),
+                refresh_token: Some("rt".into()),
+                expires_at: Utc::now() + ChronoDuration::hours(1),
+            })
+            .await;
+        let theirs = svc
+            .get_cached_people(Request::new(GetCachedPeopleRequest {}))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!theirs.has_people && !theirs.has_roster);
+        // Signed out: none either; and a read made without an account is not cached at all.
+        svc.token_store.clear().await;
+        assert_eq!(
+            svc.get_cached_people(Request::new(GetCachedPeopleRequest {}))
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::Unauthenticated
+        );
+        let db = svc.active_or_default_db_id().await;
+        assert!(
+            membership_read_cache::cache_path(&svc.state_root, "uid-1", &db)
+                .unwrap()
+                .exists()
+        );
+        assert!(
+            !membership_read_cache::cache_path(&svc.state_root, "uid-2", &db)
+                .unwrap()
+                .exists()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_removal_wipes_the_queue_of_the_removed_account() {
+        use nodespace_sync::membership_worker::{Step, Worker};
+        let (svc, _rx, _d) = replay_svc(
+            vec![(
+                "my_tenant_memberships",
+                "200 OK",
+                r#"[{"tenant_id":"t","tenant_schema":"tenant_demo","status":"removed"}]"#.into(),
+            )],
+            Some("uid-1"),
+        )
+        .await;
+        queue_add(&svc, "uid-1").await;
+        let env = super::super::membership_queue::SvcEnv::new(svc.clone());
+        let queue = svc.membership_queue.clone();
+        assert_eq!(Worker::default().step(&queue, &env).await, Step::Paused);
+        let list = svc
+            .list_intents(Request::new(ListIntentsRequest {}))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(
+            list.intents.is_empty(),
+            "the removed account's queued change was dropped"
+        );
+    }
+
+    #[tokio::test]
+    async fn any_local_user_name_works_for_the_queue_and_names_a_safe_file() {
+        let mut config = make_test_config();
+        config.user_id = "bob.smith/../x".into();
+        let (svc, dir) = make_test_svc_with(config).await;
+        queue_add(&svc, "uid-1").await;
+        let files = queue_files(dir.path());
+        assert_eq!(files.len(), 1, "{files:?}");
+        assert!(
+            files[0].starts_with("membership-intents-x") && !files[0].contains(".."),
+            "{files:?}"
+        );
+    }
+
+    /// A buffer the test's tracing subscriber writes into.
+    #[derive(Clone, Default)]
+    struct LogBuf(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogBuf {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuf {
+        type Writer = LogBuf;
+        fn make_writer(&'a self) -> LogBuf {
+            self.clone()
+        }
+    }
+
+    #[tokio::test]
+    async fn no_address_reaches_the_log_when_a_call_fails_or_a_change_is_refused() {
+        use nodespace_sync::membership_worker::{ReplayEnv, Step, Worker};
+        let buf = LogBuf::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(buf.clone())
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        // A cloud nobody answers for: the call fails and is logged.
+        let (mut svc, _rx, _d) = replay_svc(vec![], Some("uid-1")).await;
+        svc.config.base_url = "http://127.0.0.1:1".into();
+        let env = super::super::membership_queue::SvcEnv::new(svc.clone());
+        let sent = env
+            .send(
+                "uid-1",
+                "tenant_demo",
+                "add_person",
+                &serde_json::json!({"email": "secret.person@example.com", "role": "member"}),
+            )
+            .await;
+        assert!(matches!(
+            sent,
+            nodespace_sync::membership_worker::Sent::TransportFailure
+        ));
+        // A queued change for that address goes through a worker step too.
+        queue_add_for(&svc, "uid-1", "secret.person@example.com").await;
+        let queue = svc.membership_queue.clone();
+        let _ = Worker::default().step(&queue, &env).await;
+        // A corrupt queue file is set aside and logged.
+        let db = svc.active_or_default_db_id().await;
+        std::fs::write(
+            nodespace_sync::membership_intents::intents_path(&svc.state_root, "alice", &db).unwrap(),
+            br#"{"version":1,"user_id":"alice","database_id":"x","intents":[{"target_address":"secret.person@example.com"}"#,
+        )
+        .unwrap();
+        svc.membership_queue
+            .discard_database("never-opened")
+            .await
+            .unwrap();
+        let logged = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            !logged.is_empty(),
+            "something was logged, so the check means something"
+        );
+        assert!(
+            !logged.contains("secret.person") && !logged.contains("example.com"),
+            "{logged}"
+        );
+        let _ = Step::Idle;
     }
 
     #[tokio::test]

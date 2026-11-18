@@ -19,6 +19,20 @@ pub(crate) fn path_part_ok(v: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
+/// A file-name part for an id that may not be a safe one (a local user name with a dot or a
+/// slash, an identifier from outside). A safe id is used as it is; any other becomes `x`
+/// followed by 32 hex digits of its SHA-256, so it is always safe and two different ids never
+/// share a name in practice.
+pub fn safe_key(id: &str) -> String {
+    use sha2::{Digest, Sha256};
+    if path_part_ok(id) {
+        return id.to_string();
+    }
+    let digest = Sha256::digest(id.as_bytes());
+    let hex: String = digest.iter().take(16).map(|b| format!("{b:02x}")).collect();
+    format!("x{hex}")
+}
+
 /// What a successful write achieved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WriteOutcome {
@@ -169,5 +183,22 @@ mod tests {
         ] {
             assert!(!path_part_ok(bad), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn a_safe_id_is_kept_and_an_unsafe_one_becomes_a_safe_distinct_name() {
+        assert_eq!(safe_key("uid-1_A"), "uid-1_A");
+        let a = safe_key("bob.smith");
+        let b = safe_key("bob/smith");
+        assert!(path_part_ok(&a) && path_part_ok(&b));
+        assert_ne!(a, b);
+        assert_eq!(a, safe_key("bob.smith"), "stable");
+        assert_eq!(a.len(), 33);
+        assert!(path_part_ok(&safe_key("")) && path_part_ok(&safe_key(&"é".repeat(200))));
+        // A name made of an unsafe id never collides with a safe id of the same text.
+        assert_ne!(
+            safe_key("x00000000000000000000000000000000"),
+            safe_key("x0.0")
+        );
     }
 }
