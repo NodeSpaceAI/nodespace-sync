@@ -409,8 +409,11 @@ pub async fn run_catch_up_cycle(
 /// given ids from the cloud. A tombstone that is still there is applied as the replay
 /// would; one the tenant refuses again stays held (there is no cap, and nothing is deleted
 /// that the tenant would not let this device check). A row that is live again means the
-/// delete no longer stands, and a node the cloud no longer returns (its tombstone was
-/// swept, or it is hidden from this person) has nothing left to apply: both are released.
+/// delete no longer stands, and a node the cloud no longer returns has nothing left to
+/// apply: both are released. A missing row is ambiguous: a tombstone the cloud's 90-day
+/// tombstone cleanup swept and a row hidden from this person look the same, so nothing is
+/// removed locally and the note can come back after the next local edit or restart. That
+/// is accepted: a delete this device never applied does not survive the cleanup.
 /// A failed fetch, or a removal that fails for another reason, stays held. Logs once per
 /// cycle, at warn, how many are still held. Returns `true` when none is.
 pub(super) async fn retry_held_tombstones<F, Fut>(
@@ -437,7 +440,10 @@ where
     let mut still_held = 0usize;
     for id in held {
         let settled = match rows.iter().find(|r| r.id() == id) {
-            // Live again, or no longer returned: nothing to remove.
+            // Live again, or no longer returned: nothing to remove. A row that is not
+            // returned is either a swept tombstone or hidden from this person; the two are
+            // indistinguishable, so it is treated as settled and the local note is kept
+            // (it can come back after the next local edit or restart; accepted).
             None => true,
             Some(change) if !change.is_node_tombstone() => true,
             Some(change) => {
