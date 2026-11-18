@@ -24,6 +24,8 @@ pub mod device_local;
 pub mod echo;
 pub mod error;
 pub mod local_only;
+pub mod membership_answer;
+pub mod membership_intents;
 pub mod merge;
 pub mod migration;
 pub mod node_kinds;

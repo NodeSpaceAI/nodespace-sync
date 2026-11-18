@@ -2358,32 +2358,38 @@ impl CloudSyncSvc {
         if (200..300).contains(&status) {
             return Ok(body);
         }
-        // PostgREST error: { "code": "<SQLSTATE>", "message": "...", ... }.
-        let err: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
-        let code = err.get("code").and_then(|c| c.as_str()).unwrap_or_default();
-        let msg = err
-            .get("message")
-            .and_then(|m| m.as_str())
-            .map(str::to_string)
-            .unwrap_or_else(|| format!("{rpc}: HTTP {status}"));
-        // The error's own hint, when it is a stable token: carried on the status so the client can
-        // tell the refusals apart without reading the database's wording.
-        let hint = refusal_hint(&err);
-        // A hint that marks a refusal of the caller's standing (the access marker, the owner
-        // rule's own hint) is one whatever SQLSTATE carries it; the text is the database's own.
-        if hint.is_some_and(is_standing_refusal_hint) {
-            return Err(with_refusal_hint(Status::permission_denied(msg), hint));
-        }
-        let refused = match code {
-            "42501" => Status::permission_denied(msg),
-            "23514" => Status::failed_precondition(msg),
-            "22023" => Status::invalid_argument(msg),
-            "23505" => Status::already_exists(msg),
-            "P0002" => Status::not_found(msg),
-            _ => Status::internal(format!("{rpc} (HTTP {status}, code {code}): {msg}")),
-        };
-        Err(with_refusal_hint(refused, hint))
+        Err(membership_error_status(rpc, status, &body))
     }
+}
+
+/// The gRPC status for a non-2xx membership answer (see [`CloudSyncSvc::membership_call`]).
+/// Pure: the HTTP status and the PostgREST error body in, the status out.
+fn membership_error_status(rpc: &str, status: u16, body: &str) -> Status {
+    // PostgREST error: { "code": "<SQLSTATE>", "message": "...", ... }.
+    let err: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+    let code = err.get("code").and_then(|c| c.as_str()).unwrap_or_default();
+    let msg = err
+        .get("message")
+        .and_then(|m| m.as_str())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("{rpc}: HTTP {status}"));
+    // The error's own hint, when it is a stable token: carried on the status so the client can
+    // tell the refusals apart without reading the database's wording.
+    let hint = refusal_hint(&err);
+    // A hint that marks a refusal of the caller's standing (the access marker, the owner
+    // rule's own hint) is one whatever SQLSTATE carries it; the text is the database's own.
+    if hint.is_some_and(is_standing_refusal_hint) {
+        return with_refusal_hint(Status::permission_denied(msg), hint);
+    }
+    let refused = match code {
+        "42501" => Status::permission_denied(msg),
+        "23514" => Status::failed_precondition(msg),
+        "22023" => Status::invalid_argument(msg),
+        "23505" => Status::already_exists(msg),
+        "P0002" => Status::not_found(msg),
+        _ => Status::internal(format!("{rpc} (HTTP {status}, code {code}): {msg}")),
+    };
+    with_refusal_hint(refused, hint)
 }
 
 /// The metadata key on a failed membership call's status that carries the PostgREST error's
@@ -3940,6 +3946,95 @@ mod tests {
         .await;
         assert_eq!(e.code(), tonic::Code::InvalidArgument);
         assert_eq!(e.message(), "role must be member or tenant_admin");
+    }
+
+    /// The gRPC mapping of a membership answer is unchanged by the classifier: the named
+    /// SQLSTATEs map to their statuses, and a 401, 429 or 5xx still folds into INTERNAL
+    /// (the classifier, not this mapping, tells them apart).
+    #[test]
+    fn the_membership_error_status_mapping_is_pinned() {
+        use super::membership_error_status as map;
+        use tonic::Code::*;
+        let body = |code: &str, hint: Option<&str>| match hint {
+            Some(h) => format!(r#"{{"code":"{code}","message":"m","hint":"{h}"}}"#),
+            None => format!(r#"{{"code":"{code}","message":"m"}}"#),
+        };
+        for (http, b, want) in [
+            (403, body("42501", None), PermissionDenied),
+            (400, body("23514", None), FailedPrecondition),
+            (400, body("22023", None), InvalidArgument),
+            (409, body("23505", None), AlreadyExists),
+            (400, body("P0002", None), NotFound),
+            (403, body("42501", Some("access_refused")), PermissionDenied),
+            (400, body("P0001", Some("access_refused")), PermissionDenied),
+            (401, body("PGRST301", None), Internal),
+            (429, String::new(), Internal),
+            (503, String::new(), Internal),
+            (500, body("XX000", None), Internal),
+            (400, body("PGRST202", None), Internal),
+        ] {
+            assert_eq!(map("add_person", http, &b).code(), want, "{http} {b}");
+        }
+        // An INTERNAL keeps the HTTP status and code in its text.
+        let e = map("add_person", 429, "");
+        assert_eq!(
+            e.message(),
+            "add_person (HTTP 429, code ): add_person: HTTP 429"
+        );
+    }
+
+    /// The classifier and the gRPC mapping agree on what a refusal is: every body the
+    /// mapping names (not INTERNAL) is a refusal to the classifier, and the reverse, for
+    /// the statuses a refusal can arrive with.
+    ///
+    /// Only 4xx statuses other than 401, 408 and 429 are compared. A 429 or a 5xx with a
+    /// refusal-shaped body is Transient to the classifier (the status is read first, so a
+    /// gateway error page or a rate limit is never recorded as a refusal) while this gRPC
+    /// mapping, which reads the code alone, would name it; the two intentionally differ there.
+    #[test]
+    fn the_classifier_and_the_status_mapping_agree_on_refusals() {
+        use nodespace_sync::membership_answer::{classify_membership_answer, AnswerClass};
+        for http in [400u16, 403, 404, 409, 422] {
+            for code in [
+                "42501", "23514", "22023", "23505", "P0002", "P0001", "XX000", "",
+            ] {
+                for hint in [None, Some("access_refused"), Some("last_admin")] {
+                    let b = match hint {
+                        Some(h) => format!(r#"{{"code":"{code}","hint":"{h}"}}"#),
+                        None => format!(r#"{{"code":"{code}"}}"#),
+                    };
+                    let mapped = super::membership_error_status("f", http, &b).code()
+                        != tonic::Code::Internal;
+                    let refused = matches!(
+                        classify_membership_answer(http, &b, None).class,
+                        AnswerClass::Refused(_)
+                    );
+                    assert_eq!(mapped, refused, "{http} {b}");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn add_person_429_5xx_and_401_still_surface_as_internal() {
+        for (line, body) in [
+            ("429 Too Many Requests", String::new()),
+            ("503 Service Unavailable", String::new()),
+            ("401 Unauthorized", pg_error("PGRST301", "JWT expired")),
+        ] {
+            let e = add_person_err_body(line, body).await;
+            assert_eq!(e.code(), tonic::Code::Internal, "{line}");
+        }
+    }
+
+    async fn add_person_err_body(status_line: &'static str, body: String) -> Status {
+        let (svc, _d, _rx) = people_svc(status_line, body).await;
+        svc.add_person(Request::new(AddPersonRequest {
+            email: "a@b.com".into(),
+            role: "member".into(),
+        }))
+        .await
+        .expect_err("not a success")
     }
 
     #[tokio::test]
