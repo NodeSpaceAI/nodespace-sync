@@ -3618,6 +3618,29 @@ pub async fn apply_node_upsert_forced(
     apply_node_upsert_inner(ns, id, core, cloud_version, true, at_version, None).await
 }
 
+/// The localOnly chain of a type the core schemas do not know (a user-defined or
+/// extension subtype), resolved through the database's schema nodes. `None` for
+/// a core type (already covered) or when resolution fails: the reconcile then
+/// still scrubs every known declaring bucket, so a failure never lets a foreign
+/// value through for a known base type.
+async fn local_only_chain(
+    ns: &Arc<NodeService>,
+    node_type: &str,
+) -> Option<nodespace_sync::local_only::ResolvedChain> {
+    if nodespace_sync::local_only::is_core_type(node_type) {
+        return None;
+    }
+    match ns.resolve_field_owners(node_type).await {
+        Ok((fields, owners, chain)) => Some(nodespace_sync::local_only::resolved_chain(
+            &fields, &owners, chain,
+        )),
+        Err(e) => {
+            warn!(node_type, error = %e, "could not resolve the localOnly chain; scrubbing known buckets only");
+            None
+        }
+    }
+}
+
 async fn apply_node_upsert_inner(
     ns: &Arc<NodeService>,
     id: &str,
@@ -3640,9 +3663,15 @@ async fn apply_node_upsert_inner(
     // machine-bound value), and carry the LOCAL node's own localOnly values
     // forward so a pulled edit to a synced field can't clobber them.
     // `existing_props` = the local node's current properties, if it exists.
+    let lo_chain = local_only_chain(ns, &core.node_type).await;
     let reconciled_props = |existing_props: Option<&serde_json::Value>| {
         let mut p = core.properties.clone();
-        nodespace_sync::local_only::reconcile_for_pull(&core.node_type, &mut p, existing_props);
+        nodespace_sync::local_only::reconcile_for_pull_with_chain(
+            &core.node_type,
+            &mut p,
+            existing_props,
+            lo_chain.as_ref(),
+        );
         // A node an earlier version held in the workspace's subtype bucket carries that
         // bucket still (core's property merge cannot remove a key): retire it, so it
         // never disagrees with the `plugin:` key this row sets.
@@ -4438,10 +4467,12 @@ pub async fn apply_node_upserts_batched(
                 // localOnly, preserve this device's own values (see reconcile_for_pull).
                 {
                     let nt = core.node_type.clone();
-                    nodespace_sync::local_only::reconcile_for_pull(
+                    let chain = local_only_chain(ns, &nt).await;
+                    nodespace_sync::local_only::reconcile_for_pull_with_chain(
                         &nt,
                         &mut core.properties,
                         Some(&ex.properties),
+                        chain.as_ref(),
                     );
                 }
                 let title =
@@ -4475,7 +4506,13 @@ pub async fn apply_node_upserts_batched(
                 // No local node to preserve from; drop any foreign localOnly value.
                 {
                     let nt = core.node_type.clone();
-                    nodespace_sync::local_only::reconcile_for_pull(&nt, &mut core.properties, None);
+                    let chain = local_only_chain(ns, &nt).await;
+                    nodespace_sync::local_only::reconcile_for_pull_with_chain(
+                        &nt,
+                        &mut core.properties,
+                        None,
+                        chain.as_ref(),
+                    );
                 }
                 core.title =
                     derive_content_title(ns, &core.node_type, &id, &core.content, true).await;
