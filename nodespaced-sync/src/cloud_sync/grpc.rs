@@ -5755,6 +5755,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn after_a_removal_the_cached_lists_are_gone_and_not_readable() {
+        use nodespace_sync::state::WorkspaceTerminal;
+        for terminal in [
+            WorkspaceTerminal::Removed,
+            WorkspaceTerminal::RemovedPendingWipe,
+        ] {
+            let (svc, _rx, _d) = people_svc("200 OK", people_body()).await;
+            svc.list_people(Request::new(ListPeopleRequest {}))
+                .await
+                .unwrap();
+            let db = svc.active_or_default_db_id().await;
+            let mine = membership_read_cache::cache_path(&svc.state_root, "uid-1", &db).unwrap();
+            let theirs = membership_read_cache::cache_path(&svc.state_root, "uid-2", &db).unwrap();
+            std::fs::copy(&mine, &theirs).unwrap();
+            assert!(mine.exists());
+            {
+                let mut st = svc.sync_state.lock().await;
+                st.set_workspace_terminal(terminal);
+            }
+            let got = svc
+                .get_cached_people(Request::new(GetCachedPeopleRequest {}))
+                .await
+                .unwrap()
+                .into_inner();
+            assert!(
+                !got.has_people && !got.has_roster && got.people.is_empty(),
+                "{terminal:?}"
+            );
+            assert!(!mine.exists(), "the file is removed ({terminal:?})");
+            assert!(theirs.exists(), "another account's file stays");
+        }
+    }
+
+    #[tokio::test]
     async fn the_cached_lists_belong_to_the_account_that_read_them() {
         let (svc, _rx, _d) = people_svc("200 OK", people_body()).await;
         svc.list_people(Request::new(ListPeopleRequest {}))
@@ -5895,17 +5929,25 @@ mod tests {
         let queue = svc.membership_queue.clone();
         let _ = Worker::default().step(&queue, &env).await;
         // A corrupt queue file is set aside and logged.
-        let db = svc.active_or_default_db_id().await;
+        let queue_user = nodespace_sync::private_file::safe_key(&svc.config.user_id);
         std::fs::write(
-            nodespace_sync::membership_intents::intents_path(&svc.state_root, "alice", &db).unwrap(),
+            nodespace_sync::membership_intents::intents_path(&svc.state_root, &queue_user, "db-corrupt")
+                .unwrap(),
             br#"{"version":1,"user_id":"alice","database_id":"x","intents":[{"target_address":"secret.person@example.com"}"#,
         )
         .unwrap();
-        svc.membership_queue
-            .discard_database("never-opened")
-            .await
-            .unwrap();
+        // Opening it sets the file aside and logs that, without the address.
+        drop(
+            svc.membership_queue
+                .lock("db-corrupt", Utc::now())
+                .await
+                .unwrap(),
+        );
         let logged = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            logged.contains("set aside"),
+            "the quarantine path ran: {logged}"
+        );
         assert!(
             !logged.is_empty(),
             "something was logged, so the check means something"

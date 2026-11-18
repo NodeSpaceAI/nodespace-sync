@@ -590,6 +590,14 @@ impl Worker {
             if dropped > 0 {
                 queue.notify_changed();
             }
+            // The people lists cached for this account hold other people's addresses too.
+            if let Err(e) = crate::membership_read_cache::discard_account_database(
+                &queue.root,
+                &crate::private_file::safe_key(uid),
+                &crate::private_file::safe_key(db),
+            ) {
+                warn!(error = %e, "could not remove the cached people lists of a removed account");
+            }
         }
         Ok(Step::Paused)
     }
@@ -1832,10 +1840,32 @@ mod tests {
         );
         elsewhere.schema = "tenant_b".into();
         r.enqueue(elsewhere).await;
+        // The people lists cached for the removed account go with its changes; another
+        // account's cache for the same database stays.
+        for account in ["uid-1", "uid-2"] {
+            crate::membership_read_cache::record_people(
+                &r.env.root,
+                account,
+                DB,
+                "tenant_a",
+                account,
+                vec![],
+                t0(),
+            )
+            .unwrap();
+        }
+        let root = r.env.root.clone();
+        let cache_of =
+            |account: &str| crate::membership_read_cache::cache_path(&root, account, DB).unwrap();
         r.env.set_workspace(WorkspaceState::Removed);
         let mut changes = r.queue.subscribe();
         changes.mark_unchanged();
         assert_eq!(r.step().await, Step::Paused);
+        assert!(
+            !cache_of("uid-1").exists(),
+            "the removed account's cache is gone"
+        );
+        assert!(cache_of("uid-2").exists(), "another account's cache stays");
         assert!(changes.has_changed().unwrap(), "watchers are told");
         let ids: Vec<String> = r
             .queue

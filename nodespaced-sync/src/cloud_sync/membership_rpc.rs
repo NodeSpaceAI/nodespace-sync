@@ -584,6 +584,23 @@ impl CloudSyncSvc {
             nodespace_sync::private_file::safe_key(&account),
             nodespace_sync::private_file::safe_key(&db_id),
         );
+        // An account that was removed from the workspace sees nothing of it: the lists are
+        // dropped (best effort) and nothing is served, whatever the file still held.
+        let removed = matches!(
+            self.sync_state.lock().await.workspace_terminal(),
+            Some(
+                nodespace_sync::state::WorkspaceTerminal::Removed
+                    | nodespace_sync::state::WorkspaceTerminal::RemovedPendingWipe
+            )
+        );
+        if removed {
+            let (root, user, db_id) = (root.clone(), user.clone(), db_id.clone());
+            let _ = tokio::task::spawn_blocking(move || {
+                membership_read_cache::discard_account_database(&root, &user, &db_id)
+            })
+            .await;
+            return Ok(GetCachedPeopleResponse::default());
+        }
         let cache = tokio::task::spawn_blocking(move || {
             membership_read_cache::load(&root, &user, &db_id, &schema, &account)
         })
