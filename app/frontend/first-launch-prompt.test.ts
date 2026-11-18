@@ -2,7 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, mockTauriCore, render, screen, waitFor } from '@nodespace/extension-api/testing';
 import FirstLaunchPrompt from './first-launch-prompt.svelte';
-import { FIRST_LAUNCH_SEEN_KEY, SIGN_IN_EXPLANATION } from './account';
+import { CORE_DOWNLOAD_LABEL, CORE_DOWNLOAD_OFFER, CORE_DOWNLOAD_URL, FIRST_LAUNCH_SEEN_KEY, SIGN_IN_EXPLANATION } from './account';
 import { installFakeMutationObserver } from './fixtures/fake-mutation-observer';
 
 const mockInvoke = vi.fn();
@@ -39,6 +39,56 @@ describe('the first-launch prompt', () => {
     expect(screen.getByRole('button', { name: 'Sign in' })).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Not now' })).toBeTruthy();
     expect(document.querySelectorAll('input')).toHaveLength(0);
+  });
+
+  it('offers core\'s download to someone who only wants the free app', async () => {
+    mockInvoke.mockResolvedValue(signedOut);
+    render(FirstLaunchPrompt);
+
+    const offer = await screen.findByTestId('first-launch-core-download');
+    expect(offer.textContent?.replace(/\s+/g, ' ').trim()).toBe(`${CORE_DOWNLOAD_OFFER} ${CORE_DOWNLOAD_LABEL}`);
+    expect(CORE_DOWNLOAD_OFFER).toBe('Only want the free NodeSpace, without syncing?');
+    const link = screen.getByRole('link', { name: 'Download NodeSpace' });
+    // The public releases page of core, the one the uninstall text names.
+    expect(link.getAttribute('href')).toBe('https://github.com/NodeSpaceAI/nodespace-core/releases/latest');
+    expect(CORE_DOWNLOAD_URL).toBe(link.getAttribute('href'));
+    expect(link.getAttribute('rel')).toBe('noopener noreferrer');
+  });
+
+  it('the link is one core\'s link handler opens in the system browser, and clicking it leaves the prompt as it was', async () => {
+    mockInvoke.mockResolvedValue(signedOut);
+    render(FirstLaunchPrompt);
+    const link = await screen.findByRole('link', { name: 'Download NodeSpace' });
+
+    // Core's app shell opens links through one capture handler on the document (`closest('a')`, an
+    // http(s) `href`, then the opener plugin); this stands in for it, with the same selection rule.
+    const opened: string[] = [];
+    const coreHandler = (event: MouseEvent) => {
+      const href = (event.target as HTMLElement).closest('a')?.getAttribute('href');
+      if (!href || !/^https?:\/\//.test(href)) return;
+      event.preventDefault();
+      opened.push(href);
+    };
+    document.addEventListener('click', coreHandler, true);
+    try {
+      await fireEvent.click(link);
+    } finally {
+      document.removeEventListener('click', coreHandler, true);
+    }
+
+    expect(opened).toEqual([CORE_DOWNLOAD_URL]);
+    // Reading about the free app is not an answer: nothing is remembered and no sign-in starts.
+    expect(localStorage.getItem(FIRST_LAUNCH_SEEN_KEY)).toBeNull();
+    expect(mockInvoke).not.toHaveBeenCalledWith('plugin:nodespace-sync|sign_in');
+    expect(screen.getByRole('button', { name: 'Sign in' })).toBeTruthy();
+  });
+
+  it('shows no download link to a signed-in person, who sees no prompt', async () => {
+    mockInvoke.mockResolvedValue(signedIn);
+    render(FirstLaunchPrompt);
+
+    await settle();
+    expect(screen.queryByRole('link', { name: 'Download NodeSpace' })).toBeNull();
   });
 
   it('Sign in starts the sign-in and is not shown again', async () => {

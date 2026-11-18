@@ -3,7 +3,8 @@
   that syncing needs a NodeSpace account and that the workspace owner or an admin adds the
   person's email address in the app, and offers to sign in. It is a chrome contribution to the
   `app-shell-modal` slot. "Not now" keeps the local database; the choice is remembered on this
-  device so the prompt does not return on every launch (the Sync card in settings stays).
+  device so the prompt does not return on every launch (the Sync card in settings stays). It also
+  links to core's download for a person who only wants the free app.
   It takes its turn with other modals (modal-turn.ts): while core's first-launch wizard or any
   other modal is on screen it waits, and it steps aside if one appears while it is shown.
 -->
@@ -12,7 +13,15 @@
   import { Button, Dialog } from '@nodespace/extension-api/ui';
   import { focusNoButton } from './dialog-focus';
   import { keepFocusWithOtherModal, takeModalTurn, type ModalTurn } from './modal-turn';
-  import { FIRST_LAUNCH_SEEN_KEY, SIGN_IN_EXPLANATION, viewOfStatus, type SyncStatus } from './account';
+  import {
+    CORE_DOWNLOAD_LABEL,
+    CORE_DOWNLOAD_OFFER,
+    CORE_DOWNLOAD_URL,
+    FIRST_LAUNCH_SEEN_KEY,
+    SIGN_IN_EXPLANATION,
+    viewOfStatus,
+    type SyncStatus
+  } from './account';
   import { currentStatus, onStatus, signIn, subscribeStatus } from './sync-api';
 
   /** Whether it is shown: it wants to be (signed out, not yet answered) and it is its turn. */
@@ -119,6 +128,12 @@
       <Dialog.Title>Sign in to sync</Dialog.Title>
       <Dialog.Description>{SIGN_IN_EXPLANATION}</Dialog.Description>
     </Dialog.Header>
+    <!-- A plain link: core's app shell opens every http(s) link in the system browser (its document-level
+         click handler, the opener plugin); this one does not answer the prompt, so it stays open. -->
+    <p class="text-muted-foreground m-0 text-sm" data-testid="first-launch-core-download">
+      {CORE_DOWNLOAD_OFFER}
+      <a class="text-primary underline" href={CORE_DOWNLOAD_URL} rel="noopener noreferrer">{CORE_DOWNLOAD_LABEL}</a>
+    </p>
     {#if failure}
       <p class="text-destructive m-0 text-sm" role="alert" data-testid="first-launch-failure">{failure}</p>
     {/if}
