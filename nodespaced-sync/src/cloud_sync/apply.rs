@@ -3802,7 +3802,7 @@ async fn apply_node_upsert_inner(
 
     // A node colliding with another on a unique field is already journaled by now:
     // `create_node` / `update_node` run core's post-commit collision detection,
-    // errors swallowed, so the record exists at apply time (#1036). The batched path
+    // errors swallowed, so the record exists at apply time. The batched path
     // writes through `bulk_create` / `bulk_update`, which run no such check, and
     // journals through [`journal_unique_collisions`] instead.
     Ok(UpsertApplied::Written(landed))
@@ -3830,38 +3830,66 @@ async fn apply_node_upsert_inner(
 /// `find_conflicting_unique` predicate, `deterministic_conflict_id` and
 /// `record_conflict`. Core's version stays the one place that decides what a
 /// collision is; this one only has to call it on the batched path.
-async fn journal_unique_collisions(ns: &Arc<NodeService>, core: &nodespace_core::Node) {
-    if let Err(e) = try_journal_unique_collisions(ns, core).await {
+async fn journal_unique_collisions(
+    ns: &Arc<NodeService>,
+    core: &nodespace_core::Node,
+    scan: &mut CollisionScan,
+) {
+    if let Err(e) = try_journal_unique_collisions(ns, core, scan).await {
         warn!(node_id = %core.id, error = %e, "unique-field collision journaling failed (apply unaffected)");
     }
+}
+
+/// What one batched page's collision scan remembers: the unique fields of each type
+/// (resolved once per type, not per row) and the conflict records already journaled
+/// by this page, so two colliding rows of one page record their conflict once and
+/// its occurrence count stays 1, as on the per-row path.
+#[derive(Default)]
+struct CollisionScan {
+    /// node type -> (field name, bucket the value lives under, case-insensitive).
+    unique_fields: HashMap<String, Vec<(String, String, bool)>>,
+    journaled: HashSet<String>,
 }
 
 async fn try_journal_unique_collisions(
     ns: &Arc<NodeService>,
     core: &nodespace_core::Node,
+    scan: &mut CollisionScan,
 ) -> Result<(), String> {
     use nodespace_core::models::ConflictKind;
 
-    // Resolved through the `extends` chain: a field a type inherits (a Sync person
-    // extends `person`, which owns the unique `email`) is flagged on the ancestor.
-    // A type without a schema yields no fields.
-    let (fields, owners, _chain) = ns
-        .resolve_field_owners(&core.node_type)
-        .await
-        .map_err(|e| e.to_string())?;
-    for field in fields
-        .iter()
-        .filter(|f| f.unique.unwrap_or(false) || f.unique_case_insensitive.unwrap_or(false))
-    {
-        // An inherited field's value is stored under its owning schema's bucket.
-        let bucket = owners
-            .get(&field.name)
-            .map(String::as_str)
-            .unwrap_or(core.node_type.as_str());
+    if !scan.unique_fields.contains_key(&core.node_type) {
+        // Resolved through the `extends` chain: a field a type inherits (a subtype
+        // of `person` inherits its unique `email`) is flagged on the ancestor and
+        // its value lives under the ancestor's bucket. A type without a schema
+        // yields no fields. A failed lookup is not cached, so the next row retries.
+        let (fields, owners, _chain) = ns
+            .resolve_field_owners(&core.node_type)
+            .await
+            .map_err(|e| e.to_string())?;
+        let resolved = fields
+            .iter()
+            .filter(|f| f.unique.unwrap_or(false) || f.unique_case_insensitive.unwrap_or(false))
+            .map(|f| {
+                (
+                    f.name.clone(),
+                    owners
+                        .get(&f.name)
+                        .cloned()
+                        .unwrap_or_else(|| core.node_type.clone()),
+                    f.unique_case_insensitive.unwrap_or(false),
+                )
+            })
+            .collect();
+        scan.unique_fields.insert(core.node_type.clone(), resolved);
+    }
+    let unique_fields = scan.unique_fields[&core.node_type].clone();
+    for (field_name, bucket, case_insensitive) in &unique_fields {
+        let bucket = bucket.as_str();
         let Some(value) = core
             .properties
             .get(bucket)
-            .and_then(|p| p.get(&field.name))
+            .and_then(|p| p.get(field_name))
             .and_then(|v| v.as_str())
         else {
             continue; // absent or non-string: nothing to collide on
@@ -3869,16 +3897,15 @@ async fn try_journal_unique_collisions(
         if value.trim().is_empty() {
             continue; // empty values are never a duplicate
         }
-        let case_insensitive = field.unique_case_insensitive.unwrap_or(false);
         let Some(other) = ns
             .store()
             .find_conflicting_unique(
                 &core.node_type,
                 bucket,
-                &field.name,
+                field_name,
                 value,
                 Some(&core.id),
-                case_insensitive,
+                *case_insensitive,
             )
             .await
             .map_err(|e| e.to_string())?
@@ -3889,13 +3916,16 @@ async fn try_journal_unique_collisions(
         let id = nodespace_core::services::node_service::deterministic_conflict_id(
             ConflictKind::UniqueFieldCollision,
             &node_ids,
-            &format!("{}.{}", core.node_type, field.name),
+            &format!("{}.{}", core.node_type, field_name),
         );
+        if !scan.journaled.insert(id.clone()) {
+            continue; // the other row of this page already recorded it
+        }
         let detail = serde_json::json!({
             "node_type": core.node_type,
-            "field": field.name,
+            "field": field_name,
             "value": value,
-            "case_insensitive": case_insensitive,
+            "case_insensitive": *case_insensitive,
         });
         ns.store()
             .record_conflict(
@@ -4490,8 +4520,9 @@ pub async fn apply_node_upserts_batched(
     // (ADR-068), as `create_node` / `update_node` do for the per-row path.
     // Confined to rows of a uniqueness-flagged type; it never blocks or reverses a
     // committed write.
+    let mut scan = CollisionScan::default();
     for core in &dup_targets {
-        journal_unique_collisions(ns, core).await;
+        journal_unique_collisions(ns, core, &mut scan).await;
     }
 
     // 4) Tombstone deletes are rare (a fresh cold pull carries none). Apply per-row —
@@ -10269,7 +10300,7 @@ mod tests {
         );
     }
 
-    // ---- a pulled duplicate is journaled at apply time (#1036) --------------
+    // ---- a pulled duplicate is journaled at apply time ----------------------
 
     const EXISTING_ALICE: &str = "00000000-0000-4000-8000-000000b00016";
     const PULLED_ALICE: &str = "00000000-0000-4000-8000-000000b00007";
@@ -10368,9 +10399,18 @@ mod tests {
                 "B@x.com",
             ),
         ];
-        for _ in 0..2 {
+        for pass in 0..2 {
             let out = apply_node_upserts_batched(&ns, &pe, &oc, &page(rows.clone())).await;
             assert!(!out.halted, "a uniqueness collision never halts the page");
+            if pass == 0 {
+                // Two colliding rows of one page each find the other; the record is
+                // still written once, so it counts one occurrence, as per-row does.
+                let first = collision_records(&ns).await;
+                assert!(
+                    first.iter().all(|r| r.occurrences == 1),
+                    "first apply counts one occurrence: {first:?}"
+                );
+            }
         }
         let records = collision_records(&ns).await;
         assert_eq!(
@@ -10391,6 +10431,92 @@ mod tests {
                     .contains(&"00000000-0000-4000-8000-000000c0001e".to_string())),
             "the within-page collision (case-insensitive) is journaled"
         );
+    }
+
+    /// A person already held locally whose email, in a newer cloud row of a batched
+    /// page, changes to another local person's is journaled: the update branch scans
+    /// too.
+    #[tokio::test]
+    async fn batched_pull_that_updates_a_row_into_a_duplicate_journals_it() {
+        let (ns, _dir) = test_ns().await;
+        let pe = Arc::new(Mutex::new(PendingEdges::default()));
+        let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
+        create_local_alice(&ns).await;
+        ns.create_node(Node::new_with_id(
+            PULLED_ALICE.into(),
+            "person".into(),
+            String::new(),
+            serde_json::json!({ "person": { "first_name": "Al", "email": "al@x.com" } }),
+        ))
+        .await
+        .unwrap();
+        assert!(collision_records(&ns).await.is_empty());
+
+        let mut row = person_upsert(PULLED_ALICE, "Alice (dup)", "a@x.com", 5);
+        if let RemoteApply::NodeUpsert { node } = &mut row {
+            node.sync_seq = 10;
+        }
+        let out = apply_node_upserts_batched(&ns, &pe, &oc, &[row]).await;
+        assert!(!out.halted);
+        assert_eq!(
+            ns.get_node(PULLED_ALICE).await.unwrap().unwrap().properties["person"]["email"],
+            "a@x.com",
+            "the update applied"
+        );
+        let records = collision_records(&ns).await;
+        assert_eq!(records.len(), 1, "{records:?}");
+        assert_alice_record(&records[0]);
+        assert_eq!(records[0].occurrences, 1);
+    }
+
+    /// A subtype that inherits `person`'s unique email through `extends` is scanned:
+    /// the field is flagged on the ancestor and its value lives in the ancestor's
+    /// bucket.
+    #[tokio::test]
+    async fn batched_pull_journals_a_collision_on_an_inherited_unique_field() {
+        let (ns, _dir) = test_ns().await;
+        let pe = Arc::new(Mutex::new(PendingEdges::default()));
+        let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
+        nodespace_core::schema::handle_create_schema(
+            &ns,
+            serde_json::json!({
+                "name": "contact-person",
+                "extends": "person",
+                "fields": [{ "name": "nickname", "type": "text", "protection": "user", "indexed": false }]
+            }),
+        )
+        .await
+        .unwrap();
+        ns.create_node(Node::new_with_id(
+            EXISTING_ALICE.into(),
+            "contact-person".into(),
+            String::new(),
+            serde_json::json!({ "person": { "first_name": "Alice", "email": "a@x.com" } }),
+        ))
+        .await
+        .unwrap();
+        let mut row: RemoteApply = RemoteApply::NodeUpsert {
+            node: Box::new(
+                serde_json::from_value(serde_json::json!({
+                    "id": PULLED_ALICE,
+                    "node_type": "contact-person",
+                    "content": "",
+                    "properties": { "person": { "first_name": "Alice (dup)", "email": "a@x.com" } },
+                    "version": 1,
+                    "sync_seq": 10,
+                }))
+                .unwrap(),
+            ),
+        };
+        if let RemoteApply::NodeUpsert { node } = &mut row {
+            node.sync_seq = 10;
+        }
+        let out = apply_node_upserts_batched(&ns, &pe, &oc, &[row]).await;
+        assert!(!out.halted);
+        let records = collision_records(&ns).await;
+        assert_eq!(records.len(), 1, "{records:?}");
+        assert_eq!(records[0].detail["node_type"], "contact-person");
+        assert_eq!(records[0].detail["field"], "email");
     }
 
     /// A journal that cannot be written never fails or stalls the apply: the page
