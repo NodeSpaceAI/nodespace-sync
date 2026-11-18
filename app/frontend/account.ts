@@ -122,6 +122,16 @@ export const UNBIND_CONFIRM_TEXT =
 export const SIGN_IN_EXPLANATION =
   'Syncing needs a NodeSpace account. Your workspace owner or admin adds your email address in the app, then you sign in with the account you use for it. Until then you can keep using your local database; nothing leaves this device.';
 
+/**
+ * The first-launch prompt's offer to someone who only wants the free app (ADR-084 section 2): one
+ * sentence and a link to core's public download, the releases page the uninstall text and the
+ * website already name. It sits beside the Sync explanation, not in it, because the card shows that
+ * text too and has no use for the link.
+ */
+export const CORE_DOWNLOAD_URL = 'https://github.com/NodeSpaceAI/nodespace-core/releases/latest';
+export const CORE_DOWNLOAD_OFFER = 'Only want the free NodeSpace, without syncing?';
+export const CORE_DOWNLOAD_LABEL = 'Download NodeSpace';
+
 /** Where the first-launch prompt records that it was shown: a per-device convenience, the prompt works without it. */
 export const FIRST_LAUNCH_SEEN_KEY = 'nodespace-sync:first-launch-prompt-seen';
 
