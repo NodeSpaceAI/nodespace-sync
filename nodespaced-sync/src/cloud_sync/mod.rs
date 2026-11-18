@@ -34,6 +34,7 @@ mod fake_postgrest;
 mod first_sync;
 mod grpc;
 mod identity;
+mod membership_queue;
 mod orchestrator;
 mod reconnect;
 mod retained_text;
@@ -363,6 +364,10 @@ pub struct CloudSyncSvc {
     /// holds until the drain finishes, so without it an open window would hold the
     /// drain open. Never cancelled unless [`CloudSyncSvc::with_serving_ended`] sets it.
     pub(crate) serving_ended: CancellationToken,
+    /// The queue of membership intents (device-local, per user and database) and its wake
+    /// signal; the replay worker started by [`CloudSyncSvc::start_membership_worker`] reads
+    /// it.
+    membership_queue: Arc<nodespace_sync::membership_worker::QueueHandle>,
     /// Multi-database manager (ADR-053). A database switch re-targets the
     /// cloud-sync session through it: [`CloudSyncSvc::activate`] opens the target
     /// database and reads its bound tenant via `resolve_database_id` +
@@ -700,6 +705,10 @@ impl CloudSyncSvc {
         let (user_email_tx, user_email_rx) = watch::channel(String::new());
         let (workspace_tx, workspace_rx) = watch::channel(String::new());
         let conflict_tx = notice_channel();
+        let membership_queue = Arc::new(nodespace_sync::membership_worker::QueueHandle::new(
+            state_root.clone(),
+            config.user_id.clone(),
+        ));
         Self {
             config,
             node_service,
@@ -720,6 +729,7 @@ impl CloudSyncSvc {
             workspace_rx,
             conflict_tx,
             serving_ended: CancellationToken::new(),
+            membership_queue,
             manager,
             default_db_id,
             states,

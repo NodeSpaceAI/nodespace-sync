@@ -1051,6 +1051,10 @@ async fn run(
     // The status and conflict streams end with the rest at a stop, or they hold the drain.
     .with_serving_ended(shared.context.serving_ended.clone());
 
+    // Replays queued membership changes to the cloud when the session allows it. It waits
+    // while no change is queued, and stops with the daemon.
+    cloud_sync.start_membership_worker();
+
     // ADR-041: teach core's cascade delete to refuse a subtree the actor cannot read
     // in full. Community keeps core's always-allow default; a Sync daemon answers from
     // the bound tenant instead. The gate resolves the session/tenant lazily, so it is

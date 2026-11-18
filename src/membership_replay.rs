@@ -27,7 +27,8 @@ use chrono::{DateTime, Duration as ChronoDuration, Utc};
 
 use crate::membership_answer::{AnswerClass, MembershipAnswer, Refusal};
 use crate::membership_intents::{
-    Intent, IntentBase, IntentKind, IntentState, NewIntent, ERROR_KIND_UNCLASSIFIED,
+    subject_keys_of, Intent, IntentBase, IntentKind, IntentState, NewIntent,
+    ERROR_KIND_UNCLASSIFIED,
 };
 use crate::membership_read_cache::PersonRow;
 
@@ -90,6 +91,18 @@ pub enum ConfirmReason {
     EarlierOnSamePerson,
     /// The cloud's answers were not recognised often enough.
     AttemptsExhausted,
+}
+
+impl ConfirmReason {
+    /// The short token recorded with a held intent (see `IntentStore::hold`).
+    pub fn token(&self) -> &'static str {
+        match self {
+            Self::TooOld { .. } => "too_old",
+            Self::TargetChanged => "target_changed",
+            Self::EarlierOnSamePerson => "earlier_on_same_person",
+            Self::AttemptsExhausted => "attempts_exhausted",
+        }
+    }
 }
 
 /// The first gate: may this intent be sent now?
@@ -156,6 +169,21 @@ pub enum RefuseReason {
     NotSignedInYet,
     /// The person is no longer in the workspace.
     NoLongerInWorkspace,
+}
+
+impl RefuseReason {
+    /// The short token recorded as the hint of a refusal the cloud did not word itself.
+    pub fn token(&self) -> &'static str {
+        match self {
+            Self::NoPermission => "no_permission",
+            Self::Rule => "rule",
+            Self::Precondition => "precondition",
+            Self::Invalid => "invalid",
+            Self::AlreadyMemberWithRole(_) => "already_member_with_role",
+            Self::NotSignedInYet => "not_signed_in_yet",
+            Self::NoLongerInWorkspace => "no_longer_in_workspace",
+        }
+    }
 }
 
 /// The result of comparing an intent with the cloud's current people list.
@@ -443,21 +471,19 @@ pub fn plan(
     let mut blocked: HashSet<String> = HashSet::new();
     let mut held_for_author: HashSet<String> = HashSet::new();
     for intent in ordered {
-        let key = intent.subject_key();
+        let keys = intent.subject_keys();
         match intent.state {
             IntentState::NeedsConfirmation => {
-                blocked.extend(key.clone());
-                held_for_author.extend(key);
+                blocked.extend(keys.iter().cloned());
+                held_for_author.extend(keys);
                 continue;
             }
             IntentState::Pending => {}
             _ => continue,
         }
-        if key.as_ref().is_some_and(|k| blocked.contains(k)) {
+        if keys.iter().any(|k| blocked.contains(k)) {
             // Behind an earlier change on the same person that waits or is held.
-            if intent.confirmed_at.is_none()
-                && key.as_ref().is_some_and(|k| held_for_author.contains(k))
-            {
+            if intent.confirmed_at.is_none() && keys.iter().any(|k| held_for_author.contains(k)) {
                 return Plan::Hold(intent.intent_id.clone(), ConfirmReason::EarlierOnSamePerson);
             }
             continue;
@@ -467,11 +493,11 @@ pub fn plan(
             Gate::NeedsConfirmation(r) => return Plan::Hold(intent.intent_id.clone(), r),
             Gate::Hold(h) => {
                 waiting = waiting.or(Some(h));
-                blocked.extend(key);
+                blocked.extend(keys);
             }
             Gate::WaitUntil(at) => {
                 earliest_wait = Some(earliest_wait.map_or(at, |e| e.min(at)));
-                blocked.extend(key);
+                blocked.extend(keys);
             }
             Gate::NotPending => {}
         }
@@ -483,19 +509,38 @@ pub fn plan(
     }
 }
 
+/// The queue-wide next-call time, from what the intents recorded: the latest
+/// `next_attempt_at` of a pending intent whose last answer was transient (a 429, 5xx or
+/// transport failure), clamped to `now` + [`RETRY_CAP`] so a clock that stepped forward
+/// when the time was recorded cannot hold the queue for longer than the cap. `None` when no
+/// such wait is in the future. A restart recomputes it from the same records.
+pub fn derive_queue_not_before(intents: &[Intent], now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    let cap = now + ChronoDuration::from_std(RETRY_CAP).unwrap_or(ChronoDuration::minutes(5));
+    intents
+        .iter()
+        .filter(|i| {
+            i.state == IntentState::Pending && i.last_error_kind.as_deref() == Some("transient")
+        })
+        .filter_map(|i| i.next_attempt_at)
+        .filter(|at| *at > now)
+        .max()
+        .map(|at| at.min(cap))
+}
+
 /// The pending intents that must be held for confirmation because `refused` (an intent
 /// that just finished as refused, or was held) came before them on the same person.
 pub fn hold_dependents(refused: &Intent, intents: &[Intent]) -> Vec<String> {
-    let Some(key) = refused.subject_key() else {
+    let keys = refused.subject_keys();
+    if keys.is_empty() {
         return Vec::new();
-    };
+    }
     intents
         .iter()
         .filter(|i| {
             i.seq > refused.seq
                 && i.state == IntentState::Pending
                 && i.confirmed_at.is_none()
-                && i.subject_key().as_deref() == Some(&key)
+                && i.subject_keys().iter().any(|k| keys.contains(k))
         })
         .map(|i| i.intent_id.clone())
         .collect()
@@ -514,16 +559,20 @@ pub enum Collapse {
     ReplaceEarlier { cancel: String },
 }
 
-/// The latest open intent about the same person as `new`, if any.
+/// The latest open intent about the same person as `new`, if any (a key in common).
 fn latest_same_subject<'a>(existing: &'a [Intent], new: &NewIntent) -> Option<&'a Intent> {
-    let key = match (&new.target_address, &new.target_person_id) {
-        (Some(a), _) => format!("address:{}", a.trim().to_lowercase()),
-        (None, Some(p)) => format!("person:{p}"),
-        (None, None) => return None,
-    };
+    let keys = subject_keys_of(
+        new.target_address.as_deref(),
+        new.target_person_id
+            .as_deref()
+            .or(new.subject_person_id.as_deref()),
+    );
+    if keys.is_empty() {
+        return None;
+    }
     existing
         .iter()
-        .filter(|i| !i.state.is_finished() && i.subject_key().as_deref() == Some(&key))
+        .filter(|i| !i.state.is_finished() && i.subject_keys().iter().any(|k| keys.contains(k)))
         .max_by_key(|i| i.seq)
 }
 
@@ -539,9 +588,11 @@ pub fn collapse_for(existing: &[Intent], new: &NewIntent) -> Collapse {
         return Collapse::Record;
     }
     match (prev.kind, new.kind) {
-        (IntentKind::AddPerson, IntentKind::RemovePerson) => Collapse::CancelBoth {
-            cancel: prev.intent_id.clone(),
-        },
+        (IntentKind::AddPerson, IntentKind::RemovePerson | IntentKind::RemovePersonById) => {
+            Collapse::CancelBoth {
+                cancel: prev.intent_id.clone(),
+            }
+        }
         (IntentKind::SetTenantRole, IntentKind::SetTenantRole) => Collapse::ReplaceEarlier {
             cancel: prev.intent_id.clone(),
         },
@@ -604,6 +655,7 @@ mod tests {
             role: role.map(Into::into),
             author_uid: "uid-1".into(),
             author_person_id: None,
+            subject_person_id: None,
             schema: "tenant_a".into(),
             base: None,
         }
@@ -1614,6 +1666,251 @@ mod tests {
         assert_eq!(
             super::plan(&[], &ok_session(), t(1), Some(until)),
             Plan::Idle
+        );
+    }
+
+    #[test]
+    fn a_removal_by_person_id_does_not_overtake_a_waiting_add_by_address_for_the_same_person() {
+        // Re-adding a removed person: the add knew the person id from the cached list.
+        let (_d, mut s) = store_with(vec![
+            NewIntent {
+                subject_person_id: Some("p-bob".into()),
+                ..new_intent(
+                    "add",
+                    IntentKind::AddPerson,
+                    Some("bob@x.com"),
+                    None,
+                    Some("member"),
+                )
+            },
+            new_intent(
+                "rm",
+                IntentKind::RemovePersonById,
+                None,
+                Some("p-bob"),
+                None,
+            ),
+            new_intent(
+                "other",
+                IntentKind::AddPerson,
+                Some("c@x.com"),
+                None,
+                Some("member"),
+            ),
+        ]);
+        let r = IntentResult {
+            outcome: None,
+            http_status: Some(503),
+            code: None,
+            hint: None,
+            message: None,
+            at: t(1),
+        };
+        s.transition("add", IntentState::Sending, None, t(1))
+            .unwrap();
+        s.transition("add", IntentState::Pending, None, t(1))
+            .unwrap();
+        s.record_attempt_result(
+            "add",
+            r,
+            Some(t(1) + ChronoDuration::hours(1)),
+            Some("transient"),
+        )
+        .unwrap();
+        // The removal must wait for the add; the unrelated person goes.
+        assert_eq!(
+            plan(s.list(), &ok_session(), t(1)),
+            Plan::Send("other".into())
+        );
+        s.transition("other", IntentState::Applied, None, t(1))
+            .unwrap();
+        assert_eq!(
+            plan(s.list(), &ok_session(), t(1)),
+            Plan::WaitUntil(t(1) + ChronoDuration::hours(1))
+        );
+        // The same holds the other way round: an earlier removal by id holds a later add
+        // by address that knew the id.
+        let (_d2, mut s2) = store_with(vec![
+            new_intent(
+                "rm",
+                IntentKind::RemovePersonById,
+                None,
+                Some("p-bob"),
+                None,
+            ),
+            NewIntent {
+                subject_person_id: Some("p-bob".into()),
+                ..new_intent(
+                    "add",
+                    IntentKind::AddPerson,
+                    Some("bob@x.com"),
+                    None,
+                    Some("member"),
+                )
+            },
+        ]);
+        s2.hold("rm", "target_changed").unwrap();
+        assert_eq!(
+            plan(s2.list(), &ok_session(), t(1)),
+            Plan::Hold("add".into(), ConfirmReason::EarlierOnSamePerson)
+        );
+    }
+
+    #[test]
+    fn dependents_and_collapse_match_on_any_shared_key() {
+        let (_d, s) = store_with(vec![
+            NewIntent {
+                subject_person_id: Some("p-bob".into()),
+                ..new_intent(
+                    "add",
+                    IntentKind::AddPerson,
+                    Some("bob@x.com"),
+                    None,
+                    Some("member"),
+                )
+            },
+            new_intent(
+                "rm",
+                IntentKind::RemovePersonById,
+                None,
+                Some("p-bob"),
+                None,
+            ),
+        ]);
+        let add = s.get("add").unwrap().clone();
+        assert_eq!(hold_dependents(&add, s.list()), vec!["rm".to_string()]);
+        // An unsent add then a removal by id for the same person cancels both.
+        let (_d2, s2) = store_with(vec![NewIntent {
+            subject_person_id: Some("p-bob".into()),
+            ..new_intent(
+                "add",
+                IntentKind::AddPerson,
+                Some("bob@x.com"),
+                None,
+                Some("member"),
+            )
+        }]);
+        let n = new_intent("n", IntentKind::RemovePersonById, None, Some("p-bob"), None);
+        assert_eq!(
+            collapse_for(s2.list(), &n),
+            Collapse::CancelBoth {
+                cancel: "add".into()
+            }
+        );
+        // A different person does not match.
+        let other = new_intent("n", IntentKind::RemovePersonById, None, Some("p-zed"), None);
+        assert_eq!(collapse_for(s2.list(), &other), Collapse::Record);
+    }
+
+    #[test]
+    fn the_queue_wide_wait_comes_from_the_recorded_times_and_is_clamped() {
+        let (_d, mut s) = store_with(vec![
+            new_intent(
+                "a",
+                IntentKind::AddPerson,
+                Some("a@x.com"),
+                None,
+                Some("member"),
+            ),
+            new_intent(
+                "b",
+                IntentKind::AddPerson,
+                Some("b@x.com"),
+                None,
+                Some("member"),
+            ),
+            new_intent(
+                "c",
+                IntentKind::AddPerson,
+                Some("c@x.com"),
+                None,
+                Some("member"),
+            ),
+        ]);
+        let r = IntentResult {
+            outcome: None,
+            http_status: Some(503),
+            code: None,
+            hint: None,
+            message: None,
+            at: t(1),
+        };
+        let rec = |s: &mut IntentStore, id: &str, at: DateTime<Utc>, kind: &str| {
+            s.record_attempt_result(id, r.clone(), Some(at), Some(kind))
+                .unwrap();
+        };
+        let now = t(1);
+        assert_eq!(derive_queue_not_before(s.list(), now), None);
+        rec(&mut s, "a", now + ChronoDuration::seconds(30), "transient");
+        rec(&mut s, "b", now + ChronoDuration::seconds(90), "transient");
+        // A wait that is not transient (unclassified, auth) is per intent, not queue-wide.
+        rec(
+            &mut s,
+            "c",
+            now + ChronoDuration::seconds(200),
+            "unclassified",
+        );
+        assert_eq!(
+            derive_queue_not_before(s.list(), now),
+            Some(now + ChronoDuration::seconds(90))
+        );
+        // Times in the past are ignored.
+        assert_eq!(
+            derive_queue_not_before(s.list(), now + ChronoDuration::seconds(120)),
+            None
+        );
+        // A time far in the future (a clock that stepped) is clamped to now + 5 minutes.
+        rec(&mut s, "a", now + ChronoDuration::days(3), "transient");
+        assert_eq!(
+            derive_queue_not_before(s.list(), now),
+            Some(now + ChronoDuration::seconds(300))
+        );
+        // A finished or held intent does not hold the queue.
+        s.transition("a", IntentState::Cancelled, None, now)
+            .unwrap();
+        s.hold("b", "target_changed").unwrap();
+        assert_eq!(derive_queue_not_before(s.list(), now), None);
+    }
+
+    #[test]
+    fn reason_tokens_are_distinct_stable_words() {
+        let confirm = [
+            ConfirmReason::TooOld { days: 9 },
+            ConfirmReason::TargetChanged,
+            ConfirmReason::EarlierOnSamePerson,
+            ConfirmReason::AttemptsExhausted,
+        ];
+        let tokens: Vec<_> = confirm.iter().map(|c| c.token()).collect();
+        assert_eq!(
+            tokens,
+            [
+                "too_old",
+                "target_changed",
+                "earlier_on_same_person",
+                "attempts_exhausted"
+            ]
+        );
+        let refuse = [
+            RefuseReason::NoPermission,
+            RefuseReason::Rule,
+            RefuseReason::Precondition,
+            RefuseReason::Invalid,
+            RefuseReason::AlreadyMemberWithRole("x".into()),
+            RefuseReason::NotSignedInYet,
+            RefuseReason::NoLongerInWorkspace,
+        ];
+        let tokens: Vec<_> = refuse.iter().map(|c| c.token()).collect();
+        assert_eq!(
+            tokens,
+            [
+                "no_permission",
+                "rule",
+                "precondition",
+                "invalid",
+                "already_member_with_role",
+                "not_signed_in_yet",
+                "no_longer_in_workspace"
+            ]
         );
     }
 

@@ -199,6 +199,31 @@ pub async fn call_membership_rpc(
     rpc: &str,
     args: &serde_json::Value,
 ) -> Result<(u16, String)> {
+    let a = call_membership_rpc_detailed(http, base_url, anon_key, schema, jwt, rpc, args).await?;
+    Ok((a.status, a.body))
+}
+
+/// What a membership RPC answered: the HTTP status, the body and the raw `Retry-After`
+/// header value, when the server sent one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MembershipHttpAnswer {
+    pub status: u16,
+    pub body: String,
+    pub retry_after: Option<String>,
+}
+
+/// [`call_membership_rpc`] returning the `Retry-After` header too. A failure to read the
+/// body (the connection dropped mid-answer) is an `Err` like any other transport failure,
+/// not an empty body: an answer that was cut off must not be read as an answer.
+pub async fn call_membership_rpc_detailed(
+    http: &reqwest::Client,
+    base_url: &str,
+    anon_key: &str,
+    schema: &str,
+    jwt: &str,
+    rpc: &str,
+    args: &serde_json::Value,
+) -> Result<MembershipHttpAnswer> {
     let url = format!("{}/rest/v1/rpc/{}", base_url.trim_end_matches('/'), rpc);
     let resp = http
         .post(&url)
@@ -212,8 +237,20 @@ pub async fn call_membership_rpc(
         .await
         .with_context(|| format!("rpc {rpc}"))?;
     let status = resp.status().as_u16();
-    let body = resp.text().await.unwrap_or_default();
-    Ok((status, body))
+    let retry_after = resp
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let body = resp
+        .text()
+        .await
+        .with_context(|| format!("rpc {rpc}: reading the answer"))?;
+    Ok(MembershipHttpAnswer {
+        status,
+        body,
+        retry_after,
+    })
 }
 
 /// Registry membership status for a tenant (ADR-066). This is the control-plane
@@ -1061,5 +1098,79 @@ mod tests {
 
         // Empty membership list → NoWorkspace.
         assert_eq!(select_tenant(&[]), TenantSelection::NoWorkspace);
+    }
+
+    /// Serve one canned raw HTTP response on a loopback port, then close.
+    async fn serve_once(raw: &'static str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            sock.write_all(raw.as_bytes()).await.unwrap();
+            let _ = sock.shutdown().await;
+        });
+        format!("http://{addr}")
+    }
+
+    async fn call(base: &str) -> Result<MembershipHttpAnswer> {
+        let http = reqwest::Client::new();
+        call_membership_rpc_detailed(
+            &http,
+            base,
+            "anon",
+            "tenant_a",
+            "jwt",
+            "list_people",
+            &serde_json::json!({}),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn the_detailed_call_returns_the_status_body_and_retry_after() {
+        let base = serve_once(
+            "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 17\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+        )
+        .await;
+        let a = call(&base).await.unwrap();
+        assert_eq!(a.status, 429);
+        assert_eq!(a.body, "{}");
+        assert_eq!(a.retry_after.as_deref(), Some("17"));
+        let base =
+            serve_once("HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nnull")
+                .await;
+        let a = call(&base).await.unwrap();
+        assert_eq!((a.status, a.retry_after), (200, None));
+        // The older call returns the same status and body.
+        let base =
+            serve_once("HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nnull")
+                .await;
+        let http = reqwest::Client::new();
+        let (st, body) =
+            call_membership_rpc(&http, &base, "a", "t", "j", "r", &serde_json::json!({}))
+                .await
+                .unwrap();
+        assert_eq!((st, body.as_str()), (200, "null"));
+    }
+
+    #[tokio::test]
+    async fn an_answer_cut_off_mid_body_is_a_failure_not_an_empty_body() {
+        // The header promises 100 bytes and the connection closes after 3.
+        let base =
+            serve_once("HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\nabc")
+                .await;
+        assert!(call(&base).await.is_err());
+        let base =
+            serve_once("HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\nabc")
+                .await;
+        let http = reqwest::Client::new();
+        assert!(
+            call_membership_rpc(&http, &base, "a", "t", "j", "r", &serde_json::json!({}))
+                .await
+                .is_err()
+        );
     }
 }
