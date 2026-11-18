@@ -313,10 +313,18 @@ export function composeRefresh(
   current: PeopleView,
   signedInEmail: string,
   members: Loaded<readonly Member[]>,
-  people: Loaded<readonly PersonEntry[]> | null
+  people: Loaded<readonly PersonEntry[]> | null,
+  lastGoodAt?: number
 ): PeopleView {
-  if (!members.ok || (people !== null && !people.ok)) return current;
+  // The workspace could not be reached: the rows stay, now said to be the last good read and when it was made.
+  if (!members.ok) return current.kind === 'ready' && current.asOf === undefined && lastGoodAt !== undefined ? { ...current, asOf: lastGoodAt } : current;
+  if (people !== null && !people.ok) return current;
   return composeView(signedInEmail, members, people);
+}
+
+/** Whether the saved changes are read on the interval: only while the window is visible and the section is not hidden (a plain member has none to show). */
+export function mayPollIntents(view: PeopleView, visible: boolean): boolean {
+  return visible && view.kind !== 'hidden';
 }
 
 /** Whether a background re-read may start now: a list is shown, nothing else is being read or sent, the window is visible. */

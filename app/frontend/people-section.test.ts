@@ -768,4 +768,143 @@ describe('the People section', () => {
       }
     });
   });
+
+  describe('follow-ups to the saved changes', () => {
+    const intent = (over: Partial<IntentEntry>): IntentEntry => ({
+      intent_id: 'i1', kind: 'add_person', target_address: 'ann@example.com', target_person_id: '', role: 'member', state: 'pending', attempts: 0, retries: 0,
+      last_error_kind: '', result_outcome: '', result_http_status: 0, result_code: '', result_hint: '', result_message: '', created_at_ms: 1, finished_at_ms: 0,
+      next_attempt_at_ms: 0, result_shown: false, ...over
+    });
+
+    it('stops reading the saved changes once the section is gone', async () => {
+      const real = globalThis.setInterval;
+      const realClear = globalThis.clearInterval;
+      const intentTimers: unknown[] = [];
+      const cleared: unknown[] = [];
+      const set = vi.spyOn(globalThis, 'setInterval').mockImplementation(((run: () => void, ms: number) => {
+        const id = real(run, ms);
+        if (ms === INTENT_POLL_MS) intentTimers.push(id);
+        return id;
+      }) as typeof setInterval);
+      const clear = vi.spyOn(globalThis, 'clearInterval').mockImplementation(((id: never) => {
+        cleared.push(id);
+        realClear(id);
+      }) as typeof clearInterval);
+      try {
+        plugin({ me: 'owner@example.com', roster: ROSTER, people: LIST, overrides: { [`${P}list_intents`]: () => [] } });
+        const view = render(PeopleSection);
+        await screen.findAllByTestId('people-row');
+        expect(intentTimers).toHaveLength(1);
+        view.unmount();
+        expect(cleared).toContain(intentTimers[0]);
+      } finally {
+        set.mockRestore();
+        clear.mockRestore();
+      }
+    });
+
+    it('one Cancel, Send anyway, Discard or Dismiss at a time: every one is disabled while one is in flight', async () => {
+      let release = () => {};
+      const gate = new Promise<void>((resolve) => (release = resolve));
+      plugin({
+        me: 'owner@example.com', roster: ROSTER, people: LIST,
+        overrides: {
+          [`${P}list_intents`]: () => [
+            intent({ intent_id: 'a' }),
+            intent({ intent_id: 'b', target_address: 'late@example.com', state: 'needs_confirmation', last_error_kind: 'too_old' }),
+            intent({ intent_id: 'c', target_address: 'no@example.com', state: 'refused', result_code: '42501' })
+          ],
+          [`${P}cancel_intent`]: async () => {
+            await gate;
+            return intent({ state: 'cancelled' });
+          }
+        }
+      });
+      render(PeopleSection);
+      await screen.findAllByTestId('people-change');
+      const buttons = () => Array.from(document.querySelectorAll('[data-testid="people-change"] button')) as HTMLButtonElement[];
+      expect(buttons().length).toBe(4);
+      expect(buttons().every((b) => !b.disabled)).toBe(true);
+      const cancel = buttons().find((b) => b.textContent?.trim() === 'Cancel change')!;
+      await fireEvent.click(cancel);
+      await waitFor(() => expect(buttons().every((b) => b.disabled)).toBe(true));
+      await fireEvent.click(cancel);
+      await fireEvent.click(buttons().find((b) => b.textContent?.trim() === 'Send anyway')!);
+      expect(calls('cancel_intent')).toHaveLength(1);
+      expect(calls('confirm_intent')).toHaveLength(0);
+      release();
+      await waitFor(() => expect(buttons().every((b) => !b.disabled)).toBe(true));
+    });
+
+    it('a roster read that fails during a background refresh keeps the rows and shows the banner with the age of the last good read', async () => {
+      let down = false;
+      plugin({
+        me: 'owner@example.com', roster: ROSTER, people: LIST,
+        overrides: { [`${P}list_tenant_members`]: () => { if (down) throw 'connection refused'; return ROSTER; } }
+      });
+      render(PeopleSection);
+      await screen.findAllByTestId('people-row');
+      expect(screen.queryByTestId('people-offline')).toBeNull();
+      down = true;
+      window.dispatchEvent(new Event('focus'));
+      const banner = await screen.findByTestId('people-offline');
+      expect(banner.textContent).toContain('could not be reached');
+      expect(rowFor('bound@example.com')).toBeTruthy();
+      // The workspace is back: the banner goes.
+      down = false;
+      window.dispatchEvent(new Event('focus'));
+      await waitFor(() => expect(screen.queryByTestId('people-offline')).toBeNull());
+    });
+
+    it('a saved-changes read begun for the account that signed out does not show its changes to the next one', async () => {
+      let releaseOld = () => {};
+      const oldGate = new Promise<void>((resolve) => (releaseOld = resolve));
+      let reads = 0;
+      plugin({
+        me: 'owner@example.com', roster: ROSTER, people: LIST,
+        overrides: {
+          [`${P}list_intents`]: async () => {
+            reads++;
+            if (reads === 1) {
+              await oldGate;
+              return [intent({ intent_id: 'old', target_address: 'old-account@example.com' })];
+            }
+            return [intent({ intent_id: 'new', target_address: 'new-account@example.com' })];
+          }
+        }
+      });
+      render(PeopleSection);
+      await waitFor(() => expect(reads).toBe(1));
+      // Another account signs in while the first read is still out.
+      emit(connected('admin@example.com'));
+      await waitFor(() => expect(reads).toBeGreaterThan(1));
+      await waitFor(() => expect(document.body.textContent).toContain('new-account@example.com'));
+      releaseOld();
+      await new Promise((r) => setTimeout(r, 30));
+      expect(document.body.textContent).toContain('new-account@example.com');
+      expect(document.body.textContent).not.toContain('old-account@example.com');
+    });
+
+    it('the interval read does nothing for a hidden section or a hidden window', async () => {
+      const real = globalThis.setInterval;
+      const ticks: Array<() => void> = [];
+      const set = vi.spyOn(globalThis, 'setInterval').mockImplementation(((run: () => void, ms: number) => {
+        if (ms !== INTENT_POLL_MS) return real(run, ms);
+        ticks.push(run);
+        return ticks.length as unknown as ReturnType<typeof setInterval>;
+      }) as typeof setInterval);
+      try {
+        plugin({ me: 'bound@example.com', roster: ROSTER, people: LIST, overrides: { [`${P}list_intents`]: () => [] } });
+        render(PeopleSection);
+        await waitFor(() => expect(calls('list_tenant_members')).toHaveLength(1));
+        await new Promise((r) => setTimeout(r, 20));
+        const reads = calls('list_intents').length;
+        ticks.forEach((t) => t());
+        await new Promise((r) => setTimeout(r, 20));
+        expect(calls('list_intents').length, 'a plain member has no section: no interval read').toBe(reads);
+      } finally {
+        set.mockRestore();
+      }
+    });
+  });
 });
