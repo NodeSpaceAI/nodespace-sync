@@ -15,7 +15,7 @@
 //! and two (user, database) pairs never share a name. The body repeats both ids; a file
 //! whose ids differ from the ones it was opened for (renamed or copied) is quarantined.
 //! It holds a format version, the ids, the next sequence number and the records, and is
-//! written atomically (temp file `membership-intents-tmp-{user}.{database}.*` in the same
+//! written atomically (temp file `membership-intents-tmp-{user}.{database}.*.tmp` in the same
 //! directory, fsync, rename, fsync of the directory) with mode `0600` on unix.
 //!
 //! The file is never larger than [`MAX_FILE_BYTES`]: a write that would exceed it is
@@ -48,6 +48,9 @@
 //! dropped from a finished intent as soon as its result has been shown
 //! ([`IntentStore::mark_result_shown`]), together with the cloud's message text (which can
 //! echo the address); it is otherwise dropped with the record.
+//!
+//! A single writer per (user, database) is assumed: the daemon holds one store per pair.
+//! A second process opening the same store would sweep a live temp file of the first.
 //!
 //! # Logging
 //!
@@ -392,7 +395,8 @@ pub fn intents_path(state_root: &Path, user_id: &str, db_id: &str) -> Result<Pat
 }
 
 /// The prefix of this store's temp files. It ends in `.` and the database id cannot
-/// contain one, so it never matches another store's temp file.
+/// contain one. It can still be a prefix of another store's MAIN file name (see
+/// [`sweep_temp_files`]), so a name is a temp file only if it also ends in `.tmp`.
 fn temp_prefix(user_id: &str, db_id: &str) -> String {
     format!("membership-intents-tmp-{user_id}.{db_id}.")
 }
@@ -406,12 +410,23 @@ fn sweep_temp_files(state_root: &Path, user_id: &str, db_id: &str) -> Result<(),
         Err(e) => return Err(io(&e)),
     };
     for entry in rd.flatten() {
-        if entry.file_name().to_string_lossy().starts_with(&prefix) {
-            match std::fs::remove_file(entry.path()) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(io(&e)),
-            }
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        // The prefix alone is not enough: another store's MAIN file can begin with it
+        // (user `tmp-u` owns `membership-intents-tmp-u.d.json`, which starts with the temp
+        // prefix of user `u`). The builder always ends a temp file in `.tmp`, and main and
+        // `.corrupt` names never do. Only regular files are removed (not a directory, not a
+        // symlink), so a stray entry cannot make open fail or redirect the delete.
+        if !(name.starts_with(&prefix) && name.ends_with(".tmp")) {
+            continue;
+        }
+        if !entry.file_type().is_ok_and(|t| t.is_file()) {
+            continue;
+        }
+        match std::fs::remove_file(entry.path()) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(io(&e)),
         }
     }
     Ok(())
@@ -625,7 +640,7 @@ impl IntentStore {
         }
         let out = rec.clone();
         if to.is_finished() {
-            apply_retention(&mut next.intents, now);
+            apply_retention(&mut next.intents, now, Some(intent_id));
         }
         self.commit(next)?;
         Ok(out)
@@ -706,7 +721,7 @@ impl IntentStore {
     /// Returns how many records were dropped.
     pub fn purge(&mut self, now: DateTime<Utc>) -> Result<usize, IntentError> {
         let mut next = self.snapshot();
-        let dropped = apply_retention(&mut next.intents, now);
+        let dropped = apply_retention(&mut next.intents, now, None);
         if dropped > 0 {
             self.commit(next)?;
         }
@@ -762,7 +777,7 @@ impl IntentStore {
 
 /// Drop finished intents past retention, then the earliest-finished beyond the cap.
 /// Returns how many were dropped.
-fn apply_retention(intents: &mut Vec<Intent>, now: DateTime<Utc>) -> usize {
+fn apply_retention(intents: &mut Vec<Intent>, now: DateTime<Utc>, keep: Option<&str>) -> usize {
     let before = intents.len();
     let cutoff = now - RETENTION;
     intents.retain(|i| match (i.state.is_finished(), i.finished_at) {
@@ -775,7 +790,7 @@ fn apply_retention(intents: &mut Vec<Intent>, now: DateTime<Utc>) -> usize {
     if finished > MAX_FINISHED_INTENTS {
         let mut order: Vec<(DateTime<Utc>, u64)> = intents
             .iter()
-            .filter(|i| i.state.is_finished())
+            .filter(|i| i.state.is_finished() && Some(i.intent_id.as_str()) != keep)
             .map(|i| (i.finished_at.unwrap_or(DateTime::<Utc>::MIN_UTC), i.seq))
             .collect();
         order.sort();
@@ -2368,5 +2383,127 @@ mod tests {
         let (s2, outcome) = open(dir.path(), t(0));
         assert_eq!(outcome, OpenOutcome::Loaded);
         assert_eq!(s2.get("i1").unwrap().retries, 0);
+    }
+
+    #[test]
+    fn a_sweep_never_touches_another_stores_main_or_quarantined_file() {
+        // User `tmp-u` legally starts with "tmp-": its main file is named
+        // `membership-intents-tmp-u.d.json`, which begins with the temp prefix of user `u`.
+        let dir = tempdir().unwrap();
+        let (mut other, _) = IntentStore::open(dir.path(), "tmp-u", "d", t(0)).unwrap();
+        other.enqueue(add("i1", "a@x.com"), t(0)).unwrap();
+        let main = intents_path(dir.path(), "tmp-u", "d").unwrap();
+        let aside = corrupt_path(&main);
+        std::fs::write(&aside, b"old copy").unwrap();
+        assert!(main.exists());
+        IntentStore::open(dir.path(), "u", "d", t(0)).unwrap();
+        assert!(main.exists() && aside.exists(), "open swept another store");
+        discard_file(dir.path(), "u", "d").unwrap();
+        assert!(
+            main.exists() && aside.exists(),
+            "discard swept another store"
+        );
+        // And the reverse: discarding tmp-u leaves u's files alone.
+        let (mut mine, _) = IntentStore::open(dir.path(), "u", "d", t(0)).unwrap();
+        mine.enqueue(add("i2", "b@x.com"), t(0)).unwrap();
+        let mine_path = intents_path(dir.path(), "u", "d").unwrap();
+        discard_file(dir.path(), "tmp-u", "d").unwrap();
+        assert!(mine_path.exists() && !main.exists() && !aside.exists());
+        assert_eq!(
+            IntentStore::open(dir.path(), "u", "d", t(0))
+                .unwrap()
+                .0
+                .list()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn the_sweep_removes_only_regular_files_ending_in_tmp() {
+        let dir = tempdir().unwrap();
+        let prefix = temp_prefix("uid-1", "db-1");
+        let stale = dir.path().join(format!("{prefix}abc.tmp"));
+        let no_suffix = dir.path().join(format!("{prefix}abc"));
+        let a_dir = dir.path().join(format!("{prefix}dir.tmp"));
+        let a_dir_plain = dir.path().join(format!("{prefix}dir2"));
+        std::fs::write(&stale, b"x").unwrap();
+        std::fs::write(&no_suffix, b"x").unwrap();
+        std::fs::create_dir(&a_dir).unwrap();
+        std::fs::write(a_dir.join("inside"), b"x").unwrap();
+        std::fs::create_dir(&a_dir_plain).unwrap();
+        #[cfg(unix)]
+        let (target, link) = {
+            let target = dir.path().join("elsewhere.txt");
+            std::fs::write(&target, b"keep").unwrap();
+            let link = dir.path().join(format!("{prefix}link.tmp"));
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            (target, link)
+        };
+        // A directory with the prefix must not make open (or discard) fail.
+        let (_, outcome) = open(dir.path(), t(0));
+        assert_eq!(outcome, OpenOutcome::Fresh);
+        discard_file(dir.path(), "uid-1", "db-1").unwrap();
+        assert!(!stale.exists(), "a stale temp file goes");
+        assert!(no_suffix.exists(), "no .tmp suffix: not a temp file");
+        assert!(a_dir.join("inside").exists() && a_dir_plain.exists());
+        #[cfg(unix)]
+        {
+            assert!(std::fs::symlink_metadata(&link).is_ok(), "a symlink stays");
+            assert_eq!(std::fs::read(&target).unwrap(), b"keep");
+        }
+    }
+
+    #[test]
+    fn retention_never_drops_the_intent_just_finished() {
+        // Cap reached with 100 finished at t5; `low` has the lowest seq.
+        for (finish_at, label) in [(t(5), "equal timestamp"), (t(4), "clock stepped back")] {
+            let dir = tempdir().unwrap();
+            let (mut s, _) = open(dir.path(), t(5));
+            s.enqueue(add("low", "l@x.com"), t(5)).unwrap();
+            for n in 0..MAX_FINISHED_INTENTS {
+                let id = format!("i{n}");
+                s.enqueue(add(&id, &format!("p{n}@x.com")), t(5)).unwrap();
+                s.transition(&id, IntentState::Applied, None, t(5)).unwrap();
+            }
+            assert_eq!(s.list().len(), MAX_FINISHED_INTENTS + 1);
+            let done = s
+                .transition("low", IntentState::Applied, None, finish_at)
+                .unwrap();
+            assert_eq!(done.state, IntentState::Applied, "{label}");
+            assert!(
+                s.get("low").is_some(),
+                "{label}: the just-finished one was dropped"
+            );
+            // An older one was dropped instead, and the history is at the cap.
+            assert!(s.get("i0").is_none(), "{label}");
+            assert_eq!(s.list().len(), MAX_FINISHED_INTENTS, "{label}");
+            // The persisted file agrees.
+            drop(s);
+            assert!(open(dir.path(), t(5)).0.get("low").is_some(), "{label}");
+        }
+    }
+
+    #[test]
+    fn retention_drops_the_earliest_finished_not_the_lowest_seq() {
+        let dir = tempdir().unwrap();
+        let (mut s, _) = open(dir.path(), t(9));
+        for n in 0..MAX_FINISHED_INTENTS {
+            let id = format!("i{n}");
+            s.enqueue(add(&id, &format!("p{n}@x.com")), t(0)).unwrap();
+            // i0 finished late, i1 finished earliest, the rest in between.
+            let at = match n {
+                0 => t(9),
+                1 => t(1),
+                _ => t(5),
+            };
+            s.transition(&id, IntentState::Applied, None, at).unwrap();
+        }
+        s.enqueue(add("extra", "e@x.com"), t(9)).unwrap();
+        s.transition("extra", IntentState::Applied, None, t(9))
+            .unwrap();
+        assert!(s.get("i1").is_none(), "the earliest finished goes");
+        assert!(s.get("i0").is_some() && s.get("i2").is_some());
+        assert_eq!(s.list().len(), MAX_FINISHED_INTENTS);
     }
 }
