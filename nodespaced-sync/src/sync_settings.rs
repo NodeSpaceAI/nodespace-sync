@@ -97,6 +97,13 @@ impl NodeBehavior for SyncDatabaseSettingsBehavior {
                 }
             }
         }
+        if let Some(value) = bucket.get("db_generation").filter(|v| !v.is_null()) {
+            if !value.is_u64() {
+                return Err(NodeValidationError::InvalidProperties(
+                    "db_generation must be a non-negative integer".to_string(),
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -340,6 +347,22 @@ pub async fn get_db_stamp(ns: &NodeService) -> Result<Option<String>, NodeServic
 /// Write the stamp the sync state tracks this database by.
 pub async fn set_db_stamp(ns: &Arc<NodeService>, stamp: &str) -> Result<(), NodeServiceError> {
     write_fields(ns, vec![("db_stamp", json!(stamp))]).await
+}
+
+/// The write generation this database carries (see
+/// [`nodespace_sync::state::SyncStateData::db_generation`]), or `None` when it holds none.
+pub async fn get_db_generation(ns: &NodeService) -> Result<Option<u64>, NodeServiceError> {
+    Ok(read_field(ns, "db_generation")
+        .await?
+        .and_then(|v| v.as_u64()))
+}
+
+/// Write the write generation the sync state tracks this database by.
+pub async fn set_db_generation(
+    ns: &Arc<NodeService>,
+    generation: u64,
+) -> Result<(), NodeServiceError> {
+    write_fields(ns, vec![("db_generation", json!(generation))]).await
 }
 
 /// The registry extension entries that mirror a binding, for

@@ -119,6 +119,17 @@ pub struct SyncStateData {
     #[serde(default)]
     pub db_stamp_next: Option<String>,
 
+    /// The write generation this state last wrote into the database it tracks (a counter
+    /// on the database's settings node, bumped at every session start and then at a
+    /// regular interval while writes happen). The stamp is renewed only at a session
+    /// start, so a copy of the database taken while the daemon ran (a Time Machine copy)
+    /// carries the stamp the state still holds; its generation is older than the one the
+    /// state recorded, and that is how the state learns it is not the same database. The
+    /// database is always written first, so a database that is the one the state tracks
+    /// never carries a lower generation. See [`SyncStateManager::check_db_generation`].
+    #[serde(default)]
+    pub db_generation: Option<u64>,
+
     /// This device's bound PersonNode id. Recorded **locally** when the
     /// daemon binds the local PersonNode to its Supabase identity, so the actor
     /// is identifiable across restarts without writing the (private) `supabase_uid`
@@ -1155,6 +1166,35 @@ impl SyncStateManager {
         }
         self.state.db_stamp_next = Some(fresh.to_string());
         dropped
+    }
+
+    /// Compare the write generation the database carries (`None` when it holds none) with
+    /// the one this state recorded. A database that carries an older one, or none, where
+    /// the state recorded one is an earlier copy of the database (restored under the same
+    /// stamp, which only a session start renews): everything recorded about the later
+    /// contents is dropped ([`Self::forget_database_history`]), so no note the copy lacks
+    /// is owed as a cloud delete. A state with no recorded generation has nothing to
+    /// disagree with. The state then goes by the database's generation. Returns `true`
+    /// when it dropped something worth logging.
+    pub fn check_db_generation(&mut self, in_database: Option<u64>) -> bool {
+        let older = self
+            .state
+            .db_generation
+            .is_some_and(|recorded| in_database.is_none_or(|held| held < recorded));
+        let dropped = older && self.forget_database_history();
+        self.state.db_generation = in_database;
+        dropped
+    }
+
+    /// The write generation this state recorded for the database.
+    pub fn db_generation(&self) -> Option<u64> {
+        self.state.db_generation
+    }
+
+    /// The database holds this generation: record it. Called after the database write
+    /// landed, never before, so the database never carries a lower one than the state.
+    pub fn record_db_generation(&mut self, generation: u64) {
+        self.state.db_generation = Some(generation);
     }
 
     /// The fresh stamp is in the database: it is the stamp the state goes by.
@@ -3282,6 +3322,46 @@ mod tests {
             "the dropped base stays dropped"
         );
         assert_eq!(reloaded.data().db_stamp.as_deref(), Some("s3"));
+    }
+
+    /// A copy of the database taken while the daemon ran carries the stamp the state still
+    /// holds (the stamp is renewed only at a session start), so the stamp check does not
+    /// see it. Its write generation is older than the one the state recorded: the state
+    /// forgets what it owes for the later contents, so no note the copy lacks is owed as a
+    /// delete. The same database, at the same or a later generation, keeps its history.
+    #[test]
+    fn a_same_stamp_restore_with_an_older_generation_drops_the_owed_deletes() {
+        let dir = tempdir().unwrap();
+        let mut mgr = SyncStateManager::load(dir.path().join("sync_state.json")).unwrap();
+        assert!(!session(&mut mgr, None, "s1"));
+        assert!(!mgr.check_db_generation(None), "nothing recorded yet");
+        mgr.record_db_generation(1);
+        mgr.mark_pending_delete("note-3");
+        mgr.record_synced_id("note-5");
+
+        // The same database, at the generation the state recorded or a later one.
+        assert!(!mgr.check_db_generation(Some(1)));
+        assert!(
+            !mgr.check_db_generation(Some(2)),
+            "ahead of the state: not older"
+        );
+        assert!(mgr.pending_deletes().contains(&"note-3".to_string()));
+
+        // A copy taken at generation 1 while the state moved on to 3.
+        mgr.record_db_generation(3);
+        assert!(mgr.check_db_generation(Some(1)));
+        assert!(mgr.pending_deletes().is_empty());
+        assert!(
+            !mgr.has_synced_id("note-5"),
+            "the record of the later contents goes"
+        );
+        assert_eq!(mgr.db_generation(), Some(1), "the state goes by the copy");
+
+        // A database with no generation at all is older than one the state recorded.
+        mgr.record_db_generation(4);
+        mgr.mark_pending_delete("note-4");
+        assert!(mgr.check_db_generation(None));
+        assert!(mgr.pending_deletes().is_empty());
     }
 
     /// A database with no stamp at all (rebuilt, or from before stamps) is foreign to a
