@@ -315,26 +315,47 @@ const WRITE_GENERATION_INTERVAL: Duration = Duration::from_secs(10 * 60);
 
 /// Advance the write generation by one: written into the database first, then recorded in
 /// the state (saved), so the database never carries a lower generation than the state.
-/// Best-effort: a failed write leaves both where they were.
+/// The next value is one above the larger of the state's and the database's (a state left
+/// behind by an early return in [`tie_state_to_database`] must not take the database's
+/// generation down), saturating so a tampered `u64::MAX` cannot overflow.
+/// Best-effort: a failed read or write leaves both where they were and returns `false`.
 async fn bump_write_generation(
     node_service: &Arc<NodeService>,
     sync_state: &Arc<Mutex<SyncStateManager>>,
-) {
-    let next = sync_state.lock().await.db_generation().map_or(1, |g| g + 1);
+) -> bool {
+    let in_database = match crate::sync_settings::get_db_generation(node_service).await {
+        Ok(generation) => generation,
+        Err(e) => {
+            warn!(error = %e, "sync state: could not read the database write generation — not bumped");
+            return false;
+        }
+    };
+    let recorded = sync_state.lock().await.db_generation();
+    let next = recorded
+        .into_iter()
+        .chain(in_database)
+        .max()
+        .map_or(1, |g| g.saturating_add(1));
     if let Err(e) = crate::sync_settings::set_db_generation(node_service, next).await {
         warn!(error = %e, "sync state: could not write the database write generation — the old one stands");
-        return;
+        return false;
     }
     let mut st = sync_state.lock().await;
     st.record_db_generation(next);
     if let Err(e) = st.save() {
         warn!(error = %e, "sync state: could not save the database write generation");
     }
+    true
 }
+
+/// The longest the final bump on `cancel` may take: shutdown must not wait on the database.
+const WRITE_GENERATION_FINAL_BUMP_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Bump the write generation every `interval` in which the database was written (by a
 /// local edit or a pulled change; the settings node's own writes, the bump included, do
-/// not count), so an idle daemon writes nothing. Runs until `cancel`.
+/// not count), so an idle daemon writes nothing. Runs until `cancel`, which first gets one
+/// bounded best-effort bump when writes are still unrecorded, so a copy taken after the
+/// daemon stops (a restore) is older than the state.
 async fn run_write_generation(
     node_service: Arc<NodeService>,
     sync_state: Arc<Mutex<SyncStateManager>>,
@@ -347,10 +368,19 @@ async fn run_write_generation(
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
-            _ = cancel.cancelled() => return,
-            _ = tick.tick() => {
+            _ = cancel.cancelled() => {
                 if written {
-                    bump_write_generation(&node_service, &sync_state).await;
+                    let _ = tokio::time::timeout(
+                        WRITE_GENERATION_FINAL_BUMP_TIMEOUT,
+                        bump_write_generation(&node_service, &sync_state),
+                    )
+                    .await;
+                }
+                return;
+            }
+            _ = tick.tick() => {
+                // A failed bump keeps the flag: the next tick retries.
+                if written && bump_write_generation(&node_service, &sync_state).await {
                     written = false;
                 }
             }
@@ -15574,6 +15604,208 @@ mod tests {
         assert_eq!(st.lock().await.db_generation(), bumped);
         cancel.cancel();
         task.await.unwrap();
+    }
+
+    /// An ordinary (not settings-node) write event, for driving the generation task.
+    fn ordinary_write() -> EventEnvelope {
+        envelope(
+            DomainEvent::RelationshipDeleted {
+                id: format!("relationship:{MEMBER}:{COLL}"),
+                from_id: format!("node:{MEMBER}"),
+                to_id: format!("node:{COLL}"),
+                relationship_type: "member_of".to_string(),
+            },
+            None,
+        )
+    }
+
+    /// A state left behind the database (an early return in the session-start tie) must
+    /// not take the database's generation down: the bump is one above the larger.
+    #[tokio::test]
+    async fn a_bump_goes_one_above_the_larger_of_state_and_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, _own) = local_node_with_edits(dir.path(), &[]).await;
+        let st = Arc::new(Mutex::new(
+            SyncStateManager::load(dir.path().join("state.json")).unwrap(),
+        ));
+        st.lock().await.record_db_generation(7);
+        crate::sync_settings::set_db_generation(&ns, 9)
+            .await
+            .unwrap();
+
+        assert!(bump_write_generation(&ns, &st).await);
+
+        assert_eq!(
+            crate::sync_settings::get_db_generation(&ns).await.unwrap(),
+            Some(10)
+        );
+        assert_eq!(st.lock().await.db_generation(), Some(10));
+    }
+
+    /// A tampered `u64::MAX` neither overflows nor wraps.
+    #[tokio::test]
+    async fn a_bump_at_the_largest_generation_saturates() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, _own) = local_node_with_edits(dir.path(), &[]).await;
+        let st = Arc::new(Mutex::new(
+            SyncStateManager::load(dir.path().join("state.json")).unwrap(),
+        ));
+        st.lock().await.record_db_generation(u64::MAX);
+        crate::sync_settings::set_db_generation(&ns, u64::MAX)
+            .await
+            .unwrap();
+
+        assert!(bump_write_generation(&ns, &st).await);
+
+        assert_eq!(
+            crate::sync_settings::get_db_generation(&ns).await.unwrap(),
+            Some(u64::MAX)
+        );
+        assert_eq!(st.lock().await.db_generation(), Some(u64::MAX));
+    }
+
+    /// A bump that fails to write reports it, and the task keeps the written flag: once
+    /// the database can be written again the next tick bumps.
+    #[tokio::test]
+    async fn a_failed_bump_is_retried_on_the_next_tick() {
+        use nodespace_sync::device_local::SETTINGS_NODE_ID;
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, _own) = local_node_with_edits(dir.path(), &[]).await;
+        let st = Arc::new(Mutex::new(
+            SyncStateManager::load(dir.path().join("state.json")).unwrap(),
+        ));
+        tie_state_to_database(&ns, &st, &test_journal(dir.path())).await;
+        let start = crate::sync_settings::get_db_generation(&ns)
+            .await
+            .unwrap()
+            .unwrap();
+        // The settings node is gone: the write fails.
+        let node = ns.get_node(SETTINGS_NODE_ID).await.unwrap().unwrap();
+        ns.delete_node(SETTINGS_NODE_ID, node.version)
+            .await
+            .unwrap();
+        assert!(!bump_write_generation(&ns, &st).await);
+
+        let (tx, rx) = broadcast::channel::<EventEnvelope>(16);
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(run_write_generation(
+            ns.clone(),
+            st.clone(),
+            rx,
+            Duration::from_millis(200),
+            cancel.clone(),
+        ));
+        tx.send(ordinary_write()).unwrap();
+        // At least one failed tick, then the settings node is back (a write converts it).
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        ns.create_node(nodespace_core::Node::new_with_id(
+            SETTINGS_NODE_ID.into(),
+            "database-settings".into(),
+            "".into(),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(700)).await;
+
+        assert_eq!(
+            crate::sync_settings::get_db_generation(&ns).await.unwrap(),
+            Some(start + 1)
+        );
+        cancel.cancel();
+        task.await.unwrap();
+    }
+
+    /// Events the receiver missed are writes missed: a lagged receiver bumps.
+    #[tokio::test]
+    async fn a_lagged_event_stream_counts_as_a_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, _own) = local_node_with_edits(dir.path(), &[]).await;
+        let st = Arc::new(Mutex::new(
+            SyncStateManager::load(dir.path().join("state.json")).unwrap(),
+        ));
+        tie_state_to_database(&ns, &st, &test_journal(dir.path())).await;
+        let start = crate::sync_settings::get_db_generation(&ns).await.unwrap();
+        let (tx, rx) = broadcast::channel::<EventEnvelope>(1);
+        // Overflow the capacity before the task reads: the first recv is `Lagged`, and
+        // what is left afterwards is a settings-only event that is no write.
+        tx.send(ordinary_write()).unwrap();
+        tx.send(ordinary_write()).unwrap();
+        tx.send(envelope(
+            DomainEvent::NodeDeleted {
+                id: nodespace_sync::device_local::SETTINGS_NODE_ID.to_string(),
+                node_type: "text".to_string(),
+            },
+            None,
+        ))
+        .unwrap();
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(run_write_generation(
+            ns.clone(),
+            st.clone(),
+            rx,
+            Duration::from_millis(150),
+            cancel.clone(),
+        ));
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert_eq!(
+            crate::sync_settings::get_db_generation(&ns).await.unwrap(),
+            start.map(|g| g + 1)
+        );
+        cancel.cancel();
+        task.await.unwrap();
+    }
+
+    /// Stopping the daemon bumps once more when writes are unrecorded, so a restore of a
+    /// copy taken after the stop is older than the state; with no writes it bumps nothing.
+    #[tokio::test]
+    async fn cancel_bumps_once_when_writes_are_unrecorded_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, _own) = local_node_with_edits(dir.path(), &[]).await;
+        let st = Arc::new(Mutex::new(
+            SyncStateManager::load(dir.path().join("state.json")).unwrap(),
+        ));
+        tie_state_to_database(&ns, &st, &test_journal(dir.path())).await;
+        let start = crate::sync_settings::get_db_generation(&ns).await.unwrap();
+
+        // Idle: cancel writes nothing.
+        let (tx, rx) = broadcast::channel::<EventEnvelope>(16);
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(run_write_generation(
+            ns.clone(),
+            st.clone(),
+            rx,
+            Duration::from_secs(3600),
+            cancel.clone(),
+        ));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        cancel.cancel();
+        task.await.unwrap();
+        assert_eq!(
+            crate::sync_settings::get_db_generation(&ns).await.unwrap(),
+            start
+        );
+
+        // A write well inside the interval, then cancel: one bump before the task returns.
+        let (tx2, rx2) = broadcast::channel::<EventEnvelope>(16);
+        drop(tx);
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(run_write_generation(
+            ns.clone(),
+            st.clone(),
+            rx2,
+            Duration::from_secs(3600),
+            cancel.clone(),
+        ));
+        tx2.send(ordinary_write()).unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        cancel.cancel();
+        task.await.unwrap();
+        assert_eq!(
+            crate::sync_settings::get_db_generation(&ns).await.unwrap(),
+            start.map(|g| g + 1)
+        );
+        assert_eq!(st.lock().await.db_generation(), start.map(|g| g + 1));
     }
 
     /// A removal held for the database a restore replaced goes with that database's
