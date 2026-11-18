@@ -20,12 +20,15 @@
 //! Nothing here grants anything: an intent is a request, and the cloud checks everything
 //! again when it is sent.
 
+use std::collections::HashSet;
 use std::time::Duration;
 
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 
 use crate::membership_answer::{AnswerClass, MembershipAnswer, Refusal};
-use crate::membership_intents::{Intent, IntentBase, IntentKind, IntentState, NewIntent};
+use crate::membership_intents::{
+    Intent, IntentBase, IntentKind, IntentState, NewIntent, ERROR_KIND_UNCLASSIFIED,
+};
 use crate::membership_read_cache::PersonRow;
 
 /// An intent older than this is not sent without the author's confirmation.
@@ -34,7 +37,8 @@ pub const AGE_LIMIT: ChronoDuration = ChronoDuration::days(7);
 pub const RETRY_BASE: Duration = Duration::from_secs(2);
 /// The longest retry delay.
 pub const RETRY_CAP: Duration = Duration::from_secs(5 * 60);
-/// Retries of an unrecognised answer before the author is asked.
+/// Retries after unrecognised answers before the author is asked: the 25th such answer
+/// hands the intent to the author.
 pub const MAX_UNCLASSIFIED_RETRIES: u32 = 24;
 /// The least time between two calls to the cloud.
 pub const MIN_SPACING: Duration = Duration::from_secs(1);
@@ -166,6 +170,10 @@ pub enum Preflight {
 
 /// Does this intent need the people list read before it is sent? Removals and role
 /// changes always do; an add only when an earlier attempt left its outcome unknown.
+///
+/// Accepted limit of that add check: an add that landed with its answer lost, followed by
+/// another admin removing the person, is re-added by the retry (the list then shows a
+/// removed entry, which an add re-activates).
 pub fn needs_preflight(intent: &Intent) -> bool {
     match intent.kind {
         IntentKind::RemovePerson
@@ -201,8 +209,11 @@ fn base_matches(base: &IntentBase, row: &PersonRow) -> bool {
 pub fn preflight(intent: &Intent, people: &[PersonRow]) -> Preflight {
     let row = find_row(intent, people);
     let confirmed = intent.confirmed_at.is_some();
+    // Without a base there is nothing to say the person is as the author saw them, so an
+    // existing row is treated as changed (the safe default for a destructive change; the
+    // surface that records an intent supplies the base it showed).
     let changed =
-        |row: &PersonRow| !confirmed && intent.base.as_ref().is_some_and(|b| !base_matches(b, row));
+        |row: &PersonRow| !confirmed && intent.base.as_ref().is_none_or(|b| !base_matches(b, row));
     match intent.kind {
         IntentKind::LeaveTenant => Preflight::Send,
         IntentKind::AddPerson => {
@@ -233,9 +244,12 @@ pub fn preflight(intent: &Intent, people: &[PersonRow]) -> Preflight {
                 Some(r) if r.status != "removed" && r.role == want => {
                     Preflight::AlreadyInEffect("already_in_effect")
                 }
-                Some(r) if !r.claimed && r.status != "removed" => {
-                    Preflight::Refuse(RefuseReason::NotSignedInYet)
+                // The cloud's role change does not check the person's status, so a removed
+                // person would silently change role: refuse it here, with or without a base.
+                Some(r) if r.status == "removed" => {
+                    Preflight::Refuse(RefuseReason::NoLongerInWorkspace)
                 }
+                Some(r) if !r.claimed => Preflight::Refuse(RefuseReason::NotSignedInYet),
                 Some(r) if changed(r) => Preflight::NeedsConfirmation(ConfirmReason::TargetChanged),
                 Some(_) => Preflight::Send,
             }
@@ -285,15 +299,13 @@ fn says_already_belongs(answer: &MembershipAnswer) -> bool {
         .is_some_and(|m| m.to_ascii_lowercase().contains("already belongs"))
 }
 
-/// Turn the answer to a send of `intent` into a [`Verdict`]. `retries` is how many failed
-/// attempts are already recorded for it; `cloud_outcome` is the outcome word of a
-/// successful body, when it had one.
-pub fn judge(
-    intent: &Intent,
-    answer: &MembershipAnswer,
-    cloud_outcome: Option<&str>,
-    retries: u32,
-) -> Verdict {
+/// Turn the answer to a send of `intent` into a [`Verdict`]. The backoff follows the
+/// intent's recorded `retries`; the cap on unrecognised answers follows its separate
+/// `unclassified` count (so earlier 503s do not use up the allowance for answers this code
+/// does not recognise). `cloud_outcome` is the outcome word of a successful body, when it
+/// had one.
+pub fn judge(intent: &Intent, answer: &MembershipAnswer, cloud_outcome: Option<&str>) -> Verdict {
+    let retries = intent.retries;
     let is_add = intent.kind == IntentKind::AddPerson;
     match answer.class {
         AnswerClass::Applied => match cloud_outcome {
@@ -351,10 +363,12 @@ pub fn judge(
                 recheck_status: false,
             },
         },
-        AnswerClass::Unclassified if retries < MAX_UNCLASSIFIED_RETRIES => Verdict::Retry {
-            after: backoff(retries).max(MIN_SPACING),
-            kind: "unclassified",
-        },
+        AnswerClass::Unclassified if intent.unclassified < MAX_UNCLASSIFIED_RETRIES => {
+            Verdict::Retry {
+                after: backoff(retries).max(MIN_SPACING),
+                kind: ERROR_KIND_UNCLASSIFIED,
+            }
+        }
         AnswerClass::Unclassified => Verdict::NeedsConfirmation(ConfirmReason::AttemptsExhausted),
     }
 }
@@ -394,36 +408,70 @@ pub enum Plan {
 }
 
 /// Pick the next step. Intents are taken in the order they were made; only one call is
-/// ever in flight; an intent held for confirmation does not block unrelated ones, but a
-/// later one on the same person waits behind it.
-pub fn plan(intents: &[Intent], session: &Session<'_>, now: DateTime<Utc>) -> Plan {
+/// ever in flight.
+///
+/// Waits, and who they hold back:
+/// - `queue_not_before` is the queue-wide next-call time: a 429 or 5xx answer (with its
+///   `Retry-After`) backs off the whole queue, as the whole queue shares the one connection to
+///   the cloud. Nothing is sent before it.
+/// - Every other wait is per person. An intent that waits (its own backoff time, a holding
+///   condition) or is held for confirmation blocks every LATER intent on the same person,
+///   in the order made: otherwise "remove A" would run while an earlier "add A" is still
+///   waiting to retry, and the add would then land after the removal. An unrelated person is
+///   still sent. A blocked intent is skipped, except that an unconfirmed one behind a held
+///   change is itself held for the author; a confirmed one behind a held change stays
+///   pending, untouched, until the earlier change is resolved.
+pub fn plan(
+    intents: &[Intent],
+    session: &Session<'_>,
+    now: DateTime<Utc>,
+    queue_not_before: Option<DateTime<Utc>>,
+) -> Plan {
     let mut ordered: Vec<&Intent> = intents.iter().collect();
     ordered.sort_by_key(|i| i.seq);
     if let Some(i) = ordered.iter().find(|i| i.state == IntentState::Sending) {
         return Plan::InFlight(i.intent_id.clone());
     }
+    if let Some(at) = queue_not_before.filter(|at| *at > now) {
+        if ordered.iter().any(|i| i.state == IntentState::Pending) {
+            return Plan::WaitUntil(at);
+        }
+        return Plan::Idle;
+    }
     let mut earliest_wait: Option<DateTime<Utc>> = None;
     let mut waiting: Option<Hold> = None;
-    for (n, intent) in ordered.iter().enumerate() {
-        if intent.state != IntentState::Pending {
-            continue;
+    let mut blocked: HashSet<String> = HashSet::new();
+    let mut held_for_author: HashSet<String> = HashSet::new();
+    for intent in ordered {
+        let key = intent.subject_key();
+        match intent.state {
+            IntentState::NeedsConfirmation => {
+                blocked.extend(key.clone());
+                held_for_author.extend(key);
+                continue;
+            }
+            IntentState::Pending => {}
+            _ => continue,
         }
-        // A person with an earlier held change: this one waits behind it for the author.
-        if let Some(key) = intent.subject_key() {
-            let behind_held = ordered[..n].iter().any(|e| {
-                e.state == IntentState::NeedsConfirmation
-                    && e.subject_key().as_deref() == Some(&key)
-            });
-            if behind_held && intent.confirmed_at.is_none() {
+        if key.as_ref().is_some_and(|k| blocked.contains(k)) {
+            // Behind an earlier change on the same person that waits or is held.
+            if intent.confirmed_at.is_none()
+                && key.as_ref().is_some_and(|k| held_for_author.contains(k))
+            {
                 return Plan::Hold(intent.intent_id.clone(), ConfirmReason::EarlierOnSamePerson);
             }
+            continue;
         }
         match gate(intent, session, now) {
             Gate::Proceed => return Plan::Send(intent.intent_id.clone()),
             Gate::NeedsConfirmation(r) => return Plan::Hold(intent.intent_id.clone(), r),
-            Gate::Hold(h) => waiting = waiting.or(Some(h)),
+            Gate::Hold(h) => {
+                waiting = waiting.or(Some(h));
+                blocked.extend(key);
+            }
             Gate::WaitUntil(at) => {
                 earliest_wait = Some(earliest_wait.map_or(at, |e| e.min(at)));
+                blocked.extend(key);
             }
             Gate::NotPending => {}
         }
@@ -520,6 +568,19 @@ mod tests {
     use crate::membership_answer::classify_membership_answer;
     use crate::membership_intents::{IntentResult, IntentStore};
     use tempfile::tempdir;
+
+    /// `judge` with the retry counters set to `n` (both the backoff and the cap input).
+    fn judge(i: &Intent, a: &MembershipAnswer, outcome: Option<&str>, n: u32) -> Verdict {
+        let mut i = i.clone();
+        i.retries = n;
+        i.unclassified = n;
+        super::judge(&i, a, outcome)
+    }
+
+    /// `plan` with no queue-wide wait.
+    fn plan(intents: &[Intent], session: &Session<'_>, now: DateTime<Utc>) -> Plan {
+        super::plan(intents, session, now, None)
+    }
 
     fn t(day: i64) -> DateTime<Utc> {
         DateTime::parse_from_rfc3339("2026-11-01T00:00:00Z")
@@ -785,14 +846,16 @@ mod tests {
                 Preflight::NeedsConfirmation(ConfirmReason::TargetChanged)
             );
         }
-        // Without a base there is nothing to compare against: send.
+        // Without a base there is nothing to say the person is as the author saw them:
+        // an existing row needs the author's confirmation, a missing one is already done.
         let no_base = remove_i("bob@x.com", None);
         assert_eq!(
-            preflight(
-                &no_base,
-                &[row("bob@x.com", "tenant_admin", "active", true)]
-            ),
-            Preflight::Send
+            preflight(&no_base, &[row("bob@x.com", "member", "active", true)]),
+            Preflight::NeedsConfirmation(ConfirmReason::TargetChanged)
+        );
+        assert_eq!(
+            preflight(&no_base, &[]),
+            Preflight::AlreadyInEffect("already_removed")
         );
     }
 
@@ -871,8 +934,14 @@ mod tests {
             "tenant_admin",
             Some(base("active", "member", true)),
         );
+        // A removed person is refused outright (see the dedicated test); a changed role or
+        // status asks the author; an unchanged person is sent.
         assert_eq!(
-            preflight(&i, &[row("bob@x.com", "member", "removed", true)]),
+            preflight(&i, &[row("bob@x.com", "owner", "active", true)]),
+            Preflight::NeedsConfirmation(ConfirmReason::TargetChanged)
+        );
+        assert_eq!(
+            preflight(&i, &[row("bob@x.com", "member", "other", true)]),
             Preflight::NeedsConfirmation(ConfirmReason::TargetChanged)
         );
         assert_eq!(
@@ -905,6 +974,82 @@ mod tests {
             t(0),
         );
         assert_eq!(preflight(&leave, &[]), Preflight::Send);
+    }
+
+    #[test]
+    fn a_role_change_for_a_removed_person_is_refused_with_or_without_a_base() {
+        let removed = [row("bob@x.com", "member", "removed", true)];
+        for b in [
+            None,
+            Some(base("active", "member", true)),
+            Some(base("removed", "member", true)),
+        ] {
+            let i = role_i("p-bob@x.com", "tenant_admin", b);
+            assert_eq!(
+                preflight(&i, &removed),
+                Preflight::Refuse(RefuseReason::NoLongerInWorkspace)
+            );
+        }
+        // An unsigned (never claimed) person who is not removed is still "not signed in yet".
+        let i = role_i("p-bob@x.com", "tenant_admin", None);
+        assert_eq!(
+            preflight(&i, &[row("bob@x.com", "member", "active", false)]),
+            Preflight::Refuse(RefuseReason::NotSignedInYet)
+        );
+    }
+
+    #[test]
+    fn a_role_change_without_a_base_for_an_existing_person_needs_confirmation() {
+        let i = role_i("p-bob@x.com", "tenant_admin", None);
+        assert_eq!(
+            preflight(&i, &[row("bob@x.com", "member", "active", true)]),
+            Preflight::NeedsConfirmation(ConfirmReason::TargetChanged)
+        );
+        // A confirmed intent skips the compare.
+        let mut c = i.clone();
+        c.confirmed_at = Some(t(1));
+        assert_eq!(
+            preflight(&c, &[row("bob@x.com", "member", "active", true)]),
+            Preflight::Send
+        );
+        // The same role already holds: nothing to confirm.
+        assert_eq!(
+            preflight(&i, &[row("bob@x.com", "tenant_admin", "active", true)]),
+            Preflight::AlreadyInEffect("already_in_effect")
+        );
+    }
+
+    #[test]
+    fn earlier_503s_do_not_use_up_the_allowance_for_unrecognised_answers() {
+        let i = add_i("a@x.com", "member");
+        let weird = ans(400, &refusal("XX000", None, "odd"));
+        let with = |retries: u32, unclassified: u32| {
+            let mut i = i.clone();
+            i.retries = retries;
+            i.unclassified = unclassified;
+            super::judge(&i, &weird, None)
+        };
+        // 24 transient retries, then the first unrecognised answer: a retry.
+        assert!(matches!(
+            with(24, 0),
+            Verdict::Retry {
+                kind: "unclassified",
+                ..
+            }
+        ));
+        // 24 unrecognised answers recorded (the cap is exact): the 25th is the author's.
+        assert!(matches!(
+            with(24, MAX_UNCLASSIFIED_RETRIES - 1),
+            Verdict::Retry { .. }
+        ));
+        assert_eq!(
+            with(24, MAX_UNCLASSIFIED_RETRIES),
+            Verdict::NeedsConfirmation(ConfirmReason::AttemptsExhausted)
+        );
+        assert_eq!(
+            with(500, MAX_UNCLASSIFIED_RETRIES),
+            Verdict::NeedsConfirmation(ConfirmReason::AttemptsExhausted)
+        );
     }
 
     // ---- backoff ----
@@ -1344,7 +1489,7 @@ mod tests {
     }
 
     #[test]
-    fn a_confirmed_later_change_is_sent_even_behind_a_held_one() {
+    fn a_confirmed_later_change_stays_behind_an_earlier_held_one_on_the_same_person() {
         let (_d, mut s) = store_with(vec![
             new_intent("a", IntentKind::RemovePerson, Some("bob@x.com"), None, None),
             new_intent(
@@ -1360,7 +1505,116 @@ mod tests {
         s.transition("b", IntentState::NeedsConfirmation, None, t(1))
             .unwrap();
         s.confirm("b", t(2)).unwrap();
-        assert_eq!(plan(s.list(), &ok_session(), t(2)), Plan::Send("b".into()));
+        // b is confirmed but a is still held: b is neither sent nor put back on hold.
+        assert_eq!(plan(s.list(), &ok_session(), t(2)), Plan::Idle);
+        // Once the author confirms a, a goes first and b follows it.
+        s.confirm("a", t(3)).unwrap();
+        assert_eq!(plan(s.list(), &ok_session(), t(3)), Plan::Send("a".into()));
+        s.transition("a", IntentState::Applied, None, t(4)).unwrap();
+        assert_eq!(plan(s.list(), &ok_session(), t(4)), Plan::Send("b".into()));
+    }
+
+    #[test]
+    fn a_later_change_on_the_same_person_does_not_overtake_an_earlier_one_that_waits() {
+        // Add A got a 503 an hour ago and retries in an hour; the author then asked to remove A.
+        let (_d, mut s) = store_with(vec![
+            new_intent(
+                "add",
+                IntentKind::AddPerson,
+                Some("a@x.com"),
+                None,
+                Some("member"),
+            ),
+            new_intent("rm", IntentKind::RemovePerson, Some("A@x.com"), None, None),
+            new_intent(
+                "other",
+                IntentKind::AddPerson,
+                Some("b@x.com"),
+                None,
+                Some("member"),
+            ),
+        ]);
+        let r = IntentResult {
+            outcome: None,
+            http_status: Some(503),
+            code: None,
+            hint: None,
+            message: None,
+            at: t(1),
+        };
+        s.transition("add", IntentState::Sending, None, t(1))
+            .unwrap();
+        s.transition("add", IntentState::Pending, None, t(1))
+            .unwrap();
+        s.record_attempt_result(
+            "add",
+            r,
+            Some(t(1) + ChronoDuration::hours(1)),
+            Some("transient"),
+        )
+        .unwrap();
+        // The unrelated person is sent; the removal is not.
+        assert_eq!(
+            plan(s.list(), &ok_session(), t(1)),
+            Plan::Send("other".into())
+        );
+        s.transition("other", IntentState::Applied, None, t(1))
+            .unwrap();
+        // Nothing else may go: the queue waits for the add's retry time.
+        assert_eq!(
+            plan(s.list(), &ok_session(), t(1)),
+            Plan::WaitUntil(t(1) + ChronoDuration::hours(1))
+        );
+        // After that time the add goes first, then the removal.
+        let later = t(1) + ChronoDuration::hours(1);
+        assert_eq!(
+            plan(s.list(), &ok_session(), later),
+            Plan::Send("add".into())
+        );
+        s.transition("add", IntentState::Applied, None, later)
+            .unwrap();
+        assert_eq!(
+            plan(s.list(), &ok_session(), later),
+            Plan::Send("rm".into())
+        );
+    }
+
+    #[test]
+    fn the_queue_wide_next_call_time_holds_everything_back() {
+        let (_d, s) = store_with(vec![
+            new_intent(
+                "a",
+                IntentKind::AddPerson,
+                Some("a@x.com"),
+                None,
+                Some("member"),
+            ),
+            new_intent(
+                "b",
+                IntentKind::AddPerson,
+                Some("b@x.com"),
+                None,
+                Some("member"),
+            ),
+        ]);
+        let until = t(1) + ChronoDuration::seconds(40);
+        assert_eq!(
+            super::plan(s.list(), &ok_session(), t(1), Some(until)),
+            Plan::WaitUntil(until)
+        );
+        // At the time it goes; a past time is ignored; nothing pending means idle.
+        assert_eq!(
+            super::plan(s.list(), &ok_session(), until, Some(until)),
+            Plan::Send("a".into())
+        );
+        assert_eq!(
+            super::plan(s.list(), &ok_session(), t(2), Some(until)),
+            Plan::Send("a".into())
+        );
+        assert_eq!(
+            super::plan(&[], &ok_session(), t(1), Some(until)),
+            Plan::Idle
+        );
     }
 
     // ---- dependents ----
