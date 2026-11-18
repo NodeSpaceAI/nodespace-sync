@@ -21,45 +21,150 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
-use serde_json::Value;
+use serde_json::{json, Value};
 
-/// `node_type` -> set of its `localOnly` property names, from the core schemas.
-/// Computed once. Only node types with at least one localOnly field appear.
-///
-/// Only *core* schemas are consulted — a user-defined schema that marks a field
-/// localOnly is not yet honored (none exist today; ADR-061 covers built-in types).
-fn local_only_fields() -> &'static HashMap<String, HashSet<String>> {
-    static MAP: OnceLock<HashMap<String, HashSet<String>>> = OnceLock::new();
-    MAP.get_or_init(|| {
-        let mut m: HashMap<String, HashSet<String>> = HashMap::new();
-        for schema in nodespace_core::models::core_schemas::get_core_schemas() {
-            let names: HashSet<String> = schema
+/// One resolved localOnly field: the declaring type and the field name. Core
+/// stores a subtype's properties in one bucket per declaring type
+/// (`properties["<declaring type>"][field]`), so a field declared on a base
+/// type lives in the base type's bucket even on a subtype node.
+type Declared = (String, String);
+
+/// A type's resolved `extends` chain (nearest first, itself included) and its
+/// effective localOnly fields (own and every ancestor's).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Entry {
+    chain: Vec<String>,
+    fields: Vec<Declared>,
+}
+
+/// `node_type` -> its [`Entry`]. Only types with a non-empty effective set appear.
+type LocalOnlyMap = HashMap<String, Entry>;
+
+/// A chain resolved at run time for a type the core schemas do not know (a
+/// user-defined or extension subtype): built from core's
+/// `NodeService::resolve_field_owners` (fields, owners, chain).
+pub type ResolvedChain = Entry;
+
+/// Build a [`ResolvedChain`] from `resolve_field_owners`' result.
+pub fn resolved_chain(
+    fields: &[nodespace_core::models::SchemaField],
+    owners: &HashMap<String, String>,
+    chain: Vec<String>,
+) -> ResolvedChain {
+    let fields = fields
+        .iter()
+        .filter(|f| f.local_only)
+        .filter_map(|f| owners.get(&f.name).map(|o| (o.clone(), f.name.clone())))
+        .collect();
+    Entry { chain, fields }
+}
+
+/// Build the effective localOnly map from `(type id, extends, localOnly field
+/// names)` rows. A cyclic or dangling `extends` stops the walk.
+fn build_map(schemas: &[(String, Option<String>, Vec<String>)]) -> LocalOnlyMap {
+    let by_id: HashMap<&str, &(String, Option<String>, Vec<String>)> =
+        schemas.iter().map(|s| (s.0.as_str(), s)).collect();
+    let mut m = LocalOnlyMap::new();
+    for (id, _, _) in schemas {
+        let mut seen: HashSet<&str> = HashSet::new();
+        let mut cur = Some(id.as_str());
+        let mut e = Entry::default();
+        while let Some(t) = cur {
+            if !seen.insert(t) {
+                break;
+            }
+            let Some(row) = by_id.get(t) else { break };
+            e.chain.push(row.0.clone());
+            for f in &row.2 {
+                e.fields.push((row.0.clone(), f.clone()));
+            }
+            cur = row.1.as_deref();
+        }
+        if !e.fields.is_empty() {
+            m.insert(id.clone(), e);
+        }
+    }
+    m
+}
+
+fn core_rows() -> Vec<(String, Option<String>, Vec<String>)> {
+    nodespace_core::models::core_schemas::get_core_schemas()
+        .into_iter()
+        .map(|schema| {
+            let names = schema
                 .fields
                 .iter()
                 .filter(|f| f.local_only)
                 .map(|f| f.name.clone())
                 .collect();
-            if !names.is_empty() {
-                m.insert(schema.envelope.id.clone(), names);
-            }
-        }
-        m
-    })
+            (schema.envelope.id.clone(), schema.extends.clone(), names)
+        })
+        .collect()
 }
 
-/// Remove `name` from a node's properties, whether the properties are flat
-/// (`{ "<field>": … }`, how PTY capture writes them) or type-namespaced
-/// (`{ "<type>": { "<field>": … } }`). No-op if the key is absent.
-fn remove_prop(properties: &mut Value, node_type: &str, name: &str) {
-    if let Some(obj) = properties.as_object_mut() {
-        obj.remove(name);
-        if let Some(inner) = obj.get_mut(node_type).and_then(|v| v.as_object_mut()) {
+/// Computed once from the core schemas, resolving `extends`.
+fn local_only_fields() -> &'static LocalOnlyMap {
+    static MAP: OnceLock<LocalOnlyMap> = OnceLock::new();
+    MAP.get_or_init(|| build_map(&core_rows()))
+}
+
+/// True if `node_type` is a core schema id, i.e. fully covered by the built-in
+/// map. Any other type (user-defined, extension) needs a run-time chain
+/// ([`resolved_chain`]) to have its inherited fields honoured.
+pub fn is_core_type(node_type: &str) -> bool {
+    static IDS: OnceLock<HashSet<String>> = OnceLock::new();
+    IDS.get_or_init(|| core_rows().into_iter().map(|r| r.0).collect())
+        .contains(node_type)
+}
+
+fn bucket_mut<'a>(
+    obj: &'a mut serde_json::Map<String, Value>,
+    k: &str,
+) -> Option<&'a mut serde_json::Map<String, Value>> {
+    obj.get_mut(k).and_then(|v| v.as_object_mut())
+}
+
+/// Remove `name` wherever a type with chain `chain` can carry it: the flat key,
+/// `props[s]` for every chain type `s` (own, intermediate, declaring), and the
+/// nested form `props[node_type][s]` core lifts into an ancestor bucket.
+fn remove_typed(properties: &mut Value, node_type: &str, chain: &[String], name: &str) {
+    let Some(obj) = properties.as_object_mut() else {
+        return;
+    };
+    obj.remove(name);
+    for s in chain {
+        if let Some(inner) = bucket_mut(obj, s) {
             inner.remove(name);
+        }
+        if s != node_type {
+            if let Some(own) = bucket_mut(obj, node_type) {
+                if let Some(nested) = bucket_mut(own, s) {
+                    nested.remove(name);
+                }
+            }
         }
     }
 }
 
-/// Read `name`'s value from a node's properties (flat or type-namespaced).
+/// Remove `props[declaring][name]` independent of the node's type (a dormant
+/// bucket survives a retype), and the nested form under any bucket.
+fn remove_by_declaring(properties: &mut Value, declaring: &str, name: &str) {
+    let Some(obj) = properties.as_object_mut() else {
+        return;
+    };
+    if let Some(inner) = bucket_mut(obj, declaring) {
+        inner.remove(name);
+    }
+    for (_, v) in obj.iter_mut() {
+        if let Some(nested) = v.as_object_mut().and_then(|o| bucket_mut(o, declaring)) {
+            nested.remove(name);
+        }
+    }
+}
+
+/// Read `name` from flat or the exact-type bucket (the forms a node's own type
+/// writes). A stored ancestor-bucket value is restored by the type-independent
+/// pass in [`reconcile_with`].
 fn get_prop(properties: &Value, node_type: &str, name: &str) -> Option<Value> {
     let obj = properties.as_object()?;
     if let Some(v) = obj.get(name) {
@@ -68,11 +173,11 @@ fn get_prop(properties: &Value, node_type: &str, name: &str) -> Option<Value> {
     obj.get(node_type)?.as_object()?.get(name).cloned()
 }
 
-/// Set `name` to `value` in a node's properties, mirroring where the type's other
-/// values live (type-namespaced if that object exists, else flat).
+/// Set `name` to `value`, mirroring where the type's other values live (its own
+/// bucket if it exists, else flat).
 fn set_prop(properties: &mut Value, node_type: &str, name: &str, value: Value) {
     if let Some(obj) = properties.as_object_mut() {
-        if let Some(inner) = obj.get_mut(node_type).and_then(|v| v.as_object_mut()) {
+        if let Some(inner) = bucket_mut(obj, node_type) {
             inner.insert(name.to_string(), value);
         } else {
             obj.insert(name.to_string(), value);
@@ -80,15 +185,102 @@ fn set_prop(properties: &mut Value, node_type: &str, name: &str, value: Value) {
     }
 }
 
-/// PUSH: strip every localOnly property from a node's outbound properties so it
-/// is never included in a sync push.
-pub fn strip_for_push(node_type: &str, properties: &mut Value) {
-    let Some(names) = local_only_fields().get(node_type) else {
-        return;
-    };
-    for name in names {
-        remove_prop(properties, node_type, name);
+/// The entry for `node_type`: the built-in one merged with a run-time chain.
+fn effective(map: &LocalOnlyMap, node_type: &str, extra: Option<&ResolvedChain>) -> Entry {
+    let mut e = map.get(node_type).cloned().unwrap_or_default();
+    if let Some(x) = extra {
+        for c in &x.chain {
+            if !e.chain.contains(c) {
+                e.chain.push(c.clone());
+            }
+        }
+        for f in &x.fields {
+            if !e.fields.contains(f) {
+                e.fields.push(f.clone());
+            }
+        }
     }
+    e
+}
+
+/// Every (declaring type, field) known anywhere, for the type-independent scrub.
+fn all_declared(map: &LocalOnlyMap, e: &Entry) -> Vec<Declared> {
+    let mut set: Vec<Declared> = Vec::new();
+    for d in map
+        .values()
+        .flat_map(|v| v.fields.iter())
+        .chain(e.fields.iter())
+    {
+        if !set.contains(d) {
+            set.push(d.clone());
+        }
+    }
+    set
+}
+
+fn strip_with(
+    map: &LocalOnlyMap,
+    node_type: &str,
+    properties: &mut Value,
+    extra: Option<&ResolvedChain>,
+) {
+    let e = effective(map, node_type, extra);
+    for (_, name) in &e.fields {
+        remove_typed(properties, node_type, &e.chain, name);
+    }
+    // Independent of the node's type: a retyped node keeps its old type's bucket.
+    for (declaring, name) in all_declared(map, &e) {
+        remove_by_declaring(properties, &declaring, &name);
+    }
+}
+
+fn reconcile_with(
+    map: &LocalOnlyMap,
+    node_type: &str,
+    incoming: &mut Value,
+    existing: Option<&Value>,
+    extra: Option<&ResolvedChain>,
+) {
+    let e = effective(map, node_type, extra);
+    for (_, name) in &e.fields {
+        remove_typed(incoming, node_type, &e.chain, name);
+        if let Some(local) = existing.and_then(|x| get_prop(x, node_type, name)) {
+            set_prop(incoming, node_type, name, local);
+        }
+    }
+    // Independent of the node's type (and of `existing`'s type): a foreign value
+    // in any known declaring bucket is dropped, the stored local one kept.
+    for (declaring, name) in all_declared(map, &e) {
+        remove_by_declaring(incoming, &declaring, &name);
+        let local = existing
+            .and_then(|x| x.get(&declaring))
+            .and_then(|b| b.get(&name))
+            .cloned();
+        if let Some(v) = local {
+            if let Some(obj) = incoming.as_object_mut() {
+                if let Some(inner) = bucket_mut(obj, &declaring) {
+                    inner.insert(name.clone(), v);
+                } else {
+                    obj.insert(declaring.clone(), json!({ name.clone(): v }));
+                }
+            }
+        }
+    }
+}
+
+/// PUSH: strip every localOnly property (own and inherited through `extends`)
+/// from a node's outbound properties so it is never included in a sync push.
+pub fn strip_for_push(node_type: &str, properties: &mut Value) {
+    strip_with(local_only_fields(), node_type, properties, None);
+}
+
+/// [`strip_for_push`] with a chain resolved at run time for a non-core type.
+pub fn strip_for_push_with_chain(
+    node_type: &str,
+    properties: &mut Value,
+    resolved: Option<&ResolvedChain>,
+) {
+    strip_with(local_only_fields(), node_type, properties, resolved);
 }
 
 /// PULL: reconcile an incoming node's properties before applying them locally.
@@ -97,15 +289,17 @@ pub fn strip_for_push(node_type: &str, properties: &mut Value) {
 /// (if it already exists) so a pulled edit to a synced field cannot clobber them.
 /// `existing` is the current local node's properties, if the node exists locally.
 pub fn reconcile_for_pull(node_type: &str, incoming: &mut Value, existing: Option<&Value>) {
-    let Some(names) = local_only_fields().get(node_type) else {
-        return;
-    };
-    for name in names {
-        remove_prop(incoming, node_type, name);
-        if let Some(local) = existing.and_then(|e| get_prop(e, node_type, name)) {
-            set_prop(incoming, node_type, name, local);
-        }
-    }
+    reconcile_with(local_only_fields(), node_type, incoming, existing, None);
+}
+
+/// [`reconcile_for_pull`] with a chain resolved at run time for a non-core type.
+pub fn reconcile_for_pull_with_chain(
+    node_type: &str,
+    incoming: &mut Value,
+    existing: Option<&Value>,
+    resolved: Option<&ResolvedChain>,
+) {
+    reconcile_with(local_only_fields(), node_type, incoming, existing, resolved);
 }
 
 #[cfg(test)]
@@ -196,5 +390,224 @@ mod tests {
             json!("MINE"),
             "local value wins over a foreign one"
         );
+    }
+
+    fn tool_chain() -> LocalOnlyMap {
+        build_map(&[
+            (
+                "tool".into(),
+                None,
+                vec!["enabled".into(), "approved_binding".into()],
+            ),
+            ("tool-cli".into(), Some("tool".into()), vec!["cwd".into()]),
+            ("tool-cli-x".into(), Some("tool-cli".into()), vec![]),
+            ("other".into(), None, vec![]),
+        ])
+    }
+
+    #[test]
+    fn push_strips_base_declared_field_for_subtype() {
+        let m = tool_chain();
+        let mut props = json!({
+            "tool": { "enabled": true, "approved_binding": "abc", "name": "t" },
+            "tool-cli": { "cwd": "/x", "command": "ls" },
+        });
+        strip_with(&m, "tool-cli", &mut props, None);
+        assert_eq!(props["tool"], json!({ "name": "t" }));
+        assert_eq!(props["tool-cli"], json!({ "command": "ls" }));
+    }
+
+    #[test]
+    fn push_strips_flat_and_two_level_chain() {
+        let m = tool_chain();
+        let mut props = json!({ "enabled": true, "tool": { "approved_binding": "a" }, "keep": 1 });
+        strip_with(&m, "tool-cli-x", &mut props, None);
+        assert_eq!(props, json!({ "tool": {}, "keep": 1 }));
+    }
+
+    #[test]
+    fn pull_ignores_foreign_base_field_and_keeps_local_for_subtype() {
+        let m = tool_chain();
+        let existing = json!({ "tool": { "enabled": false, "approved_binding": "mine" } });
+        let mut incoming = json!({
+            "tool": { "enabled": true, "approved_binding": "abc", "name": "n" },
+            "tool-cli": { "command": "ls" },
+        });
+        reconcile_with(&m, "tool-cli", &mut incoming, Some(&existing), None);
+        assert_eq!(incoming["tool"]["enabled"], json!(false));
+        assert_eq!(incoming["tool"]["approved_binding"], json!("mine"));
+        assert_eq!(incoming["tool"]["name"], json!("n"));
+        // No local node: the foreign values are dropped outright.
+        let mut incoming = json!({ "tool": { "enabled": true, "name": "n" } });
+        reconcile_with(&m, "tool-cli-x", &mut incoming, None, None);
+        assert_eq!(incoming, json!({ "tool": { "name": "n" } }));
+    }
+
+    #[test]
+    fn pull_restores_into_declaring_bucket_when_incoming_lacks_it() {
+        let m = tool_chain();
+        let existing = json!({ "tool": { "enabled": false } });
+        let mut incoming = json!({ "tool-cli": { "command": "ls" } });
+        reconcile_with(&m, "tool-cli", &mut incoming, Some(&existing), None);
+        assert_eq!(incoming["tool"]["enabled"], json!(false));
+    }
+
+    #[test]
+    fn build_map_survives_cycles_and_unknown_parents() {
+        let m = build_map(&[
+            ("a".into(), Some("b".into()), vec!["x".into()]),
+            ("b".into(), Some("a".into()), vec![]),
+            ("c".into(), Some("missing".into()), vec!["y".into()]),
+        ]);
+        assert_eq!(m["b"].fields, vec![("a".to_string(), "x".to_string())]);
+        assert_eq!(m["c"].fields.len(), 1);
+        assert!(!m.contains_key("unknown"));
+    }
+
+    #[test]
+    fn real_core_software_project_checkout_path_is_local() {
+        // `checkout_path` is declared on `software-project` (which extends
+        // `project`); it must still be stripped/kept for that subtype.
+        let mut props =
+            json!({ "software-project": { "checkout_path": "/Users/me/x", "title": "p" } });
+        strip_for_push("software-project", &mut props);
+        assert!(props["software-project"].get("checkout_path").is_none());
+        assert_eq!(props["software-project"]["title"], json!("p"));
+        let existing = json!({ "software-project": { "checkout_path": "/mine" } });
+        let mut incoming = json!({ "software-project": { "checkout_path": "/theirs" } });
+        reconcile_for_pull("software-project", &mut incoming, Some(&existing));
+        assert_eq!(
+            incoming["software-project"]["checkout_path"],
+            json!("/mine")
+        );
+        // The base type declares none: unaffected.
+        let mut props = json!({ "project": { "checkout_path": "kept" } });
+        strip_for_push("project", &mut props);
+        assert_eq!(props["project"]["checkout_path"], json!("kept"));
+    }
+
+    fn mid_chain() -> LocalOnlyMap {
+        build_map(&[
+            ("base".into(), None, vec!["enabled".into()]),
+            ("mid".into(), Some("base".into()), vec![]),
+            ("leaf".into(), Some("mid".into()), vec![]),
+            ("text".into(), None, vec![]),
+        ])
+    }
+
+    #[test]
+    fn nested_ancestor_form_is_dropped_on_pull_with_and_without_local() {
+        let m = tool_chain();
+        let existing = json!({ "tool": { "enabled": false } });
+        let mut incoming =
+            json!({ "tool-cli": { "tool": { "enabled": true, "approved_binding": "fp" } } });
+        reconcile_with(&m, "tool-cli", &mut incoming, Some(&existing), None);
+        assert_eq!(incoming["tool-cli"]["tool"], json!({}));
+        assert_eq!(incoming["tool"]["enabled"], json!(false));
+        // New tool from a peer: nothing may remain anywhere.
+        let mut incoming =
+            json!({ "tool-cli": { "tool": { "enabled": true, "approved_binding": "fp" } } });
+        reconcile_with(&m, "tool-cli", &mut incoming, None, None);
+        assert_eq!(incoming, json!({ "tool-cli": { "tool": {} } }));
+    }
+
+    #[test]
+    fn intermediate_bucket_is_dropped_on_three_level_chain() {
+        let m = mid_chain();
+        let mut incoming =
+            json!({ "mid": { "enabled": true }, "leaf": { "base": { "enabled": true } } });
+        reconcile_with(&m, "leaf", &mut incoming, None, None);
+        assert_eq!(incoming, json!({ "mid": {}, "leaf": { "base": {} } }));
+        let mut props =
+            json!({ "mid": { "enabled": true }, "leaf": { "base": { "enabled": true } } });
+        strip_with(&m, "leaf", &mut props, None);
+        assert_eq!(props, json!({ "mid": {}, "leaf": { "base": {} } }));
+    }
+
+    #[test]
+    fn nested_intermediate_and_foreign_bucket_forms_are_dropped() {
+        let m = mid_chain();
+        let mut props = json!({ "leaf": { "mid": { "enabled": true, "k": 1 } } });
+        strip_with(&m, "leaf", &mut props, None);
+        assert_eq!(props, json!({ "leaf": { "mid": { "k": 1 } } }));
+        // Under an unrelated type's bucket on a row of a type with no entry.
+        let mut incoming = json!({ "text": { "base": { "enabled": true } } });
+        reconcile_with(&m, "text", &mut incoming, None, None);
+        assert_eq!(incoming, json!({ "text": { "base": {} } }));
+    }
+
+    #[test]
+    fn flat_local_value_is_kept_for_an_inherited_field() {
+        let m = tool_chain();
+        let existing = json!({ "enabled": false });
+        let mut incoming = json!({ "tool": { "enabled": true } });
+        reconcile_with(&m, "tool-cli", &mut incoming, Some(&existing), None);
+        assert_eq!(incoming["enabled"], json!(false));
+        assert!(incoming["tool"].get("enabled").is_none());
+    }
+
+    #[test]
+    fn nested_form_is_stripped_on_push() {
+        let m = tool_chain();
+        let mut props = json!({ "tool-cli": { "tool": { "enabled": true, "x": 1 } } });
+        strip_with(&m, "tool-cli", &mut props, None);
+        assert_eq!(props, json!({ "tool-cli": { "tool": { "x": 1 } } }));
+    }
+
+    #[test]
+    fn retyped_node_push_strips_dormant_declaring_bucket() {
+        let m = tool_chain();
+        let mut props =
+            json!({ "tool": { "enabled": true, "approved_binding": "a", "name": "n" } });
+        strip_with(&m, "text", &mut props, None);
+        assert_eq!(props, json!({ "tool": { "name": "n" } }));
+    }
+
+    #[test]
+    fn foreign_tool_bucket_on_a_text_row_is_dropped_and_local_kept_on_pull() {
+        let m = tool_chain();
+        let existing = json!({ "tool": { "enabled": false, "approved_binding": "mine" } });
+        let mut incoming =
+            json!({ "tool": { "enabled": true, "approved_binding": "x", "name": "n" } });
+        reconcile_with(&m, "text", &mut incoming, Some(&existing), None);
+        assert_eq!(
+            incoming["tool"],
+            json!({ "enabled": false, "approved_binding": "mine", "name": "n" })
+        );
+        let mut incoming = json!({ "tool": { "enabled": true } });
+        reconcile_with(&m, "text", &mut incoming, None, None);
+        assert_eq!(incoming, json!({ "tool": {} }));
+    }
+
+    #[test]
+    fn run_time_chain_covers_a_user_defined_subtype() {
+        // `my-tool` is not a core type; its chain came from the database.
+        let m = tool_chain();
+        let rc = Entry {
+            chain: vec!["my-tool".into(), "tool-cli".into(), "tool".into()],
+            fields: vec![("tool".into(), "enabled".into())],
+        };
+        let mut props = json!({ "my-tool": { "tool": { "enabled": true } }, "tool": { "enabled": true }, "enabled": true });
+        strip_with(&m, "my-tool", &mut props, Some(&rc));
+        assert_eq!(props, json!({ "my-tool": { "tool": {} }, "tool": {} }));
+        let existing = json!({ "tool": { "enabled": false } });
+        let mut incoming = json!({ "my-tool": { "enabled": true, "tool": { "enabled": true } } });
+        reconcile_with(&m, "my-tool", &mut incoming, Some(&existing), Some(&rc));
+        assert_eq!(incoming["my-tool"], json!({ "tool": {} }));
+        assert_eq!(incoming["tool"]["enabled"], json!(false));
+        // A field declared on the user type itself, with no built-in entry at all.
+        let rc2 = Entry {
+            chain: vec!["mine".into()],
+            fields: vec![("mine".into(), "secret".into())],
+        };
+        let mut incoming = json!({ "mine": { "secret": "x", "k": 1 } });
+        reconcile_with(&m, "mine", &mut incoming, None, Some(&rc2));
+        assert_eq!(incoming, json!({ "mine": { "k": 1 } }));
+    }
+
+    #[test]
+    fn is_core_type_distinguishes_user_types() {
+        assert!(is_core_type("text"));
+        assert!(!is_core_type("my-custom-tool"));
     }
 }
