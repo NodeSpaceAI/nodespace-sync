@@ -74,13 +74,13 @@
 
 use std::collections::HashSet;
 use std::fmt;
-use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::membership_answer::MembershipAnswer;
+use crate::private_file::{path_part_ok, WriteOutcome};
 
 /// The format version this code writes and reads.
 pub const FORMAT_VERSION: u32 = 1;
@@ -97,7 +97,7 @@ pub const MAX_ADDRESS_LEN: usize = 320;
 /// Longest accepted id, role, person id, code, hint, outcome or error kind.
 pub const MAX_FIELD_LEN: usize = 128;
 /// Longest user or database id in a file name.
-pub const MAX_PATH_PART_LEN: usize = 64;
+pub use crate::private_file::MAX_PATH_PART_LEN;
 /// Longest stored cloud message (characters).
 pub const MAX_MESSAGE_LEN: usize = 500;
 
@@ -367,16 +367,6 @@ struct FileBody {
     intents: Vec<Intent>,
 }
 
-/// A user or database id fit for a file name: `[A-Za-z0-9_-]`, 1 to
-/// [`MAX_PATH_PART_LEN`] bytes. No `.`, so the separator between the two parts cannot
-/// occur inside either.
-fn path_part_ok(v: &str) -> bool {
-    !v.is_empty()
-        && v.len() <= MAX_PATH_PART_LEN
-        && v.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-}
-
 fn check_parts(user_id: &str, db_id: &str) -> Result<(), IntentError> {
     for (what, v) in [("user id", user_id), ("database id", db_id)] {
         if !path_part_ok(v) {
@@ -403,33 +393,7 @@ fn temp_prefix(user_id: &str, db_id: &str) -> String {
 
 /// Remove this store's stale temp files (a crash between create and rename leaves one).
 fn sweep_temp_files(state_root: &Path, user_id: &str, db_id: &str) -> Result<(), IntentError> {
-    let prefix = temp_prefix(user_id, db_id);
-    let rd = match std::fs::read_dir(state_root) {
-        Ok(rd) => rd,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(io(&e)),
-    };
-    for entry in rd.flatten() {
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        // The prefix alone is not enough: another store's MAIN file can begin with it
-        // (user `tmp-u` owns `membership-intents-tmp-u.d.json`, which starts with the temp
-        // prefix of user `u`). The builder always ends a temp file in `.tmp`, and main and
-        // `.corrupt` names never do. Only regular files are removed (not a directory, not a
-        // symlink), so a stray entry cannot make open fail or redirect the delete.
-        if !(name.starts_with(&prefix) && name.ends_with(".tmp")) {
-            continue;
-        }
-        if !entry.file_type().is_ok_and(|t| t.is_file()) {
-            continue;
-        }
-        match std::fs::remove_file(entry.path()) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(io(&e)),
-        }
-    }
-    Ok(())
+    crate::private_file::sweep_temp(state_root, &temp_prefix(user_id, db_id)).map_err(|e| io(&e))
 }
 
 /// Delete the intent file, its quarantined copy and its stale temp files (unbind, removal,
@@ -454,16 +418,6 @@ fn corrupt_path(path: &Path) -> PathBuf {
 
 fn io(e: &std::io::Error) -> IntentError {
     IntentError::Io(e.to_string())
-}
-
-/// What a successful write achieved.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum WriteOutcome {
-    /// Renamed into place and the directory entry flushed.
-    Durable,
-    /// Renamed into place, but flushing the directory failed. The new file is what a
-    /// reader sees now; only its survival of a power loss right now is in doubt.
-    DirectorySyncFailed,
 }
 
 /// The durable queue. Every mutating method persists before it returns and leaves the
@@ -990,27 +944,12 @@ enum ReadError {
 /// handle (no separate size check that could race the read) and tightens the file to
 /// `0600` on unix.
 fn read_file(path: &Path, user_id: &str, db_id: &str) -> Result<Option<FileBody>, ReadError> {
-    let file = match std::fs::File::open(path) {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(ReadError::Io(io(&e))),
+    let bytes = match crate::private_file::read_bounded(path, MAX_FILE_BYTES) {
+        Ok(None) => return Ok(None),
+        Ok(Some(b)) => b,
+        Err(crate::private_file::BoundedRead::TooLarge) => return Err(ReadError::Corrupt),
+        Err(crate::private_file::BoundedRead::Io(e)) => return Err(ReadError::Io(io(&e))),
     };
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let meta = file.metadata().map_err(|e| ReadError::Io(io(&e)))?;
-        if meta.permissions().mode() & 0o777 != 0o600 {
-            file.set_permissions(std::fs::Permissions::from_mode(0o600))
-                .map_err(|e| ReadError::Io(io(&e)))?;
-        }
-    }
-    let mut bytes = Vec::new();
-    file.take(MAX_FILE_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| ReadError::Io(io(&e)))?;
-    if bytes.len() as u64 > MAX_FILE_BYTES {
-        return Err(ReadError::Corrupt);
-    }
     // Read the version alone first, so a newer format is refused rather than quarantined.
     #[derive(Deserialize)]
     struct Probe {
@@ -1080,17 +1019,7 @@ fn write_private_atomic(
     user_id: &str,
     db_id: &str,
 ) -> std::io::Result<WriteOutcome> {
-    write_private_atomic_with(path, data, user_id, db_id, sync_dir)
-}
-
-#[cfg(unix)]
-fn sync_dir(dir: &Path) -> std::io::Result<()> {
-    std::fs::File::open(dir).and_then(|f| f.sync_all())
-}
-
-#[cfg(not(unix))]
-fn sync_dir(_dir: &Path) -> std::io::Result<()> {
-    Ok(())
+    write_private_atomic_with(path, data, user_id, db_id, crate::private_file::sync_dir)
 }
 
 fn write_private_atomic_with(
@@ -1100,26 +1029,7 @@ fn write_private_atomic_with(
     db_id: &str,
     sync_directory: impl FnOnce(&Path) -> std::io::Result<()>,
 ) -> std::io::Result<WriteOutcome> {
-    let parent = path.parent().ok_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::InvalidInput, "no parent directory")
-    })?;
-    let mut tmp = tempfile::Builder::new()
-        .prefix(&temp_prefix(user_id, db_id))
-        .suffix(".tmp")
-        .tempfile_in(parent)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        tmp.as_file()
-            .set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    }
-    tmp.write_all(data)?;
-    tmp.as_file().sync_all()?;
-    tmp.persist(path).map_err(|e| e.error)?;
-    Ok(match sync_directory(parent) {
-        Ok(()) => WriteOutcome::Durable,
-        Err(_) => WriteOutcome::DirectorySyncFailed,
-    })
+    crate::private_file::write_atomic(path, data, &temp_prefix(user_id, db_id), sync_directory)
 }
 
 #[cfg(test)]
