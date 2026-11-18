@@ -17,7 +17,9 @@
 //!   user and database, versioned, written atomically with mode `0600` (it holds other
 //!   people's addresses). Both ids are allow-listed (`[A-Za-z0-9_-]`, 64 bytes at most) and
 //!   repeated in the body together with the tenant schema the reads were made against; a
-//!   file whose ids or schema differ (another workspace bound to the same local database) is
+//!   file whose ids or schema differ (another workspace bound to the same local database), or
+//!   whose account differs (another person signed in on this device: the list is what ONE
+//!   account may see), or that has no account (written before the field existed), is
 //!   ignored and overwritten.
 //! - The file is a cache, so a file that cannot be read back (invalid JSON, over the size
 //!   bound, a field over its bound, a wrong id) reads as empty and is replaced by the next
@@ -124,6 +126,10 @@ struct FileBody {
     user_id: String,
     database_id: String,
     schema: String,
+    /// The account whose reads these are (the people list is what that account may see).
+    /// A file written before this field existed reads as "unknown account": empty for everyone.
+    #[serde(default)]
+    account: String,
     people: Option<CachedRead<PersonRow>>,
     roster: Option<CachedRead<RosterRow>>,
 }
@@ -153,6 +159,19 @@ fn check_schema(schema: &str) -> Result<(), CacheError> {
     Ok(())
 }
 
+/// The account the reads belong to: non-empty, bounded, no control characters.
+fn check_account(account: &str) -> Result<(), CacheError> {
+    if account.trim().is_empty()
+        || account.len() > MAX_FIELD_LEN
+        || account.chars().any(char::is_control)
+    {
+        return Err(CacheError::Invalid(
+            "account is empty, too long or has control characters".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn temp_prefix(user_id: &str, db_id: &str) -> String {
     format!("membership-reads-tmp-{user_id}.{db_id}.")
 }
@@ -167,10 +186,12 @@ pub fn load(
     user_id: &str,
     db_id: &str,
     schema: &str,
+    account: &str,
 ) -> Result<ReadCache, CacheError> {
     let path = cache_path(state_root, user_id, db_id)?;
     check_schema(schema)?;
-    Ok(read_body(&path, user_id, db_id, schema)?
+    check_account(account)?;
+    Ok(read_body(&path, user_id, db_id, schema, account)?
         .map(|b| ReadCache {
             people: b.people,
             roster: b.roster,
@@ -184,11 +205,12 @@ pub fn record_people(
     user_id: &str,
     db_id: &str,
     schema: &str,
+    account: &str,
     rows: Vec<PersonRow>,
     now: DateTime<Utc>,
 ) -> Result<(), CacheError> {
     let rows = rows.into_iter().map(clamp_person).collect::<Vec<_>>();
-    record(state_root, user_id, db_id, schema, |body| {
+    record(state_root, user_id, db_id, schema, account, |body| {
         body.people = (rows.len() <= MAX_ROWS).then_some(CachedRead { read_at: now, rows });
         body.people.is_some()
     })
@@ -200,11 +222,12 @@ pub fn record_roster(
     user_id: &str,
     db_id: &str,
     schema: &str,
+    account: &str,
     rows: Vec<RosterRow>,
     now: DateTime<Utc>,
 ) -> Result<(), CacheError> {
     let rows = rows.into_iter().map(clamp_roster).collect::<Vec<_>>();
-    record(state_root, user_id, db_id, schema, |body| {
+    record(state_root, user_id, db_id, schema, account, |body| {
         body.roster = (rows.len() <= MAX_ROWS).then_some(CachedRead { read_at: now, rows });
         body.roster.is_some()
     })
@@ -228,16 +251,19 @@ fn record(
     user_id: &str,
     db_id: &str,
     schema: &str,
+    account: &str,
     set: impl FnOnce(&mut FileBody) -> bool,
 ) -> Result<(), CacheError> {
     let path = cache_path(state_root, user_id, db_id)?;
     check_schema(schema)?;
+    check_account(account)?;
     let _guard = WRITE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    let mut body = read_body(&path, user_id, db_id, schema)?.unwrap_or(FileBody {
+    let mut body = read_body(&path, user_id, db_id, schema, account)?.unwrap_or(FileBody {
         version: FORMAT_VERSION,
         user_id: user_id.to_string(),
         database_id: db_id.to_string(),
         schema: schema.to_string(),
+        account: account.to_string(),
         people: None,
         roster: None,
     });
@@ -274,6 +300,7 @@ fn read_body(
     user_id: &str,
     db_id: &str,
     schema: &str,
+    account: &str,
 ) -> Result<Option<FileBody>, CacheError> {
     let bytes = match private_file::read_bounded(path, MAX_FILE_BYTES) {
         Ok(None) | Err(BoundedRead::TooLarge) => return Ok(None),
@@ -301,6 +328,7 @@ fn read_body(
     if body.user_id != user_id
         || body.database_id != db_id
         || body.schema != schema
+        || body.account != account
         || !body_in_bounds(&body)
     {
         return Ok(None);
@@ -365,10 +393,11 @@ mod tests {
     use tempfile::tempdir;
 
     const SCHEMA: &str = "tenant_a";
+    const ACCOUNT: &str = "acct-1";
 
     // The tests below read and write for one schema; these shadow the public functions.
     fn load(root: &Path, u: &str, d: &str) -> Result<ReadCache, CacheError> {
-        super::load(root, u, d, SCHEMA)
+        super::load(root, u, d, SCHEMA, ACCOUNT)
     }
     fn record_people(
         root: &Path,
@@ -377,7 +406,7 @@ mod tests {
         rows: Vec<PersonRow>,
         now: DateTime<Utc>,
     ) -> Result<(), CacheError> {
-        super::record_people(root, u, d, SCHEMA, rows, now)
+        super::record_people(root, u, d, SCHEMA, ACCOUNT, rows, now)
     }
     fn record_roster(
         root: &Path,
@@ -386,7 +415,7 @@ mod tests {
         rows: Vec<RosterRow>,
         now: DateTime<Utc>,
     ) -> Result<(), CacheError> {
-        super::record_roster(root, u, d, SCHEMA, rows, now)
+        super::record_roster(root, u, d, SCHEMA, ACCOUNT, rows, now)
     }
 
     fn t(day: i64) -> DateTime<Utc> {
@@ -559,7 +588,7 @@ mod tests {
         );
         // Another workspace bound to the same database: a different schema.
         assert_eq!(
-            super::load(dir.path(), "uid-1", "db-1", "tenant_b").unwrap(),
+            super::load(dir.path(), "uid-1", "db-1", "tenant_b", ACCOUNT).unwrap(),
             ReadCache::default()
         );
         super::record_roster(
@@ -567,11 +596,12 @@ mod tests {
             "uid-1",
             "db-1",
             "tenant_b",
+            ACCOUNT,
             vec![member("n@x.com")],
             t(3),
         )
         .unwrap();
-        let c = super::load(dir.path(), "uid-1", "db-1", "tenant_b").unwrap();
+        let c = super::load(dir.path(), "uid-1", "db-1", "tenant_b", ACCOUNT).unwrap();
         assert!(
             c.people.is_none(),
             "tenant_a's people must not carry into tenant_b"
@@ -588,8 +618,8 @@ mod tests {
     fn an_unreadable_file_reads_empty_and_the_next_record_replaces_it() {
         for junk in [
             b"{not json".to_vec(),
-            br#"{"version":0,"user_id":"uid-1","database_id":"db-1","schema":"tenant_a","people":null,"roster":null}"#.to_vec(),
-            br#"{"version":1,"user_id":"uid-1","database_id":"db-1","schema":"tenant_a","people":"x","roster":null}"#.to_vec(),
+            br#"{"version":0,"user_id":"uid-1","database_id":"db-1","schema":"tenant_a","account":"acct-1","people":null,"roster":null}"#.to_vec(),
+            br#"{"version":1,"user_id":"uid-1","database_id":"db-1","schema":"tenant_a","account":"acct-1","people":"x","roster":null}"#.to_vec(),
         ] {
             let dir = tempdir().unwrap();
             std::fs::write(path(dir.path()), &junk).unwrap();
@@ -602,7 +632,7 @@ mod tests {
     #[test]
     fn an_oversize_file_reads_empty() {
         let dir = tempdir().unwrap();
-        let mut big = br#"{"version":1,"user_id":"uid-1","database_id":"db-1","schema":"tenant_a","people":null,"roster":null}"#.to_vec();
+        let mut big = br#"{"version":1,"user_id":"uid-1","database_id":"db-1","schema":"tenant_a","account":"acct-1","people":null,"roster":null}"#.to_vec();
         big.resize((MAX_FILE_BYTES + 1) as usize, b' ');
         std::fs::write(path(dir.path()), &big).unwrap();
         // Replace a would-be hit: with a people snapshot inside the padding bound it would load.
@@ -613,9 +643,11 @@ mod tests {
         // Exactly at the bound the same body is read.
         big.truncate(MAX_FILE_BYTES as usize);
         std::fs::write(path(dir.path()), &big).unwrap();
-        assert!(read_body(&path(dir.path()), "uid-1", "db-1", SCHEMA)
-            .unwrap()
-            .is_some());
+        assert!(
+            read_body(&path(dir.path()), "uid-1", "db-1", SCHEMA, ACCOUNT)
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[test]
@@ -724,6 +756,7 @@ mod tests {
                 user_id: "uid-1".into(),
                 database_id: "db-1".into(),
                 schema: SCHEMA.into(),
+                account: ACCOUNT.into(),
                 people: Some(CachedRead {
                     read_at: t(1),
                     rows: people,
@@ -824,10 +857,12 @@ mod tests {
         }
         for schema in ["", "  ", "t\n", &"s".repeat(MAX_FIELD_LEN + 1)] {
             assert!(matches!(
-                super::load(dir.path(), "u", "d", schema),
+                super::load(dir.path(), "u", "d", schema, ACCOUNT),
                 Err(CacheError::Invalid(_))
             ));
-            assert!(super::record_roster(dir.path(), "u", "d", schema, vec![], t(0)).is_err());
+            assert!(
+                super::record_roster(dir.path(), "u", "d", schema, ACCOUNT, vec![], t(0)).is_err()
+            );
         }
     }
 
@@ -878,5 +913,61 @@ mod tests {
             member("secret@example.com")
         );
         assert!(!shown.contains("secret@example.com"), "{shown}");
+    }
+
+    #[test]
+    fn another_accounts_cache_and_an_old_file_without_an_account_read_empty() {
+        let dir = tempdir().unwrap();
+        record_people(
+            dir.path(),
+            "uid-1",
+            "db-1",
+            vec![person("a@x.com", "owner")],
+            t(1),
+        )
+        .unwrap();
+        // Another account signed in on this device sees nothing of it, and its own record
+        // replaces the file.
+        assert_eq!(
+            super::load(dir.path(), "uid-1", "db-1", SCHEMA, "acct-2").unwrap(),
+            ReadCache::default()
+        );
+        super::record_roster(
+            dir.path(),
+            "uid-1",
+            "db-1",
+            SCHEMA,
+            "acct-2",
+            vec![member("z@x.com")],
+            t(2),
+        )
+        .unwrap();
+        assert!(
+            load(dir.path(), "uid-1", "db-1").unwrap().roster.is_none(),
+            "the first account's file is gone"
+        );
+        assert!(super::load(dir.path(), "uid-1", "db-1", SCHEMA, "acct-2")
+            .unwrap()
+            .roster
+            .is_some());
+        // A file from before the account was recorded is "unknown account": empty for everyone.
+        std::fs::write(
+            path(dir.path()),
+            br#"{"version":1,"user_id":"uid-1","database_id":"db-1","schema":"tenant_a","people":{"read_at":"2026-11-01T00:00:00Z","rows":[]},"roster":null}"#,
+        )
+        .unwrap();
+        for acct in ["acct-1", "acct-2"] {
+            assert_eq!(
+                super::load(dir.path(), "uid-1", "db-1", SCHEMA, acct).unwrap(),
+                ReadCache::default()
+            );
+        }
+        // No account, no cache.
+        for bad in ["", "  ", "a\nb"] {
+            assert!(matches!(
+                super::load(dir.path(), "uid-1", "db-1", SCHEMA, bad),
+                Err(CacheError::Invalid(_))
+            ));
+        }
     }
 }

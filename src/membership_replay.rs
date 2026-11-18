@@ -377,9 +377,10 @@ pub fn judge(intent: &Intent, answer: &MembershipAnswer, cloud_outcome: Option<&
             recheck_status: false,
         },
         AnswerClass::Refused(Refusal::NotFound) => match intent.kind {
-            IntentKind::RemovePerson
-            | IntentKind::RemovePersonById
-            | IntentKind::RemoveFromTenant => Verdict::AlreadyInEffect {
+            // The person is gone: removing them is done. (Not for `remove_from_tenant`, which
+            // deactivates the identity only: "no identity" there can mean a person who never
+            // signed in, whose allow-list entry is still active, so it stays a refusal.)
+            IntentKind::RemovePerson | IntentKind::RemovePersonById => Verdict::AlreadyInEffect {
                 outcome: "already_removed",
             },
             IntentKind::SetTenantRole => Verdict::Refused {
@@ -1321,16 +1322,32 @@ mod tests {
                 None,
                 t(0),
             ),
+        ] {
+            assert_eq!(
+                judge(&kind_intent, &nf, None, 0),
+                Verdict::AlreadyInEffect {
+                    outcome: "already_removed"
+                }
+            );
+        }
+        // `remove_from_tenant` and a leave stay refusals: no identity does not mean no entry.
+        for kind_intent in [
             mk(
                 new_intent("i", IntentKind::RemoveFromTenant, None, Some("p"), None),
+                None,
+                t(0),
+            ),
+            mk(
+                new_intent("i", IntentKind::LeaveTenant, None, None, None),
                 None,
                 t(0),
             ),
         ] {
             assert_eq!(
                 judge(&kind_intent, &nf, None, 0),
-                Verdict::AlreadyInEffect {
-                    outcome: "already_removed"
+                Verdict::Refused {
+                    reason: RefuseReason::NoLongerInWorkspace,
+                    recheck_status: false
                 }
             );
         }

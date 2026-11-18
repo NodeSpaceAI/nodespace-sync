@@ -130,10 +130,11 @@ impl tower::Service<http::Request<tonic::body::BoxBody>> for FakeService {
                     "add_person",
                     format!("{}|{}", r.email, r.role),
                     AddPersonResponse {
-                        outcome: "added".into(),
+                        outcome: state_outcome(&r.email, "added"),
                         email: r.email.to_lowercase(),
                         role: r.role,
                         person_node_id: "p-2".into(),
+                        intent_state: state_of(&r.email),
                         ..Default::default()
                     }
                 ))
@@ -148,7 +149,8 @@ impl tower::Service<http::Request<tonic::body::BoxBody>> for FakeService {
                         "remove_person",
                         r.email.clone(),
                         RemovePersonResponse {
-                            outcome: "removed".into(),
+                            outcome: state_outcome(&r.email, "removed"),
+                            intent_state: state_of(&r.email),
                             email: r.email,
                             person_node_id: "p-2".into(),
                             ..Default::default()
@@ -162,6 +164,7 @@ impl tower::Service<http::Request<tonic::body::BoxBody>> for FakeService {
                     format!("{}|{}", r.person_id, r.role),
                     MembershipAck {
                         detail: "ok".into(),
+                        intent_state: state_of(&r.person_id),
                         ..Default::default()
                     }
                 ))
@@ -173,6 +176,31 @@ impl tower::Service<http::Request<tonic::body::BoxBody>> for FakeService {
                 })
             }
         }
+    }
+}
+
+/// The intent state the fake daemon answers for a target named like `pending-...`,
+/// `held-...` or `cancelled-...`; anything else was applied.
+fn state_of(target: &str) -> String {
+    let t = target.to_lowercase();
+    for (prefix, state) in [
+        ("pending", "pending"),
+        ("held", "needs_confirmation"),
+        ("cancelled", "cancelled"),
+        ("sending", "sending"),
+    ] {
+        if t.starts_with(prefix) {
+            return state.into();
+        }
+    }
+    "applied".into()
+}
+
+fn state_outcome(target: &str, applied: &str) -> String {
+    match state_of(target).as_str() {
+        "applied" => applied.into(),
+        "pending" | "sending" => "queued".into(),
+        other => other.into(),
     }
 }
 
@@ -311,5 +339,57 @@ async fn every_people_command_fails_cleanly_before_the_daemon_is_connected() {
     assert_eq!(
         people::set_person_role(handle, "p".into(), "member".into()).await,
         Err(none)
+    );
+}
+
+#[tokio::test]
+async fn a_change_that_was_only_saved_held_or_cancelled_is_an_error_not_a_success() {
+    let (_fake, app) = connected();
+    for (target, want) in [
+        ("pending@example.com", "not been sent yet"),
+        ("sending@example.com", "not been sent yet"),
+        ("held@example.com", "needs your confirmation"),
+        ("cancelled@example.com", "cancelled"),
+    ] {
+        let e = crate::people::add_person(app.clone(), target.into(), "member".into())
+            .await
+            .unwrap_err();
+        assert!(e.contains(want), "add {target}: {e}");
+        assert!(
+            target != "pending@example.com" || e.contains("not in the workspace yet"),
+            "{e}"
+        );
+        let e = crate::people::remove_person(app.clone(), target.into())
+            .await
+            .unwrap_err();
+        assert!(e.contains(want), "remove {target}: {e}");
+        assert!(
+            target != "pending@example.com" || e.contains("still has access"),
+            "{e}"
+        );
+        let e = crate::people::set_person_role(app.clone(), target.into(), "member".into())
+            .await
+            .unwrap_err();
+        assert!(e.contains(want), "role {target}: {e}");
+        assert!(
+            target != "pending@example.com" || e.contains("role has not changed"),
+            "{e}"
+        );
+    }
+    // An applied change is a success, as before.
+    assert!(
+        crate::people::add_person(app.clone(), "ok@example.com".into(), "member".into())
+            .await
+            .is_ok()
+    );
+    assert!(
+        crate::people::remove_person(app.clone(), "ok@example.com".into())
+            .await
+            .is_ok()
+    );
+    assert!(
+        crate::people::set_person_role(app, "p-1".into(), "member".into())
+            .await
+            .is_ok()
     );
 }

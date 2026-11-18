@@ -582,6 +582,7 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
         // `list_tenant_members` RPC — the cloud gates who may read it.
         let schema = self.active_schema().await;
         let db_id = self.active_or_default_db_id().await;
+        let account = self.caller_uid().await;
         let body = self
             .membership_call_for_schema(&schema, "list_tenant_members", serde_json::json!({}))
             .await?;
@@ -598,9 +599,22 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
                 status: m.status.clone(),
             })
             .collect();
-        self.cache_read(&db_id, &schema, move |root, user, db, schema| {
-            membership_read_cache::record_roster(root, user, db, schema, cached, Utc::now())
-        })
+        self.cache_read(
+            account.as_deref(),
+            &db_id,
+            &schema,
+            move |root, user, db, schema, who| {
+                membership_read_cache::record_roster(
+                    root,
+                    user,
+                    db,
+                    schema,
+                    who,
+                    cached,
+                    Utc::now(),
+                )
+            },
+        )
         .await;
         Ok(Response::new(ListTenantMembersResponse { members }))
     }
@@ -821,6 +835,7 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
     ) -> Result<Response<ListPeopleResponse>, Status> {
         let schema = self.active_schema().await;
         let db_id = self.active_or_default_db_id().await;
+        let account = self.caller_uid().await;
         let body = self
             .membership_call_for_schema(&schema, "list_people", serde_json::json!({}))
             .await?;
@@ -848,9 +863,22 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
                 person_node_id: p.person_node_id.clone(),
             })
             .collect();
-        self.cache_read(&db_id, &schema, move |root, user, db, schema| {
-            membership_read_cache::record_people(root, user, db, schema, cached, Utc::now())
-        })
+        self.cache_read(
+            account.as_deref(),
+            &db_id,
+            &schema,
+            move |root, user, db, schema, who| {
+                membership_read_cache::record_people(
+                    root,
+                    user,
+                    db,
+                    schema,
+                    who,
+                    cached,
+                    Utc::now(),
+                )
+            },
+        )
         .await;
         Ok(Response::new(ListPeopleResponse { people }))
     }
@@ -2418,18 +2446,24 @@ impl CloudSyncSvc {
     /// so a switch that lands mid-read cannot file the snapshot under another database). Best effort: a
     /// failure is logged (no addresses) and never fails the read it follows. Call it only
     /// after a read that succeeded and decoded.
-    async fn cache_read<F>(&self, db_id: &str, schema: &str, write: F)
+    async fn cache_read<F>(&self, account: Option<&str>, db_id: &str, schema: &str, write: F)
     where
-        F: FnOnce(&Path, &str, &str, &str) -> Result<(), membership_read_cache::CacheError>
+        F: FnOnce(&Path, &str, &str, &str, &str) -> Result<(), membership_read_cache::CacheError>
             + Send
             + 'static,
     {
+        // The people list is what the account that read it may see: without an account
+        // (signed out, a token that names nobody) nothing is cached.
+        let Some(account) = account.map(str::to_string) else {
+            return;
+        };
         let db_id = db_id.to_string();
         let user_id = self.config.user_id.clone();
         let root = self.state_root.clone();
         let schema = schema.to_string();
         let done =
-            tokio::task::spawn_blocking(move || write(&root, &user_id, &db_id, &schema)).await;
+            tokio::task::spawn_blocking(move || write(&root, &user_id, &db_id, &schema, &account))
+                .await;
         match done {
             Ok(Ok(())) => {}
             Ok(Err(e)) => warn!(error = %e, "membership read cache not updated"),
@@ -3797,7 +3831,7 @@ mod tests {
         svc.config.base_url = base;
         svc.token_store
             .set(TokenEntry {
-                access_token: "jwt-abc".into(),
+                access_token: signed_jwt("uid-1"),
                 refresh_token: Some("rt".into()),
                 expires_at: Utc::now() + ChronoDuration::hours(1),
             })
@@ -3833,6 +3867,7 @@ mod tests {
             &svc.config.user_id,
             &db,
             &svc.active_schema().await,
+            "uid-1",
         )
         .unwrap()
     }
@@ -3869,6 +3904,7 @@ mod tests {
             &svc.config.user_id,
             &db,
             &schema,
+            "uid-1",
             vec![PersonRow {
                 email: "o@x.com".into(),
                 role: "owner".into(),
@@ -3905,6 +3941,7 @@ mod tests {
                 &svc.config.user_id,
                 &db,
                 &schema,
+                "uid-1",
                 vec![],
                 old,
             )
@@ -3974,17 +4011,22 @@ mod tests {
             .unwrap();
         let db = svc.active_or_default_db_id().await;
         let schema = svc.active_schema().await;
-        assert!(
-            membership_read_cache::load(&svc.state_root, &svc.config.user_id, &db, &schema)
-                .unwrap()
-                .people
-                .is_some()
-        );
         assert!(membership_read_cache::load(
             &svc.state_root,
             &svc.config.user_id,
             &db,
-            "another_tenant"
+            &schema,
+            "uid-1"
+        )
+        .unwrap()
+        .people
+        .is_some());
+        assert!(membership_read_cache::load(
+            &svc.state_root,
+            &svc.config.user_id,
+            &db,
+            "another_tenant",
+            "uid-1"
         )
         .unwrap()
         .people
@@ -4342,7 +4384,7 @@ mod tests {
             vec![(
                 "add_person",
                 "200 OK",
-                r#"{"outcome":"added","email":"a@b.com","role":"member","person_node_id":"p-1"}"#
+                r#"{"outcome":"added","email":"ann@b.com","role":"member","person_node_id":"p-1"}"#
                     .into(),
             )],
         )
@@ -4360,8 +4402,10 @@ mod tests {
                 resp.role.as_str(),
                 resp.intent_state.as_str()
             ),
-            ("added", "A@B.com", "member", "applied")
+            ("added", "ann@b.com", "member", "applied")
         );
+        // The cloud's own answer is what comes back: its normalised address and the person.
+        assert_eq!(resp.person_node_id, "p-1");
         assert!(!resp.intent_id.is_empty());
         let reqs = drain(&mut rx);
         assert_eq!(calls_to(&reqs, "add_person"), 1);
@@ -4643,6 +4687,7 @@ mod tests {
             &svc.config.user_id,
             &db,
             &schema,
+            "uid-1",
             vec![PersonRow {
                 email: "a@b.com".into(),
                 role: "member".into(),
@@ -4736,6 +4781,7 @@ mod tests {
             &svc.config.user_id,
             &db,
             &schema,
+            "uid-1",
             vec![PersonRow {
                 email: "x@y.com".into(),
                 role: "member".into(),
@@ -4865,7 +4911,8 @@ mod tests {
                 .unwrap_err();
             assert_eq!(e.code(), want);
         }
-        // No identity for that person (already purged): the removal is already in effect.
+        // No identity for that person: that can be a person who never signed in, whose
+        // allow-list entry is still active, so it is a refusal and not "already removed".
         let (svc, _rx, _d) = queue_rig(
             &[("a@b.com", "member", "active", true, "person-x")],
             vec![(
@@ -4875,15 +4922,14 @@ mod tests {
             )],
         )
         .await;
-        let r = svc
+        let e = svc
             .remove_from_workspace(Request::new(RemoveFromWorkspaceRequest {
                 person_id: "person-x".into(),
                 ..Default::default()
             }))
             .await
-            .unwrap()
-            .into_inner();
-        assert_eq!(r.intent_state, "applied");
+            .unwrap_err();
+        assert_eq!(e.code(), tonic::Code::NotFound);
     }
 
     #[tokio::test]
@@ -4927,6 +4973,21 @@ mod tests {
             .unwrap_err();
         assert_eq!(e.code(), tonic::Code::AlreadyExists);
         assert_eq!(e.message(), "duplicate thing");
+        // No identity row: a refusal, not "already left".
+        let (svc, _rx, _d) = queue_rig(
+            &[],
+            vec![(
+                "leave_tenant",
+                "404 Not Found",
+                pg_error("P0002", "no identity"),
+            )],
+        )
+        .await;
+        let e = svc
+            .leave_workspace(Request::new(LeaveWorkspaceRequest::default()))
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), tonic::Code::NotFound);
     }
 
     /// Put an intent straight into the queue (no worker, no wait).
@@ -5147,29 +5208,172 @@ mod tests {
             (added.outcome.as_str(), added.intent_state.as_str()),
             ("queued", "pending")
         );
-        let removed = svc
-            .remove_person(Request::new(RemovePersonRequest {
+        let rm = || {
+            Request::new(RemovePersonRequest {
                 email: "bob@x.com".into(),
-                ..Default::default()
-            }))
-            .await
-            .unwrap()
-            .into_inner();
+                intent_id: "rm-key".into(),
+            })
+        };
+        let removed = svc.remove_person(rm()).await.unwrap().into_inner();
         assert_eq!(
             (removed.outcome.as_str(), removed.intent_state.as_str()),
             ("cancelled", "cancelled")
         );
         assert_eq!(
-            removed.intent_id, added.intent_id,
-            "the unsent add is the one that was cancelled"
+            removed.intent_id, "rm-key",
+            "the removal is recorded under its own key"
         );
         let list = svc
             .list_intents(Request::new(ListIntentsRequest {}))
             .await
             .unwrap()
             .into_inner();
-        assert_eq!(list.intents.len(), 1);
-        assert_eq!(list.intents[0].state, "cancelled");
+        assert_eq!(list.intents.len(), 2);
+        assert!(list.intents.iter().all(|i| i.state == "cancelled"));
+        assert!(list.intents.iter().any(|i| i.intent_id == added.intent_id));
+        // A retry of the removal's key gets the same answer and records nothing new.
+        let again = svc.remove_person(rm()).await.unwrap().into_inner();
+        assert_eq!(
+            (again.outcome.as_str(), again.intent_id.as_str()),
+            ("cancelled", "rm-key")
+        );
+        let list = svc
+            .list_intents(Request::new(ListIntentsRequest {}))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(list.intents.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn the_same_change_clicked_twice_without_a_key_is_one_change() {
+        // No worker: the first call waits out its window and is queued.
+        let (svc, _rx, _d) = replay_svc(vec![], Some("uid-1")).await;
+        let first = svc
+            .add_person(add_req("Bob@x.com", "member"))
+            .await
+            .unwrap()
+            .into_inner();
+        let second = svc
+            .add_person(add_req(" bob@x.com ", "member"))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(first.intent_id, second.intent_id);
+        let other_role = svc
+            .add_person(add_req("bob@x.com", "tenant_admin"))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_ne!(
+            first.intent_id, other_role.intent_id,
+            "a different change is its own change"
+        );
+        let list = svc
+            .list_intents(Request::new(ListIntentsRequest {}))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(list.intents.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_repeat_of_a_refused_call_after_its_result_was_seen_is_refused_the_same_way() {
+        let (svc, _rx, _d) = queue_rig(
+            &[],
+            vec![(
+                "add_person",
+                "403 Forbidden",
+                pg_error("42501", "only the owner may add a tenant admin"),
+            )],
+        )
+        .await;
+        let req = || {
+            Request::new(AddPersonRequest {
+                email: "a@b.com".into(),
+                role: "tenant_admin".into(),
+                intent_id: "k".into(),
+            })
+        };
+        let first = svc.add_person(req()).await.unwrap_err();
+        assert_eq!(first.code(), tonic::Code::PermissionDenied);
+        assert!(first.message().contains("only the owner"));
+        // The result was shown, so the record dropped the cloud's text: the repeat still
+        // refuses, with the same code and a plain text.
+        let again = svc.add_person(req()).await.unwrap_err();
+        assert_eq!(again.code(), tonic::Code::PermissionDenied);
+        assert!(!again.message().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_signed_out_caller_gets_no_addresses_from_the_queue_or_the_cached_lists() {
+        use nodespace_sync::membership_intents::IntentState as S;
+        use tokio_stream::StreamExt;
+        let (svc, _rx, _d) = replay_svc(
+            vec![(
+                "list_people",
+                "200 OK",
+                rows_json(&[("a@b.com", "owner", "active", true, "p-1")]),
+            )],
+            Some("uid-1"),
+        )
+        .await;
+        svc.list_people(Request::new(ListPeopleRequest {}))
+            .await
+            .unwrap();
+        put_intent(&svc, "i1", "uid-1", "secret@b.com", S::Refused).await;
+        // Signed in: the details.
+        let list = svc
+            .list_intents(Request::new(ListIntentsRequest {}))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(list.intents[0].target_address, "secret@b.com");
+        svc.token_store.clear().await;
+        // Signed out: the state and counts, nothing about the people.
+        let list = svc
+            .list_intents(Request::new(ListIntentsRequest {}))
+            .await
+            .unwrap()
+            .into_inner();
+        let i = &list.intents[0];
+        assert_eq!(
+            (i.intent_id.as_str(), i.kind.as_str(), i.state.as_str()),
+            ("i1", "add_person", "refused")
+        );
+        assert!(i.target_address.is_empty() && i.target_person_id.is_empty() && i.role.is_empty());
+        assert!(i.result_message.is_empty() && i.result_outcome.is_empty());
+        let mut stream = svc
+            .watch_intents(Request::new(WatchIntentsRequest {}))
+            .await
+            .unwrap()
+            .into_inner();
+        let first = tokio::time::timeout(Duration::from_secs(5), stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(first.intents[0].target_address.is_empty());
+        // The saved people lists need a signed-in account.
+        let e = svc
+            .get_cached_people(Request::new(GetCachedPeopleRequest {}))
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), tonic::Code::Unauthenticated);
+        // Another account sees none of the first one's lists.
+        svc.token_store
+            .set(TokenEntry {
+                access_token: signed_jwt("uid-2"),
+                refresh_token: Some("rt".into()),
+                expires_at: Utc::now() + ChronoDuration::hours(1),
+            })
+            .await;
+        let theirs = svc
+            .get_cached_people(Request::new(GetCachedPeopleRequest {}))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!theirs.has_people && !theirs.has_roster);
     }
 
     #[tokio::test]

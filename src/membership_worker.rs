@@ -220,6 +220,9 @@ const PREFLIGHT_VALID: ChronoDuration = ChronoDuration::seconds(60);
 pub struct Worker {
     last_call_at: Option<DateTime<Utc>>,
     last_recheck_at: Option<DateTime<Utc>>,
+    /// What the last answer named (the address as the cloud normalised it, the person id),
+    /// for the verdict that is about to be recorded.
+    identity: Option<(Option<String>, Option<String>)>,
     /// An intent whose preflight just cleared it and when, so a send that waits a second for
     /// spacing does not read the list a second time.
     cleared: Option<(String, DateTime<Utc>)>,
@@ -269,6 +272,23 @@ fn classify_sent(sent: &Sent) -> (MembershipAnswer, Option<String>) {
             (answer, outcome)
         }
     }
+}
+
+/// The address and the person node id the cloud answered an add or a removal with.
+fn body_identity(sent: &Sent) -> (Option<String>, Option<String>) {
+    let Sent::Answer(a) = sent else {
+        return (None, None);
+    };
+    let Ok(v) = serde_json::from_str::<Value>(&a.body) else {
+        return (None, None);
+    };
+    let get = |k: &str| {
+        v.get(k)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    (get("email"), get("person_node_id"))
 }
 
 fn text(v: &Value, key: &str) -> String {
@@ -504,6 +524,7 @@ impl Worker {
         }
         self.last_call_at = Some(sent_at);
         let (answer, outcome) = classify_sent(&sent);
+        self.identity = Some(body_identity(&sent));
         let mut verdict = judge(&intent, &answer, outcome.as_deref());
         let mut shown = answer;
         if verdict == Verdict::ReadThenDecide {
@@ -557,6 +578,7 @@ impl Worker {
                 at: now,
             },
         };
+        let identity = self.identity.take();
         let mut recheck = false;
         let mut refresh = false;
         {
@@ -570,6 +592,9 @@ impl Worker {
             }
             match verdict {
                 Verdict::Applied { outcome } => {
+                    if let Some((email, person)) = identity {
+                        store.record_cloud_identity(id, email.as_deref(), person.as_deref())?;
+                    }
                     store.transition(
                         id,
                         IntentState::Applied,
@@ -578,6 +603,9 @@ impl Worker {
                     )?;
                 }
                 Verdict::AlreadyInEffect { outcome } => {
+                    if let Some((email, person)) = identity {
+                        store.record_cloud_identity(id, email.as_deref(), person.as_deref())?;
+                    }
                     store.transition(id, IntentState::Applied, Some(result(Some(outcome))), now)?;
                 }
                 Verdict::Refused {
@@ -966,6 +994,9 @@ mod tests {
         assert_eq!(r.step().await, Step::Worked);
         let i = r.get("a").await;
         assert_eq!(i.state, IntentState::Applied);
+        // The cloud's own address and person are kept, until the result is seen.
+        assert_eq!(i.cloud_email.as_deref(), Some("a@x.com"));
+        assert_eq!(i.cloud_person_id.as_deref(), Some("p-1"));
         assert_eq!(i.result.unwrap().outcome.as_deref(), Some("added"));
         assert_eq!(r.env.calls(), vec!["add_person"]);
         let (_, args) = r.env.calls.lock().unwrap()[0].clone();

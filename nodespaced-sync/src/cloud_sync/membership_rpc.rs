@@ -106,6 +106,18 @@ pub(super) fn intent_info(i: &Intent) -> IntentInfo {
     }
 }
 
+/// An intent's id, kind, state and counts without anything about the people it names.
+fn redact(i: IntentInfo) -> IntentInfo {
+    IntentInfo {
+        target_address: String::new(),
+        target_person_id: String::new(),
+        role: String::new(),
+        result_message: String::new(),
+        result_outcome: String::new(),
+        ..i
+    }
+}
+
 /// Is the intent past what a waiting caller can use: finished, held for the author, or
 /// retrying after a failed attempt?
 fn settled(i: &Intent) -> bool {
@@ -136,9 +148,12 @@ pub(super) fn refusal_status(rpc: &str, i: &Intent) -> Status {
         };
         return mapped;
     }
+    // The cloud's text is dropped from the record once the result was shown (it can echo an
+    // address), so a repeat of a refused call later answers with the same code and hint and
+    // this plain text.
     let body = serde_json::json!({
         "code": r.code.clone().unwrap_or_default(),
-        "message": r.message.clone().unwrap_or_default(),
+        "message": r.message.clone().unwrap_or_else(|| "The cloud refused this change.".to_string()),
         "hint": r.hint.clone(),
     })
     .to_string();
@@ -149,6 +164,25 @@ pub(super) fn refusal_status(rpc: &str, i: &Intent) -> Status {
     } else {
         status
     }
+}
+
+/// An open (pending, sending or held) change that is exactly `new`: the same kind, person,
+/// role, author and workspace. A double click without a key finds it instead of recording a
+/// second one.
+fn identical_open(existing: &[Intent], new: &NewIntent) -> Option<Intent> {
+    let addr = |a: &Option<String>| a.as_ref().map(|a| a.trim().to_lowercase());
+    existing
+        .iter()
+        .find(|i| {
+            !i.state.is_finished()
+                && i.kind == new.kind
+                && addr(&i.target_address) == addr(&new.target_address)
+                && i.target_person_id == new.target_person_id
+                && i.role == new.role
+                && i.author_uid == new.author_uid
+                && i.schema == new.schema
+        })
+        .cloned()
 }
 
 fn person_row<'a>(
@@ -186,12 +220,29 @@ pub(super) fn refusal_of(rpc: &str, i: &Intent) -> Option<Status> {
     (i.state == IntentState::Refused).then(|| refusal_status(rpc, i))
 }
 
+/// The address to answer with: the cloud's own normalised one, else the asked one lowercased.
+fn answer_email(i: &Intent) -> String {
+    i.cloud_email
+        .clone()
+        .or_else(|| i.target_address.as_ref().map(|a| a.to_lowercase()))
+        .unwrap_or_default()
+}
+
+/// The person to answer with: the cloud's own, else the one the cached list knew.
+fn answer_person(i: &Intent) -> String {
+    i.cloud_person_id
+        .clone()
+        .or_else(|| i.subject_person_id.clone())
+        .or_else(|| i.target_person_id.clone())
+        .unwrap_or_default()
+}
+
 pub(super) fn add_response(i: &Intent) -> AddPersonResponse {
     AddPersonResponse {
         outcome: outcome_word(i),
-        email: i.target_address.clone().unwrap_or_default(),
+        email: answer_email(i),
         role: i.role.clone().unwrap_or_default(),
-        person_node_id: i.subject_person_id.clone().unwrap_or_default(),
+        person_node_id: answer_person(i),
         intent_id: i.intent_id.clone(),
         intent_state: state_word(i.state).into(),
     }
@@ -200,12 +251,8 @@ pub(super) fn add_response(i: &Intent) -> AddPersonResponse {
 pub(super) fn remove_response(i: &Intent) -> RemovePersonResponse {
     RemovePersonResponse {
         outcome: outcome_word(i),
-        email: i.target_address.clone().unwrap_or_default(),
-        person_node_id: i
-            .subject_person_id
-            .clone()
-            .or_else(|| i.target_person_id.clone())
-            .unwrap_or_default(),
+        email: answer_email(i),
+        person_node_id: answer_person(i),
         intent_id: i.intent_id.clone(),
         intent_state: state_word(i.state).into(),
     }
@@ -235,20 +282,24 @@ impl CloudSyncSvc {
     /// The cached people list for the active database and workspace, if there is one.
     async fn cached_people(
         &self,
+        account: &str,
         db_id: &str,
         schema: &str,
     ) -> Option<membership_read_cache::CachedRead<PersonRow>> {
-        let (root, user, db, schema) = (
+        let (root, user, db, schema, account) = (
             self.state_root.clone(),
             self.config.user_id.clone(),
             db_id.to_string(),
             schema.to_string(),
+            account.to_string(),
         );
-        tokio::task::spawn_blocking(move || membership_read_cache::load(&root, &user, &db, &schema))
-            .await
-            .ok()?
-            .ok()?
-            .people
+        tokio::task::spawn_blocking(move || {
+            membership_read_cache::load(&root, &user, &db, &schema, &account)
+        })
+        .await
+        .ok()?
+        .ok()?
+        .people
     }
 
     /// Record a change in the queue and wait up to [`ANSWER_WAIT`] for the replay worker's
@@ -263,7 +314,7 @@ impl CloudSyncSvc {
             .ok_or_else(|| Status::unauthenticated("not signed in"))?;
         let schema = self.active_schema().await;
         let db_id = self.active_or_default_db_id().await;
-        let cached = self.cached_people(&db_id, &schema).await;
+        let cached = self.cached_people(&author_uid, &db_id, &schema).await;
 
         // What the author saw (the base the replay compares with), and the person id when the
         // list already knew it, so two changes about one person are recognised as such.
@@ -290,7 +341,8 @@ impl CloudSyncSvc {
             }
         }
 
-        let intent_id = if req.intent_id.trim().is_empty() {
+        let key_was_given = !req.intent_id.trim().is_empty();
+        let intent_id = if !key_was_given {
             uuid::Uuid::new_v4().to_string()
         } else {
             req.intent_id.trim().to_string()
@@ -317,20 +369,31 @@ impl CloudSyncSvc {
             if store.get(&intent_id).is_some() {
                 // A repeat of a key already recorded: the same change, never a second one.
                 (store.enqueue(new, now).map_err(intent_status)?.0, false)
+            } else if let Some(open) = (!key_was_given)
+                .then(|| identical_open(store.list(), &new))
+                .flatten()
+            {
+                // No key, and the very same change is already waiting (a double click): it is
+                // that change.
+                (open, false)
             } else {
                 match collapse_for(store.list(), &new) {
-                    Collapse::CancelBoth { cancel } => {
-                        let cancelled = store
-                            .transition(&cancel, IntentState::Cancelled, None, now)
-                            .map_err(intent_status)?;
-                        (cancelled, true)
-                    }
-                    Collapse::ReplaceEarlier { cancel } => {
+                    // Nothing ever reaches the cloud: the add is cancelled and the removal is
+                    // recorded as cancelled under its own key, in one write.
+                    Collapse::CancelBoth { cancel } => (
                         store
-                            .transition(&cancel, IntentState::Cancelled, None, now)
-                            .map_err(intent_status)?;
-                        (store.enqueue(new, now).map_err(intent_status)?.0, false)
-                    }
+                            .cancel_pair(&cancel, new, now)
+                            .map_err(intent_status)?,
+                        true,
+                    ),
+                    // The earlier change is cancelled and this one recorded in one write: if
+                    // this one cannot be recorded the earlier one stays.
+                    Collapse::ReplaceEarlier { cancel } => (
+                        store
+                            .replace_unsent(&cancel, new, now)
+                            .map_err(intent_status)?,
+                        false,
+                    ),
                     Collapse::Record => (store.enqueue(new, now).map_err(intent_status)?.0, false),
                 }
             }
@@ -408,7 +471,16 @@ impl CloudSyncSvc {
             .list()
             .iter()
             .filter(|i| uid.as_deref().is_none_or(|u| u == i.author_uid))
-            .map(intent_info)
+            .map(|i| {
+                let info = intent_info(i);
+                // Signed out nobody has proved who they are: the state and counts only, never
+                // the other people's addresses or the cloud's words about them.
+                if uid.is_none() {
+                    redact(info)
+                } else {
+                    info
+                }
+            })
             .collect();
         Ok(ListIntentsResponse { intents })
     }
@@ -497,11 +569,17 @@ impl CloudSyncSvc {
 
     /// The last good people list and roster with their ages.
     pub(super) async fn cached_people_response(&self) -> Result<GetCachedPeopleResponse, Status> {
+        // The cached lists are the signed-in account's: signed out there is nothing to show
+        // (and the lists hold other people's addresses).
+        let account = self
+            .caller_uid()
+            .await
+            .ok_or_else(|| Status::unauthenticated("Sign in to see the saved people list."))?;
         let schema = self.active_schema().await;
         let db_id = self.active_or_default_db_id().await;
         let (root, user) = (self.state_root.clone(), self.config.user_id.clone());
         let cache = tokio::task::spawn_blocking(move || {
-            membership_read_cache::load(&root, &user, &db_id, &schema)
+            membership_read_cache::load(&root, &user, &db_id, &schema, &account)
         })
         .await
         .map_err(|e| Status::internal(e.to_string()))?

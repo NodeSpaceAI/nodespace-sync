@@ -292,6 +292,13 @@ pub struct Intent {
     pub finished_at: Option<DateTime<Utc>>,
     /// When the person was shown the result (the address is blanked then).
     pub result_shown_at: Option<DateTime<Utc>>,
+    /// The address as the cloud normalised it, when it answered an add or a removal. Dropped
+    /// with the address once the result has been shown.
+    #[serde(default)]
+    pub cloud_email: Option<String>,
+    /// The person node id the cloud answered with.
+    #[serde(default)]
+    pub cloud_person_id: Option<String>,
 }
 
 impl Intent {
@@ -544,46 +551,69 @@ impl IntentStore {
                 ))
             };
         }
-        validate_new(&new)?;
-        if self.open_count() >= MAX_OPEN_INTENTS {
-            return Err(IntentError::QueueFull {
-                cap: MAX_OPEN_INTENTS,
-            });
-        }
-        let seq = self.next_seq;
-        let next_seq = seq
-            .checked_add(1)
-            .ok_or_else(|| IntentError::Invalid("sequence numbers are exhausted".into()))?;
-        let intent = Intent {
-            intent_id: new.intent_id,
-            seq,
-            kind: new.kind,
-            target_address: new.target_address.map(|a| a.trim().to_string()),
-            target_person_id: new.target_person_id,
-            role: new.role,
-            author_uid: new.author_uid,
-            author_person_id: new.author_person_id,
-            subject_person_id: new.subject_person_id,
-            schema: new.schema,
-            base: new.base,
-            created_at: now,
-            state: IntentState::Pending,
-            attempts: 0,
-            retries: 0,
-            unclassified: 0,
-            sent_at: None,
-            next_attempt_at: None,
-            last_error_kind: None,
-            confirmed_at: None,
-            result: None,
-            finished_at: None,
-            result_shown_at: None,
-        };
         let mut next = self.snapshot();
-        next.next_seq = next_seq;
-        next.intents.push(intent.clone());
+        let intent = next.add_intent(new, now, IntentState::Pending)?;
         self.commit(next)?;
         Ok((intent, true))
+    }
+
+    /// A later change replaces an unsent earlier one, in ONE write: the earlier change is
+    /// cancelled and `new` recorded, or neither happens (a `new` that is invalid, or that the
+    /// queue cannot hold, leaves the earlier change as it was). Returns the new intent.
+    pub fn replace_unsent(
+        &mut self,
+        cancel_id: &str,
+        new: NewIntent,
+        now: DateTime<Utc>,
+    ) -> Result<Intent, IntentError> {
+        let mut next = self.snapshot();
+        cancel_in(&mut next, cancel_id, now)?;
+        let intent = next.add_intent(new, now, IntentState::Pending)?;
+        self.commit(next)?;
+        Ok(intent)
+    }
+
+    /// "Add X" then "remove X" before the add was sent: nothing ever reaches the cloud. In ONE
+    /// write the add is cancelled and the removal is recorded as already cancelled, so a
+    /// retry of the removal's own key finds it. Returns the cancelled removal.
+    pub fn cancel_pair(
+        &mut self,
+        cancel_id: &str,
+        new: NewIntent,
+        now: DateTime<Utc>,
+    ) -> Result<Intent, IntentError> {
+        let mut next = self.snapshot();
+        cancel_in(&mut next, cancel_id, now)?;
+        let intent = next.add_intent(new, now, IntentState::Cancelled)?;
+        self.commit(next)?;
+        Ok(intent)
+    }
+
+    /// Record what the cloud answered with for an add or a removal: the address it
+    /// normalised and the person node id. Refused for a finished intent whose result was seen.
+    pub fn record_cloud_identity(
+        &mut self,
+        intent_id: &str,
+        email: Option<&str>,
+        person_id: Option<&str>,
+    ) -> Result<(), IntentError> {
+        let cur = self.get(intent_id).ok_or(IntentError::NotFound)?;
+        if cur.result_shown_at.is_some() {
+            return Ok(());
+        }
+        let mut next = self.snapshot();
+        let rec = next
+            .intents
+            .iter_mut()
+            .find(|i| i.intent_id == intent_id)
+            .ok_or(IntentError::NotFound)?;
+        let keep = |v: Option<&str>| {
+            v.filter(|t| field_ok(t) || address_ok(t))
+                .map(|t| t.chars().take(MAX_ADDRESS_LEN).collect::<String>())
+        };
+        rec.cloud_email = keep(email);
+        rec.cloud_person_id = keep(person_id).filter(|t| t.len() <= MAX_FIELD_LEN);
+        self.commit(next)
     }
 
     /// Move an intent to `to`, persisting before returning.
@@ -783,6 +813,7 @@ impl IntentStore {
             .ok_or(IntentError::NotFound)?;
         rec.result_shown_at = Some(now);
         rec.target_address = None;
+        rec.cloud_email = None;
         if let Some(r) = rec.result.as_mut() {
             r.message = None;
         }
@@ -892,6 +923,81 @@ fn same_change(existing: &Intent, new: &NewIntent) -> bool {
         && existing.author_uid == new.author_uid
         && existing.schema == new.schema
         && address_same
+}
+
+/// Cancel the open, never-attempted intent `id` inside `next` (the caller commits).
+fn cancel_in(next: &mut IntentStore, id: &str, now: DateTime<Utc>) -> Result<(), IntentError> {
+    let rec = next
+        .intents
+        .iter_mut()
+        .find(|i| i.intent_id == id)
+        .ok_or(IntentError::NotFound)?;
+    if !rec.state.can_move_to(IntentState::Cancelled) {
+        return Err(IntentError::IllegalTransition {
+            from: rec.state,
+            to: IntentState::Cancelled,
+        });
+    }
+    rec.state = IntentState::Cancelled;
+    rec.finished_at = Some(now);
+    rec.next_attempt_at = None;
+    Ok(())
+}
+
+impl IntentStore {
+    /// Build `new` as a record in `state` and add it to this (snapshot) store: validation, the
+    /// open-intent cap and the sequence number, nothing written.
+    fn add_intent(
+        &mut self,
+        new: NewIntent,
+        now: DateTime<Utc>,
+        state: IntentState,
+    ) -> Result<Intent, IntentError> {
+        if self.get(&new.intent_id).is_some() {
+            return Err(IntentError::Invalid(
+                "intent id already used for a different change".into(),
+            ));
+        }
+        validate_new(&new)?;
+        if !state.is_finished() && self.open_count() >= MAX_OPEN_INTENTS {
+            return Err(IntentError::QueueFull {
+                cap: MAX_OPEN_INTENTS,
+            });
+        }
+        let seq = self.next_seq;
+        self.next_seq = seq
+            .checked_add(1)
+            .ok_or_else(|| IntentError::Invalid("sequence numbers are exhausted".into()))?;
+        let intent = Intent {
+            intent_id: new.intent_id,
+            seq,
+            kind: new.kind,
+            target_address: new.target_address.map(|a| a.trim().to_string()),
+            target_person_id: new.target_person_id,
+            role: new.role,
+            author_uid: new.author_uid,
+            author_person_id: new.author_person_id,
+            subject_person_id: new.subject_person_id,
+            schema: new.schema,
+            base: new.base,
+            created_at: now,
+            state,
+            attempts: 0,
+            retries: 0,
+            unclassified: 0,
+            sent_at: None,
+            next_attempt_at: None,
+            last_error_kind: None,
+            confirmed_at: None,
+            result: None,
+            finished_at: state.is_finished().then_some(now),
+            result_shown_at: None,
+            cloud_email: None,
+            cloud_person_id: None,
+        };
+        self.intents.push(intent.clone());
+        Ok(intent)
+    }
 }
 
 fn clamp_chars(s: &mut String, max: usize) {
@@ -1036,6 +1142,15 @@ fn validate_loaded(i: &Intent) -> Result<(), IntentError> {
         )
     {
         return Err(IntentError::Invalid("shape".into()));
+    }
+    if i.cloud_email
+        .as_deref()
+        .is_some_and(|e| e.len() > MAX_ADDRESS_LEN)
+        || i.cloud_person_id
+            .as_deref()
+            .is_some_and(|p| p.len() > MAX_FIELD_LEN)
+    {
+        return Err(IntentError::Invalid("cloud identity".into()));
     }
     if i.last_error_kind.as_deref().is_some_and(|k| !field_ok(k)) {
         return Err(IntentError::Invalid("error kind".into()));
@@ -2716,5 +2831,129 @@ mod tests {
         s2.transition("i1", IntentState::Sending, None, t(3))
             .unwrap();
         assert_eq!(s2.unsend("i1").unwrap().attempts, 1);
+    }
+
+    #[test]
+    fn replacing_an_unsent_change_is_one_write_that_cannot_lose_the_earlier_one() {
+        let dir = tempdir().unwrap();
+        let (mut s, _) = open(dir.path(), t(0));
+        s.enqueue(add("old", "a@x.com"), t(0)).unwrap();
+        // A new change that is invalid: the earlier one stays, untouched.
+        let bad = NewIntent {
+            role: None,
+            ..add("new", "a@x.com")
+        };
+        assert!(matches!(
+            s.replace_unsent("old", bad, t(1)),
+            Err(IntentError::Invalid(_))
+        ));
+        assert_eq!(s.get("old").unwrap().state, IntentState::Pending);
+        assert!(s.get("new").is_none());
+        // The id of the earlier change cannot be replaced by itself.
+        assert!(s
+            .replace_unsent("old", add("old", "a@x.com"), t(1))
+            .is_err());
+        assert_eq!(s.get("old").unwrap().state, IntentState::Pending);
+        // A missing or sending earlier change cannot be replaced.
+        assert_eq!(
+            s.replace_unsent("nope", add("n", "b@x.com"), t(1))
+                .unwrap_err(),
+            IntentError::NotFound
+        );
+        s.transition("old", IntentState::Sending, None, t(1))
+            .unwrap();
+        assert!(s.replace_unsent("old", add("n", "b@x.com"), t(1)).is_err());
+        assert_eq!(s.get("old").unwrap().state, IntentState::Sending);
+        s.transition("old", IntentState::Pending, None, t(1))
+            .unwrap();
+        // The good case: both effects together, and persisted.
+        let n = s
+            .replace_unsent("old", add("new", "a@x.com"), t(2))
+            .unwrap();
+        assert_eq!(n.state, IntentState::Pending);
+        assert_eq!(s.get("old").unwrap().state, IntentState::Cancelled);
+        drop(s);
+        let (s2, _) = open(dir.path(), t(2));
+        assert_eq!(s2.get("new").unwrap().state, IntentState::Pending);
+        assert_eq!(s2.get("old").unwrap().state, IntentState::Cancelled);
+    }
+
+    #[test]
+    fn replacing_at_the_cap_works_because_the_cancel_frees_the_slot() {
+        let dir = tempdir().unwrap();
+        let (mut s, _) = open(dir.path(), t(0));
+        for n in 0..MAX_OPEN_INTENTS {
+            s.enqueue(add(&format!("i{n}"), &format!("p{n}@x.com")), t(0))
+                .unwrap();
+        }
+        assert!(s.enqueue(add("extra", "e@x.com"), t(0)).is_err());
+        s.replace_unsent("i0", add("extra", "e@x.com"), t(1))
+            .unwrap();
+        assert_eq!(s.open_count(), MAX_OPEN_INTENTS);
+    }
+
+    #[test]
+    fn cancelling_a_pair_records_the_second_change_as_already_cancelled() {
+        let dir = tempdir().unwrap();
+        let (mut s, _) = open(dir.path(), t(0));
+        s.enqueue(add("add", "a@x.com"), t(0)).unwrap();
+        let rm = NewIntent {
+            kind: IntentKind::RemovePerson,
+            role: None,
+            ..add("rm", "a@x.com")
+        };
+        let done = s.cancel_pair("add", rm.clone(), t(1)).unwrap();
+        assert_eq!(
+            (done.state, done.finished_at),
+            (IntentState::Cancelled, Some(t(1)))
+        );
+        assert_eq!(s.get("add").unwrap().state, IntentState::Cancelled);
+        assert_eq!(s.open_count(), 0);
+        // A retry of the removal's key finds the same record.
+        let (again, created) = s.enqueue(rm, t(2)).unwrap();
+        assert!(!created);
+        assert_eq!(again.state, IntentState::Cancelled);
+        // An invalid second change leaves the add as it was.
+        s.enqueue(add("add2", "b@x.com"), t(3)).unwrap();
+        let bad = NewIntent {
+            kind: IntentKind::RemovePerson,
+            role: Some("x".into()),
+            ..add("rm2", "b@x.com")
+        };
+        assert!(s.cancel_pair("add2", bad, t(3)).is_err());
+        assert_eq!(s.get("add2").unwrap().state, IntentState::Pending);
+    }
+
+    #[test]
+    fn the_clouds_identity_is_kept_until_the_result_is_seen() {
+        let dir = tempdir().unwrap();
+        let (mut s, _) = open(dir.path(), t(0));
+        s.enqueue(add("i1", "A@x.com"), t(0)).unwrap();
+        s.record_cloud_identity("i1", Some("a@x.com"), Some("p-1"))
+            .unwrap();
+        s.transition("i1", IntentState::Applied, None, t(1))
+            .unwrap();
+        let i = s.get("i1").unwrap();
+        assert_eq!(
+            (i.cloud_email.as_deref(), i.cloud_person_id.as_deref()),
+            (Some("a@x.com"), Some("p-1"))
+        );
+        s.mark_result_shown("i1", t(2)).unwrap();
+        let i = s.get("i1").unwrap();
+        assert_eq!(
+            (i.cloud_email.as_deref(), i.cloud_person_id.as_deref()),
+            (None, Some("p-1"))
+        );
+        // Recording after it was seen changes nothing.
+        s.record_cloud_identity("i1", Some("a@x.com"), None)
+            .unwrap();
+        assert_eq!(s.get("i1").unwrap().cloud_email, None);
+        let raw =
+            std::fs::read_to_string(intents_path(dir.path(), "uid-1", "db-1").unwrap()).unwrap();
+        assert!(!raw.contains("a@x.com") && !raw.contains("A@x.com"));
+        assert_eq!(
+            s.record_cloud_identity("nope", None, None).unwrap_err(),
+            IntentError::NotFound
+        );
     }
 }
