@@ -35,6 +35,7 @@ mod first_sync;
 mod grpc;
 mod identity;
 mod membership_queue;
+mod membership_rpc;
 mod orchestrator;
 mod reconnect;
 mod retained_text;

@@ -210,7 +210,12 @@ pub async fn add_person<R: Runtime>(
     role: String,
 ) -> Result<Added, String> {
     let response = call(&app, "AddPerson", |mut c| async move {
-        c.add_person(AddPersonRequest { email, role }).await
+        c.add_person(AddPersonRequest {
+            email,
+            role,
+            intent_id: String::new(),
+        })
+        .await
     })
     .await?;
     let r = response.into_inner();
@@ -229,7 +234,11 @@ pub async fn remove_person<R: Runtime>(
     email: String,
 ) -> Result<Removed, String> {
     let response = call(&app, "RemovePerson", |mut c| async move {
-        c.remove_person(RemovePersonRequest { email }).await
+        c.remove_person(RemovePersonRequest {
+            email,
+            intent_id: String::new(),
+        })
+        .await
     })
     .await?;
     let r = response.into_inner();
@@ -250,8 +259,12 @@ pub async fn set_person_role<R: Runtime>(
     role: String,
 ) -> Result<(), String> {
     call(&app, "SetPersonRole", |mut c| async move {
-        c.set_person_role(SetPersonRoleRequest { person_id, role })
-            .await
+        c.set_person_role(SetPersonRoleRequest {
+            person_id,
+            role,
+            intent_id: String::new(),
+        })
+        .await
     })
     .await?;
     Ok(())

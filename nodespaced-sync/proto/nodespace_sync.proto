@@ -153,6 +153,29 @@ service CloudSyncService {
   // person node id. An unclaimed entry has no identity row (NOT_FOUND).
   rpc SetPersonRole (SetPersonRoleRequest) returns (MembershipAck);
 
+  // Queued membership changes. AddPerson, RemovePerson, SetPersonRole, RemoveFromWorkspace
+  // and LeaveWorkspace RECORD the change in a device-local queue first, let the replay
+  // worker send it, and wait a few seconds for the cloud's answer: an online caller still
+  // sees the real outcome (a refusal is returned as the error it always was). Past the wait,
+  // or offline, the response says the change is queued (`intent_state` pending) and the cloud
+  // decides when it is sent. A queued change is a request, never a grant: nothing about who is
+  // a member changes until the cloud accepts it. Only the account that asked can cancel,
+  // confirm or discard its change. The queue is not synced and not visible to other devices.
+  rpc ListIntents (ListIntentsRequest) returns (ListIntentsResponse);
+  // Pending or held changes only; a change that is being sent cannot be cancelled.
+  rpc CancelIntent (IntentRef) returns (IntentInfo);
+  // "Send anyway" for a change held for confirmation (too old, the person changed, an earlier
+  // change on the same person was refused or held).
+  rpc ConfirmIntent (IntentRef) returns (IntentInfo);
+  // A held change: drop it. A finished change: record that its result was seen (the other
+  // person's address is then dropped from the record).
+  rpc DiscardIntent (IntentRef) returns (IntentInfo);
+  // A snapshot of the queue now and again on every change.
+  rpc WatchIntents (WatchIntentsRequest) returns (stream ListIntentsResponse);
+  // The last good people list and roster with the time they were read, for the offline
+  // view. A display aid only; the cloud decides.
+  rpc GetCachedPeople (GetCachedPeopleRequest) returns (GetCachedPeopleResponse);
+
   // Workspace removal. RemoveFromWorkspace: an active tenant admin removes
   // (deactivates) a bound person by person node id (`remove_from_tenant`; the
   // owner cannot be removed). LeaveWorkspace: any member leaves
@@ -519,6 +542,53 @@ message CollectionAdminState {
 // RemoveMember / LeaveCollection and the tenant-role calls.
 message MembershipAck {
   string detail = 1;
+  // The queued change this call recorded (empty when none was recorded).
+  string intent_id = 2;
+  // pending | sending | needs_confirmation | applied | refused | cancelled | expired
+  string intent_state = 3;
+}
+
+// --- Queued membership changes ---------------------------------------
+message IntentInfo {
+  string intent_id = 1;
+  // add_person | remove_person | remove_person_by_id | set_tenant_role | remove_from_tenant | leave_tenant
+  string kind = 2;
+  string target_address = 3;      // empty once the result has been seen
+  string target_person_id = 4;
+  string role = 5;
+  // pending | sending | needs_confirmation | applied | refused | cancelled | expired
+  string state = 6;
+  uint32 attempts = 7;
+  uint32 retries = 8;
+  // Why it waits or is held (transient, auth_expired, unclassified, too_old, target_changed,
+  // earlier_on_same_person, attempts_exhausted).
+  string last_error_kind = 9;
+  string result_outcome = 10;
+  uint32 result_http_status = 11;
+  string result_code = 12;
+  string result_hint = 13;
+  string result_message = 14;     // empty once the result has been seen
+  int64 created_at_ms = 15;
+  int64 finished_at_ms = 16;      // 0 while open
+  int64 next_attempt_at_ms = 17;  // 0 when none
+  bool result_shown = 18;
+}
+message ListIntentsRequest {}
+message ListIntentsResponse {
+  repeated IntentInfo intents = 1;
+}
+message IntentRef {
+  string intent_id = 1;
+}
+message WatchIntentsRequest {}
+message GetCachedPeopleRequest {}
+message GetCachedPeopleResponse {
+  bool has_people = 1;
+  int64 people_read_at_ms = 2;
+  repeated PersonEntry people = 3;
+  bool has_roster = 4;
+  int64 roster_read_at_ms = 5;
+  repeated TenantMember roster = 6;
 }
 
 // --- Caller identity (S1/S2, #238/#239) --------------------------
@@ -574,12 +644,17 @@ message ListTenantMembersResponse {
 message SetPersonRoleRequest {
   string person_id = 1;  // target person node id (from AddPerson or ListTenantMembers)
   string role = 2;       // member | tenant_admin
+  // Optional: a caller-chosen key; a repeat of the same key and change returns the same change.
+  string intent_id = 3;
 }
 
 message RemoveFromWorkspaceRequest {
   string person_id = 1;  // target person node (a bound person)
+  string intent_id = 2;  // optional, see SetPersonRoleRequest
 }
-message LeaveWorkspaceRequest {}
+message LeaveWorkspaceRequest {
+  string intent_id = 1;  // optional, see SetPersonRoleRequest
+}
 
 // --- Sync AI chats (ADR-085 section 4) -------------------------------
 message GetChatSyncRequest {}
@@ -606,6 +681,7 @@ message ChatSyncInfo {
 message AddPersonRequest {
   string email = 1;  // the database normalises (trim + lowercase) and validates
   string role = 2;   // member | tenant_admin (tenant_admin requires the owner)
+  string intent_id = 3;  // optional, see SetPersonRoleRequest
 }
 message AddPersonResponse {
   // added | reactivated. Reactivation re-enables the allow-list entry only: a person
@@ -614,14 +690,21 @@ message AddPersonResponse {
   string email = 2;           // normalised by the database
   string role = 3;
   string person_node_id = 4;
+  // The queued change this call recorded, and where it stands. `outcome` is `queued` (or
+  // `needs_confirmation`) when the cloud has not answered yet.
+  string intent_id = 5;
+  string intent_state = 6;
 }
 message RemovePersonRequest {
   string email = 1;
+  string intent_id = 2;  // optional, see SetPersonRoleRequest
 }
 message RemovePersonResponse {
-  string outcome = 1;         // removed | already_removed
+  string outcome = 1;         // removed | already_removed | queued | needs_confirmation
   string email = 2;
   string person_node_id = 3;
+  string intent_id = 4;
+  string intent_state = 5;
 }
 message ListPeopleRequest {}
 message PersonEntry {

@@ -134,6 +134,7 @@ impl tower::Service<http::Request<tonic::body::BoxBody>> for FakeService {
                         email: r.email.to_lowercase(),
                         role: r.role,
                         person_node_id: "p-2".into(),
+                        ..Default::default()
                     }
                 ))
             }
@@ -150,6 +151,7 @@ impl tower::Service<http::Request<tonic::body::BoxBody>> for FakeService {
                             outcome: "removed".into(),
                             email: r.email,
                             person_node_id: "p-2".into(),
+                            ..Default::default()
                         }
                     )
                 )
@@ -159,7 +161,8 @@ impl tower::Service<http::Request<tonic::body::BoxBody>> for FakeService {
                     "set_person_role",
                     format!("{}|{}", r.person_id, r.role),
                     MembershipAck {
-                        detail: "ok".into()
+                        detail: "ok".into(),
+                        ..Default::default()
                     }
                 ))
             }

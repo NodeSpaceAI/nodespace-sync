@@ -130,6 +130,8 @@ pub struct QueueHandle {
     user_id: String,
     slot: Mutex<Option<(String, IntentStore)>>,
     wake: Notify,
+    /// Bumped whenever the queue changed, for whoever watches it.
+    changed: tokio::sync::watch::Sender<u64>,
 }
 
 /// The open store, held under the queue's lock.
@@ -142,6 +144,7 @@ impl QueueHandle {
             user_id,
             slot: Mutex::new(None),
             wake: Notify::new(),
+            changed: tokio::sync::watch::channel(0).0,
         }
     }
 
@@ -162,6 +165,16 @@ impl QueueHandle {
         }
         MutexGuard::try_map(guard, |slot| slot.as_mut().map(|(_, s)| s))
             .map_err(|_| IntentError::Io("the queue is not open".into()))
+    }
+
+    /// Say the queue changed (a watcher looks again).
+    pub fn notify_changed(&self) {
+        self.changed.send_modify(|n| *n = n.wrapping_add(1));
+    }
+
+    /// A receiver that sees every change of the queue.
+    pub fn subscribe(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.changed.subscribe()
     }
 
     /// Wake the worker now (an intent was recorded, the session changed).
@@ -321,7 +334,12 @@ impl Worker {
     /// Do one thing for the queue (see the module doc).
     pub async fn step<E: ReplayEnv>(&mut self, queue: &QueueHandle, env: &E) -> Step {
         match self.step_inner(queue, env).await {
-            Ok(step) => step,
+            Ok(step) => {
+                if step == Step::Worked {
+                    queue.notify_changed();
+                }
+                step
+            }
             Err(e) => Step::Failed(e.to_string()),
         }
     }
@@ -570,8 +588,9 @@ impl Worker {
                     if res.hint.is_none() {
                         res.hint = Some(reason.token().to_string());
                     }
+                    // The role the person already has, for the wording "already a member as ...".
                     if let RefuseReason::AlreadyMemberWithRole(role) = &reason {
-                        res.message = Some(role.clone());
+                        res.outcome = Some(role.clone());
                     }
                     store.transition(id, IntentState::Refused, Some(res), now)?;
                     // The changes made on top of a state that did not happen wait for the author.
@@ -1272,7 +1291,7 @@ mod tests {
         assert_eq!(i.state, IntentState::Refused);
         let res = i.result.unwrap();
         assert_eq!(res.hint.as_deref(), Some("already_member_with_role"));
-        assert_eq!(res.message.as_deref(), Some("tenant_admin"));
+        assert_eq!(res.outcome.as_deref(), Some("tenant_admin"));
     }
 
     #[tokio::test]
@@ -1686,6 +1705,18 @@ mod tests {
         }
         assert_eq!(waits, vec![5, 5, 8, 16, 32, 64, 128, 256, 300, 300]);
         assert_eq!(*r.env.refreshes.lock().unwrap(), 10);
+    }
+
+    #[tokio::test]
+    async fn a_step_that_changed_something_tells_the_watchers_and_an_idle_one_does_not() {
+        let mut r = rig();
+        let changes = r.queue.subscribe();
+        assert_eq!(r.step().await, Step::Idle);
+        assert!(!changes.has_changed().unwrap(), "idle changes nothing");
+        r.add("a", "a@x.com").await;
+        r.env.push(ok(ADDED));
+        assert_eq!(r.step().await, Step::Worked);
+        assert!(changes.has_changed().unwrap(), "a worked step is announced");
     }
 
     #[tokio::test]

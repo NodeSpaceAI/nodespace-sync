@@ -40,32 +40,34 @@ use crate::pb::{
     CancelSignInResponse, ChatSyncInfo, ClearSavedCopiesRequest, ClearSavedCopiesResponse,
     CollectionAdminState, ConfirmBindRequest, ConfirmBindResponse, ConfirmFirstSyncRequest,
     ConfirmFirstSyncResponse, ConflictNotification, DeleteSavedCopyRequest,
-    DeleteSavedCopyResponse, GetChatSyncRequest, GetCollectionAdminStateRequest,
-    GetIdentityRequest, GetIdentityResponse, InitiateOAuthRequest, InitiateOAuthResponse,
-    LeaveCollectionRequest, LeaveWorkspaceRequest, ListMembersRequest, ListMembersResponse,
+    DeleteSavedCopyResponse, GetCachedPeopleRequest, GetCachedPeopleResponse, GetChatSyncRequest,
+    GetCollectionAdminStateRequest, GetIdentityRequest, GetIdentityResponse, InitiateOAuthRequest,
+    InitiateOAuthResponse, IntentInfo, IntentRef, LeaveCollectionRequest, LeaveWorkspaceRequest,
+    ListIntentsRequest, ListIntentsResponse, ListMembersRequest, ListMembersResponse,
     ListPeopleRequest, ListPeopleResponse, ListSavedCopiesRequest, ListSavedCopiesResponse,
     ListTenantMembersRequest, ListTenantMembersResponse, ListWorkspacesRequest,
     ListWorkspacesResponse, Member, MembershipAck, OpenCollectionToEveryoneRequest, PersonEntry,
     RemoveFromWorkspaceRequest, RemoveMemberRequest, RemovePersonRequest, RemovePersonResponse,
     SavedCopy, SetChatSyncRequest, SetMemberRequest, SetPersonRoleRequest, SignOutRequest,
     SignOutResponse, SyncStatusEvent, TenantMember, TriggerSyncRequest, TriggerSyncResponse,
-    WatchConflictsRequest, WatchSyncStatusRequest, WorkspaceInfo,
+    WatchConflictsRequest, WatchIntentsRequest, WatchSyncStatusRequest, WorkspaceInfo,
 };
 use chrono::{Duration as ChronoDuration, Utc};
 use nodespace_sync::membership_read_cache::{self, PersonRow, RosterRow};
 use nodespace_sync::pull::membership::{
     fetch_my_tenant_memberships, select_tenant, TenantMembership, TenantSelection,
 };
-use nodespace_sync::push::postgrest::is_standing_refusal_hint;
 
 use super::bind::{bind_workspace, discover_workspace_kind, BindContext, BindResult};
 use super::bind_choice::{
     decide, restore_prior, BindChoice, BindChoiceGate, Pending, SigninTarget, Step,
 };
 use super::first_sync::{ConfirmError, FirstSyncGate, Launch};
+use super::membership_rpc::{ack, add_response, refusal_of, remove_response, ChangeRequest};
 use super::CloudSyncSvc;
 #[cfg(test)]
 use super::SyncConfig;
+use nodespace_sync::membership_intents::IntentKind;
 
 /// What the daemon says when a Saved copy is still the only copy of an unfinished delete.
 /// The app shows it as is.
@@ -447,6 +449,7 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
         .await?;
         Ok(Response::new(MembershipAck {
             detail: "ok".into(),
+            ..Default::default()
         }))
     }
 
@@ -462,6 +465,7 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
         .await?;
         Ok(Response::new(MembershipAck {
             detail: "ok".into(),
+            ..Default::default()
         }))
     }
 
@@ -477,6 +481,7 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
         .await?;
         Ok(Response::new(MembershipAck {
             detail: "ok".into(),
+            ..Default::default()
         }))
     }
 
@@ -546,6 +551,7 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
         .map_err(collection_admin_status)?;
         Ok(Response::new(MembershipAck {
             detail: "ok".into(),
+            ..Default::default()
         }))
     }
 
@@ -610,14 +616,19 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
         let r = req.into_inner();
         require_non_empty("person_id", &r.person_id)?;
         require_non_empty("role", &r.role)?;
-        self.membership_call(
-            "set_tenant_role",
-            serde_json::json!({"p_person": r.person_id, "p_role": r.role}),
-        )
-        .await?;
-        Ok(Response::new(MembershipAck {
-            detail: "ok".into(),
-        }))
+        let recorded = self
+            .record_membership_change(ChangeRequest {
+                kind: IntentKind::SetTenantRole,
+                address: None,
+                person_id: Some(r.person_id),
+                role: Some(r.role),
+                intent_id: r.intent_id,
+            })
+            .await?;
+        if let Some(status) = refusal_of("set_tenant_role", &recorded) {
+            return Err(status);
+        }
+        Ok(Response::new(ack(&recorded)))
     }
 
     /// Admin removal (deactivation) of a bound person by person node id, via the
@@ -630,27 +641,40 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
     ) -> Result<Response<MembershipAck>, Status> {
         let r = req.into_inner();
         require_non_empty("person_id", &r.person_id)?;
-        self.membership_call(
-            "remove_from_tenant",
-            serde_json::json!({"p_person": r.person_id}),
-        )
-        .await?;
-        Ok(Response::new(MembershipAck {
-            detail: "ok".into(),
-        }))
+        let recorded = self
+            .record_membership_change(ChangeRequest {
+                kind: IntentKind::RemoveFromTenant,
+                address: None,
+                person_id: Some(r.person_id),
+                role: None,
+                intent_id: r.intent_id,
+            })
+            .await?;
+        if let Some(status) = refusal_of("remove_from_tenant", &recorded) {
+            return Err(status);
+        }
+        Ok(Response::new(ack(&recorded)))
     }
 
     /// Self-leave via the cloud `leave_tenant()` (no arguments: the caller is the
     /// JWT subject). The owner cannot leave (42501 → PERMISSION_DENIED).
     async fn leave_workspace(
         &self,
-        _req: Request<LeaveWorkspaceRequest>,
+        req: Request<LeaveWorkspaceRequest>,
     ) -> Result<Response<MembershipAck>, Status> {
-        self.membership_call("leave_tenant", serde_json::json!({}))
+        let recorded = self
+            .record_membership_change(ChangeRequest {
+                kind: IntentKind::LeaveTenant,
+                address: None,
+                person_id: None,
+                role: None,
+                intent_id: req.into_inner().intent_id,
+            })
             .await?;
-        Ok(Response::new(MembershipAck {
-            detail: "ok".into(),
-        }))
+        if let Some(status) = refusal_of("leave_tenant", &recorded) {
+            return Err(status);
+        }
+        Ok(Response::new(ack(&recorded)))
     }
 
     async fn get_chat_sync(
@@ -695,20 +719,19 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
         let r = req.into_inner();
         require_non_empty("email", &r.email)?;
         require_non_empty("role", &r.role)?;
-        let body = self
-            .membership_call(
-                "add_person",
-                serde_json::json!({"email": r.email.trim(), "role": r.role}),
-            )
-            .await
-            .map_err(people_status)?;
-        let v = parse_object("add_person", &body)?;
-        Ok(Response::new(AddPersonResponse {
-            outcome: json_str(&v, "outcome"),
-            email: json_str(&v, "email"),
-            role: json_str(&v, "role"),
-            person_node_id: json_str(&v, "person_node_id"),
-        }))
+        let recorded = self
+            .record_membership_change(ChangeRequest {
+                kind: IntentKind::AddPerson,
+                address: Some(r.email),
+                person_id: None,
+                role: Some(r.role),
+                intent_id: r.intent_id,
+            })
+            .await?;
+        if let Some(status) = refusal_of("add_person", &recorded) {
+            return Err(status);
+        }
+        Ok(Response::new(add_response(&recorded)))
     }
 
     async fn remove_person(
@@ -717,19 +740,79 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
     ) -> Result<Response<RemovePersonResponse>, Status> {
         let r = req.into_inner();
         require_non_empty("email", &r.email)?;
-        let body = self
-            .membership_call(
-                "remove_person",
-                serde_json::json!({"email": r.email.trim()}),
-            )
-            .await
-            .map_err(people_status)?;
-        let v = parse_object("remove_person", &body)?;
-        Ok(Response::new(RemovePersonResponse {
-            outcome: json_str(&v, "outcome"),
-            email: json_str(&v, "email"),
-            person_node_id: json_str(&v, "person_node_id"),
-        }))
+        let recorded = self
+            .record_membership_change(ChangeRequest {
+                kind: IntentKind::RemovePerson,
+                address: Some(r.email),
+                person_id: None,
+                role: None,
+                intent_id: r.intent_id,
+            })
+            .await?;
+        if let Some(status) = refusal_of("remove_person", &recorded) {
+            return Err(status);
+        }
+        Ok(Response::new(remove_response(&recorded)))
+    }
+
+    async fn list_intents(
+        &self,
+        _req: Request<ListIntentsRequest>,
+    ) -> Result<Response<ListIntentsResponse>, Status> {
+        Ok(Response::new(self.intents_snapshot().await?))
+    }
+
+    async fn cancel_intent(&self, req: Request<IntentRef>) -> Result<Response<IntentInfo>, Status> {
+        Ok(Response::new(
+            self.intent_cancel(&req.into_inner().intent_id).await?,
+        ))
+    }
+
+    async fn confirm_intent(
+        &self,
+        req: Request<IntentRef>,
+    ) -> Result<Response<IntentInfo>, Status> {
+        Ok(Response::new(
+            self.intent_confirm(&req.into_inner().intent_id).await?,
+        ))
+    }
+
+    async fn discard_intent(
+        &self,
+        req: Request<IntentRef>,
+    ) -> Result<Response<IntentInfo>, Status> {
+        Ok(Response::new(
+            self.intent_discard(&req.into_inner().intent_id).await?,
+        ))
+    }
+
+    type WatchIntentsStream = std::pin::Pin<
+        Box<dyn tokio_stream::Stream<Item = Result<ListIntentsResponse, Status>> + Send + 'static>,
+    >;
+
+    /// The queue as it is now, and again after every change.
+    async fn watch_intents(
+        &self,
+        _req: Request<WatchIntentsRequest>,
+    ) -> Result<Response<Self::WatchIntentsStream>, Status> {
+        let svc = self.clone();
+        let changes = tokio_stream::wrappers::WatchStream::new(self.membership_queue.subscribe());
+        let stream = changes.then(move |_| {
+            let svc = svc.clone();
+            async move { svc.intents_snapshot().await }
+        });
+        let stream = futures::stream::StreamExt::take_until(
+            stream,
+            self.serving_ended.clone().cancelled_owned(),
+        );
+        Ok(Response::new(Box::pin(stream)))
+    }
+
+    async fn get_cached_people(
+        &self,
+        _req: Request<GetCachedPeopleRequest>,
+    ) -> Result<Response<GetCachedPeopleResponse>, Status> {
+        Ok(Response::new(self.cached_people_response().await?))
     }
 
     async fn list_people(
@@ -2422,33 +2505,31 @@ impl CloudSyncSvc {
 }
 
 /// The gRPC status for a non-2xx membership answer (see [`CloudSyncSvc::membership_call`]).
-/// Pure: the HTTP status and the PostgREST error body in, the status out.
-fn membership_error_status(rpc: &str, status: u16, body: &str) -> Status {
-    // PostgREST error: { "code": "<SQLSTATE>", "message": "...", ... }.
-    let err: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
-    let code = err.get("code").and_then(|c| c.as_str()).unwrap_or_default();
-    let msg = err
-        .get("message")
-        .and_then(|m| m.as_str())
-        .map(str::to_string)
+/// Pure: the HTTP status and the PostgREST error body in, the status out. The answer is
+/// classified first (the HTTP status before the body): a 429, a 5xx or a 408 is UNAVAILABLE (try
+/// again; not a refusal), a 401 is UNAUTHENTICATED (sign in again), a refusal keeps the
+/// database's own text and its stable hint, and anything else is INTERNAL.
+pub(super) fn membership_error_status(rpc: &str, status: u16, body: &str) -> Status {
+    use nodespace_sync::membership_answer::{classify_membership_answer, AnswerClass, Refusal};
+    let answer = classify_membership_answer(status, body, None);
+    let msg = answer
+        .message
+        .clone()
         .unwrap_or_else(|| format!("{rpc}: HTTP {status}"));
-    // The error's own hint, when it is a stable token: carried on the status so the client can
-    // tell the refusals apart without reading the database's wording.
-    let hint = refusal_hint(&err);
-    // A hint that marks a refusal of the caller's standing (the access marker, the owner
-    // rule's own hint) is one whatever SQLSTATE carries it; the text is the database's own.
-    if hint.is_some_and(is_standing_refusal_hint) {
-        return with_refusal_hint(Status::permission_denied(msg), hint);
-    }
-    let refused = match code {
-        "42501" => Status::permission_denied(msg),
-        "23514" => Status::failed_precondition(msg),
-        "22023" => Status::invalid_argument(msg),
-        "23505" => Status::already_exists(msg),
-        "P0002" => Status::not_found(msg),
-        _ => Status::internal(format!("{rpc} (HTTP {status}, code {code}): {msg}")),
+    let st = match answer.class {
+        AnswerClass::Transient { .. } => Status::unavailable(format!("{rpc}: HTTP {status}")),
+        AnswerClass::AuthExpired => Status::unauthenticated("Your session expired. Sign in again."),
+        AnswerClass::Refused(Refusal::Standing | Refusal::Rule) => Status::permission_denied(msg),
+        AnswerClass::Refused(Refusal::Precondition) => Status::failed_precondition(msg),
+        AnswerClass::Refused(Refusal::Invalid) => Status::invalid_argument(msg),
+        AnswerClass::Refused(Refusal::AlreadyExists) => Status::already_exists(msg),
+        AnswerClass::Refused(Refusal::NotFound) => Status::not_found(msg),
+        AnswerClass::Applied | AnswerClass::Unclassified => Status::internal(format!(
+            "{rpc} (HTTP {status}, code {}): {msg}",
+            answer.code.as_deref().unwrap_or_default()
+        )),
     };
-    with_refusal_hint(refused, hint)
+    with_refusal_hint(st, answer.hint.as_deref())
 }
 
 /// The metadata key on a failed membership call's status that carries the PostgREST error's
@@ -2457,25 +2538,8 @@ fn membership_error_status(rpc: &str, status: u16, body: &str) -> Status {
 /// pins the literal.
 pub(crate) const REFUSAL_HINT_METADATA_KEY: &str = "x-nodespace-refusal-hint";
 
-/// The longest hint token carried on a status.
-const REFUSAL_HINT_MAX_LEN: usize = 64;
-
-/// The error body's hint when it is a stable token: a non-empty string of at most
-/// [`REFUSAL_HINT_MAX_LEN`] bytes made of lowercase ASCII letters, digits and underscores. Free
-/// text (PostgreSQL's own hints are sentences), an empty value and anything that is not a
-/// string are not carried.
-fn refusal_hint(err: &serde_json::Value) -> Option<&str> {
-    let hint = err.get("hint")?.as_str()?;
-    let token = !hint.is_empty()
-        && hint.len() <= REFUSAL_HINT_MAX_LEN
-        && hint
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
-    token.then_some(hint)
-}
-
 /// `status` with the refusal's hint on its metadata under [`REFUSAL_HINT_METADATA_KEY`].
-fn with_refusal_hint(mut status: Status, hint: Option<&str>) -> Status {
+pub(super) fn with_refusal_hint(mut status: Status, hint: Option<&str>) -> Status {
     if let Some(value) = hint.and_then(|h| h.parse().ok()) {
         status
             .metadata_mut()
@@ -2540,23 +2604,6 @@ fn json_str(v: &serde_json::Value, key: &str) -> String {
         .to_string()
 }
 
-// `tonic::Status` is the error type of every gRPC handler; these helpers feed
-// straight into `?` in those handlers, so boxing it here would only add churn.
-#[allow(clippy::result_large_err)]
-fn parse_object(rpc: &str, body: &str) -> Result<serde_json::Value, Status> {
-    // The write has already committed when the body is decoded, so say so.
-    let may = "the change may have been applied";
-    let v: serde_json::Value = serde_json::from_str(body)
-        .map_err(|e| Status::internal(format!("decode {rpc}: {e} ({may})")))?;
-    if v.get("outcome").and_then(|o| o.as_str()).is_some() {
-        Ok(v)
-    } else {
-        Err(Status::internal(format!(
-            "decode {rpc}: response has no outcome ({may})"
-        )))
-    }
-}
-
 /// The wire form of the setting's snapshot.
 fn chat_sync_info(s: &super::ChatSyncSnapshot) -> ChatSyncInfo {
     use crate::pb::chat_sync_info::Value;
@@ -2596,7 +2643,7 @@ fn chat_sync_status(e: super::ChatSyncError) -> Status {
 
 /// User-facing text for the People flow (daemon-cli-protocol, People section).
 const MSG_INVALID_EMAIL: &str = "Enter a valid email address.";
-const MSG_ALREADY_IN_WORKSPACE: &str = "This person is already in the workspace.";
+pub(super) const MSG_ALREADY_IN_WORKSPACE: &str = "This person is already in the workspace.";
 
 /// Refine the generic membership status for `add_person` / `remove_person`:
 /// - 23505 (an active entry exists) and the 22023 "already belongs to a person"
@@ -2605,7 +2652,7 @@ const MSG_ALREADY_IN_WORKSPACE: &str = "This person is already in the workspace.
 ///
 /// Everything else (42501 PERMISSION_DENIED with the database's own text, P0002
 /// NOT_FOUND, the role 22023, ...) passes through unchanged.
-fn people_status(status: Status) -> Status {
+pub(super) fn people_status(status: Status) -> Status {
     let msg = status.message().to_ascii_lowercase();
     match status.code() {
         tonic::Code::AlreadyExists => Status::already_exists(MSG_ALREADY_IN_WORKSPACE),
@@ -2736,6 +2783,12 @@ mod tests {
             "ListSavedCopies",
             "DeleteSavedCopy",
             "ClearSavedCopies",
+            "ListIntents",
+            "CancelIntent",
+            "ConfirmIntent",
+            "DiscardIntent",
+            "WatchIntents",
+            "GetCachedPeople",
         ];
         expected.sort();
         assert_eq!(rpcs, expected, "daemon RPC surface changed");
@@ -3682,68 +3735,6 @@ mod tests {
         assert_eq!(m.status, "pending");
     }
 
-    /// SetPersonRole forwards to the cloud `set_tenant_role` RPC with the
-    /// person + role args. Captures the outbound request to lock the RPC path +
-    /// arg names (the cloud is the authority; this pins the daemon side).
-    #[tokio::test]
-    async fn set_person_role_forwards_person_and_role() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let (req_tx, req_rx) = tokio::sync::oneshot::channel::<String>();
-        tokio::spawn(async move {
-            if let Ok((mut sock, _)) = listener.accept().await {
-                let mut buf = vec![0u8; 4096];
-                let n = sock.read(&mut buf).await.unwrap_or(0);
-                let _ = sock
-                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nnull")
-                    .await;
-                let _ = req_tx.send(String::from_utf8_lossy(&buf[..n]).into_owned());
-            }
-        });
-
-        let (mut svc, _dir) = make_test_svc().await;
-        svc.config.base_url = format!("http://{addr}");
-        svc.token_store
-            .set(TokenEntry {
-                access_token: "jwt-abc".into(),
-                refresh_token: Some("rt".into()),
-                expires_at: Utc::now() + ChronoDuration::hours(1),
-            })
-            .await;
-
-        svc.set_person_role(Request::new(SetPersonRoleRequest {
-            person_id: "person-9".into(),
-            role: "tenant_admin".into(),
-        }))
-        .await
-        .expect("set_person_role succeeds against the mock");
-
-        let req = tokio::time::timeout(Duration::from_secs(5), req_rx)
-            .await
-            .expect("set_tenant_role never called out")
-            .expect("mock dropped the request");
-        let line = req.lines().next().unwrap_or("");
-        assert!(
-            line.starts_with("POST /rest/v1/rpc/set_tenant_role"),
-            "expected the set_tenant_role RPC, got: {line:?}"
-        );
-        assert!(
-            req.contains("\"p_person\":\"person-9\""),
-            "forwards p_person; got:\n{req}"
-        );
-        assert!(
-            req.contains("\"p_role\":\"tenant_admin\""),
-            "forwards p_role; got:\n{req}"
-        );
-        assert!(
-            req.to_ascii_lowercase()
-                .contains("authorization: bearer jwt-abc"),
-            "forwards the caller JWT so the cloud can gate; got:\n{req}"
-        );
-    }
-
     /// One-shot HTTP mock: accepts a single connection, captures the request,
     /// replies with the given status/body. Shared by the tenant-removal
     /// tests below — same raw-TCP-listener shape
@@ -3774,90 +3765,6 @@ mod tests {
         (format!("http://{addr}"), req_rx)
     }
 
-    /// RemoveFromTenant forwards to the cloud `remove_from_tenant` RPC with the
-    /// target person id — the cloud enforces the admin gate; the daemon only
-    /// forwards.
-    #[tokio::test]
-    async fn remove_from_workspace_forwards_person_id() {
-        let (base, req_rx) = mock_http_once("200 OK", "null".to_string()).await;
-        let (mut svc, _dir) = make_test_svc().await;
-        svc.config.base_url = base;
-        svc.token_store
-            .set(TokenEntry {
-                access_token: "jwt-abc".into(),
-                refresh_token: Some("rt".into()),
-                expires_at: Utc::now() + ChronoDuration::hours(1),
-            })
-            .await;
-
-        svc.remove_from_workspace(Request::new(RemoveFromWorkspaceRequest {
-            person_id: "person-pending".into(),
-        }))
-        .await
-        .expect("remove_from_tenant succeeds against the mock");
-
-        let req = tokio::time::timeout(Duration::from_secs(5), req_rx)
-            .await
-            .expect("remove_from_tenant never called out")
-            .expect("mock dropped the request");
-        assert!(
-            req.starts_with("POST /rest/v1/rpc/remove_from_tenant"),
-            "{req}"
-        );
-        assert!(
-            req.contains("\"p_person\":\"person-pending\""),
-            "forwards p_person; got:\n{req}"
-        );
-    }
-
-    /// Drive `remove_from_tenant` against a mock PostgREST error and return the
-    /// resulting gRPC code.
-    async fn remove_from_workspace_error_code(
-        http_status: &'static str,
-        sqlstate: &str,
-    ) -> tonic::Code {
-        let (base, _rx) = mock_http_once(
-            http_status,
-            serde_json::json!({"code": sqlstate, "message": "cloud said no"}).to_string(),
-        )
-        .await;
-        let (mut svc, _dir) = make_test_svc().await;
-        svc.config.base_url = base;
-        svc.token_store
-            .set(TokenEntry {
-                access_token: "jwt-abc".into(),
-                refresh_token: Some("rt".into()),
-                expires_at: Utc::now() + ChronoDuration::hours(1),
-            })
-            .await;
-        svc.remove_from_workspace(Request::new(RemoveFromWorkspaceRequest {
-            person_id: "person-x".into(),
-        }))
-        .await
-        .expect_err("cloud error must surface")
-        .code()
-    }
-
-    /// 42501 covers both a non-admin caller and an attempt to remove the owner
-    /// — either way a gate rejection, PermissionDenied.
-    #[tokio::test]
-    async fn remove_from_workspace_maps_permission_denied() {
-        assert_eq!(
-            remove_from_workspace_error_code("403 Forbidden", "42501").await,
-            tonic::Code::PermissionDenied
-        );
-    }
-
-    /// P0002 (no tenant identity for that person) is NotFound, not Internal —
-    /// e.g. a stale card row for someone already purged.
-    #[tokio::test]
-    async fn remove_from_workspace_maps_missing_identity_to_not_found() {
-        assert_eq!(
-            remove_from_workspace_error_code("404 Not Found", "P0002").await,
-            tonic::Code::NotFound
-        );
-    }
-
     /// Not signed in must fail Unauthenticated before any network call.
     #[tokio::test]
     async fn remove_from_workspace_requires_sign_in() {
@@ -3865,6 +3772,7 @@ mod tests {
         let err = svc
             .remove_from_workspace(Request::new(RemoveFromWorkspaceRequest {
                 person_id: "person-x".into(),
+                ..Default::default()
             }))
             .await
             .expect_err("no session");
@@ -3906,105 +3814,6 @@ mod tests {
             .await
             .expect("the RPC never called out")
             .expect("mock dropped the request")
-    }
-
-    #[tokio::test]
-    async fn add_person_forwards_email_role_and_jwt_and_returns_the_outcome() {
-        let (svc, _d, rx) = people_svc(
-            "200 OK",
-            r#"{"outcome":"added","email":"a@b.com","role":"member","person_node_id":"p-1"}"#
-                .into(),
-        )
-        .await;
-        // Surrounding whitespace is trimmed; case is NOT folded (the database
-        // normalises and is the authority).
-        let resp = svc
-            .add_person(Request::new(AddPersonRequest {
-                email: "  A@B.com ".into(),
-                role: "member".into(),
-            }))
-            .await
-            .expect("add_person succeeds")
-            .into_inner();
-        assert_eq!(
-            (
-                resp.outcome.as_str(),
-                resp.email.as_str(),
-                resp.role.as_str(),
-                resp.person_node_id.as_str()
-            ),
-            ("added", "a@b.com", "member", "p-1")
-        );
-        let req = captured(rx).await;
-        assert!(req.starts_with("POST /rest/v1/rpc/add_person"), "{req}");
-        assert!(req.contains("\"email\":\"A@B.com\""), "{req}");
-        assert!(req.contains("\"role\":\"member\""), "{req}");
-        assert!(
-            req.to_ascii_lowercase()
-                .contains("authorization: bearer jwt-abc"),
-            "caller JWT forwarded; {req}"
-        );
-    }
-
-    async fn add_person_err(status_line: &'static str, code: &str, message: &str) -> Status {
-        let (svc, _d, _rx) = people_svc(status_line, pg_error(code, message)).await;
-        svc.add_person(Request::new(AddPersonRequest {
-            email: "a@b.com".into(),
-            role: "tenant_admin".into(),
-        }))
-        .await
-        .expect_err("a database refusal is an error, never a partial success")
-    }
-
-    #[tokio::test]
-    async fn add_person_refusals_map_to_clear_statuses() {
-        // Plain member / admin adding a tenant_admin: the database's own text survives.
-        let e = add_person_err(
-            "403 Forbidden",
-            "42501",
-            "only the workspace owner may add a tenant admin",
-        )
-        .await;
-        assert_eq!(e.code(), tonic::Code::PermissionDenied);
-        assert!(e
-            .message()
-            .contains("only the workspace owner may add a tenant admin"));
-        // Active entry exists.
-        let e = add_person_err(
-            "409 Conflict",
-            "23505",
-            "that email is already a person in this workspace",
-        )
-        .await;
-        assert_eq!(e.code(), tonic::Code::AlreadyExists);
-        assert_eq!(e.message(), "This person is already in the workspace.");
-        // Address belongs to a bound person (22023 with the "already belongs" text).
-        let e = add_person_err(
-            "400 Bad Request",
-            "22023",
-            "that address already belongs to a person in this workspace",
-        )
-        .await;
-        assert_eq!(e.code(), tonic::Code::AlreadyExists);
-        assert_eq!(e.message(), "This person is already in the workspace.");
-        // Invalid email.
-        let e = add_person_err(
-            "400 Bad Request",
-            "22023",
-            "a valid email address is required",
-        )
-        .await;
-        assert_eq!(e.code(), tonic::Code::InvalidArgument);
-        assert_eq!(e.message(), "Enter a valid email address.");
-        // Any other 22023 (bad role) keeps the database's text.
-        let e = add_person_err(
-            "400 Bad Request",
-            "22023",
-            "role must be member or tenant_admin",
-        )
-        .await;
-        assert_eq!(e.code(), tonic::Code::InvalidArgument);
-        assert_eq!(e.message(), "role must be member or tenant_admin");
     }
 
     // ---- membership read cache (written from successful reads only) ----
@@ -4460,6 +4269,1003 @@ mod tests {
         svc.cancel.cancel();
     }
 
+    // ---- recording membership changes through the gRPC calls ----
+
+    fn drain(rx: &mut mpsc::UnboundedReceiver<String>) -> Vec<String> {
+        let mut out = Vec::new();
+        while let Ok(r) = rx.try_recv() {
+            out.push(r);
+        }
+        out
+    }
+
+    fn rows_json(rows: &[(&str, &str, &str, bool, &str)]) -> String {
+        let v: Vec<serde_json::Value> = rows
+            .iter()
+            .map(|(e, r, s, c, p)| {
+                serde_json::json!({"email": e, "role": r, "status": s, "claimed": c, "person_node_id": p})
+            })
+            .collect();
+        serde_json::to_string(&v).unwrap()
+    }
+
+    /// A signed-in service (as `uid-1`) with the replay worker running, pointed at a mock
+    /// that serves the workspace status, the people list `rows` and `routes`. The cached list
+    /// is primed by a real `list_people` call, as the People section does before it offers a
+    /// control.
+    async fn queue_rig(
+        rows: &[(&str, &str, &str, bool, &str)],
+        routes: Vec<(&'static str, &'static str, String)>,
+    ) -> (
+        CloudSyncSvc,
+        mpsc::UnboundedReceiver<String>,
+        tempfile::TempDir,
+    ) {
+        let mut all = vec![
+            ("my_tenant_memberships", "200 OK", ACTIVE_ROWS.to_string()),
+            ("list_people", "200 OK", rows_json(rows)),
+        ];
+        all.extend(routes);
+        let (svc, mut rx, dir) = replay_svc(all, Some("uid-1")).await;
+        svc.list_people(Request::new(ListPeopleRequest {}))
+            .await
+            .expect("the list primes the cache");
+        svc.start_membership_worker();
+        drain(&mut rx);
+        (svc, rx, dir)
+    }
+
+    fn request_to<'a>(reqs: &'a [String], rpc: &str) -> &'a String {
+        reqs.iter()
+            .find(|r| r.starts_with(&format!("POST /rest/v1/rpc/{rpc} ")))
+            .unwrap_or_else(|| panic!("no request to {rpc}: {reqs:?}"))
+    }
+
+    fn calls_to(reqs: &[String], rpc: &str) -> usize {
+        reqs.iter()
+            .filter(|r| r.starts_with(&format!("POST /rest/v1/rpc/{rpc} ")))
+            .count()
+    }
+
+    fn add_req(email: &str, role: &str) -> Request<AddPersonRequest> {
+        Request::new(AddPersonRequest {
+            email: email.into(),
+            role: role.into(),
+            ..Default::default()
+        })
+    }
+
+    #[tokio::test]
+    async fn add_person_is_recorded_sent_by_the_worker_and_answers_with_the_outcome() {
+        let (svc, mut rx, _d) = queue_rig(
+            &[],
+            vec![(
+                "add_person",
+                "200 OK",
+                r#"{"outcome":"added","email":"a@b.com","role":"member","person_node_id":"p-1"}"#
+                    .into(),
+            )],
+        )
+        .await;
+        // Surrounding whitespace is trimmed; case is not folded.
+        let resp = svc
+            .add_person(add_req("  A@B.com ", "member"))
+            .await
+            .expect("add_person succeeds")
+            .into_inner();
+        assert_eq!(
+            (
+                resp.outcome.as_str(),
+                resp.email.as_str(),
+                resp.role.as_str(),
+                resp.intent_state.as_str()
+            ),
+            ("added", "A@B.com", "member", "applied")
+        );
+        assert!(!resp.intent_id.is_empty());
+        let reqs = drain(&mut rx);
+        assert_eq!(calls_to(&reqs, "add_person"), 1);
+        let add = request_to(&reqs, "add_person");
+        assert!(
+            add.contains(r#""email":"A@B.com""#) && add.contains(r#""role":"member""#),
+            "{add}"
+        );
+        assert!(
+            add.contains(&format!("Bearer {}", signed_jwt("uid-1"))),
+            "the caller's own token: {add}"
+        );
+        assert!(
+            add.to_ascii_lowercase()
+                .contains("content-profile: tenant_demo"),
+            "{add}"
+        );
+        // The result was shown to the caller: the stored record no longer holds the address.
+        let db = svc.active_or_default_db_id().await;
+        let store = svc.membership_queue.lock(&db, Utc::now()).await.unwrap();
+        let i = store.get(&resp.intent_id).unwrap();
+        assert!(i.target_address.is_none() && i.result_shown_at.is_some());
+    }
+
+    async fn add_refusal(status_line: &'static str, code: &str, message: &str) -> Status {
+        // The list shows a@b.com as a member, as the cache primed by the People section would.
+        let (svc, _rx, _d) = queue_rig(
+            &[("a@b.com", "member", "active", true, "p-a")],
+            vec![("add_person", status_line, pg_error(code, message))],
+        )
+        .await;
+        svc.add_person(add_req("a@b.com", "tenant_admin"))
+            .await
+            .expect_err("a database refusal is an error, never a partial success")
+    }
+
+    #[tokio::test]
+    async fn add_person_refusals_map_to_clear_statuses() {
+        let e = add_refusal(
+            "403 Forbidden",
+            "42501",
+            "only the workspace owner may add a tenant admin",
+        )
+        .await;
+        assert_eq!(e.code(), tonic::Code::PermissionDenied);
+        assert!(
+            e.message()
+                .contains("only the workspace owner may add a tenant admin"),
+            "{}",
+            e.message()
+        );
+        // The person is already there: the answer says so and the list is read to tell which role.
+        for (line, code, msg) in [
+            (
+                "409 Conflict",
+                "23505",
+                "that email is already a person in this workspace",
+            ),
+            (
+                "400 Bad Request",
+                "22023",
+                "that address already belongs to a person in this workspace",
+            ),
+        ] {
+            let e = add_refusal(line, code, msg).await;
+            assert_eq!(e.code(), tonic::Code::AlreadyExists, "{code}");
+            assert_eq!(e.message(), "This person is already in the workspace.");
+        }
+        let e = add_refusal(
+            "400 Bad Request",
+            "22023",
+            "a valid email address is required",
+        )
+        .await;
+        assert_eq!(e.code(), tonic::Code::InvalidArgument);
+        assert_eq!(e.message(), "Enter a valid email address.");
+        let e = add_refusal(
+            "400 Bad Request",
+            "22023",
+            "role must be member or tenant_admin",
+        )
+        .await;
+        assert_eq!(e.code(), tonic::Code::InvalidArgument);
+        assert_eq!(e.message(), "role must be member or tenant_admin");
+    }
+
+    #[tokio::test]
+    async fn a_standing_refusal_keeps_its_hint_on_the_error() {
+        let body =
+            serde_json::json!({"code":"42501","message":"not an admin","hint":"access_refused"})
+                .to_string();
+        let (svc, _rx, _d) = queue_rig(&[], vec![("add_person", "403 Forbidden", body)]).await;
+        let e = svc
+            .add_person(add_req("a@b.com", "member"))
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), tonic::Code::PermissionDenied);
+        assert_eq!(
+            e.metadata()
+                .get(super::REFUSAL_HINT_METADATA_KEY)
+                .and_then(|v| v.to_str().ok()),
+            Some("access_refused")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_retryable_answer_leaves_the_change_queued_and_says_so() {
+        for (line, body) in [
+            ("503 Service Unavailable", String::new()),
+            ("429 Too Many Requests", String::new()),
+            ("401 Unauthorized", pg_error("PGRST301", "JWT expired")),
+        ] {
+            let (svc, _rx, _d) = queue_rig(&[], vec![("add_person", line, body)]).await;
+            let started = std::time::Instant::now();
+            let resp = svc
+                .add_person(add_req("a@b.com", "member"))
+                .await
+                .expect(line)
+                .into_inner();
+            assert_eq!(resp.outcome, "queued", "{line}");
+            assert_eq!(resp.intent_state, "pending", "{line}");
+            // A failed attempt is enough to answer: it does not wait out the whole window.
+            assert!(started.elapsed() < Duration::from_secs(2), "{line}");
+            let db = svc.active_or_default_db_id().await;
+            let store = svc.membership_queue.lock(&db, Utc::now()).await.unwrap();
+            let i = store.get(&resp.intent_id).unwrap();
+            assert_eq!(
+                i.state,
+                nodespace_sync::membership_intents::IntentState::Pending
+            );
+            assert_eq!(i.retries, 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_same_key_is_one_change_and_sends_once() {
+        let (svc, mut rx, _d) = queue_rig(
+            &[],
+            vec![("add_person", "200 OK", r#"{"outcome":"added"}"#.into())],
+        )
+        .await;
+        let mk = || {
+            Request::new(AddPersonRequest {
+                email: "a@b.com".into(),
+                role: "member".into(),
+                intent_id: "key-1".into(),
+            })
+        };
+        let first = svc.add_person(mk()).await.unwrap().into_inner();
+        let second = svc.add_person(mk()).await.unwrap().into_inner();
+        assert_eq!(first.intent_id, "key-1");
+        assert_eq!(second.intent_id, "key-1");
+        assert_eq!(calls_to(&drain(&mut rx), "add_person"), 1);
+        // The same key for a different change is refused.
+        let e = svc
+            .add_person(Request::new(AddPersonRequest {
+                email: "a@b.com".into(),
+                role: "tenant_admin".into(),
+                intent_id: "key-1".into(),
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), tonic::Code::InvalidArgument);
+    }
+
+    #[tokio::test]
+    async fn remove_person_reads_the_list_then_removes_and_answers_with_the_outcome() {
+        let (svc, mut rx, _d) = queue_rig(
+            &[("a@b.com", "member", "active", true, "p-1")],
+            vec![(
+                "remove_person",
+                "200 OK",
+                r#"{"outcome":"removed","email":"a@b.com","person_node_id":"p-1"}"#.into(),
+            )],
+        )
+        .await;
+        let resp = svc
+            .remove_person(Request::new(RemovePersonRequest {
+                email: " a@b.com".into(),
+                ..Default::default()
+            }))
+            .await
+            .expect("remove_person succeeds")
+            .into_inner();
+        assert_eq!(
+            (
+                resp.outcome.as_str(),
+                resp.person_node_id.as_str(),
+                resp.intent_state.as_str()
+            ),
+            ("removed", "p-1", "applied")
+        );
+        let reqs = drain(&mut rx);
+        let pos = |rpc: &str| {
+            reqs.iter()
+                .position(|r| r.starts_with(&format!("POST /rest/v1/rpc/{rpc} ")))
+                .unwrap()
+        };
+        assert!(
+            pos("list_people") < pos("remove_person"),
+            "the list is read first"
+        );
+        assert!(request_to(&reqs, "remove_person").contains(r#""email":"a@b.com""#));
+    }
+
+    #[tokio::test]
+    async fn remove_person_refusals_and_already_gone_people() {
+        // A refusal is the error it always was.
+        let (svc, _rx, _d) = queue_rig(
+            &[("a@b.com", "member", "active", true, "p-1")],
+            vec![(
+                "remove_person",
+                "403 Forbidden",
+                pg_error(
+                    "42501",
+                    "only an active owner or tenant admin may remove a person",
+                ),
+            )],
+        )
+        .await;
+        let e = svc
+            .remove_person(Request::new(RemovePersonRequest {
+                email: "a@b.com".into(),
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), tonic::Code::PermissionDenied);
+        // The cloud has no such person: the person is gone, which is what was asked.
+        let (svc, _rx, _d) = queue_rig(
+            &[("a@b.com", "member", "active", true, "p-1")],
+            vec![(
+                "remove_person",
+                "404 Not Found",
+                pg_error("P0002", "no such person in this workspace"),
+            )],
+        )
+        .await;
+        let r = svc
+            .remove_person(Request::new(RemovePersonRequest {
+                email: "a@b.com".into(),
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(r.outcome, "already_removed");
+        // Already removed according to the list: nothing is sent.
+        let (svc, mut rx, _d) =
+            queue_rig(&[("a@b.com", "member", "removed", true, "p-1")], vec![]).await;
+        let r = svc
+            .remove_person(Request::new(RemovePersonRequest {
+                email: "a@b.com".into(),
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(
+            (r.outcome.as_str(), r.intent_state.as_str()),
+            ("already_removed", "applied")
+        );
+        assert_eq!(calls_to(&drain(&mut rx), "remove_person"), 0);
+    }
+
+    #[tokio::test]
+    async fn a_removal_of_someone_who_changed_since_the_list_waits_for_the_author() {
+        // The cloud now says Ann is an admin (what the worker reads); the list the author saw
+        // said member (what the cache holds).
+        let (svc, mut rx, _d) = queue_rig(
+            &[("a@b.com", "tenant_admin", "active", true, "p-1")],
+            vec![("remove_person", "200 OK", r#"{"outcome":"removed"}"#.into())],
+        )
+        .await;
+        let db = svc.active_or_default_db_id().await;
+        let schema = svc.active_schema().await;
+        membership_read_cache::record_people(
+            &svc.state_root,
+            &svc.config.user_id,
+            &db,
+            &schema,
+            vec![PersonRow {
+                email: "a@b.com".into(),
+                role: "member".into(),
+                status: "active".into(),
+                claimed: true,
+                person_node_id: "p-1".into(),
+            }],
+            Utc::now(),
+        )
+        .unwrap();
+        let resp = svc
+            .remove_person(Request::new(RemovePersonRequest {
+                email: "a@b.com".into(),
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(
+            (resp.outcome.as_str(), resp.intent_state.as_str()),
+            ("needs_confirmation", "needs_confirmation")
+        );
+        assert_eq!(
+            calls_to(&drain(&mut rx), "remove_person"),
+            0,
+            "nothing was removed"
+        );
+        // "Send anyway" sends it.
+        let confirmed = svc
+            .confirm_intent(Request::new(IntentRef {
+                intent_id: resp.intent_id.clone(),
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(confirmed.state, "pending");
+        for _ in 0..60 {
+            let list = svc
+                .list_intents(Request::new(ListIntentsRequest {}))
+                .await
+                .unwrap()
+                .into_inner();
+            if list.intents.iter().any(|i| i.state == "applied") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(calls_to(&drain(&mut rx), "remove_person"), 1);
+    }
+
+    #[tokio::test]
+    async fn re_adding_a_removed_person_records_the_person_id_the_cached_list_knew() {
+        let (svc, _rx, _d) = queue_rig(
+            &[("a@b.com", "member", "removed", true, "p-1")],
+            vec![(
+                "add_person",
+                "200 OK",
+                r#"{"outcome":"reactivated"}"#.into(),
+            )],
+        )
+        .await;
+        let resp = svc
+            .add_person(add_req("A@b.com", "member"))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(resp.outcome, "reactivated");
+        assert_eq!(
+            resp.person_node_id, "p-1",
+            "the answer names the person the list knew"
+        );
+        let db = svc.active_or_default_db_id().await;
+        let store = svc.membership_queue.lock(&db, Utc::now()).await.unwrap();
+        let i = store.get(&resp.intent_id).unwrap();
+        assert_eq!(i.subject_person_id.as_deref(), Some("p-1"));
+        // The base is what the author saw.
+        assert_eq!(i.base.as_ref().map(|b| b.status.as_str()), Some("removed"));
+    }
+
+    #[tokio::test]
+    async fn a_role_change_for_someone_the_cloud_no_longer_lists_is_refused_as_not_found() {
+        // The cache (what the author saw) has her; the cloud's list no longer does.
+        let (svc, mut rx, _d) =
+            queue_rig(&[], vec![("set_tenant_role", "200 OK", "null".into())]).await;
+        let (db, schema) = (
+            svc.active_or_default_db_id().await,
+            svc.active_schema().await,
+        );
+        membership_read_cache::record_people(
+            &svc.state_root,
+            &svc.config.user_id,
+            &db,
+            &schema,
+            vec![PersonRow {
+                email: "x@y.com".into(),
+                role: "member".into(),
+                status: "active".into(),
+                claimed: true,
+                person_node_id: "p-gone".into(),
+            }],
+            Utc::now(),
+        )
+        .unwrap();
+        let e = svc
+            .set_person_role(Request::new(SetPersonRoleRequest {
+                person_id: "p-gone".into(),
+                role: "tenant_admin".into(),
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), tonic::Code::NotFound);
+        assert_eq!(calls_to(&drain(&mut rx), "set_tenant_role"), 0);
+    }
+
+    #[tokio::test]
+    async fn set_person_role_sends_the_person_and_role_and_refuses_the_unsigned() {
+        let (svc, mut rx, _d) = queue_rig(
+            &[
+                ("x@y.com", "member", "active", true, "person-9"),
+                ("u@y.com", "member", "active", false, "person-2"),
+            ],
+            vec![("set_tenant_role", "200 OK", "null".into())],
+        )
+        .await;
+        let resp = svc
+            .set_person_role(Request::new(SetPersonRoleRequest {
+                person_id: "person-9".into(),
+                role: "tenant_admin".into(),
+                ..Default::default()
+            }))
+            .await
+            .expect("set_person_role succeeds")
+            .into_inner();
+        assert_eq!(
+            (resp.detail.as_str(), resp.intent_state.as_str()),
+            ("ok", "applied")
+        );
+        let reqs = drain(&mut rx);
+        let sent = request_to(&reqs, "set_tenant_role");
+        assert!(
+            sent.contains(r#""p_person":"person-9""#)
+                && sent.contains(r#""p_role":"tenant_admin""#),
+            "{sent}"
+        );
+        // A person who has not signed in has no role to change: refused before anything is queued.
+        let e = svc
+            .set_person_role(Request::new(SetPersonRoleRequest {
+                person_id: "person-2".into(),
+                role: "member".into(),
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), tonic::Code::FailedPrecondition);
+        let db = svc.active_or_default_db_id().await;
+        assert_eq!(
+            svc.membership_queue
+                .lock(&db, Utc::now())
+                .await
+                .unwrap()
+                .list()
+                .len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn set_person_role_by_a_non_owner_is_refused() {
+        let (svc, _rx, _d) = queue_rig(
+            &[("x@y.com", "member", "active", true, "p-1")],
+            vec![(
+                "set_tenant_role",
+                "403 Forbidden",
+                pg_error("42501", "only the workspace owner may change roles"),
+            )],
+        )
+        .await;
+        let e = svc
+            .set_person_role(Request::new(SetPersonRoleRequest {
+                person_id: "p-1".into(),
+                role: "tenant_admin".into(),
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), tonic::Code::PermissionDenied);
+    }
+
+    #[tokio::test]
+    async fn remove_from_workspace_sends_the_person_id_and_maps_its_refusals() {
+        let (svc, mut rx, _d) = queue_rig(
+            &[("a@b.com", "member", "active", true, "person-pending")],
+            vec![("remove_from_tenant", "200 OK", "null".into())],
+        )
+        .await;
+        let resp = svc
+            .remove_from_workspace(Request::new(RemoveFromWorkspaceRequest {
+                person_id: "person-pending".into(),
+                ..Default::default()
+            }))
+            .await
+            .expect("remove_from_tenant succeeds")
+            .into_inner();
+        assert_eq!(resp.detail, "ok");
+        assert!(request_to(&drain(&mut rx), "remove_from_tenant")
+            .contains(r#""p_person":"person-pending""#));
+        for (line, code, want) in [("403 Forbidden", "42501", tonic::Code::PermissionDenied)] {
+            let (svc, _rx, _d) = queue_rig(
+                &[("a@b.com", "member", "active", true, "person-x")],
+                vec![("remove_from_tenant", line, pg_error(code, "cloud said no"))],
+            )
+            .await;
+            let e = svc
+                .remove_from_workspace(Request::new(RemoveFromWorkspaceRequest {
+                    person_id: "person-x".into(),
+                    ..Default::default()
+                }))
+                .await
+                .unwrap_err();
+            assert_eq!(e.code(), want);
+        }
+        // No identity for that person (already purged): the removal is already in effect.
+        let (svc, _rx, _d) = queue_rig(
+            &[("a@b.com", "member", "active", true, "person-x")],
+            vec![(
+                "remove_from_tenant",
+                "404 Not Found",
+                pg_error("P0002", "no identity"),
+            )],
+        )
+        .await;
+        let r = svc
+            .remove_from_workspace(Request::new(RemoveFromWorkspaceRequest {
+                person_id: "person-x".into(),
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(r.intent_state, "applied");
+    }
+
+    #[tokio::test]
+    async fn leave_workspace_sends_no_arguments_and_keeps_the_database_text_on_refusal() {
+        let (svc, mut rx, _d) =
+            queue_rig(&[], vec![("leave_tenant", "200 OK", "null".into())]).await;
+        let resp = svc
+            .leave_workspace(Request::new(LeaveWorkspaceRequest::default()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(resp.detail, "ok");
+        let reqs = drain(&mut rx);
+        assert!(request_to(&reqs, "leave_tenant").trim_end().ends_with("{}"));
+        let (svc, _rx, _d) = queue_rig(
+            &[],
+            vec![(
+                "leave_tenant",
+                "403 Forbidden",
+                pg_error("42501", "transfer ownership before leaving the tenant"),
+            )],
+        )
+        .await;
+        let e = svc
+            .leave_workspace(Request::new(LeaveWorkspaceRequest::default()))
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), tonic::Code::PermissionDenied);
+        let (svc, _rx, _d) = queue_rig(
+            &[],
+            vec![(
+                "leave_tenant",
+                "409 Conflict",
+                pg_error("23505", "duplicate thing"),
+            )],
+        )
+        .await;
+        let e = svc
+            .leave_workspace(Request::new(LeaveWorkspaceRequest::default()))
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), tonic::Code::AlreadyExists);
+        assert_eq!(e.message(), "duplicate thing");
+    }
+
+    /// Put an intent straight into the queue (no worker, no wait).
+    async fn put_intent(
+        svc: &CloudSyncSvc,
+        id: &str,
+        author: &str,
+        address: &str,
+        state: nodespace_sync::membership_intents::IntentState,
+    ) {
+        use nodespace_sync::membership_intents::{IntentKind, NewIntent};
+        let (db, schema) = (
+            svc.active_or_default_db_id().await,
+            svc.active_schema().await,
+        );
+        let mut store = svc.membership_queue.lock(&db, Utc::now()).await.unwrap();
+        store
+            .enqueue(
+                NewIntent {
+                    intent_id: id.into(),
+                    kind: IntentKind::AddPerson,
+                    target_address: Some(address.into()),
+                    target_person_id: None,
+                    role: Some("member".into()),
+                    author_uid: author.into(),
+                    author_person_id: None,
+                    subject_person_id: None,
+                    schema,
+                    base: None,
+                },
+                Utc::now(),
+            )
+            .unwrap();
+        use nodespace_sync::membership_intents::IntentState as S;
+        let now = Utc::now();
+        match state {
+            S::Pending => {}
+            S::Sending => {
+                store.transition(id, S::Sending, None, now).unwrap();
+            }
+            S::NeedsConfirmation => {
+                store.hold(id, "too_old").unwrap();
+            }
+            other => {
+                store.transition(id, other, None, now).unwrap();
+            }
+        }
+    }
+
+    fn ref_of(id: &str) -> Request<IntentRef> {
+        Request::new(IntentRef {
+            intent_id: id.into(),
+        })
+    }
+
+    #[tokio::test]
+    async fn the_queue_lists_only_the_signed_in_accounts_changes_and_all_when_signed_out() {
+        use nodespace_sync::membership_intents::IntentState as S;
+        let (svc, _rx, _d) = replay_svc(vec![], Some("uid-1")).await;
+        put_intent(&svc, "mine", "uid-1", "a@b.com", S::Pending).await;
+        put_intent(&svc, "theirs", "uid-2", "c@b.com", S::Pending).await;
+        let list = svc
+            .list_intents(Request::new(ListIntentsRequest {}))
+            .await
+            .unwrap()
+            .into_inner();
+        let ids: Vec<_> = list.intents.iter().map(|i| i.intent_id.as_str()).collect();
+        assert_eq!(ids, vec!["mine"]);
+        assert_eq!(list.intents[0].kind, "add_person");
+        assert_eq!(list.intents[0].target_address, "a@b.com");
+        assert_eq!(list.intents[0].state, "pending");
+        svc.token_store.clear().await;
+        let list = svc
+            .list_intents(Request::new(ListIntentsRequest {}))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(
+            list.intents.len(),
+            2,
+            "signed out, the person can be told changes are waiting"
+        );
+    }
+
+    #[tokio::test]
+    async fn only_the_author_can_cancel_confirm_or_discard_and_a_sending_change_cannot_be_cancelled(
+    ) {
+        use nodespace_sync::membership_intents::IntentState as S;
+        let (svc, _rx, _d) = replay_svc(vec![], Some("uid-1")).await;
+        put_intent(&svc, "p", "uid-1", "a@b.com", S::Pending).await;
+        put_intent(&svc, "s", "uid-1", "b@b.com", S::Sending).await;
+        put_intent(&svc, "h", "uid-1", "c@b.com", S::NeedsConfirmation).await;
+        put_intent(&svc, "f", "uid-1", "d@b.com", S::Applied).await;
+        put_intent(&svc, "other", "uid-2", "e@b.com", S::Pending).await;
+        // Someone else's change.
+        for e in [
+            svc.cancel_intent(ref_of("other")).await.unwrap_err(),
+            svc.confirm_intent(ref_of("other")).await.unwrap_err(),
+            svc.discard_intent(ref_of("other")).await.unwrap_err(),
+        ] {
+            assert_eq!(e.code(), tonic::Code::PermissionDenied);
+        }
+        assert_eq!(
+            svc.cancel_intent(ref_of("nope")).await.unwrap_err().code(),
+            tonic::Code::NotFound
+        );
+        // Sending: cannot be cancelled.
+        let e = svc.cancel_intent(ref_of("s")).await.unwrap_err();
+        assert_eq!(e.code(), tonic::Code::FailedPrecondition);
+        assert!(e.message().contains("being sent"), "{}", e.message());
+        // Finished: nothing to cancel.
+        assert_eq!(
+            svc.cancel_intent(ref_of("f")).await.unwrap_err().code(),
+            tonic::Code::FailedPrecondition
+        );
+        // Pending and held ones cancel.
+        assert_eq!(
+            svc.cancel_intent(ref_of("p"))
+                .await
+                .unwrap()
+                .into_inner()
+                .state,
+            "cancelled"
+        );
+        assert_eq!(
+            svc.cancel_intent(ref_of("h"))
+                .await
+                .unwrap()
+                .into_inner()
+                .state,
+            "cancelled"
+        );
+        // Signed out: nothing can be changed.
+        svc.token_store.clear().await;
+        assert_eq!(
+            svc.cancel_intent(ref_of("s")).await.unwrap_err().code(),
+            tonic::Code::Unauthenticated
+        );
+    }
+
+    #[tokio::test]
+    async fn discard_drops_a_held_change_and_marks_a_finished_one_seen() {
+        use nodespace_sync::membership_intents::IntentState as S;
+        let (svc, _rx, _d) = replay_svc(vec![], Some("uid-1")).await;
+        put_intent(&svc, "h", "uid-1", "c@b.com", S::NeedsConfirmation).await;
+        put_intent(&svc, "f", "uid-1", "d@b.com", S::Refused).await;
+        put_intent(&svc, "p", "uid-1", "e@b.com", S::Pending).await;
+        assert_eq!(
+            svc.discard_intent(ref_of("h"))
+                .await
+                .unwrap()
+                .into_inner()
+                .state,
+            "cancelled"
+        );
+        let seen = svc.discard_intent(ref_of("f")).await.unwrap().into_inner();
+        assert!(
+            seen.result_shown && seen.target_address.is_empty(),
+            "the address is dropped once seen"
+        );
+        // A change still waiting to be sent is cancelled, not discarded.
+        assert_eq!(
+            svc.discard_intent(ref_of("p")).await.unwrap_err().code(),
+            tonic::Code::FailedPrecondition
+        );
+    }
+
+    #[tokio::test]
+    async fn confirming_a_change_that_is_not_held_is_refused() {
+        use nodespace_sync::membership_intents::IntentState as S;
+        let (svc, _rx, _d) = replay_svc(vec![], Some("uid-1")).await;
+        put_intent(&svc, "p", "uid-1", "a@b.com", S::Pending).await;
+        assert!(svc.confirm_intent(ref_of("p")).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn the_watch_sends_the_queue_now_and_again_after_each_change() {
+        use nodespace_sync::membership_intents::IntentState as S;
+        use tokio_stream::StreamExt;
+        let (svc, _rx, _d) = replay_svc(vec![], Some("uid-1")).await;
+        let mut stream = svc
+            .watch_intents(Request::new(WatchIntentsRequest {}))
+            .await
+            .unwrap()
+            .into_inner();
+        let first = tokio::time::timeout(Duration::from_secs(5), stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(first.intents.is_empty());
+        put_intent(&svc, "a", "uid-1", "a@b.com", S::Pending).await;
+        svc.membership_queue.notify_changed();
+        let next = tokio::time::timeout(Duration::from_secs(5), stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(next.intents.len(), 1);
+        // The stream ends when the daemon stops serving.
+        svc.serving_ended.cancel();
+        let end = tokio::time::timeout(Duration::from_secs(5), stream.next())
+            .await
+            .unwrap();
+        assert!(end.is_none());
+    }
+
+    #[tokio::test]
+    async fn an_add_then_a_removal_of_the_same_address_before_sending_cancel_each_other() {
+        // No worker runs, so the add never leaves the device (the call waits out its window).
+        let (svc, _rx, _d) = replay_svc(vec![], Some("uid-1")).await;
+        let added = svc
+            .add_person(add_req("Bob@x.com", "member"))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(
+            (added.outcome.as_str(), added.intent_state.as_str()),
+            ("queued", "pending")
+        );
+        let removed = svc
+            .remove_person(Request::new(RemovePersonRequest {
+                email: "bob@x.com".into(),
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(
+            (removed.outcome.as_str(), removed.intent_state.as_str()),
+            ("cancelled", "cancelled")
+        );
+        assert_eq!(
+            removed.intent_id, added.intent_id,
+            "the unsent add is the one that was cancelled"
+        );
+        let list = svc
+            .list_intents(Request::new(ListIntentsRequest {}))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(list.intents.len(), 1);
+        assert_eq!(list.intents[0].state, "cancelled");
+    }
+
+    #[tokio::test]
+    async fn a_full_queue_refuses_with_a_plain_message() {
+        use nodespace_sync::membership_intents::{IntentState as S, MAX_OPEN_INTENTS};
+        let (svc, _rx, _d) = replay_svc(vec![], Some("uid-1")).await;
+        for n in 0..MAX_OPEN_INTENTS {
+            put_intent(
+                &svc,
+                &format!("i{n}"),
+                "uid-1",
+                &format!("p{n}@x.com"),
+                S::Pending,
+            )
+            .await;
+        }
+        let e = svc
+            .add_person(add_req("late@x.com", "member"))
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), tonic::Code::ResourceExhausted);
+        assert!(
+            e.message().contains("waiting to be sent"),
+            "{}",
+            e.message()
+        );
+    }
+
+    #[tokio::test]
+    async fn the_cached_people_come_back_with_their_age() {
+        let (svc, _rx, _d) = replay_svc(
+            vec![
+                ("list_people", "200 OK", rows_json(&[("a@b.com", "owner", "active", true, "p-1")])),
+                ("list_tenant_members", "200 OK", r#"[{"person_node_id":"p-1","email":"a@b.com","role":"owner","status":"active"}]"#.into()),
+            ],
+            Some("uid-1"),
+        )
+        .await;
+        let empty = svc
+            .get_cached_people(Request::new(GetCachedPeopleRequest {}))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!empty.has_people && !empty.has_roster);
+        let before = Utc::now().timestamp_millis();
+        svc.list_people(Request::new(ListPeopleRequest {}))
+            .await
+            .unwrap();
+        let got = svc
+            .get_cached_people(Request::new(GetCachedPeopleRequest {}))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(got.has_people && !got.has_roster);
+        assert!(got.people_read_at_ms >= before);
+        assert_eq!(got.people[0].email, "a@b.com");
+        svc.list_tenant_members(Request::new(ListTenantMembersRequest {}))
+            .await
+            .unwrap();
+        let got = svc
+            .get_cached_people(Request::new(GetCachedPeopleRequest {}))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(got.has_roster);
+        assert_eq!(got.roster[0].person_id, "p-1");
+    }
+
+    #[tokio::test]
+    async fn the_generic_membership_path_reads_a_retryable_answer_as_unavailable() {
+        let (svc, _rx, _d) = replay_svc(
+            vec![("list_people", "503 Service Unavailable", String::new())],
+            Some("uid-1"),
+        )
+        .await;
+        let e = svc
+            .list_people(Request::new(ListPeopleRequest {}))
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), tonic::Code::Unavailable);
+        let (svc, _rx, _d) = replay_svc(
+            vec![(
+                "list_people",
+                "401 Unauthorized",
+                pg_error("PGRST301", "JWT expired"),
+            )],
+            Some("uid-1"),
+        )
+        .await;
+        let e = svc
+            .list_people(Request::new(ListPeopleRequest {}))
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), tonic::Code::Unauthenticated);
+    }
+
     #[tokio::test]
     async fn an_idle_worker_makes_no_call_and_writes_no_file() {
         use nodespace_sync::membership_worker::{Step, Worker};
@@ -4479,9 +5285,10 @@ mod tests {
         assert!(!wrote, "an empty queue writes no file");
     }
 
-    /// The gRPC mapping of a membership answer is unchanged by the classifier: the named
-    /// SQLSTATEs map to their statuses, and a 401, 429 or 5xx still folds into INTERNAL
-    /// (the classifier, not this mapping, tells them apart).
+    /// The gRPC mapping of a membership answer reads the HTTP status first: a 429, 5xx or
+    /// 408 is UNAVAILABLE (try again, not a refusal), a 401 is UNAUTHENTICATED (sign in
+    /// again), the named SQLSTATEs and the standing hint map as they always did, and an
+    /// answer nobody recognises is INTERNAL.
     #[test]
     fn the_membership_error_status_mapping_is_pinned() {
         use super::membership_error_status as map;
@@ -4498,19 +5305,32 @@ mod tests {
             (400, body("P0002", None), NotFound),
             (403, body("42501", Some("access_refused")), PermissionDenied),
             (400, body("P0001", Some("access_refused")), PermissionDenied),
-            (401, body("PGRST301", None), Internal),
-            (429, String::new(), Internal),
-            (503, String::new(), Internal),
-            (500, body("XX000", None), Internal),
+            (401, body("PGRST301", None), Unauthenticated),
+            (401, body("42501", Some("access_refused")), Unauthenticated),
+            (429, String::new(), Unavailable),
+            (408, String::new(), Unavailable),
+            (503, String::new(), Unavailable),
+            (500, body("XX000", None), Unavailable),
+            (500, body("42501", Some("access_refused")), Unavailable),
             (400, body("PGRST202", None), Internal),
+            (400, body("XX000", None), Internal),
         ] {
             assert_eq!(map("add_person", http, &b).code(), want, "{http} {b}");
         }
-        // An INTERNAL keeps the HTTP status and code in its text.
-        let e = map("add_person", 429, "");
+        // A retryable answer names the function and the status; an unrecognised one keeps the
+        // HTTP status and code in its text.
+        assert_eq!(map("add_person", 429, "").message(), "add_person: HTTP 429");
         assert_eq!(
-            e.message(),
-            "add_person (HTTP 429, code ): add_person: HTTP 429"
+            map("add_person", 400, &body("PGRST202", None)).message(),
+            "add_person (HTTP 400, code PGRST202): m"
+        );
+        // The hint rides on a refusal.
+        let e = map("add_person", 403, &body("42501", Some("access_refused")));
+        assert_eq!(
+            e.metadata()
+                .get(super::REFUSAL_HINT_METADATA_KEY)
+                .and_then(|v| v.to_str().ok()),
+            Some("access_refused")
         );
     }
 
@@ -4518,10 +5338,9 @@ mod tests {
     /// mapping names (not INTERNAL) is a refusal to the classifier, and the reverse, for
     /// the statuses a refusal can arrive with.
     ///
-    /// Only 4xx statuses other than 401, 408 and 429 are compared. A 429 or a 5xx with a
-    /// refusal-shaped body is Transient to the classifier (the status is read first, so a
-    /// gateway error page or a rate limit is never recorded as a refusal) while this gRPC
-    /// mapping, which reads the code alone, would name it; the two intentionally differ there.
+    /// Only 4xx statuses other than 401, 408 and 429 are compared: those are the ones the
+    /// classifier can call a refusal. (Both read the HTTP status first, so a 429 or a 5xx with a
+    /// refusal-shaped body is retryable in both, never a refusal.)
     #[test]
     fn the_classifier_and_the_status_mapping_agree_on_refusals() {
         use nodespace_sync::membership_answer::{classify_membership_answer, AnswerClass};
@@ -4547,28 +5366,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn add_person_429_5xx_and_401_still_surface_as_internal() {
-        for (line, body) in [
-            ("429 Too Many Requests", String::new()),
-            ("503 Service Unavailable", String::new()),
-            ("401 Unauthorized", pg_error("PGRST301", "JWT expired")),
-        ] {
-            let e = add_person_err_body(line, body).await;
-            assert_eq!(e.code(), tonic::Code::Internal, "{line}");
-        }
-    }
-
-    async fn add_person_err_body(status_line: &'static str, body: String) -> Status {
-        let (svc, _d, _rx) = people_svc(status_line, body).await;
-        svc.add_person(Request::new(AddPersonRequest {
-            email: "a@b.com".into(),
-            role: "member".into(),
-        }))
-        .await
-        .expect_err("not a success")
-    }
-
-    #[tokio::test]
     async fn people_calls_reject_empty_arguments_before_any_network_call() {
         // Unsigned service: an argument error must win over Unauthenticated, and
         // nothing may be sent.
@@ -4577,6 +5374,7 @@ mod tests {
             .add_person(Request::new(AddPersonRequest {
                 email: "  ".into(),
                 role: "member".into(),
+                ..Default::default()
             }))
             .await
             .unwrap_err();
@@ -4585,12 +5383,16 @@ mod tests {
             .add_person(Request::new(AddPersonRequest {
                 email: "a@b.com".into(),
                 role: "".into(),
+                ..Default::default()
             }))
             .await
             .unwrap_err();
         assert_eq!(e.code(), tonic::Code::InvalidArgument);
         let e = svc
-            .remove_person(Request::new(RemovePersonRequest { email: "".into() }))
+            .remove_person(Request::new(RemovePersonRequest {
+                email: "".into(),
+                ..Default::default()
+            }))
             .await
             .unwrap_err();
         assert_eq!(e.code(), tonic::Code::InvalidArgument);
@@ -4598,6 +5400,7 @@ mod tests {
             .set_person_role(Request::new(SetPersonRoleRequest {
                 person_id: "".into(),
                 role: "member".into(),
+                ..Default::default()
             }))
             .await
             .unwrap_err();
@@ -4605,41 +5408,11 @@ mod tests {
         let e = svc
             .remove_from_workspace(Request::new(RemoveFromWorkspaceRequest {
                 person_id: " ".into(),
+                ..Default::default()
             }))
             .await
             .unwrap_err();
         assert_eq!(e.code(), tonic::Code::InvalidArgument);
-    }
-
-    #[tokio::test]
-    async fn a_body_without_an_outcome_is_an_error_that_says_the_write_may_have_applied() {
-        let (svc, _d, _rx) = people_svc("200 OK", r#"{"email":"a@b.com"}"#.into()).await;
-        let e = svc
-            .add_person(Request::new(AddPersonRequest {
-                email: "a@b.com".into(),
-                role: "member".into(),
-            }))
-            .await
-            .unwrap_err();
-        assert_eq!(e.code(), tonic::Code::Internal);
-        assert!(
-            e.message().contains("may have been applied"),
-            "{}",
-            e.message()
-        );
-    }
-
-    /// 23505 outside the People flow keeps the database text (it is not rewritten
-    /// into the People message).
-    #[tokio::test]
-    async fn a_23505_outside_the_people_flow_keeps_the_database_text() {
-        let (svc, _d, _rx) = people_svc("409 Conflict", pg_error("23505", "duplicate thing")).await;
-        let e = svc
-            .leave_workspace(Request::new(LeaveWorkspaceRequest {}))
-            .await
-            .unwrap_err();
-        assert_eq!(e.code(), tonic::Code::AlreadyExists);
-        assert_eq!(e.message(), "duplicate thing");
     }
 
     #[tokio::test]
@@ -4650,7 +5423,8 @@ mod tests {
             c(svc
                 .add_person(Request::new(AddPersonRequest {
                     email: "a@b.com".into(),
-                    role: "member".into()
+                    role: "member".into(),
+                    ..Default::default()
                 }))
                 .await
                 .unwrap_err()),
@@ -4659,7 +5433,8 @@ mod tests {
         assert_eq!(
             c(svc
                 .remove_person(Request::new(RemovePersonRequest {
-                    email: "a@b.com".into()
+                    email: "a@b.com".into(),
+                    ..Default::default()
                 }))
                 .await
                 .unwrap_err()),
@@ -4674,7 +5449,7 @@ mod tests {
         );
         assert_eq!(
             c(svc
-                .leave_workspace(Request::new(LeaveWorkspaceRequest {}))
+                .leave_workspace(Request::new(LeaveWorkspaceRequest::default()))
                 .await
                 .unwrap_err()),
             tonic::Code::Unauthenticated
@@ -4683,67 +5458,13 @@ mod tests {
             c(svc
                 .set_person_role(Request::new(SetPersonRoleRequest {
                     person_id: "p".into(),
-                    role: "member".into()
+                    role: "member".into(),
+                    ..Default::default()
                 }))
                 .await
                 .unwrap_err()),
             tonic::Code::Unauthenticated
         );
-    }
-
-    #[tokio::test]
-    async fn remove_person_forwards_email_and_returns_the_outcome() {
-        let (svc, _d, rx) = people_svc(
-            "200 OK",
-            r#"{"outcome":"already_removed","email":"a@b.com","person_node_id":"p-1"}"#.into(),
-        )
-        .await;
-        let resp = svc
-            .remove_person(Request::new(RemovePersonRequest {
-                email: " a@b.com".into(),
-            }))
-            .await
-            .expect("remove_person succeeds")
-            .into_inner();
-        assert_eq!(
-            (resp.outcome.as_str(), resp.person_node_id.as_str()),
-            ("already_removed", "p-1")
-        );
-        let req = captured(rx).await;
-        assert!(req.starts_with("POST /rest/v1/rpc/remove_person"), "{req}");
-        assert!(req.contains("\"email\":\"a@b.com\""), "{req}");
-    }
-
-    #[tokio::test]
-    async fn remove_person_refusals_surface_as_errors() {
-        // A plain member, an admin removing a tenant_admin and anyone removing the owner: 42501.
-        let (svc, _d, _rx) = people_svc(
-            "403 Forbidden",
-            pg_error(
-                "42501",
-                "only an active owner or tenant admin may remove a person",
-            ),
-        )
-        .await;
-        let e = svc
-            .remove_person(Request::new(RemovePersonRequest {
-                email: "a@b.com".into(),
-            }))
-            .await
-            .unwrap_err();
-        assert_eq!(e.code(), tonic::Code::PermissionDenied);
-        let (svc, _d, _rx) = people_svc(
-            "404 Not Found",
-            pg_error("P0002", "no such person in this workspace"),
-        )
-        .await;
-        let e = svc
-            .remove_person(Request::new(RemovePersonRequest {
-                email: "x@y.com".into(),
-            }))
-            .await
-            .unwrap_err();
-        assert_eq!(e.code(), tonic::Code::NotFound);
     }
 
     #[tokio::test]
@@ -4784,63 +5505,6 @@ mod tests {
         .await;
         let e = svc
             .list_people(Request::new(ListPeopleRequest {}))
-            .await
-            .unwrap_err();
-        assert_eq!(e.code(), tonic::Code::PermissionDenied);
-    }
-
-    #[tokio::test]
-    async fn set_person_role_by_a_non_owner_is_refused() {
-        let (svc, _d, _rx) = people_svc(
-            "403 Forbidden",
-            pg_error("42501", "only the workspace owner may change roles"),
-        )
-        .await;
-        let e = svc
-            .set_person_role(Request::new(SetPersonRoleRequest {
-                person_id: "p-1".into(),
-                role: "tenant_admin".into(),
-            }))
-            .await
-            .unwrap_err();
-        assert_eq!(e.code(), tonic::Code::PermissionDenied);
-        // A person with no identity row (an unclaimed entry) is NOT_FOUND.
-        let (svc, _d, _rx) = people_svc(
-            "404 Not Found",
-            pg_error("P0002", "no tenant identity for that person"),
-        )
-        .await;
-        let e = svc
-            .set_person_role(Request::new(SetPersonRoleRequest {
-                person_id: "p-2".into(),
-                role: "member".into(),
-            }))
-            .await
-            .unwrap_err();
-        assert_eq!(e.code(), tonic::Code::NotFound);
-    }
-
-    #[tokio::test]
-    async fn leave_workspace_calls_leave_tenant_without_arguments() {
-        let (svc, _d, rx) = people_svc("200 OK", "null".into()).await;
-        let resp = svc
-            .leave_workspace(Request::new(LeaveWorkspaceRequest {}))
-            .await
-            .expect("leave_workspace succeeds")
-            .into_inner();
-        assert_eq!(resp.detail, "ok");
-        let req = captured(rx).await;
-        assert!(req.starts_with("POST /rest/v1/rpc/leave_tenant"), "{req}");
-        assert!(req.trim_end().ends_with("{}"), "no arguments; {req}");
-
-        // The owner cannot leave: refused, not a partial success.
-        let (svc, _d, _rx) = people_svc(
-            "403 Forbidden",
-            pg_error("42501", "transfer ownership before leaving the tenant"),
-        )
-        .await;
-        let e = svc
-            .leave_workspace(Request::new(LeaveWorkspaceRequest {}))
             .await
             .unwrap_err();
         assert_eq!(e.code(), tonic::Code::PermissionDenied);
@@ -12169,17 +12833,23 @@ mod tests {
 
     #[tokio::test]
     async fn a_failure_without_the_marker_is_not_a_refusal() {
-        let (svc, _rx, _dir) = svc_with_cloud(vec![(
-            "open_collection_to_everyone",
-            "500 Internal Server Error",
-            refusal_body("XX000", Some("something_else")),
-        )])
-        .await;
-        let err = svc
-            .open_collection_to_everyone(open_req("coll-1"))
-            .await
-            .expect_err("fails");
-        assert_eq!(err.code(), tonic::Code::Internal);
+        // A 5xx is retryable, never a refusal; an unrecognised 4xx is an internal fault.
+        for (line, want) in [
+            ("500 Internal Server Error", tonic::Code::Unavailable),
+            ("400 Bad Request", tonic::Code::Internal),
+        ] {
+            let (svc, _rx, _dir) = svc_with_cloud(vec![(
+                "open_collection_to_everyone",
+                line,
+                refusal_body("XX000", Some("something_else")),
+            )])
+            .await;
+            let err = svc
+                .open_collection_to_everyone(open_req("coll-1"))
+                .await
+                .expect_err("fails");
+            assert_eq!(err.code(), want, "{line}");
+        }
     }
 
     #[tokio::test]
