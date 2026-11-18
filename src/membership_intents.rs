@@ -98,6 +98,8 @@ pub const MAX_ADDRESS_LEN: usize = 320;
 pub const MAX_FIELD_LEN: usize = 128;
 /// Longest user or database id in a file name.
 pub use crate::private_file::MAX_PATH_PART_LEN;
+/// The error kind recorded for an answer the classifier did not recognise.
+pub const ERROR_KIND_UNCLASSIFIED: &str = "unclassified";
 /// Longest stored cloud message (characters).
 pub const MAX_MESSAGE_LEN: usize = 500;
 
@@ -264,6 +266,10 @@ pub struct Intent {
     /// attempt cap counts these.
     #[serde(default)]
     pub retries: u32,
+    /// How many of those answers were not recognised ([`ERROR_KIND_UNCLASSIFIED`]); the cap
+    /// before the author is asked counts these alone.
+    #[serde(default)]
+    pub unclassified: u32,
     pub sent_at: Option<DateTime<Utc>>,
     /// Earliest time the next attempt may start (backoff), when one is set.
     #[serde(default)]
@@ -272,6 +278,10 @@ pub struct Intent {
     /// `transient`, `auth_expired`, `unclassified`).
     #[serde(default)]
     pub last_error_kind: Option<String>,
+    /// When the author confirmed an intent that was held for confirmation. A confirmed
+    /// intent skips the age gate and the stale-state compare: the author has seen them.
+    #[serde(default)]
+    pub confirmed_at: Option<DateTime<Utc>>,
     pub result: Option<IntentResult>,
     pub finished_at: Option<DateTime<Utc>>,
     /// When the person was shown the result (the address is blanked then).
@@ -537,9 +547,11 @@ impl IntentStore {
             state: IntentState::Pending,
             attempts: 0,
             retries: 0,
+            unclassified: 0,
             sent_at: None,
             next_attempt_at: None,
             last_error_kind: None,
+            confirmed_at: None,
             result: None,
             finished_at: None,
             result_shown_at: None,
@@ -600,6 +612,32 @@ impl IntentStore {
         Ok(out)
     }
 
+    /// The author confirms an intent held in `NeedsConfirmation` ("send anyway"): it
+    /// returns to `Pending` with `confirmed_at` set. Refused for any other state.
+    pub fn confirm(&mut self, intent_id: &str, now: DateTime<Utc>) -> Result<Intent, IntentError> {
+        let cur = self.get(intent_id).ok_or(IntentError::NotFound)?;
+        if cur.state != IntentState::NeedsConfirmation {
+            return Err(IntentError::Invalid(
+                "only a change that is waiting for confirmation can be confirmed".into(),
+            ));
+        }
+        let mut next = self.snapshot();
+        let rec = next
+            .intents
+            .iter_mut()
+            .find(|i| i.intent_id == intent_id)
+            .ok_or(IntentError::NotFound)?;
+        rec.state = IntentState::Pending;
+        rec.confirmed_at = Some(now);
+        // The author gets a full allowance of retries again.
+        rec.retries = 0;
+        rec.unclassified = 0;
+        rec.next_attempt_at = None;
+        let out = rec.clone();
+        self.commit(next)?;
+        Ok(out)
+    }
+
     /// Record a failed attempt on an OPEN intent without changing its state: the answer
     /// (`result`), one more retry, the earliest time the next attempt may start and a
     /// short error-kind token. Refused for a finished intent.
@@ -631,6 +669,9 @@ impl IntentStore {
             .ok_or(IntentError::NotFound)?;
         rec.result = Some(clamp_result(result));
         rec.retries = rec.retries.saturating_add(1);
+        if last_error_kind == Some(ERROR_KIND_UNCLASSIFIED) {
+            rec.unclassified = rec.unclassified.saturating_add(1);
+        }
         rec.next_attempt_at = next_attempt_at;
         rec.last_error_kind = last_error_kind.map(str::to_string);
         let out = rec.clone();
@@ -2286,6 +2327,8 @@ mod tests {
             "retries",
             "next_attempt_at",
             "last_error_kind",
+            "confirmed_at",
+            "unclassified",
         ] {
             assert!(rec.remove(k).is_some(), "{k}");
         }
@@ -2415,5 +2458,88 @@ mod tests {
         assert!(s.get("i1").is_none(), "the earliest finished goes");
         assert!(s.get("i0").is_some() && s.get("i2").is_some());
         assert_eq!(s.list().len(), MAX_FINISHED_INTENTS);
+    }
+
+    #[test]
+    fn confirming_returns_a_held_intent_to_pending_with_the_stamp() {
+        let dir = tempdir().unwrap();
+        let (mut s, _) = open(dir.path(), t(0));
+        s.enqueue(add("i1", "a@x.com"), t(0)).unwrap();
+        // Only a held intent can be confirmed.
+        assert!(matches!(
+            s.confirm("i1", t(1)),
+            Err(IntentError::Invalid(_))
+        ));
+        assert_eq!(s.confirm("nope", t(1)).unwrap_err(), IntentError::NotFound);
+        s.transition("i1", IntentState::NeedsConfirmation, None, t(1))
+            .unwrap();
+        s.record_attempt_result(
+            "i1",
+            IntentResult {
+                outcome: None,
+                http_status: Some(503),
+                code: None,
+                hint: None,
+                message: None,
+                at: t(1),
+            },
+            Some(t(9)),
+            Some("transient"),
+        )
+        .unwrap();
+        let c = s.confirm("i1", t(2)).unwrap();
+        assert_eq!(c.state, IntentState::Pending);
+        assert_eq!(c.confirmed_at, Some(t(2)));
+        assert_eq!(
+            c.next_attempt_at, None,
+            "a confirmed intent is not held by an old backoff"
+        );
+        drop(s);
+        let (s2, _) = open(dir.path(), t(2));
+        assert_eq!(s2.get("i1").unwrap().confirmed_at, Some(t(2)));
+        // A finished intent cannot be confirmed.
+        let (mut s2, _) = open(dir.path(), t(2));
+        s2.transition("i1", IntentState::Cancelled, None, t(3))
+            .unwrap();
+        assert!(s2.confirm("i1", t(4)).is_err());
+    }
+
+    #[test]
+    fn only_unrecognised_answers_count_toward_the_unclassified_cap_and_confirm_resets_both() {
+        let dir = tempdir().unwrap();
+        let (mut s, _) = open(dir.path(), t(0));
+        s.enqueue(add("i1", "a@x.com"), t(0)).unwrap();
+        let r = |code: u16| IntentResult {
+            outcome: None,
+            http_status: Some(code),
+            code: None,
+            hint: None,
+            message: None,
+            at: t(1),
+        };
+        s.record_attempt_result("i1", r(503), None, Some("transient"))
+            .unwrap();
+        s.record_attempt_result("i1", r(503), None, None).unwrap();
+        let a = s
+            .record_attempt_result("i1", r(400), None, Some(ERROR_KIND_UNCLASSIFIED))
+            .unwrap();
+        assert_eq!((a.retries, a.unclassified), (3, 1));
+        let b = s
+            .record_attempt_result("i1", r(400), None, Some(ERROR_KIND_UNCLASSIFIED))
+            .unwrap();
+        assert_eq!((b.retries, b.unclassified), (4, 2));
+        s.transition("i1", IntentState::NeedsConfirmation, None, t(2))
+            .unwrap();
+        let c = s.confirm("i1", t(3)).unwrap();
+        assert_eq!((c.retries, c.unclassified), (0, 0));
+        drop(s);
+        let (s2, _) = open(dir.path(), t(3));
+        assert_eq!(
+            (
+                s2.get("i1").unwrap().retries,
+                s2.get("i1").unwrap().unclassified
+            ),
+            (0, 0)
+        );
     }
 }
