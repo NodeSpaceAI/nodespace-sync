@@ -238,6 +238,12 @@ pub fn spawn_orchestrator(
 /// and committed after, so a crash in between leaves a database that carries either
 /// stamp recognised. A database that cannot be written leaves the old stamps in place.
 /// Best-effort: a failure is logged and sync goes on.
+///
+/// The stamp is renewed only here, so a copy of the database taken while the daemon ran
+/// carries the stamp the state still holds. The write generation catches that copy: it is
+/// bumped here and then at [`WRITE_GENERATION_INTERVAL`] while writes happen
+/// ([`run_write_generation`]), and a copy carries an older one than the state recorded.
+/// A copy taken within one interval of the last bump is still not seen.
 async fn tie_state_to_database(
     node_service: &Arc<NodeService>,
     sync_state: &Arc<Mutex<SyncStateManager>>,
@@ -250,10 +256,25 @@ async fn tie_state_to_database(
             return;
         }
     };
+    let generation_in_database = match crate::sync_settings::get_db_generation(node_service).await {
+        Ok(generation) => generation,
+        Err(e) => {
+            warn!(error = %e, "sync state: could not read the database write generation — not checked this session");
+            return;
+        }
+    };
     let fresh = uuid::Uuid::new_v4().to_string();
     {
         let mut st = sync_state.lock().await;
         let forgot = st.begin_db_stamp(in_database.as_deref(), &fresh);
+        let older = st.check_db_generation(generation_in_database);
+        if older {
+            warn!(
+                "sync state: the database is an earlier copy of the one this state recorded (same stamp, \
+                 older write generation) — cursors, the membership base and the owed removals and deletes \
+                 forgotten, so no note the copy lacks reads as deleted here"
+            );
+        }
         if forgot {
             warn!(
                 "sync state: the database is not the one this state recorded (restored from a backup, \
@@ -277,10 +298,71 @@ async fn tie_state_to_database(
         warn!(error = %e, "sync state: could not write the database stamp — the old one stands");
         return;
     }
+    {
+        let mut st = sync_state.lock().await;
+        st.commit_db_stamp();
+        if let Err(e) = st.save() {
+            warn!(error = %e, "sync state: could not save the renewed database stamp");
+        }
+    }
+    bump_write_generation(node_service, sync_state).await;
+}
+
+/// How often the write generation is bumped while writes happen: the longest a copy of
+/// the database can be taken without carrying an older generation than the state
+/// recorded after it. A constant, not a setting.
+const WRITE_GENERATION_INTERVAL: Duration = Duration::from_secs(10 * 60);
+
+/// Advance the write generation by one: written into the database first, then recorded in
+/// the state (saved), so the database never carries a lower generation than the state.
+/// Best-effort: a failed write leaves both where they were.
+async fn bump_write_generation(
+    node_service: &Arc<NodeService>,
+    sync_state: &Arc<Mutex<SyncStateManager>>,
+) {
+    let next = sync_state.lock().await.db_generation().map_or(1, |g| g + 1);
+    if let Err(e) = crate::sync_settings::set_db_generation(node_service, next).await {
+        warn!(error = %e, "sync state: could not write the database write generation — the old one stands");
+        return;
+    }
     let mut st = sync_state.lock().await;
-    st.commit_db_stamp();
+    st.record_db_generation(next);
     if let Err(e) = st.save() {
-        warn!(error = %e, "sync state: could not save the renewed database stamp");
+        warn!(error = %e, "sync state: could not save the database write generation");
+    }
+}
+
+/// Bump the write generation every `interval` in which the database was written (by a
+/// local edit or a pulled change; the settings node's own writes, the bump included, do
+/// not count), so an idle daemon writes nothing. Runs until `cancel`.
+async fn run_write_generation(
+    node_service: Arc<NodeService>,
+    sync_state: Arc<Mutex<SyncStateManager>>,
+    mut events: broadcast::Receiver<EventEnvelope>,
+    interval: Duration,
+    cancel: CancellationToken,
+) {
+    let mut written = false;
+    let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            _ = cancel.cancelled() => return,
+            _ = tick.tick() => {
+                if written {
+                    bump_write_generation(&node_service, &sync_state).await;
+                    written = false;
+                }
+            }
+            event = events.recv() => match event {
+                Ok(env) => {
+                    written |= !nodespace_sync::push::supabase::touches_device_local_state(&env.event);
+                }
+                // Events missed are writes missed: count them as one.
+                Err(broadcast::error::RecvError::Lagged(_)) => written = true,
+                Err(broadcast::error::RecvError::Closed) => return,
+            }
+        }
     }
 }
 
@@ -331,6 +413,13 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
     // Before anything reads the sync state's record of what the database holds: is this
     // the database the state describes?
     tie_state_to_database(&node_service, &handles.sync_state, &journal).await;
+    tokio::spawn(run_write_generation(
+        node_service.clone(),
+        handles.sync_state.clone(),
+        node_service.subscribe_to_events(),
+        WRITE_GENERATION_INTERVAL,
+        cancel.clone(),
+    ));
 
     // Sign-out signal (S6): the connected phase selects on this to tear the
     // live connection down when the user signs out.
@@ -15373,6 +15462,118 @@ mod tests {
             st.lock().await.edge_endpoints(&edge).is_none(),
             "the base of the replaced database is forgotten"
         );
+    }
+
+    /// A copy of the database taken while the daemon ran carries the stamp the state still
+    /// holds (the stamp is renewed only at a session start), so the stamp check passes it.
+    /// The write generation, bumped since, is older in the copy: the state forgets the
+    /// base and the owed deletes, so no note the copy lacks is owed as a delete.
+    #[tokio::test]
+    async fn a_same_stamp_restore_is_not_judged_against_what_the_later_database_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, _own) = local_node_with_edits(dir.path(), &[]).await;
+        let st = Arc::new(Mutex::new(
+            SyncStateManager::load(dir.path().join("state.json")).unwrap(),
+        ));
+        let edge = nodespace_sync::push::postgrest::member_of_edge_id(COLL, MEMBER);
+
+        tie_state_to_database(&ns, &st, &test_journal(dir.path())).await;
+        // The copy is taken here, while the daemon runs: this stamp, this generation.
+        let copy_generation = crate::sync_settings::get_db_generation(&ns)
+            .await
+            .unwrap()
+            .unwrap();
+        // Later the daemon learns a membership, owes a delete, and bumps the generation.
+        {
+            let mut guard = st.lock().await;
+            guard.record_edge_endpoints(&edge, COLL, MEMBER);
+            guard.mark_pending_delete("note-1");
+            guard.record_synced_id("note-1");
+        }
+        bump_write_generation(&ns, &st).await;
+
+        // The restore puts the copy's generation back; the stamp it carries is current.
+        crate::sync_settings::set_db_generation(&ns, copy_generation)
+            .await
+            .unwrap();
+        tie_state_to_database(&ns, &st, &test_journal(dir.path())).await;
+        let guard = st.lock().await;
+        assert!(
+            guard.edge_endpoints(&edge).is_none(),
+            "the base is forgotten"
+        );
+        assert!(guard.pending_deletes().is_empty(), "no delete is owed");
+        assert!(
+            !guard.has_synced_id("note-1"),
+            "the record of the later contents is gone"
+        );
+    }
+
+    /// The write generation goes up at every session start of the same database, and a
+    /// restart keeps the history: only an older generation is a different database.
+    #[tokio::test]
+    async fn a_restart_of_the_same_database_advances_the_generation_and_keeps_the_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, _own) = local_node_with_edits(dir.path(), &[]).await;
+        let st = Arc::new(Mutex::new(
+            SyncStateManager::load(dir.path().join("state.json")).unwrap(),
+        ));
+        tie_state_to_database(&ns, &st, &test_journal(dir.path())).await;
+        st.lock().await.mark_pending_delete("note-1");
+        bump_write_generation(&ns, &st).await;
+        let before = crate::sync_settings::get_db_generation(&ns).await.unwrap();
+        tie_state_to_database(&ns, &st, &test_journal(dir.path())).await;
+        let after = crate::sync_settings::get_db_generation(&ns).await.unwrap();
+        assert!(after > before, "{after:?} after {before:?}");
+        assert_eq!(st.lock().await.db_generation(), after);
+        assert_eq!(st.lock().await.pending_deletes(), ["note-1"]);
+    }
+
+    /// While writes happen the generation is bumped once per interval; an idle database
+    /// and the settings node's own writes (the bump included) bump nothing.
+    #[tokio::test]
+    async fn the_write_generation_is_bumped_per_interval_only_while_writes_happen() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, _own) = local_node_with_edits(dir.path(), &[]).await;
+        let st = Arc::new(Mutex::new(
+            SyncStateManager::load(dir.path().join("state.json")).unwrap(),
+        ));
+        tie_state_to_database(&ns, &st, &test_journal(dir.path())).await;
+        let start = crate::sync_settings::get_db_generation(&ns).await.unwrap();
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(run_write_generation(
+            ns.clone(),
+            st.clone(),
+            ns.subscribe_to_events(),
+            Duration::from_millis(150),
+            cancel.clone(),
+        ));
+
+        // Idle, and a settings-only write: no bump over several intervals.
+        crate::sync_settings::set_db_stamp(&ns, "another")
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert_eq!(
+            crate::sync_settings::get_db_generation(&ns).await.unwrap(),
+            start
+        );
+
+        // A write of an ordinary node: one bump, and none after it while idle.
+        ns.create_node(nodespace_core::Node::new_with_id(
+            "0b5e0f64-4f5c-4a4e-9a5b-6a1f0d3c2e11".into(),
+            "text".into(),
+            "a note".into(),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        let bumped = crate::sync_settings::get_db_generation(&ns).await.unwrap();
+        assert_eq!(bumped, start.map(|g| g + 1));
+        assert_eq!(st.lock().await.db_generation(), bumped);
+        cancel.cancel();
+        task.await.unwrap();
     }
 
     /// A removal held for the database a restore replaced goes with that database's

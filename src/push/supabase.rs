@@ -277,7 +277,7 @@ fn pushable_edge_row(rel: &RelationshipEvent) -> Option<Value> {
 
 /// Does this domain event concern the settings node or its `has_role` edge?
 /// Those never leave the device (ADR-083 §2), so no push handler sees them.
-fn touches_device_local_state(event: &DomainEvent) -> bool {
+pub fn touches_device_local_state(event: &DomainEvent) -> bool {
     use crate::device_local::{is_device_local_edge, is_settings_node};
     match event {
         DomainEvent::NodeCreated { node_id, .. } | DomainEvent::NodeUpdated { node_id, .. } => {
@@ -8671,7 +8671,10 @@ mod tests {
         let per_sweep = seen.lock().unwrap().len() - first;
 
         assert!(journaled(&h).is_empty(), "the pull apply journals it");
-        assert!(local.calls().is_empty(), "the local node is left for the pull");
+        assert!(
+            local.calls().is_empty(),
+            "the local node is left for the pull"
+        );
         assert!(first <= 8, "bounded work for one sweep: {first}");
         assert_eq!(per_sweep, first, "a sweep does not cost more each time");
     }
