@@ -1774,6 +1774,20 @@ impl QueueDepth {
     }
 }
 
+/// The events of one burst, counted out of the pending count when this drops: on every
+/// way out of the burst (finished, skipped, cancelled mid-burst, or the consumer's future
+/// dropped while a push is in flight), exactly once.
+struct BurstCount {
+    depth: Arc<QueueDepth>,
+    len: usize,
+}
+
+impl Drop for BurstCount {
+    fn drop(&mut self) {
+        self.depth.taken(self.len);
+    }
+}
+
 /// Collect one burst: `first` plus whatever is already queued, up to `cap` events,
 /// in queue order. Anything beyond the cap stays queued for the next burst, so a
 /// chunk boundary never reorders events: chunks are handled one after another.
@@ -2034,7 +2048,10 @@ where
             let batch = take_burst(&mut self.queue, first, MAX_BURST_EVENTS);
             // Counted out only once the burst is handled: an event being handled may be
             // the delete that explains a missing note.
-            let burst_len = batch.len();
+            let _burst = BurstCount {
+                depth: self.queue_depth.clone(),
+                len: batch.len(),
+            };
 
             // Consent gate: with sync disabled (signed in, not yet opted in)
             // nothing may leave the device. Drop the burst — the nodes stay
@@ -2045,7 +2062,6 @@ where
                     dropped = batch.len(),
                     "supabase push: sync disabled — withholding local events until consent"
                 );
-                self.queue_depth.taken(burst_len);
                 continue;
             }
 
@@ -2079,10 +2095,8 @@ where
                     unhandled.extend(pending);
                     unhandled.extend(self.drain_queued(pump).await);
                     self.park_unhandled_deletes(&unhandled).await;
-                    // The burst being handled leaves with the consumer: counted out like
-                    // the events still queued, or the count the lost-delete recovery
-                    // waits on stays above zero after the consumer has stopped.
-                    self.queue_depth.taken(burst_len);
+                    // The burst being handled leaves with the consumer and is counted out
+                    // by `_burst` as it drops, like the events still queued.
                     return;
                 }
                 if let Err(e) = self.handle_event(env).await {
@@ -2090,7 +2104,6 @@ where
                     error!(error = %e, "supabase push: event handler errored");
                 }
             }
-            self.queue_depth.taken(burst_len);
         }
     }
 
@@ -11244,6 +11257,51 @@ mod tests {
             pending.load(std::sync::atomic::Ordering::SeqCst),
             0,
             "nothing is left counted as pending once the consumer has stopped"
+        );
+    }
+
+    /// A consumer whose future is dropped while a push is in flight (its task aborted)
+    /// counts the burst it was handling out: the count the lost-delete recovery waits on
+    /// must not stay above zero for a consumer that no longer exists.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn a_consumer_dropped_mid_push_leaves_no_event_counted_as_pending() {
+        let dir = tempfile::tempdir().unwrap();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let gate = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        struct Release(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for Release {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let _release_on_exit = Release(gate.clone());
+        let g = gate.clone();
+        let script: Arc<crate::push::test_server::Script> = Arc::new(move |_, _| {
+            let _ = entered_tx.send(());
+            while !g.load(std::sync::atomic::Ordering::SeqCst) {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            (200, r#"[{"id":"x","version":4}]"#.to_string())
+        });
+        let (base, _seen, state, _path) = delete_harness(script, dir.path()).await;
+        let cancel = CancellationToken::new();
+        let (tx, consumer) = consumer_with_queue(&base, state.clone(), cancel.clone());
+        let pending = state.lock().await.intake_pending_handle();
+        let handle = tokio::spawn(consumer.run());
+        tx.send(env_delete("d-1")).unwrap();
+        tokio::task::block_in_place(|| {
+            entered_rx
+                .recv_timeout(std::time::Duration::from_secs(20))
+                .unwrap();
+        });
+        assert_eq!(pending.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        handle.abort();
+        let _ = handle.await;
+        assert_eq!(
+            pending.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the burst in flight is counted out when the consumer is dropped"
         );
     }
 

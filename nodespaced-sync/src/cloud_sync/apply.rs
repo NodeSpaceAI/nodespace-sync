@@ -2081,6 +2081,32 @@ async fn withheld_from_pull(order_cache: &OrderCache, change: &RemoteApply) -> b
     !permitted
 }
 
+/// A chat's row has just been withheld from the pull. A `has_child` edge from it that
+/// arrived earlier, while nothing yet said the parent was a chat, was buffered for the
+/// parent to land (it never will): its child is a chat descendant, so it is noted as
+/// one and the edge leaves the buffer.
+async fn pin_children_of_arrived_chat(
+    pending_edges: &Arc<Mutex<PendingEdges>>,
+    order_cache: &OrderCache,
+    id: &str,
+) {
+    let gate = order_cache.lock().await.chat_gate.clone();
+    if gate.allows_chats() || !gate.knows_chat(id) {
+        return;
+    }
+    let mut children = Vec::new();
+    pending_edges.lock().await.retain(|e| match e {
+        PendingEdge::HasChild { child, parent, .. } if parent == id => {
+            children.push(child.clone());
+            false
+        }
+        _ => true,
+    });
+    for child in children {
+        gate.note_cloud_child_of_chat(&child);
+    }
+}
+
 /// What applying one remote change did locally.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Applied {
@@ -2207,6 +2233,9 @@ pub async fn apply_change(
     // frozen cloud copy never overwrites what the person continued locally.
     if withheld_from_pull(order_cache, &change).await {
         debug!(id = %change.id(), "apply: skipped, AI chat sync is off");
+        if let RemoteApply::NodeUpsert { node } = &change {
+            pin_children_of_arrived_chat(pending_edges, order_cache, &node.id).await;
+        }
         return Ok(Applied::no_node(true));
     }
     let mut local_version = None;
@@ -14195,6 +14224,94 @@ mod tests {
             .await
             .unwrap();
             assert!(ns.get_node(clear).await.unwrap().is_some());
+        }
+    }
+
+    /// A non-chat child of a chat pulled before its parent edge (or before the chat row)
+    /// lands as an ordinary note, because nothing yet says it sits under a chat. Once the
+    /// chat and its edge have both been seen, in any order, the note is a chat descendant
+    /// from then on: a later cloud change to it is withheld and the gate holds back its
+    /// local delete, so no change to the chat's contents travels either way.
+    #[tokio::test]
+    async fn a_child_pulled_before_its_chat_edge_is_pinned_once_both_are_seen() {
+        fn chat_row() -> RemoteApply {
+            let RemoteApply::NodeUpsert { mut node } =
+                upsert(CLOUD_CHAT, 1, "chat", "2026-01-01T00:00:00Z", 7)
+            else {
+                unreachable!()
+            };
+            node.node_type = "ai-chat-native".into();
+            RemoteApply::NodeUpsert { node }
+        }
+        let child = "dddddddd-0000-0000-0000-000000000001";
+        let edge_row = move || edge("has_child", CLOUD_CHAT, child);
+        type Step = Box<dyn Fn() -> RemoteApply>;
+        let orders: Vec<(&str, Vec<Step>)> = vec![
+            (
+                "chat, child, edge",
+                vec![
+                    Box::new(chat_row),
+                    Box::new(move || upsert(child, 1, "m", "2026-01-01T00:00:00Z", 5)),
+                    Box::new(edge_row),
+                ],
+            ),
+            (
+                "child, edge, chat",
+                vec![
+                    Box::new(move || upsert(child, 1, "m", "2026-01-01T00:00:00Z", 5)),
+                    Box::new(edge_row),
+                    Box::new(chat_row),
+                ],
+            ),
+            (
+                "child, chat, edge",
+                vec![
+                    Box::new(move || upsert(child, 1, "m", "2026-01-01T00:00:00Z", 5)),
+                    Box::new(chat_row),
+                    Box::new(edge_row),
+                ],
+            ),
+            (
+                "edge, chat, child",
+                vec![
+                    Box::new(edge_row),
+                    Box::new(chat_row),
+                    Box::new(move || upsert(child, 1, "m", "2026-01-01T00:00:00Z", 5)),
+                ],
+            ),
+        ];
+        for (name, steps) in orders {
+            let (ns, _dir) = test_ns().await;
+            let pe = Arc::new(Mutex::new(PendingEdges::default()));
+            let oc =
+                cache_with_setting(&ns, nodespace_sync::chat_policy::ChatSyncSetting::unknown());
+            for step in &steps {
+                apply_change(&ns, &pe, &oc, step()).await.unwrap();
+            }
+            let gate = oc.lock().await.chat_gate.clone();
+            assert!(
+                !gate.permits(Subject::Id(child)).await,
+                "{name}: the gate holds back the child once both were seen"
+            );
+            assert!(
+                !buffer_holds_any(&pe, &[(true, CLOUD_CHAT.to_string(), child.to_string())]).await,
+                "{name}: the chat's edge does not wait in the buffer for a parent that never lands"
+            );
+            // A later cloud edit is withheld.
+            apply_change(
+                &ns,
+                &pe,
+                &oc,
+                upsert(child, 2, "edited", "2026-01-02T00:00:00Z", 9),
+            )
+            .await
+            .unwrap();
+            let content = ns.get_node(child).await.unwrap().map(|n| n.content);
+            assert_ne!(
+                content.as_deref(),
+                Some("edited"),
+                "{name}: a later cloud change to the child is withheld"
+            );
         }
     }
 
