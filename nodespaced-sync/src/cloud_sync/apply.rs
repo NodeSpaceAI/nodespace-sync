@@ -13691,6 +13691,7 @@ mod tests {
         }
         const SECOND: &str = "00000000-0000-4000-8000-0000000000e9";
 
+        crate::test_log::keep_every_callsite_enabled();
         let (apply, dir) = daemon_apply(0).await;
         let (root, ..) = tree(&apply.ns).await;
         local_text(&apply.ns, SECOND, "a second root").await;
