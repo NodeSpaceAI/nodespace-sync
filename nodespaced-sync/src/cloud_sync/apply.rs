@@ -358,6 +358,22 @@ impl SyncedBase {
 }
 
 impl SyncedBase {
+    /// A seeded root this device recorded at a member's bind (ADR-106) that still holds
+    /// exactly that recorded content, while the workspace's row differs: the member has not
+    /// edited it, so the workspace's copy replaces it whatever the version and time gate
+    /// says (a database created a moment ago always has the later time, and a version tie
+    /// would otherwise keep the member's own copy for good). Roots only; the body and the
+    /// row's `_seed` stay.
+    fn baseline_root_yields(
+        &self,
+        local: &nodespace_core::Node,
+        incoming: &nodespace_core::Node,
+    ) -> bool {
+        nodespace_sync::built_in_policy::is_seed_root(local)
+            && self.is_held_by(local)
+            && !self.is_held_by(incoming)
+    }
+
     /// Is the incoming cloud row still the content last synced (a move or a version
     /// bump moved its version and time, not its text or properties) while the local
     /// row carries an edit of the person's? Then the cloud row has no content to
@@ -2263,7 +2279,13 @@ pub async fn apply_change(
                 Ok(UpsertApplied::AlreadyConverged) => converged = true,
                 // Nothing written and the local row kept its own content: recording
                 // a sync mark here would claim a descent this device never had.
-                Ok(UpsertApplied::LocalRetained) => local_retained = true,
+                Ok(UpsertApplied::LocalRetained) => {
+                    local_retained = true;
+                    // The workspace holds this row: a seeded root a member's bind held back
+                    // is held no longer, so the edit it kept goes through the ordinary
+                    // push and conflict path instead of being withheld for good.
+                    release_held_roots(order_cache, [&core.id]).await;
+                }
                 Err(e) => {
                     error!(node_id = %core.id, error = %e, "apply: node upsert failed");
                     return Err(());
@@ -3641,6 +3663,32 @@ async fn local_only_chain(
     }
 }
 
+/// Write a pulled update to a seeded root through the batched update (see the caller), after
+/// checking the row still holds `expected_version`: a row edited since it was read yields
+/// [`NodeServiceError::VersionConflict`], as `update_node` would, and nothing is written.
+async fn seeded_root_write(
+    ns: &Arc<NodeService>,
+    id: &str,
+    expected_version: i64,
+    update: NodeUpdate,
+) -> Result<nodespace_core::Node, NodeServiceError> {
+    let current = ns
+        .get_node(id)
+        .await?
+        .ok_or_else(|| NodeServiceError::node_not_found(id))?;
+    if current.version != expected_version {
+        return Err(NodeServiceError::version_conflict(
+            id,
+            expected_version,
+            current.version,
+        ));
+    }
+    ns.bulk_update(vec![(id.to_string(), update)]).await?;
+    ns.get_node(id)
+        .await?
+        .ok_or_else(|| NodeServiceError::node_not_found(id))
+}
+
 async fn apply_node_upsert_inner(
     ns: &Arc<NodeService>,
     id: &str,
@@ -3699,8 +3747,23 @@ async fn apply_node_upsert_inner(
     let write_update = |ver: i64, existing_props: Option<serde_json::Value>| {
         let update = &update;
         async move {
-            ns.update_node(id, ver, update(existing_props.as_ref()))
-                .await
+            // A pulled write to a seeded root is the workspace's copy landing, not an edit
+            // by this device's person: core's single-row update stamps
+            // `_seed.config_modified` on any content or property write to a seeded root,
+            // which would make every pulled root look user-edited and park its shipped
+            // updates as pending forever. The batched write does not stamp, and has no
+            // version check, so the version is compared right before it: an edit typed
+            // since the row was read is kept (the caller leaves the row alone).
+            let seeded_root = existing_props
+                .as_ref()
+                .and_then(|p| p.get(nodespace_sync::local_only::SEED_KEY))
+                .is_some_and(serde_json::Value::is_object);
+            if seeded_root {
+                seeded_root_write(ns, id, ver, update(existing_props.as_ref())).await
+            } else {
+                ns.update_node(id, ver, update(existing_props.as_ref()))
+                    .await
+            }
         }
     };
     let write_create = |existing_props: Option<serde_json::Value>| {
@@ -3784,7 +3847,9 @@ async fn apply_node_upsert_inner(
                     return Ok(UpsertApplied::AlreadyConverged);
                 }
                 UpsertGate::LocalRetained => {
-                    if base.is_some_and(|b| b.yields_to(&existing, core)) {
+                    if base.is_some_and(|b| {
+                        b.yields_to(&existing, core) || b.baseline_root_yields(&existing, core)
+                    }) {
                         debug!(node_id = %id, local_v = existing.version, cloud_v = cloud_version, "apply: the local row holds only the synced content (a move, no edit) — the newer cloud text applies");
                     } else {
                         debug!(node_id = %id, local_v = existing.version, cloud_v = cloud_version, "apply: skip (stale re-delivery / local-newer on version tie — the local row keeps its own content)");
@@ -3817,6 +3882,12 @@ async fn apply_node_upsert_inner(
                 Err(e) if is_node_not_found_error(&e) => {
                     write_create(Some(existing.properties.clone())).await?;
                     landed = core.version;
+                }
+                // A seeded root edited since it was read: the edit stays, nothing is lost.
+                Err(NodeServiceError::VersionConflict { .. })
+                    if nodespace_sync::built_in_policy::is_seed_root(&existing) =>
+                {
+                    return Ok(UpsertApplied::LocalRetained);
                 }
                 Err(e) => return Err(e),
             }
@@ -4440,8 +4511,9 @@ pub async fn apply_node_upserts_batched(
                     UpsertGate::LocalRetained => {
                         // Newer only by a move's bump (see `SyncedBase`): applies. So
                         // does the archive of a row at the version it was inserted.
-                        if !bases.get(&id).is_some_and(|b| b.yields_to(ex, &core))
-                            && !lifecycle_only_tie(ex, &core)
+                        if !bases.get(&id).is_some_and(|b| {
+                            b.yields_to(ex, &core) || b.baseline_root_yields(ex, &core)
+                        }) && !lifecycle_only_tie(ex, &core)
                         {
                             gate_declined.insert(id);
                             continue;
@@ -4649,12 +4721,35 @@ pub async fn apply_node_upserts_batched(
         .await;
     }
 
+    // The workspace holds every row the gate declined: a seeded root a member's bind held
+    // back whose own edit was kept is held no longer (see `release_held_roots`).
+    release_held_roots(order_cache, gate_declined.iter()).await;
     PageApplyOutcome {
         applied_up_to: if halted { None } else { page_max_seq(page) },
         applied_count: page.len(),
         halted,
         gate_declined,
         held_tombstones,
+    }
+}
+
+/// Release the seeded roots a member's bind held back (ADR-106) among `ids`, which the
+/// workspace is known to hold: a pull that kept the local row (an edit of the person's)
+/// lands nothing, so nothing else would clear the hold, and the kept edit would be
+/// withheld from the push for good.
+async fn release_held_roots<'a>(
+    order_cache: &OrderCache,
+    ids: impl IntoIterator<Item = &'a String>,
+) {
+    // The handle is cloned out and the cache lock dropped before the state is locked
+    // (see `EdgeCache::durable_handle`).
+    let durable = order_cache.lock().await.durable_handle();
+    let Some(state) = durable else {
+        return;
+    };
+    let mut state = state.lock().await;
+    for id in ids {
+        state.confirm_root_in_cloud(id);
     }
 }
 
@@ -7317,6 +7412,249 @@ mod tests {
         }
     }
 
+    /// A pulled seeded root (ADR-106) brings its synced fields and nothing of the
+    /// device's own: this device's `_seed` provenance stays, a `_seed` the row carries is
+    /// ignored, and the body filed beneath the root is neither replaced, doubled nor
+    /// deleted.
+    #[tokio::test]
+    async fn a_pulled_seeded_root_keeps_this_devices_seed_state_and_its_own_body() {
+        let (ns, dir) = test_ns().await;
+        let root = ns
+            .create_node_with_parent(nodespace_core::services::CreateNodeParams {
+                id: Some("6a1f0a3e-5b7c-4d2e-9a11-0123456789ab".into()),
+                node_type: "text".into(),
+                content: "shipped name".into(),
+                parent_id: None,
+                position: nodespace_core::services::InsertPositionOwned::End,
+                properties: serde_json::json!({"_seed": {"config_version": "mine"}}),
+                lifecycle_status: None,
+            })
+            .await
+            .unwrap();
+        let body = ns
+            .create_node_with_parent(nodespace_core::services::CreateNodeParams {
+                id: None,
+                node_type: "text".into(),
+                content: "this device's own body".into(),
+                parent_id: Some(root.clone()),
+                position: nodespace_core::services::InsertPositionOwned::End,
+                properties: serde_json::json!({}),
+                lifecycle_status: None,
+            })
+            .await
+            .unwrap();
+        let local = ns.get_node(&root).await.unwrap().unwrap();
+        let core = nodespace_core::Node {
+            content: "the owner's edited name".into(),
+            version: local.version + 5,
+            modified_at: ts("2099-01-01T00:00:00Z"),
+            properties: serde_json::json!({"_seed": {"config_version": "theirs"}}),
+            ..local.clone()
+        };
+        let journal = fresh_journal(&dir);
+
+        let applied = with_task_journal(journal, async {
+            apply_node_upsert(&ns, &root, &core, core.version, None)
+                .await
+                .unwrap()
+        })
+        .await;
+
+        assert!(matches!(applied, UpsertApplied::Written(_)), "{applied:?}");
+        let after = ns.get_node(&root).await.unwrap().unwrap();
+        assert_eq!(
+            after.content, "the owner's edited name",
+            "synced field applied"
+        );
+        assert_eq!(
+            after.properties["_seed"]["config_version"], "mine",
+            "a pulled _seed is ignored"
+        );
+        assert_ne!(
+            after.properties["_seed"]["config_modified"],
+            serde_json::json!(true),
+            "the workspace's copy landing is not an edit by this device's person"
+        );
+        let children = ns.get_children(&root).await.unwrap();
+        assert_eq!(children.len(), 1, "no body doubled or deleted");
+        assert_eq!(children[0].id, body);
+        assert_eq!(children[0].content, "this device's own body");
+    }
+
+    /// The first pull replaces a member's baseline root (ADR-106): a database created a moment
+    /// ago has the later time, and a version tie would keep its own copy for good. While the
+    /// row still holds what the bind recorded, the workspace's copy wins on a tie with an
+    /// older time; once the member has edited it, it does not. The local `_seed` and body stay.
+    #[tokio::test]
+    async fn the_first_pull_replaces_a_baseline_root_on_a_version_tie_but_not_an_edited_one() {
+        for edited in [false, true] {
+            let (ns, dir) = test_ns().await;
+            let root = ns
+                .create_node_with_parent(nodespace_core::services::CreateNodeParams {
+                    id: Some("8c3f2c50-7d9e-4f40-9c33-23456789abcd".into()),
+                    node_type: "text".into(),
+                    content: "the member's shipped name".into(),
+                    parent_id: None,
+                    position: nodespace_core::services::InsertPositionOwned::End,
+                    properties: serde_json::json!({"_seed": {"config_version": "mine"}}),
+                    lifecycle_status: None,
+                })
+                .await
+                .unwrap();
+            let body = ns
+                .create_node_with_parent(nodespace_core::services::CreateNodeParams {
+                    id: None,
+                    node_type: "text".into(),
+                    content: "own body".into(),
+                    parent_id: Some(root.clone()),
+                    position: nodespace_core::services::InsertPositionOwned::End,
+                    properties: serde_json::json!({}),
+                    lifecycle_status: None,
+                })
+                .await
+                .unwrap();
+            let baseline = ns.get_node(&root).await.unwrap().unwrap();
+            let base = base_of(
+                &nodespace_sync::merge::fingerprint_of_node(&baseline),
+                baseline.version as u64,
+            );
+            if edited {
+                ns.update_node(
+                    &root,
+                    baseline.version,
+                    nodespace_core::NodeUpdate::new().with_content("the member's edit".into()),
+                )
+                .await
+                .unwrap();
+            }
+            let local = ns.get_node(&root).await.unwrap().unwrap();
+            // The same version, an older time: the gate alone keeps the local row.
+            let core = nodespace_core::Node {
+                content: "the workspace's name".into(),
+                version: baseline.version,
+                modified_at: ts("2000-01-01T00:00:00Z"),
+                properties: serde_json::json!({}),
+                ..baseline.clone()
+            };
+            let journal = fresh_journal(&dir);
+
+            let applied = with_task_journal(journal, async {
+                apply_node_upsert(&ns, &root, &core, core.version, Some(&base))
+                    .await
+                    .unwrap()
+            })
+            .await;
+
+            let after = ns.get_node(&root).await.unwrap().unwrap();
+            if edited {
+                assert_eq!(applied, UpsertApplied::LocalRetained, "an edit is kept");
+                assert_eq!(after.content, "the member's edit");
+            } else {
+                assert!(matches!(applied, UpsertApplied::Written(_)), "{applied:?}");
+                assert_eq!(after.content, "the workspace's name");
+            }
+            assert!(local.version >= baseline.version);
+            assert_eq!(after.properties["_seed"]["config_version"], "mine");
+            let children = ns.get_children(&root).await.unwrap();
+            assert_eq!(children.len(), 1, "the body is not doubled or replaced");
+            assert_eq!(children[0].id, body);
+        }
+    }
+
+    /// The batched write for a seeded root has no version check of its own: a row edited
+    /// since it was read is refused, as `update_node` would, and nothing is written.
+    #[tokio::test]
+    async fn a_seeded_root_edited_since_it_was_read_is_not_overwritten_by_the_pulled_write() {
+        let (ns, _dir) = test_ns().await;
+        let root = ns
+            .create_node_with_parent(nodespace_core::services::CreateNodeParams {
+                id: Some("9d4a3d61-8eaf-4a51-8d44-3456789abcde".into()),
+                node_type: "text".into(),
+                content: "shipped".into(),
+                parent_id: None,
+                position: nodespace_core::services::InsertPositionOwned::End,
+                properties: serde_json::json!({"_seed": {"config_version": "mine"}}),
+                lifecycle_status: None,
+            })
+            .await
+            .unwrap();
+        let read = ns.get_node(&root).await.unwrap().unwrap();
+        // The person types between the read and the write.
+        ns.update_node(
+            &root,
+            read.version,
+            nodespace_core::NodeUpdate::new().with_content("typed since".into()),
+        )
+        .await
+        .unwrap();
+
+        let refused = seeded_root_write(
+            &ns,
+            &root,
+            read.version,
+            nodespace_core::NodeUpdate::new().with_content("the workspace's".into()),
+        )
+        .await;
+        assert!(
+            matches!(refused, Err(NodeServiceError::VersionConflict { .. })),
+            "{refused:?}"
+        );
+        assert_eq!(
+            ns.get_node(&root).await.unwrap().unwrap().content,
+            "typed since"
+        );
+
+        // At the version it was read at, the write goes through.
+        let now = ns.get_node(&root).await.unwrap().unwrap();
+        let written = seeded_root_write(
+            &ns,
+            &root,
+            now.version,
+            nodespace_core::NodeUpdate::new().with_content("the workspace's".into()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(written.content, "the workspace's");
+    }
+
+    /// Only a seeded root takes the batched write: a plain node's pulled update still goes
+    /// through `update_node`, whose post-commit check journals a unique-field collision the
+    /// batched write would not.
+    #[tokio::test]
+    async fn a_per_row_pull_of_a_plain_node_still_goes_through_update_node() {
+        let (ns, _dir) = test_ns().await;
+        let pe = Arc::new(Mutex::new(PendingEdges::default()));
+        let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
+        create_local_alice(&ns).await;
+        ns.create_node(Node::new_with_id(
+            PULLED_ALICE.into(),
+            "person".into(),
+            String::new(),
+            serde_json::json!({ "person": { "first_name": "Al", "email": "al@x.com" } }),
+        ))
+        .await
+        .unwrap();
+        assert!(collision_records(&ns).await.is_empty());
+
+        let applied = apply_change(
+            &ns,
+            &pe,
+            &oc,
+            person_upsert(PULLED_ALICE, "Alice (dup)", "a@x.com", 5),
+        )
+        .await;
+        assert_eq!(applied.map(|a| a.durable), Ok(true));
+        assert_eq!(
+            ns.get_node(PULLED_ALICE).await.unwrap().unwrap().properties["person"]["email"],
+            "a@x.com"
+        );
+        assert_eq!(
+            collision_records(&ns).await.len(),
+            1,
+            "update_node journaled it"
+        );
+    }
+
     /// The cloud edited the text while this device only moved the note: a cloud row of
     /// the same version number and an OLDER time used to be "kept as the newer local
     /// edit", stranding this device on stale text with nothing left to push it. The
@@ -7493,6 +7831,141 @@ mod tests {
             "my edit"
         );
         assert!(journal.read_all().is_empty());
+    }
+
+    /// A member's baseline root as a bind leaves it: the row, its sync marks, its recorded
+    /// content and the hold on it (ADR-106). `edited` is a person's edit made since.
+    async fn baseline_root(apply: &DaemonApply, edited: bool) -> String {
+        let root = "5e1d4c72-9fa0-4b62-8e55-456789abcdef".to_string();
+        apply
+            .ns
+            .create_node(Node::new_with_id(
+                root.clone(),
+                "text".into(),
+                "the member's shipped name".into(),
+                serde_json::json!({"_seed": {"config_version": "mine"}}),
+            ))
+            .await
+            .unwrap();
+        let baseline = apply.ns.get_node(&root).await.unwrap().unwrap();
+        {
+            let mut st = apply.sync_state.lock().await;
+            let v = baseline.version as u64;
+            st.mark_synced(&root, v);
+            st.confirm_local(&root, v);
+            st.record_synced_content(
+                &root,
+                nodespace_sync::merge::fingerprint_of_node(&baseline),
+                v,
+            );
+            st.hold_unconfirmed_roots([&root]);
+        }
+        if edited {
+            apply
+                .ns
+                .update_node(
+                    &root,
+                    baseline.version,
+                    NodeUpdate {
+                        content: Some("the member's edit".into()),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        root
+    }
+
+    /// The batched pull replaces a baseline root on a version tie with an older cloud time
+    /// (a database created a moment ago has the later time); a root the member has edited
+    /// is kept, and a kept edit releases the hold (the workspace holds the row).
+    #[tokio::test]
+    async fn the_batched_first_pull_replaces_a_baseline_root_and_keeps_an_edited_one() {
+        for edited in [false, true] {
+            let (mut apply, dir) = daemon_apply(0).await;
+            apply.order_cache =
+                Arc::new(Mutex::new(EdgeCache::persistent(&apply.sync_state).await));
+            let root = baseline_root(&apply, edited).await;
+            let version = apply.ns.get_node(&root).await.unwrap().unwrap().version;
+            let journal = fresh_journal(&dir);
+            let page = vec![upsert_active(
+                &root,
+                version,
+                "the workspace's name",
+                "2000-01-01T00:00:00Z",
+                9,
+            )];
+            let pe = Arc::new(Mutex::new(PendingEdges::default()));
+
+            let out = with_task_journal(journal, async {
+                apply_node_upserts_batched(&apply.ns, &pe, &apply.order_cache, &page).await
+            })
+            .await;
+
+            assert!(!out.halted);
+            let after = apply.ns.get_node(&root).await.unwrap().unwrap();
+            if edited {
+                assert!(out.gate_declined.contains(&root), "{:?}", out.gate_declined);
+                assert_eq!(after.content, "the member's edit", "the edit is kept");
+            } else {
+                assert!(!out.gate_declined.contains(&root));
+                assert_eq!(
+                    after.content, "the workspace's name",
+                    "the workspace's copy wins"
+                );
+            }
+            assert_eq!(after.properties["_seed"]["config_version"], "mine");
+            if edited {
+                // Nothing landed, so nothing else would clear the hold: the page itself does,
+                // since the workspace holds the row. (A replaced root is released by the
+                // caller's landing mark, which this call does not make.)
+                assert!(
+                    !apply.sync_state.lock().await.is_unconfirmed_root(&root),
+                    "the workspace holds the row, so the hold is released"
+                );
+            }
+        }
+    }
+
+    /// The live per-row pull that keeps a member's edit of a baseline root releases the
+    /// hold too: otherwise the kept edit would be withheld from the push for good.
+    #[tokio::test]
+    async fn a_live_pull_that_keeps_an_edited_baseline_root_releases_its_hold() {
+        let (mut apply, dir) = daemon_apply(0).await;
+        apply.order_cache = Arc::new(Mutex::new(EdgeCache::persistent(&apply.sync_state).await));
+        let root = baseline_root(&apply, true).await;
+        let version = apply.ns.get_node(&root).await.unwrap().unwrap().version;
+        let handle = apply.sync_state.lock().await.unconfirmed_roots_handle();
+        let gate = nodespace_sync::built_in_policy::BuiltInGate::new(apply.ns.clone())
+            .with_unconfirmed_roots(handle);
+        assert!(gate.withholds_node(&root).await, "held before the pull");
+        let journal = fresh_journal(&dir);
+
+        let landed = with_task_journal(journal, async {
+            apply
+                .apply(upsert_active(
+                    &root,
+                    version,
+                    "the workspace's name",
+                    "2000-01-01T00:00:00Z",
+                    9,
+                ))
+                .await
+                .unwrap()
+        })
+        .await;
+
+        assert_eq!(landed, None, "nothing was written");
+        assert_eq!(
+            apply.ns.get_node(&root).await.unwrap().unwrap().content,
+            "the member's edit"
+        );
+        assert!(!apply.sync_state.lock().await.is_unconfirmed_root(&root));
+        assert!(
+            !gate.withholds_node(&root).await,
+            "the kept edit goes through the ordinary push path"
+        );
     }
 
     /// The live per-row pull path reads the base from the sync state: the edit stays.

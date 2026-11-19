@@ -237,6 +237,13 @@ pub struct SyncStateData {
     #[serde(default)]
     pub local_seed_adopted: bool,
 
+    /// Seeded roots a member's bind recorded as already synced, whose workspace copy has
+    /// not arrived yet (ADR-106): the member's own copy stays held back from edges and
+    /// pushes until a pull lands the workspace's row, so nothing is sent that points at a
+    /// root the cloud may not hold. Cleared per root when the pull lands it.
+    #[serde(default)]
+    pub unconfirmed_roots: Vec<String>,
+
     /// When this database first bound a person to its workspace. Nodes created at or
     /// after this instant and never pushed are the "locally created never-synced nodes
     /// of that workspace" a removal wipes (ADR-096 §7); everything older is the
@@ -402,6 +409,9 @@ pub struct SyncStateManager {
     /// burst being handled), shared with it. A delete still in that count may be the
     /// event that explains a note's absence.
     intake_pending: Arc<AtomicUsize>,
+    /// Mirror of `state.unconfirmed_roots` shared with the built-in gate, which reads it
+    /// without taking the state's lock.
+    unconfirmed_roots: Arc<std::sync::Mutex<HashSet<String>>>,
     /// Deterministic cloud has_child edge id → local `(parent, child)`
     /// endpoints, loaded from the `has_child_edge_endpoints` table at startup
     /// and mirrored back to it on `save()`. Durable so a `RelDeleteById`
@@ -567,6 +577,7 @@ impl SyncStateManager {
             received: state.received_chat_ids.clone(),
             private_collection: state.private_collection_id.clone(),
         };
+        let unconfirmed: HashSet<String> = state.unconfirmed_roots.iter().cloned().collect();
         Ok(Self {
             file_path,
             conn,
@@ -583,6 +594,7 @@ impl SyncStateManager {
             stamp_verified: false,
             dropped_held_removals: Vec::new(),
             intake_pending: Arc::new(AtomicUsize::new(0)),
+            unconfirmed_roots: Arc::new(std::sync::Mutex::new(unconfirmed)),
             edges_by_node: index_edges_by_node(&edge_endpoints),
             edge_endpoints,
             edges_dirty: HashSet::new(),
@@ -1355,6 +1367,54 @@ impl SyncStateManager {
     pub fn clear_bind_record(&mut self) {
         self.clear_bound_person_id();
         self.state.workspace_name = None;
+        self.clear_unconfirmed_roots();
+    }
+
+    /// Record seeded roots as held back until the workspace's copy arrives (a member's
+    /// bind, ADR-106). Caller persists via `save`.
+    pub fn hold_unconfirmed_roots<'a>(&mut self, ids: impl IntoIterator<Item = &'a String>) {
+        let mut set = self
+            .unconfirmed_roots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for id in ids {
+            if set.insert(id.clone()) {
+                self.state.unconfirmed_roots.push(id.clone());
+            }
+        }
+    }
+
+    /// The workspace's copy of `node_id` arrived (or is known to be there): it is no
+    /// longer held back.
+    pub fn confirm_root_in_cloud(&mut self, node_id: &str) {
+        let mut set = self
+            .unconfirmed_roots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if set.remove(node_id) {
+            self.state.unconfirmed_roots.retain(|id| id != node_id);
+        }
+    }
+
+    fn clear_unconfirmed_roots(&mut self) {
+        self.unconfirmed_roots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.state.unconfirmed_roots.clear();
+    }
+
+    /// Is `node_id` a seeded root recorded at bind whose workspace copy has not arrived?
+    pub fn is_unconfirmed_root(&self, node_id: &str) -> bool {
+        self.unconfirmed_roots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(node_id)
+    }
+
+    /// A shared view of the held-back roots, for the built-in gate (no state lock).
+    pub fn unconfirmed_roots_handle(&self) -> Arc<std::sync::Mutex<HashSet<String>>> {
+        self.unconfirmed_roots.clone()
     }
 
     /// The collection set recorded at the last reconnect (T9 membership reconcile).
@@ -1479,6 +1539,7 @@ impl SyncStateManager {
     /// every row below the old cursor and the database would stay empty. Caller
     /// persists via `save`.
     pub fn reset_workspace_data(&mut self) {
+        self.clear_unconfirmed_roots();
         for id in self.nodes.keys().cloned().collect::<Vec<_>>() {
             self.removed.insert(id);
         }
@@ -1910,6 +1971,8 @@ impl SyncStateManager {
     ) {
         self.mark_synced(node_id, mark_version);
         self.confirm_landed(node_id, landed_local_version);
+        // The workspace's copy of a seeded root a member's bind held back has arrived.
+        self.confirm_root_in_cloud(node_id);
     }
 
     /// Does `node_id` have a local change the push sweep must still settle (see
@@ -5421,5 +5484,33 @@ mod tests {
         assert!(!mgr.text_differs_from_synced("n1", &fp("same", serde_json::json!({}))));
         // Another text: an edit, recorded.
         assert!(mgr.text_differs_from_synced("n1", &fp("edited", serde_json::json!({}))));
+    }
+
+    #[test]
+    fn held_roots_persist_clear_when_the_pull_lands_them_and_reset_with_the_workspace() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("s.json");
+        let mut mgr = SyncStateManager::load(path.clone()).unwrap();
+        let ids = vec!["r1".to_string(), "r2".to_string(), "r3".to_string()];
+        mgr.hold_unconfirmed_roots(&ids);
+        mgr.save().unwrap();
+        assert!(mgr.is_unconfirmed_root("r1"));
+        let handle = mgr.unconfirmed_roots_handle();
+        assert!(handle.lock().unwrap().contains("r2"));
+
+        let mut reloaded = SyncStateManager::load(path.clone()).unwrap();
+        assert!(reloaded.is_unconfirmed_root("r1") && reloaded.is_unconfirmed_root("r3"));
+        // A pull that lands (or echoes) a root releases it; other roots stay held.
+        reloaded.mark_synced_landed("r1", 3, 3);
+        reloaded.mark_synced_echo("r2", 3, 3);
+        reloaded.save().unwrap();
+        assert!(!reloaded.is_unconfirmed_root("r1") && !reloaded.is_unconfirmed_root("r2"));
+        assert!(reloaded.is_unconfirmed_root("r3"));
+        let again = SyncStateManager::load(path).unwrap();
+        assert!(!again.is_unconfirmed_root("r1") && again.is_unconfirmed_root("r3"));
+
+        // A workspace reset (or a failed bind) forgets what was held for it.
+        reloaded.reset_workspace_data();
+        assert!(!reloaded.is_unconfirmed_root("r3"));
     }
 }

@@ -895,7 +895,13 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
         // three never overlap on the shared sync state.
         let catch_up_lock = Arc::new(Mutex::new(()));
         // One built-in gate for the live push and the sweep, so what one learns the other knows.
-        let built_in_gate = nodespace_sync::built_in_policy::BuiltInGate::new(node_service.clone());
+        // Primed from the store, so a delete of a withheld node or a seeded root is decided
+        // without a lookup; the roots a member's bind held back are shared with the state.
+        let unconfirmed_roots = handles.sync_state.lock().await.unconfirmed_roots_handle();
+        let built_in_gate =
+            nodespace_sync::built_in_policy::BuiltInGate::primed(node_service.clone())
+                .await
+                .with_unconfirmed_roots(unconfirmed_roots);
         // Counts what the live pull applies, for the burst catch-up task below.
         let (apply, live_applied) = CountingApply::new(apply);
         let svc = SupabaseSyncService::new(SupabaseSyncConfig {
@@ -5711,7 +5717,7 @@ mod tests {
     /// Core's built-in items (a seeded root and the text beneath it) are identical on
     /// every install and stay on the device; the person's own nodes are pushed.
     #[tokio::test]
-    async fn push_sweep_never_sends_core_built_in_items() {
+    async fn push_sweep_sends_a_seeded_root_without_its_seed_state_or_body() {
         let dir = tempfile::tempdir().unwrap();
         let (ns, own) = local_node_with_edits(dir.path(), &[]).await;
         let root = ns
@@ -5739,13 +5745,30 @@ mod tests {
             .await
             .unwrap();
 
+        let tool = ns
+            .create_node_with_parent(nodespace_core::services::CreateNodeParams {
+                id: None,
+                node_type: "tool-native".into(),
+                content: "a native tool".into(),
+                parent_id: None,
+                position: nodespace_core::services::InsertPositionOwned::End,
+                properties: serde_json::json!({"_seed": {"key": "tool"}, "tool-native": {"handler": "h"}}),
+                lifecycle_status: None,
+            })
+            .await
+            .unwrap();
+
         let script: Arc<CloudScript> = Arc::new(|method, _path| match method {
             "POST" => (201, String::new()),
             _ => (200, "[]".to_string()),
         });
         let (base, seen) = spawn_scripted_cloud(script).await;
-        let (ctx, _sync_state) =
+        let (mut ctx, _sync_state) =
             scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        // The production writer carries the gate as its last check on every path.
+        ctx.writer = ctx.writer.clone().with_built_in_gate(
+            nodespace_sync::built_in_policy::BuiltInGate::new(ns.clone()),
+        );
 
         ctx.push_unsynced_once("jwt", &CancellationToken::new())
             .await
@@ -5756,12 +5779,101 @@ mod tests {
             requests.iter().any(|(_, _, body)| body.contains(&own)),
             "the person's own node is pushed: {requests:?}"
         );
-        for built_in in [&root, &child] {
+        // The seeded root is workspace content (ADR-106) and its seed state is not.
+        let root_rows: Vec<_> = requests
+            .iter()
+            .filter(|(_, _, body)| body.contains(&root))
+            .collect();
+        assert!(
+            !root_rows.is_empty(),
+            "the seeded root is pushed: {requests:?}"
+        );
+        assert!(
+            requests.iter().all(|(_, _, body)| !body.contains("_seed")),
+            "seed provenance stays on the device: {requests:?}"
+        );
+        // The body filed beneath it, and the device-only tool, are not.
+        for held in [&child, &tool] {
             assert!(
                 requests
                     .iter()
-                    .all(|(_, path, body)| !body.contains(built_in) && !path.contains(built_in)),
-                "built-in node {built_in} is not sent: {requests:?}"
+                    .all(|(_, path, body)| !body.contains(held) && !path.contains(held)),
+                "node {held} is not sent: {requests:?}"
+            );
+        }
+    }
+
+    /// A release-time reconcile replaces a seeded body whole, with new ids (core deletes
+    /// the old children and creates new ones). Only this device's copy changes: the sweep
+    /// after it sends no body node, so a release is not a push storm of seeds.
+    #[tokio::test]
+    async fn a_reconcile_that_replaces_a_seeded_body_pushes_no_body_node() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, _own) = local_node_with_edits(dir.path(), &[]).await;
+        let mk = |parent: Option<String>, content: &str, properties: serde_json::Value| {
+            nodespace_core::services::CreateNodeParams {
+                id: None,
+                node_type: "text".into(),
+                content: content.into(),
+                parent_id: parent,
+                position: nodespace_core::services::InsertPositionOwned::End,
+                properties,
+                lifecycle_status: None,
+            }
+        };
+        let root = ns
+            .create_node_with_parent(mk(
+                None,
+                "a seeded skill",
+                serde_json::json!({"_seed": {"key": "k"}}),
+            ))
+            .await
+            .unwrap();
+        let old = ns
+            .create_node_with_parent(mk(
+                Some(root.clone()),
+                "old procedure",
+                serde_json::json!({}),
+            ))
+            .await
+            .unwrap();
+        let script: Arc<CloudScript> = Arc::new(|method, _path| match method {
+            "POST" => (201, String::new()),
+            _ => (200, "[]".to_string()),
+        });
+        let (base, seen) = spawn_scripted_cloud(script).await;
+        let (mut ctx, _sync_state) =
+            scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        // The production writer carries the gate as its last check on every path.
+        ctx.writer = ctx.writer.clone().with_built_in_gate(
+            nodespace_sync::built_in_policy::BuiltInGate::new(ns.clone()),
+        );
+        ctx.push_unsynced_once("jwt", &CancellationToken::new())
+            .await
+            .unwrap();
+
+        // The reconcile: the body is deleted and recreated with new ids.
+        let version = ns.get_node(&old).await.unwrap().unwrap().version;
+        ns.delete_node(&old, version).await.unwrap();
+        let new_body = ns
+            .create_node_with_parent(mk(
+                Some(root.clone()),
+                "new procedure",
+                serde_json::json!({}),
+            ))
+            .await
+            .unwrap();
+        ctx.push_unsynced_once("jwt", &CancellationToken::new())
+            .await
+            .unwrap();
+
+        let requests = seen.lock().unwrap().clone();
+        for body in [&old, &new_body] {
+            assert!(
+                requests
+                    .iter()
+                    .all(|(_, path, b)| !b.contains(body.as_str()) && !path.contains(body.as_str())),
+                "body node {body} reached the cloud: {requests:?}"
             );
         }
     }
@@ -6124,18 +6236,24 @@ mod tests {
         assert_eq!(relationship_posts(&seen.lock().unwrap()).len(), 1);
     }
 
-    /// An edge to a built-in item is withheld by the writer: nothing goes out and the
-    /// pass asks for no retry.
+    /// An edge to a device-only item (a native tool) is withheld by the writer: nothing
+    /// goes out and the pass asks for no retry.
     #[tokio::test]
-    async fn the_mention_sweep_sends_nothing_for_a_built_in_endpoint() {
+    async fn the_mention_sweep_sends_nothing_for_a_device_only_endpoint() {
         let dir = tempfile::tempdir().unwrap();
         let ns = imported_mention(dir.path()).await;
         let v = ns.get_node(MENTION_TGT).await.unwrap().unwrap().version;
         ns.update_node(
             MENTION_TGT,
             v,
-            nodespace_core::NodeUpdate::new()
-                .with_properties(serde_json::json!({"_seed": {"key": "k", "config_version": "v"}})),
+            nodespace_core::NodeUpdate {
+                node_type: Some("tool-native".into()),
+                properties: Some(serde_json::json!({
+                    "_seed": {"key": "k", "config_version": "v"},
+                    "tool-native": {"handler": "h"}
+                })),
+                ..Default::default()
+            },
         )
         .await
         .unwrap();
@@ -6153,6 +6271,46 @@ mod tests {
             .unwrap();
 
         assert!(!retry);
+        assert!(seen.lock().unwrap().is_empty(), "nothing was sent");
+    }
+
+    /// A mention of a seeded root a member's bind held back (the workspace's copy has not
+    /// arrived, so the cloud may not hold the row) is not sent: the edge would fail the
+    /// cloud's foreign key and stay stuck. The pass asks for no retry; the edge goes once a
+    /// pull lands the root.
+    #[tokio::test]
+    async fn the_mention_sweep_holds_an_edge_to_a_root_the_cloud_may_not_hold() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = imported_mention(dir.path()).await;
+        let v = ns.get_node(MENTION_TGT).await.unwrap().unwrap().version;
+        ns.update_node(
+            MENTION_TGT,
+            v,
+            nodespace_core::NodeUpdate::new()
+                .with_properties(serde_json::json!({"_seed": {"key": "k", "config_version": "v"}})),
+        )
+        .await
+        .unwrap();
+        let script: Arc<CloudScript> = Arc::new(|_, _| (201, String::new()));
+        let (base, seen) = spawn_scripted_cloud(script).await;
+        let (mut ctx, sync_state) =
+            scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        sync_state
+            .lock()
+            .await
+            .hold_unconfirmed_roots([&MENTION_TGT.to_string()]);
+        let handle = sync_state.lock().await.unconfirmed_roots_handle();
+        ctx.writer = ctx.writer.clone().with_built_in_gate(
+            nodespace_sync::built_in_policy::BuiltInGate::new(ns.clone())
+                .with_unconfirmed_roots(handle),
+        );
+
+        let retry = ctx
+            .push_unsynced_mentions_once("jwt", &CancellationToken::new())
+            .await
+            .unwrap();
+
+        assert!(!retry, "a held edge is not a failure to retry");
         assert!(seen.lock().unwrap().is_empty(), "nothing was sent");
     }
 
@@ -7037,6 +7195,24 @@ mod tests {
         (ctx, sync_state)
     }
 
+    /// What a member's bind records for the seeded roots its database was created with
+    /// (ADR-106): they count as already synced, so a sweep only sends what the test made.
+    async fn mark_seeded_roots_synced(ns: &Arc<NodeService>, state: &Arc<Mutex<SyncStateManager>>) {
+        let all = ns
+            .query_nodes(nodespace_sync::built_in_policy::every_local_node())
+            .await
+            .unwrap();
+        let mut st = state.lock().await;
+        for n in all
+            .iter()
+            .filter(|n| nodespace_sync::built_in_policy::is_seed_root(n))
+        {
+            let v = n.version.max(0) as u64;
+            st.mark_synced(&n.id, v);
+            st.confirm_local(&n.id, v);
+        }
+    }
+
     /// A local NodeService with sync opted in, plus one text node carrying
     /// `edits` successive content revisions (so its local version advances past 1).
     /// The `SqliteStore` is kept alive by the caller's `TempDir`.
@@ -7717,6 +7893,7 @@ mod tests {
             let (base, seen) = spawn_scripted_cloud(script).await;
             let (ctx, sync_state) =
                 scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+            mark_seeded_roots_synced(&ns, &sync_state).await;
             sync_state
                 .lock()
                 .await
@@ -11078,6 +11255,7 @@ mod tests {
         });
         let (base, seen) = spawn_scripted_cloud(cloud_that_follows_a_move(before, after)).await;
         let (ctx, sync_state) = scripted_sweep_ctx(&base, ns.clone(), state_path);
+        mark_seeded_roots_synced(&ns, &sync_state).await;
         let version = ns.get_node(&moved).await.unwrap().unwrap().version;
         ns.move_node(&moved, version, None, InsertPosition::End)
             .await
@@ -12694,6 +12872,7 @@ mod tests {
         }
         let (url, seen) = spawn_scripted_cloud(script).await;
         let (ctx, state) = scripted_sweep_ctx(&url, ns.clone(), dir.path().join("state.json"));
+        mark_seeded_roots_synced(&ns, &state).await;
         let failed = Arc::new(Notify::new());
         let recovered = Arc::new(Notify::new());
         let (_token_tx, token_rx) = watch::channel("jwt".to_string());

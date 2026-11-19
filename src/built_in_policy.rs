@@ -1,36 +1,45 @@
-//! Built-in item policy: core's seeded schemas, skills, plays, queries and native
-//! tools never leave the device (ADR-037, core schemas and scaffolding are excluded
-//! from sync by policy). Every install seeds them identically, so they are not
-//! workspace content, and the cloud holds no built-ins for an edge to point at.
+//! Built-in item policy (ADR-106): core's seeded items sync as ROOTS; their bodies and
+//! the device's own scaffolding stay on the device.
 //!
-//! # What is built in
+//! A seeded **root** (a skill, play, saved query, guidance node or tool a core seed
+//! table creates, stamped with a `_seed` object) is workspace content like any node: its
+//! name, fields and lifecycle cross, and a person who joins receives it. What does not
+//! cross, because every install creates it for itself:
 //!
-//! A built-in **root** is a node core stamped with a `_seed` object, or a schema it
-//! ships with `isCore: true`; nothing a person writes carries either
-//! ([`is_built_in_root`]). Content filed **beneath** a root (a seeded item's guidance
-//! text) is built in with it: it is replaced whole whenever core's template changes.
-//! An edge with a built-in node at either end stays local too, so a person's own item
-//! that points at a built-in one (a custom schema that extends a core one, a
-//! declaration relationship) never reaches a cloud that cannot hold the target.
+//! - **Seed provenance.** The `_seed` property (versions, fingerprints, the modified
+//!   flags) is per device; it is stripped on the way out and ignored on the way in
+//!   ([`crate::local_only`]), so each device's own reconcile decides what its copy needs.
+//! - **The body beneath a seeded root.** Its children (a skill's procedure, a guidance
+//!   text) get fresh random ids on every install and are replaced whole whenever core's
+//!   template changes, so two devices never hold the same body nodes. A body, and any
+//!   user edit to it, stays per device. An edge with such a node at either end stays
+//!   local too.
+//! - **Device-only roots**, with everything filed beneath them: core's own schemas
+//!   (`isCore: true`; core refuses a database whose core schemas are not the ones its
+//!   build ships), the schemas the Sync extension registers, native tools (each bound to
+//!   a handler in this build) and the cloud's `deleted_person` placeholder.
 //!
 //! # Where it is enforced
 //!
-//! One per-node predicate, [`is_built_in_root`], and two ways of applying it:
+//! One per-node classification ([`is_device_only_root`], [`is_seed_root`]) and two ways
+//! of applying it:
 //! - the batch passes (first-sync count, push sweep) take the whole local snapshot
 //!   and expand the roots to their descendants once;
-//! - the live push judges one event at a time through [`BuiltInGate::withholds`],
+//! - the live push judges one event at a time through [`BuiltInGate::withholds_node`],
 //!   walking the `has_child` ancestry of the node it was handed.
 //!
 //! The writer asks the same gate again as its last check, so a path that reaches it
-//! directly (the sweep's writes, the one-time migration push) cannot send a built-in
-//! item either; the batch passes also leave such nodes and edges out before they get
+//! directly (the sweep's writes, the one-time migration push) cannot send a withheld
+//! node either; the batch passes also leave such nodes and edges out before they get
 //! that far.
 //!
 //! A live push that cannot read the local store withholds (fail closed): the push
 //! sweep delivers an upsert later if it turns out to be the person's own. A delete
 //! withheld that way is queued in the pending-delete outbox (the node is gone locally,
 //! so nothing else would rediscover it) and re-asked on the next drain, which sends it
-//! once the store can answer and drops it if the node turns out to be built in.
+//! once the store can answer and drops it if the node turns out to be withheld.
+//! A seeded root that is deleted locally stays withheld (core recreates it on the next
+//! open): a delete of it is never sent.
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
@@ -59,23 +68,34 @@ pub fn every_local_node() -> nodespace_core::NodeFilter {
 /// chain is treated as unclassifiable, which withholds: a cycle must not loop.
 const MAX_ANCESTRY_DEPTH: usize = 128;
 
-/// Is `node` the root of a built-in item every install creates identically? Core
-/// stamps each seeded schema, skill, play, query and native tool with a `_seed`
-/// object, and ships its schemas with `isCore: true`; nothing a person writes carries
-/// either. The schemas of the Sync extension itself count too (by their fixed id).
-pub fn is_built_in_root(node: &Node) -> bool {
-    node.properties.get("_seed").is_some_and(Value::is_object)
-        || (node.node_type == "schema"
-            && node.properties.get("isCore").and_then(Value::as_bool) == Some(true))
-        // The schemas the Sync extension registers itself are created identically on
-        // every install, so they are built in for the same reason.
-        || (node.node_type == "schema" && crate::device_local::is_extension_schema_id(&node.id))
-        // The cloud's erasure placeholder (`deleted_<token>`, type `deleted_person`) is
-        // read-only for every client and hidden from them, so a device never receives
-        // one. If one ever exists locally it is never pushed (a refused write would
-        // only look like a sync failure) and never offered as a person or contact.
+/// Is `node` the root of something that never leaves the device, with everything filed
+/// beneath it? Core's own schemas (`isCore: true`), the schemas the Sync extension
+/// registers (by their fixed id), native tools (each is bound to a handler of this
+/// build) and the cloud's erasure placeholder (`deleted_<token>`, type `deleted_person`,
+/// read-only for every client and hidden from them: a refused write would only look like
+/// a sync failure).
+pub fn is_device_only_root(node: &Node) -> bool {
+    (node.node_type == "schema"
+        && (node.properties.get("isCore").and_then(Value::as_bool) == Some(true)
+            || crate::device_local::is_extension_schema_id(&node.id)))
+        || node.node_type == NATIVE_TOOL_TYPE
         || node.node_type == DELETED_PERSON_TYPE
 }
+
+/// Is `node` the root of a seeded item whose root syncs? Core stamps each seeded root
+/// with a `_seed` object; nothing a person writes carries one. What is filed beneath it
+/// is the device's own body ([`BuiltInGate`]).
+pub fn is_seed_root(node: &Node) -> bool {
+    node.properties.get("_seed").is_some_and(Value::is_object) && !is_device_only_root(node)
+}
+
+/// Is `node` a seeded or device-only root of any kind?
+pub fn is_built_in_root(node: &Node) -> bool {
+    is_device_only_root(node) || is_seed_root(node)
+}
+
+/// The node type of a built-in tool a core seed table creates.
+pub const NATIVE_TOOL_TYPE: &str = "tool-native";
 
 /// The node type of the placeholder the cloud leaves as the creator of the people an
 /// erased person added.
@@ -84,9 +104,9 @@ pub const DELETED_PERSON_TYPE: &str = "deleted_person";
 /// What the gate concluded about a node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verdict {
-    /// Not built in and nothing above it is.
+    /// Syncs: not withheld, and nothing above it withholds it (a seeded root is clear).
     Clear,
-    /// A built-in root, or filed beneath one.
+    /// A device-only root, or filed beneath one, or the body filed beneath a seeded root.
     BuiltIn,
     /// The local store could not answer. Treated as built in.
     Unknown,
@@ -147,6 +167,10 @@ pub struct BuiltInGate {
     /// Ids seen to be built in. A built-in node that has since been deleted can no
     /// longer be looked up, and its delete must still not be sent.
     known: Arc<Mutex<HashSet<String>>>,
+    /// Seeded roots a member's bind recorded whose workspace copy has not arrived: held
+    /// back like a device-only item (nothing is sent that points at a root the cloud may
+    /// not hold). Shared with the sync state, which clears a root when its pull lands.
+    unconfirmed: Option<Arc<Mutex<HashSet<String>>>>,
 }
 
 impl std::fmt::Debug for BuiltInGate {
@@ -163,7 +187,40 @@ impl BuiltInGate {
         Self {
             local: Some(Local::Store(ns)),
             known: Arc::default(),
+            unconfirmed: None,
         }
+    }
+
+    /// The production gate: [`Self::new`], with everything that is withheld or whose
+    /// deletion is never sent already known. A delete is decided without a lookup (the
+    /// node is gone), so a gate that had not classified an id before the node was deleted
+    /// would send it: a seeded root's delete would remove it for the whole workspace. A
+    /// store that cannot be scanned leaves the gate as [`Self::new`] and says so.
+    pub async fn primed(ns: Arc<NodeService>) -> Self {
+        let gate = Self::new(ns.clone());
+        match known_ids(&ns).await {
+            Ok(ids) => {
+                if let Ok(mut known) = gate.known.lock() {
+                    known.extend(ids);
+                }
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "built-in gate: could not read the local store to learn what is withheld")
+            }
+        }
+        gate
+    }
+
+    /// Hold back the seeded roots in `unconfirmed` (see the field).
+    pub fn with_unconfirmed_roots(mut self, unconfirmed: Arc<Mutex<HashSet<String>>>) -> Self {
+        self.unconfirmed = Some(unconfirmed);
+        self
+    }
+
+    fn is_unconfirmed(&self, id: &str) -> bool {
+        self.unconfirmed
+            .as_ref()
+            .is_some_and(|u| u.lock().map(|u| u.contains(id)).unwrap_or(true))
     }
 
     /// A gate whose local store cannot be read: nothing it cannot classify crosses.
@@ -172,6 +229,7 @@ impl BuiltInGate {
         Self {
             local: Some(Local::Unreadable),
             known: Arc::default(),
+            unconfirmed: None,
         }
     }
 
@@ -184,6 +242,7 @@ impl BuiltInGate {
         let gate = Self {
             local: Some(Local::Switchable(ns, readable.clone())),
             known: Arc::default(),
+            unconfirmed: None,
         };
         (gate, readable)
     }
@@ -243,11 +302,12 @@ impl BuiltInGate {
         }
     }
 
-    /// The verdict on `child`, a child of a parent already judged clear: it is built
-    /// in only if it is a built-in root itself, so a pass over many siblings does not
-    /// walk every child's ancestry again.
+    /// The verdict on `child`, a child of a parent already judged clear and not a seeded
+    /// root (a seeded root's children are all body, see [`Self::is_seed_root_id`]): it is
+    /// withheld only if it is a device-only root itself, so a pass over many siblings does
+    /// not walk every child's ancestry again.
     pub fn judge_child_of_clear_parent(&self, child: &Node) -> Verdict {
-        if self.local.is_some() && is_built_in_root(child) {
+        if self.local.is_some() && is_device_only_root(child) {
             self.remember(&child.id);
             Verdict::BuiltIn
         } else {
@@ -255,13 +315,27 @@ impl BuiltInGate {
         }
     }
 
+    /// Is node `id` a seeded root, whose children are the device's own body? `None` when
+    /// the local store cannot answer.
+    pub async fn is_seed_root_id(&self, id: &str) -> Option<bool> {
+        let local = self.local.as_ref()?;
+        local
+            .node(bare(id))
+            .await
+            .ok()
+            .map(|n| n.is_some_and(|n| is_seed_root(&n)))
+    }
+
     async fn classify(&self, id: &str) -> Verdict {
         let Some(local) = &self.local else {
             return Verdict::Clear;
         };
+        if self.is_unconfirmed(id) {
+            return Verdict::BuiltIn;
+        }
         // A remembered id is authoritative only once the node is gone (the delete of a
-        // built-in node already removed locally). While it still exists it is
-        // reclassified, so a node moved out from under a built-in root is released.
+        // withheld node already removed locally). While it still exists it is
+        // reclassified, so a node moved out from under a seeded root is released.
         if self.knows(id) {
             match local.node(id).await {
                 Ok(None) => return Verdict::BuiltIn,
@@ -269,22 +343,31 @@ impl BuiltInGate {
                 Ok(Some(_)) => self.forget(id),
             }
         }
-        match local.node(id).await {
-            Ok(Some(node)) if is_built_in_root(&node) => {
+        let self_seed = match local.node(id).await {
+            Ok(Some(node)) if is_device_only_root(&node) => {
                 self.remember(id);
                 return Verdict::BuiltIn;
             }
-            Ok(Some(_)) => {}
-            // Not in the local store: nothing local to be built in.
+            Ok(Some(node)) => is_seed_root(&node),
+            // Not in the local store: nothing local to withhold.
             Ok(None) => return Verdict::Clear,
             Err(()) => return Verdict::Unknown,
-        }
+        };
         let mut current = id.to_string();
         for _ in 0..MAX_ANCESTRY_DEPTH {
             match local.parent(&current).await {
-                Ok(None) => return Verdict::Clear,
+                Ok(None) => {
+                    if self_seed {
+                        // A seeded root syncs, but its deletion is never sent: core
+                        // recreates it on the next open.
+                        self.remember(id);
+                    }
+                    return Verdict::Clear;
+                }
                 Ok(Some(parent)) => {
-                    if is_built_in_root(&parent) {
+                    // Beneath a device-only root, or beneath a seeded root and not one
+                    // itself: the device's own.
+                    if is_device_only_root(&parent) || (!self_seed && is_seed_root(&parent)) {
                         self.remember(id);
                         self.remember(&parent.id);
                         return Verdict::BuiltIn;
@@ -296,6 +379,46 @@ impl BuiltInGate {
         }
         Verdict::Unknown
     }
+}
+
+/// The ids of what stays on the device (ADR-106): everything beneath a device-only root,
+/// those roots, and the body filed beneath a seeded root. A seeded root itself syncs, and
+/// so does a seeded root nested under another.
+pub async fn withheld_ids(
+    ns: &NodeService,
+    all: &[Node],
+) -> Result<HashSet<String>, nodespace_core::NodeServiceError> {
+    let mut ids = HashSet::new();
+    for root in all.iter().filter(|n| is_device_only_root(n)) {
+        ids.insert(root.id.clone());
+        ids.extend(
+            ns.get_descendants(&root.id)
+                .await?
+                .into_iter()
+                .map(|n| n.id),
+        );
+    }
+    let mut body = HashSet::new();
+    let mut nested_roots = HashSet::new();
+    for root in all.iter().filter(|n| is_seed_root(n)) {
+        for n in ns.get_descendants(&root.id).await? {
+            if is_seed_root(&n) {
+                nested_roots.insert(n.id.clone());
+            }
+            body.insert(n.id);
+        }
+    }
+    ids.extend(body.into_iter().filter(|id| !nested_roots.contains(id)));
+    Ok(ids)
+}
+
+/// Every id the gate must know before a delete can reach it: what is withheld, and the
+/// seeded roots (they sync, but their deletion is never sent).
+async fn known_ids(ns: &NodeService) -> Result<HashSet<String>, nodespace_core::NodeServiceError> {
+    let all = ns.query_nodes(every_local_node()).await?;
+    let mut ids = withheld_ids(ns, &all).await?;
+    ids.extend(all.iter().filter(|n| is_seed_root(n)).map(|n| n.id.clone()));
+    Ok(ids)
 }
 
 #[cfg(test)]
@@ -329,11 +452,19 @@ pub(crate) mod test_support {
     pub fn seed() -> serde_json::Value {
         serde_json::json!({"_seed": {"key": "k", "config_version": "v"}})
     }
+
+    /// The properties of a native tool, a device-only root (create it as `tool-native`).
+    pub fn device_only() -> serde_json::Value {
+        serde_json::json!({
+            "_seed": {"key": "k", "config_version": "v"},
+            "tool-native": {"handler": "h"}
+        })
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::test_support::{put, seed};
+    use super::test_support::{device_only, put, seed};
     use super::*;
     use crate::chat_policy::test_support::local_store;
     use serde_json::json;
@@ -372,7 +503,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_seeded_root_its_text_and_edges_to_them_are_withheld() {
+    async fn a_seeded_root_syncs_but_its_body_and_edges_to_the_body_are_withheld() {
         let (_dir, ns) = local_store().await;
         let root = put(&ns, "text", "seeded item", None, seed()).await;
         let child = put(&ns, "text", "guidance", Some(&root), json!({})).await;
@@ -380,17 +511,45 @@ mod tests {
         let own = put(&ns, "text", "mine", None, json!({})).await;
         let gate = BuiltInGate::new(ns);
 
-        for id in [&root, &child, &grandchild] {
-            assert!(gate.withholds_node(id).await, "{id} is built in");
+        assert!(!gate.withholds_node(&root).await, "a seeded root syncs");
+        for id in [&child, &grandchild] {
+            assert!(
+                gate.withholds_node(id).await,
+                "{id} is the device's own body"
+            );
         }
         // The `node:` form events carry classifies the same.
-        assert!(gate.withholds_node(&format!("node:{root}")).await);
+        assert!(gate.withholds_node(&format!("node:{child}")).await);
         assert!(!gate.withholds_node(&own).await);
-        // An edge with a built-in end at either end stays local; one between the
-        // person's own nodes does not.
-        assert!(gate.withholds_edge(&own, &root).await);
-        assert!(gate.withholds_edge(&root, &own).await);
+        // An edge to a body node stays local, in either direction; an edge between two
+        // roots (or the person's own nodes) does not.
+        assert!(gate.withholds_edge(&own, &child).await);
+        assert!(gate.withholds_edge(&root, &child).await);
+        assert!(gate.withholds_edge(&child, &own).await);
+        assert!(!gate.withholds_edge(&own, &root).await);
         assert!(!gate.withholds_edge(&own, &own).await);
+        assert_eq!(gate.is_seed_root_id(&root).await, Some(true));
+        assert_eq!(gate.is_seed_root_id(&child).await, Some(false));
+    }
+
+    #[tokio::test]
+    async fn a_native_tool_stays_on_the_device() {
+        let (_dir, ns) = local_store().await;
+        // A tool is a leaf and is bound to this build's handler.
+        let tool = put(&ns, "tool-native", "a tool", None, device_only()).await;
+        let gate = BuiltInGate::new(ns);
+        assert!(gate.withholds_node(&tool).await);
+    }
+
+    #[tokio::test]
+    async fn a_seeded_root_nested_under_another_still_syncs() {
+        let (_dir, ns) = local_store().await;
+        let outer = put(&ns, "text", "outer", None, seed()).await;
+        let inner = put(&ns, "text", "inner", Some(&outer), seed()).await;
+        let inner_body = put(&ns, "text", "inner body", Some(&inner), json!({})).await;
+        let gate = BuiltInGate::new(ns);
+        assert!(!gate.withholds_node(&inner).await);
+        assert!(gate.withholds_node(&inner_body).await);
     }
 
     #[tokio::test]
@@ -402,7 +561,7 @@ mod tests {
             .unwrap();
         let core = all
             .iter()
-            .find(|n| is_built_in_root(n) && n.node_type == "schema")
+            .find(|n| is_device_only_root(n) && n.node_type == "schema")
             .expect("core ships schemas with isCore");
         let gate = BuiltInGate::new(ns);
         assert!(gate.withholds_node(&core.id).await);
@@ -411,11 +570,13 @@ mod tests {
     /// A built-in node that is deleted locally can no longer be read; its delete event
     /// is still withheld because the gate saw it while it existed.
     #[tokio::test]
-    async fn a_deleted_built_in_node_stays_withheld() {
+    async fn a_deleted_seeded_root_and_body_stay_withheld() {
         let (_dir, ns) = local_store().await;
         let root = put(&ns, "text", "seeded item", None, seed()).await;
         let gate = BuiltInGate::new(ns.clone());
-        assert!(gate.withholds_node(&root).await);
+        // A live seeded root syncs; once deleted its delete is never sent (core
+        // recreates it on the next open).
+        assert!(!gate.withholds_node(&root).await);
         let node = ns.get_node(&root).await.unwrap().unwrap();
         ns.delete_node(&root, node.version).await.unwrap();
         assert!(gate.withholds_node(&root).await);
@@ -473,5 +634,62 @@ mod tests {
     async fn a_gate_without_a_store_withholds_nothing() {
         let gate = BuiltInGate::default();
         assert!(!gate.withholds_node("anything").await);
+    }
+
+    /// A gate built from the store knows the seeded roots and what stays on the device
+    /// before any event for them: their deletes are decided without a lookup. A node that
+    /// is the person's own is not known, and its delete goes.
+    #[tokio::test]
+    async fn a_primed_gate_withholds_the_delete_of_a_root_and_a_body_it_never_classified() {
+        let (_dir, ns) = local_store().await;
+        let root = put(&ns, "text", "seeded item", None, seed()).await;
+        let body = put(&ns, "text", "guidance", Some(&root), json!({})).await;
+        let own = put(&ns, "text", "mine", None, json!({})).await;
+        let primed = BuiltInGate::primed(ns.clone()).await;
+        let unprimed = BuiltInGate::new(ns.clone());
+        for id in [&body, &root, &own] {
+            let version = ns.get_node(id).await.unwrap().unwrap().version;
+            ns.delete_node(id, version).await.unwrap();
+        }
+        assert!(
+            primed.withholds_node(&root).await,
+            "a seeded root's delete is never sent"
+        );
+        assert!(primed.withholds_node(&body).await, "nor its body's");
+        assert!(
+            !primed.withholds_node(&own).await,
+            "a plain node's delete goes"
+        );
+        // The hole being closed: a gate that never saw the root cannot tell it from a node
+        // that never existed.
+        assert!(!unprimed.withholds_node(&root).await);
+    }
+
+    /// A seeded root a member's bind held back is withheld, with edges to it, until the
+    /// workspace's copy arrives and the state clears it.
+    #[tokio::test]
+    async fn an_unconfirmed_root_and_edges_to_it_are_held_until_it_is_confirmed() {
+        let (_dir, ns) = local_store().await;
+        let root = put(&ns, "text", "seeded item", None, seed()).await;
+        let own = put(&ns, "text", "mine", None, json!({})).await;
+        let held: Arc<Mutex<HashSet<String>>> = Arc::default();
+        let gate = BuiltInGate::new(ns).with_unconfirmed_roots(held.clone());
+        assert!(
+            !gate.withholds_edge(&own, &root).await,
+            "nothing is held yet"
+        );
+        held.lock().unwrap().insert(root.clone());
+        assert!(gate.withholds_node(&root).await);
+        assert!(gate.withholds_edge(&own, &root).await);
+        assert!(gate.withholds_edge(&root, &own).await);
+        assert!(
+            !gate.withholds_edge(&own, &own).await,
+            "other edges are not held"
+        );
+        held.lock().unwrap().remove(&root);
+        assert!(
+            !gate.withholds_edge(&own, &root).await,
+            "released once confirmed"
+        );
     }
 }
