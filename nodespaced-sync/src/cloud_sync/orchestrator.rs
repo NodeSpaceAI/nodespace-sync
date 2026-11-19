@@ -8645,6 +8645,173 @@ mod tests {
         );
     }
 
+    /// A member's seeded root the person edited before the first pull: the pull keeps
+    /// the edit and releases the hold, and the workspace's row sits at the same version
+    /// as the local one with different content. The bind's mark is not a point where
+    /// the two rows held the same content, so the sweep must not fast-forward over the
+    /// workspace's row: it yields to it and sets the edit aside as a conflict.
+    #[tokio::test]
+    async fn a_kept_edit_of_a_baseline_root_is_not_written_over_the_workspaces_row_at_a_version_tie(
+    ) {
+        use nodespace_core::{Node, NodeUpdate, SqliteStore};
+        use nodespace_sync::pull::supabase::{ApplySupabase, RemoteApply, SupabaseNode};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Arc::new(SqliteStore::new(dir.path().join("db")).await.unwrap());
+        let ns = Arc::new(NodeService::new(&mut store).await.unwrap());
+        crate::sync_settings::set_sync_enabled(&ns, true)
+            .await
+            .unwrap();
+        let root = "5e1d4c72-9fa0-4b62-8e55-456789abcdef".to_string();
+        ns.create_node(Node::new_with_id(
+            root.clone(),
+            "text".into(),
+            "the member's shipped name".into(),
+            serde_json::json!({"_seed": {"config_version": "mine"}}),
+        ))
+        .await
+        .unwrap();
+        let baseline = ns.get_node(&root).await.unwrap().unwrap();
+        let sync_state = Arc::new(Mutex::new(
+            SyncStateManager::load(dir.path().join("state.json")).unwrap(),
+        ));
+        // What a member's bind leaves for a seeded root.
+        {
+            let mut st = sync_state.lock().await;
+            let v = baseline.version as u64;
+            st.mark_synced(&root, v);
+            st.confirm_local(&root, v);
+            st.record_synced_content(
+                &root,
+                nodespace_sync::merge::fingerprint_of_node(&baseline),
+                v,
+            );
+            st.hold_unconfirmed_roots([&root]);
+        }
+        ns.update_node(
+            &root,
+            baseline.version,
+            NodeUpdate {
+                content: Some("the member's edit".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        // The first pull brings the workspace's row at the same version: the edit is
+        // kept and the hold released.
+        let apply = DaemonApply {
+            ns: ns.clone(),
+            sync_state: sync_state.clone(),
+            pending_edges: Arc::new(Mutex::new(Default::default())),
+            order_cache: Arc::new(Mutex::new(EdgeCache::persistent(&sync_state).await)),
+            gap_catch_up: Arc::new(Notify::new()),
+        };
+        let workspace_row = SupabaseNode {
+            id: root.clone(),
+            node_type: "text".into(),
+            content: "the workspace's name".into(),
+            properties: serde_json::json!({"_seed": {"config_version": "theirs"}}),
+            title: None,
+            lifecycle_status: "active".into(),
+            version: baseline.version,
+            created_at: ts("2000-01-01T00:00:00Z"),
+            modified_at: ts("2000-01-01T00:00:00Z"),
+            sync_seq: 1,
+            is_deleted: false,
+        };
+        apply
+            .apply(RemoteApply::NodeUpsert {
+                node: Box::new(workspace_row),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            ns.get_node(&root).await.unwrap().unwrap().content,
+            "the member's edit",
+            "the pull keeps the edit"
+        );
+        assert!(!sync_state.lock().await.is_unconfirmed_root(&root));
+
+        let script: Arc<CloudScript> = Arc::new(move |method, path| {
+            match method {
+            "POST"
+                if path.starts_with("/rest/v1/rpc/insert_node_with_member_of")
+                    || path == "/rest/v1/nodes" =>
+            {
+                (409, DUPLICATE_PK.to_string())
+            }
+            "POST" if path.starts_with("/rest/v1/relationships") => (201, String::new()),
+            "GET" => (
+                200,
+                r#"[{"content":"the workspace's name","properties":{"_seed":{"config_version":"theirs"}},"node_type":"text","lifecycle_status":"active","version":1,"modified_at":"2000-01-01T00:00:00Z","is_deleted":false,"relationships":[]}]"#
+                    .to_string(),
+            ),
+            _ => (500, format!("unexpected {method} {path}")),
+        }
+        });
+        let (base, seen) = spawn_scripted_cloud(script).await;
+        let ctx = PushSweepContext {
+            writer: PostgrestWriter::new(
+                PostgrestConfig::new(&base, "anon", "tenant_test"),
+                Arc::new(EchoGuard::new()),
+            ),
+            node_service: ns.clone(),
+            sync_state: sync_state.clone(),
+            cloud_time: Arc::new(CloudTimeCache::new()),
+            echo: Arc::new(EchoGuard::new()),
+            collection: "c0000000-0000-0000-0000-000000000001".to_string(),
+            catch_up: Arc::new(Notify::new()),
+            poisoned: Arc::new(Mutex::new(HashMap::new())),
+            swept_memberships: Default::default(),
+            swept_mentions: Default::default(),
+            settled_at_local_version: Default::default(),
+            conflicts: None,
+            chat_gate: ChatGate::by_type_only(),
+        };
+
+        let journal = Arc::new(ConflictJournal::at(
+            dir.path().join("journal.jsonl"),
+            ConflictJournal::DEFAULT_MAX_BYTES,
+            nodespace_sync::conflict_journal::notice_channel(),
+        ));
+        with_task_journal(journal.clone(), async {
+            ctx.push_unsynced_once("jwt", &CancellationToken::new())
+                .await
+                .unwrap();
+        })
+        .await;
+
+        let requests = seen.lock().unwrap().clone();
+        assert!(
+            !requests
+                .iter()
+                .any(|(method, path, _)| method == "PATCH"
+                    && path.contains(&format!("id=eq.{root}"))),
+            "the workspace's row must not be written over: {requests:?}"
+        );
+        let recorded: Vec<SupersededEdit> = journal
+            .read_all()
+            .into_iter()
+            .filter(|e| e.node_id == root)
+            .collect();
+        assert_eq!(
+            recorded.len(),
+            1,
+            "the edit is set aside once: {recorded:?}"
+        );
+        assert_eq!(
+            recorded[0].losing_content.as_deref(),
+            Some("the member's edit")
+        );
+        assert_eq!(
+            ns.get_node(&root).await.unwrap().unwrap().content,
+            "the member's edit",
+            "the edit stays on the device"
+        );
+    }
+
     /// The case the conservative `NoConflict`-at-base guard used to cost: a plain
     /// offline fast-forward. This device synced the node at cloud v3, went offline
     /// and edited it to local v5; no peer touched the cloud row, which still sits at

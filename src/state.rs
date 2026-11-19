@@ -1396,6 +1396,24 @@ impl SyncStateManager {
         }
     }
 
+    /// The workspace holds `node_id` and a pull kept this device's own row over it (a
+    /// person's edit of a seeded root): the hold goes, and so does the sweep mark a
+    /// member's bind stamped for the row. That mark claimed a point the device and the
+    /// workspace held the same content at, which they never did; left in place, the sweep
+    /// would read the workspace's row at a version tie as a plain fast-forward and write
+    /// the edit over its different content. With no mark the first-contact guard decides.
+    /// Does nothing for a root that is not held.
+    pub fn release_kept_root(&mut self, node_id: &str) {
+        if !self.is_unconfirmed_root(node_id) {
+            return;
+        }
+        self.confirm_root_in_cloud(node_id);
+        if let Some(entry) = self.nodes.get_mut(node_id) {
+            entry.last_synced_cloud_version = 0;
+            self.mark_dirty(node_id);
+        }
+    }
+
     fn clear_unconfirmed_roots(&mut self) {
         self.unconfirmed_roots
             .lock()
@@ -5512,5 +5530,42 @@ mod tests {
         // A workspace reset (or a failed bind) forgets what was held for it.
         reloaded.reset_workspace_data();
         assert!(!reloaded.is_unconfirmed_root("r3"));
+    }
+
+    #[test]
+    fn releasing_a_kept_root_drops_its_bind_mark_but_leaves_other_marks_alone() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("s.json");
+        let mut mgr = SyncStateManager::load(path.clone()).unwrap();
+        mgr.mark_synced("held", 1);
+        mgr.mark_synced("synced", 4);
+        mgr.hold_unconfirmed_roots(&["held".to_string()]);
+
+        mgr.release_kept_root("held");
+        mgr.release_kept_root("synced");
+        mgr.save().unwrap();
+
+        assert!(!mgr.is_unconfirmed_root("held"));
+        assert_eq!(
+            mgr.get_node_state("held")
+                .unwrap()
+                .last_synced_cloud_version,
+            0
+        );
+        assert_eq!(
+            mgr.get_node_state("synced")
+                .unwrap()
+                .last_synced_cloud_version,
+            4,
+            "a row that was not held keeps its mark"
+        );
+        let again = SyncStateManager::load(path).unwrap();
+        assert_eq!(
+            again
+                .get_node_state("held")
+                .unwrap()
+                .last_synced_cloud_version,
+            0
+        );
     }
 }
