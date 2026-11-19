@@ -4749,7 +4749,7 @@ async fn release_held_roots<'a>(
     };
     let mut state = state.lock().await;
     for id in ids {
-        state.confirm_root_in_cloud(id);
+        state.release_kept_root(id);
     }
 }
 
@@ -7923,6 +7923,16 @@ mod tests {
                 assert!(
                     !apply.sync_state.lock().await.is_unconfirmed_root(&root),
                     "the workspace holds the row, so the hold is released"
+                );
+                assert_eq!(
+                    apply
+                        .sync_state
+                        .lock()
+                        .await
+                        .get_node_state(&root)
+                        .map(|s| s.last_synced_cloud_version),
+                    Some(0),
+                    "the bind's mark is dropped with the hold"
                 );
             }
         }
