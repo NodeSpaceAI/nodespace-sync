@@ -616,6 +616,7 @@ mod tests {
 
     #[test]
     fn manual_signin_announcement_logs_no_authorize_parts() {
+        crate::test_log::keep_every_callsite_enabled();
         let buf = SharedBuf::default();
         let sub = tracing_subscriber::fmt()
             .with_writer(buf.clone())

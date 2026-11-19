@@ -6065,6 +6065,7 @@ mod tests {
     #[tokio::test]
     async fn no_address_reaches_the_log_when_a_call_fails_or_a_change_is_refused() {
         use nodespace_sync::membership_worker::{ReplayEnv, Step, Worker};
+        crate::test_log::keep_every_callsite_enabled();
         let buf = LogBuf::default();
         let subscriber = tracing_subscriber::fmt()
             .with_writer(buf.clone())

@@ -88,6 +88,8 @@ mod service_log;
 mod startup_advice;
 mod sync_settings;
 mod sync_types;
+#[cfg(test)]
+mod test_log;
 
 /// Generated proto types for `nodespace.sync.v1`.
 pub mod pb {
@@ -1427,6 +1429,7 @@ mod tests {
     }
 
     fn captured_log(ansi: bool, emit: impl FnOnce()) -> String {
+        crate::test_log::keep_every_callsite_enabled();
         let out = Captured::default();
         let dispatch = log_dispatch(
             out.clone(),
