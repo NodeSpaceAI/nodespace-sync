@@ -8484,6 +8484,128 @@ mod tests {
         svc.deactivate_locked().await;
     }
 
+    /// Binds a new database that holds a seeded root with a body beneath it, as a member
+    /// or as the owner, straight through `bind_workspace`; returns the root and the body ids
+    /// and the sync state the bind left.
+    async fn bind_database_with_a_seeded_root(
+        owner: bool,
+    ) -> (
+        String,
+        String,
+        Arc<Mutex<nodespace_sync::state::SyncStateManager>>,
+        u64,
+    ) {
+        use base64::Engine as _;
+        let (svc, dir) = make_test_svc().await;
+        let entry = svc
+            .manager
+            .create("Seeded".into(), Some(dir.path().join("seeded.db")))
+            .await
+            .unwrap();
+        let db_id = entry.id.to_string();
+        let ns = registry_ns(&svc, &db_id).await;
+        let root = ns
+            .create_node_with_parent(nodespace_core::services::CreateNodeParams {
+                id: Some("7b2e1b4f-6c8d-4e3f-8b22-123456789abc".into()),
+                node_type: "text".into(),
+                content: "a seeded skill".into(),
+                parent_id: None,
+                position: nodespace_core::services::InsertPositionOwned::End,
+                properties: serde_json::json!({"_seed": {"key": "k"}}),
+                lifecycle_status: None,
+            })
+            .await
+            .unwrap();
+        let body = ns
+            .create_node_with_parent(nodespace_core::services::CreateNodeParams {
+                id: None,
+                node_type: "text".into(),
+                content: "its body".into(),
+                parent_id: Some(root.clone()),
+                position: nodespace_core::services::InsertPositionOwned::End,
+                properties: serde_json::json!({}),
+                lifecycle_status: None,
+            })
+            .await
+            .unwrap();
+        let version = ns.get_node(&root).await.unwrap().unwrap().version.max(0) as u64;
+        let (row, outcome) = if owner {
+            (owner_row("tenant_acme", "Acme"), BOUND_AS_OWNER)
+        } else {
+            (
+                entry_row("tenant_acme", "Acme", "person-ws-1"),
+                MEMBER_BOUND,
+            )
+        };
+        let pg = postgrest_with(&[row], outcome).await;
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(br#"{"sub":"11111111-2222-3333-4444-555555555555"}"#);
+        let jwt = format!("h.{payload}.s");
+        let journal = super::super::apply::journal_for_user(
+            &svc.state_root,
+            &svc.config.user_id,
+            &svc.conflict_tx,
+        );
+        let ctx = super::super::bind::BindContext {
+            manager: &svc.manager,
+            db_id: &db_id,
+            ns: &ns,
+            sync_state: &svc.sync_state,
+            journal: &journal,
+            base_url: &pg.url,
+            anon_key: "anon",
+            fresh_database: true,
+        };
+        let result = super::super::bind::bind_workspace(&ctx, &jwt, "tenant_acme", None)
+            .await
+            .unwrap();
+        assert!(matches!(result, super::super::bind::BindResult::Bound(_)));
+        let state = svc.sync_state.clone();
+        let st = state.lock().await;
+        assert!(
+            !st.has_synced_id(&body),
+            "a body is never marked: it is the device's own"
+        );
+        drop(st);
+        svc.deactivate_locked().await;
+        (root, body, state, version)
+    }
+
+    /// A member's new database holds the seeded roots its build created; they count as
+    /// synced at their version, so the sweep never sends them and the workspace's copies
+    /// replace them on the first pull (ADR-106).
+    #[tokio::test]
+    async fn a_members_seeded_roots_are_synced_baseline_at_bind_and_never_pushed() {
+        let (root, body, state, version) = bind_database_with_a_seeded_root(false).await;
+        let st = state.lock().await;
+        assert!(st.has_synced_id(&root));
+        assert!(
+            st.is_unconfirmed_root(&root),
+            "held back until the workspace's copy arrives"
+        );
+        let local: std::collections::HashMap<String, u64> = [(root.clone(), version)].into();
+        assert!(
+            st.find_unsynced_nodes(&local).is_empty(),
+            "the root is not unsynced"
+        );
+        assert!(!st.has_synced_id(&body));
+    }
+
+    /// The owner's first bind publishes: its seeded roots are not baseline, so the sweep
+    /// sends them (bodies stay on the device).
+    #[tokio::test]
+    async fn an_owners_first_bind_does_not_mark_its_seeded_roots_synced() {
+        let (root, _body, state, version) = bind_database_with_a_seeded_root(true).await;
+        let st = state.lock().await;
+        assert!(!st.has_synced_id(&root));
+        assert!(
+            !st.is_unconfirmed_root(&root),
+            "the owner's root is published"
+        );
+        let local: std::collections::HashMap<String, u64> = [(root.clone(), version)].into();
+        assert_eq!(st.find_unsynced_nodes(&local), vec![root]);
+    }
+
     /// The set-aside database can be switched to like any other: activating it works and
     /// it stays unbound, so nothing syncs from it.
     #[tokio::test]

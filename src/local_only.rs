@@ -23,6 +23,10 @@ use std::sync::OnceLock;
 
 use serde_json::{json, Value};
 
+/// The property core stamps on a seeded node (versions, fingerprints, modified flags).
+/// Per device on every node type, known to the core schemas or not (ADR-106).
+pub const SEED_KEY: &str = "_seed";
+
 /// One resolved localOnly field: the declaring type and the field name. Core
 /// stores a subtype's properties in one bucket per declaring type
 /// (`properties["<declaring type>"][field]`), so a field declared on a base
@@ -224,6 +228,11 @@ fn strip_with(
     properties: &mut Value,
     extra: Option<&ResolvedChain>,
 ) {
+    // A seeded item's provenance is per device whatever the node's type: each device's
+    // own reconcile keeps it, so it never leaves the device.
+    if let Some(obj) = properties.as_object_mut() {
+        obj.remove(SEED_KEY);
+    }
     let e = effective(map, node_type, extra);
     for (_, name) in &e.fields {
         remove_typed(properties, node_type, &e.chain, name);
@@ -241,6 +250,13 @@ fn reconcile_with(
     existing: Option<&Value>,
     extra: Option<&ResolvedChain>,
 ) {
+    // Seed provenance is this device's own: drop what arrived, keep the local value.
+    if let Some(obj) = incoming.as_object_mut() {
+        obj.remove(SEED_KEY);
+        if let Some(local) = existing.and_then(|x| x.get(SEED_KEY)) {
+            obj.insert(SEED_KEY.to_string(), local.clone());
+        }
+    }
     let e = effective(map, node_type, extra);
     for (_, name) in &e.fields {
         remove_typed(incoming, node_type, &e.chain, name);
@@ -609,5 +625,62 @@ mod tests {
     fn is_core_type_distinguishes_user_types() {
         assert!(is_core_type("text"));
         assert!(!is_core_type("my-custom-tool"));
+    }
+
+    #[test]
+    fn push_never_carries_seed_provenance_whatever_the_type() {
+        for node_type in [
+            "skill",
+            "play",
+            "query",
+            "agent-guidance",
+            "text",
+            "ai-chat-pty",
+            "acme-widget-993", // a user-defined type no core schema knows
+        ] {
+            let mut props = json!({
+                "_seed": {"key": "k", "config_version": "v", "config_modified": true},
+                "name": "kept",
+            });
+            strip_for_push(node_type, &mut props);
+            assert!(
+                props.get("_seed").is_none(),
+                "{node_type}: _seed stays local"
+            );
+            assert_eq!(props["name"], json!("kept"), "{node_type}: other fields go");
+        }
+    }
+
+    #[test]
+    fn pull_ignores_a_foreign_seed_and_keeps_the_local_one() {
+        let existing = json!({"_seed": {"config_version": "mine"}, "name": "old"});
+        let mut incoming = json!({"_seed": {"config_version": "theirs"}, "name": "new"});
+        reconcile_for_pull("skill", &mut incoming, Some(&existing));
+        assert_eq!(incoming["_seed"], json!({"config_version": "mine"}));
+        assert_eq!(
+            incoming["name"],
+            json!("new"),
+            "the synced field is applied"
+        );
+
+        // No local copy: a pulled `_seed` is dropped, so the node is not mistaken for a
+        // seeded one of this device.
+        let mut fresh = json!({"_seed": {"config_version": "theirs"}, "name": "new"});
+        reconcile_for_pull("skill", &mut fresh, None);
+        assert!(fresh.get("_seed").is_none());
+        // A local node without seed state does not gain one from the cloud either.
+        let plain = json!({"name": "old"});
+        let mut other = json!({"_seed": {"x": 1}});
+        reconcile_for_pull("text", &mut other, Some(&plain));
+        assert!(other.get("_seed").is_none());
+        // The same for a user-defined type with no core chain.
+        assert!(!is_core_type("acme-widget-993"));
+        let existing = json!({"_seed": {"config_version": "mine"}});
+        let mut custom = json!({"_seed": {"config_version": "theirs"}, "name": "new"});
+        reconcile_for_pull("acme-widget-993", &mut custom, Some(&existing));
+        assert_eq!(custom["_seed"], json!({"config_version": "mine"}));
+        let mut custom = json!({"_seed": {"config_version": "theirs"}});
+        reconcile_for_pull("acme-widget-993", &mut custom, None);
+        assert!(custom.get("_seed").is_none());
     }
 }

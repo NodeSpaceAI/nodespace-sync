@@ -767,6 +767,11 @@ async fn save_unsynced_note_with(
         if !super::apply::has_user_data(&node.content, &node.properties) {
             return Ok(not_saved);
         }
+        // A seeded root syncs but is core's: an install creates it for itself, so it is
+        // not a note of the person's to save.
+        if nodespace_sync::built_in_policy::is_seed_root(&node) {
+            return Ok(not_saved);
+        }
         match built_in.judge_node(node_id).await {
             BuiltInVerdict::BuiltIn => return Ok(not_saved),
             BuiltInVerdict::Unknown => anyhow::bail!("cannot tell whether the note is built in"),

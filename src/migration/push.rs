@@ -249,10 +249,14 @@ pub async fn push_children_edges_skipping(
     if !writer.chat_gate().permits(Subject::Id(parent_id)).await {
         return Ok(0);
     }
-    // Neither is a built-in item (or a parent the local store could not classify): the
-    // cloud holds no built-ins, so an edge from or to one would fail its foreign key.
-    match writer.built_in_gate().judge_node(parent_id).await {
-        BuiltInVerdict::Clear => {}
+    // Neither is a device-only item (or a parent the local store could not classify): the
+    // cloud holds none, so an edge from or to one would fail its foreign key.
+    let parent_is_seeded_root = match writer.built_in_gate().judge_node(parent_id).await {
+        // A seeded root syncs, but what is filed beneath it is the device's own body
+        // (ADR-106): only a seeded root nested under it (which syncs) keeps its edge.
+        BuiltInVerdict::Clear => {
+            writer.built_in_gate().is_seed_root_id(parent_id).await == Some(true)
+        }
         BuiltInVerdict::BuiltIn => return Ok(0),
         // Not a decision to skip quietly: the caller logs it and the pass is retried.
         BuiltInVerdict::Unknown => {
@@ -260,7 +264,7 @@ pub async fn push_children_edges_skipping(
                 "could not read the local store to classify {parent_id}; its edges are not pushed"
             ))
         }
-    }
+    };
     let children = ns
         .get_children(parent_id)
         .await
@@ -313,6 +317,7 @@ pub async fn push_children_edges_skipping(
         .filter(|(_, child)| {
             !skip_children.contains(&child.id)
                 && writer.chat_gate().permits_child_of_clear_parent(child)
+                && (!parent_is_seeded_root || crate::built_in_policy::is_seed_root(child))
                 && writer.built_in_gate().judge_child_of_clear_parent(child)
                     == BuiltInVerdict::Clear
         })
@@ -1465,11 +1470,11 @@ mod tests {
             .all(|r| !r.body.contains(CHAT) && !r.head.contains(CHAT)));
     }
 
-    /// The sweep's edge pass: a person-owned parent whose child is a built-in item sends
-    /// the person's other edges and not that one; the built-in item's own pass sends
-    /// nothing; a parent the store cannot classify sends nothing and is not an error.
+    /// A seeded root syncs, but what is filed beneath it is the device's own body: the
+    /// edge pass from the root sends no edge, and the root's own edge to its person-owned
+    /// parent does go out.
     #[tokio::test]
-    async fn the_edge_pass_sends_no_edge_with_a_built_in_item_at_either_end() {
+    async fn the_edge_pass_from_a_seeded_root_sends_no_edge_to_its_body() {
         use crate::built_in_policy::test_support::{put, seed};
         use crate::built_in_policy::BuiltInGate;
         use crate::chat_policy::test_support::local_store;
@@ -1478,9 +1483,99 @@ mod tests {
 
         let (_dir, ns) = local_store().await;
         let page = put(&ns, "text", "A page", None, json!({})).await;
+        let root = put(&ns, "text", "seeded root", Some(&page), seed()).await;
+        let body = put(&ns, "text", "its body", Some(&root), json!({})).await;
+
+        let (base, requests) = recording_cloud().await;
+        let writer = PostgrestWriter::new(
+            PostgrestConfig::new(base, "anon", "tenant_test"),
+            Arc::new(crate::echo::EchoGuard::new()),
+        )
+        .with_built_in_gate(BuiltInGate::new(ns.clone()));
+
+        let from_root = push_children_edges_limited(
+            &ns,
+            &writer,
+            "jwt",
+            &root,
+            true,
+            &Semaphore::new(PUSH_CONCURRENCY),
+        )
+        .await
+        .unwrap();
+        assert_eq!(from_root, 0, "no edge to the body");
+        let from_page = push_children_edges_limited(
+            &ns,
+            &writer,
+            "jwt",
+            &page,
+            true,
+            &Semaphore::new(PUSH_CONCURRENCY),
+        )
+        .await
+        .unwrap();
+        assert_eq!(from_page, 1, "the root's own edge to its parent goes");
+        let sent = requests.lock().unwrap();
+        assert!(
+            sent.iter()
+                .all(|r| !r.body.contains(body.as_str()) && !r.head.contains(body.as_str())),
+            "the body appears in no request"
+        );
+    }
+
+    /// The edge pass from a seeded root keeps the edge to a seeded root nested under it
+    /// (it syncs, as the live gate and the healing pass decide) and drops the body's.
+    #[tokio::test]
+    async fn the_edge_pass_from_a_seeded_root_keeps_the_edge_to_a_nested_seeded_root() {
+        use crate::built_in_policy::test_support::{put, seed};
+        use crate::built_in_policy::BuiltInGate;
+        use crate::chat_policy::test_support::local_store;
+        use crate::push::postgrest::PostgrestConfig;
+        use std::sync::Arc;
+
+        let (_dir, ns) = local_store().await;
+        let root = put(&ns, "text", "seeded root", None, seed()).await;
+        let body = put(&ns, "text", "its body", Some(&root), json!({})).await;
+        let nested = put(&ns, "text", "nested root", Some(&root), seed()).await;
+        let (base, requests) = recording_cloud().await;
+        let writer = PostgrestWriter::new(
+            PostgrestConfig::new(base, "anon", "tenant_test"),
+            Arc::new(crate::echo::EchoGuard::new()),
+        )
+        .with_built_in_gate(BuiltInGate::new(ns.clone()));
+
+        let n = push_children_edges_limited(
+            &ns,
+            &writer,
+            "jwt",
+            &root,
+            true,
+            &Semaphore::new(PUSH_CONCURRENCY),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(n, 1, "only the nested seeded root's edge");
+        let sent = requests.lock().unwrap();
+        assert!(sent.iter().any(|r| r.body.contains(nested.as_str())));
+        assert!(sent.iter().all(|r| !r.body.contains(body.as_str())));
+    }
+
+    /// The sweep's edge pass: a person-owned parent whose child is a built-in item sends
+    /// the person's other edges and not that one; the built-in item's own pass sends
+    /// nothing; a parent the store cannot classify sends nothing and is not an error.
+    #[tokio::test]
+    async fn the_edge_pass_sends_no_edge_with_a_built_in_item_at_either_end() {
+        use crate::built_in_policy::test_support::{device_only, put};
+        use crate::built_in_policy::BuiltInGate;
+        use crate::chat_policy::test_support::local_store;
+        use crate::push::postgrest::PostgrestConfig;
+        use std::sync::Arc;
+
+        let (_dir, ns) = local_store().await;
+        let page = put(&ns, "text", "A page", None, json!({})).await;
         let own = put(&ns, "text", "ordinary", Some(&page), json!({})).await;
-        let built_in = put(&ns, "text", "seeded", Some(&page), seed()).await;
-        let under = put(&ns, "text", "guidance", Some(&built_in), json!({})).await;
+        let built_in = put(&ns, "tool-native", "seeded", Some(&page), device_only()).await;
 
         let (base, requests) = recording_cloud().await;
         let writer = PostgrestWriter::new(
@@ -1531,13 +1626,11 @@ mod tests {
         );
 
         let sent = requests.lock().unwrap();
-        for forbidden in [&built_in, &under] {
-            assert!(
-                sent.iter().all(|r| !r.body.contains(forbidden.as_str())
-                    && !r.head.contains(forbidden.as_str())),
-                "{forbidden} must not appear in any request"
-            );
-        }
+        assert!(
+            sent.iter().all(|r| !r.body.contains(built_in.as_str())
+                && !r.head.contains(built_in.as_str())),
+            "{built_in} must not appear in any request"
+        );
         assert!(sent.iter().any(|r| r.body.contains(own.as_str())));
     }
 }

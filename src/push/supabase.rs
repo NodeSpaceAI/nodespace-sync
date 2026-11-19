@@ -853,7 +853,7 @@ async fn drain_pending_deletes_collecting(
                     "pending delete retry: the workspace is not typed yet — the outbox keeps the chat's delete"
                 );
             }
-            // A built-in item's delete is never sent (the cloud holds none).
+            // A withheld delete (device-only item, seeded body, seeded root) is never sent.
             Err(e) if e.downcast_ref::<BuiltInWithheld>().is_some() => {
                 debug!(
                     node_id,
@@ -2177,8 +2177,11 @@ where
                     if touches_device_local_state(&env.event)
                         || EchoGuard::is_own_event(env.metadata.source_client_id.as_deref())
                         || self.withheld_by_chat_policy(&env.event).await
-                        // A built-in item's delete is a no-op in the cloud; a node the store
-                        // could not classify is owed, as in the live path.
+                        // A delete the gate withholds (a device-only item, the body of a seeded
+                        // root, or a seeded root, whose deletion is never sent: core recreates
+                        // it, and a sent delete would remove it for the whole workspace) is
+                        // dropped; a node the store could not classify is owed, as in the live
+                        // path.
                         || self.built_in_gate.judge_node(id).await == BuiltInVerdict::BuiltIn
                     {
                         continue;
@@ -2228,8 +2231,9 @@ where
         // A delete whose node could not be classified because the local store is
         // unreadable is owed to the cloud if the node turns out to be the person's own,
         // and nothing else would rediscover it (the node is gone locally): park it in
-        // the outbox, which asks again once the store answers. A built-in item's delete
-        // reaching the cloud is a harmless no-op (the cloud holds none).
+        // the outbox, which asks again once the store answers. A withheld delete (a
+        // device-only item, a seeded body, a seeded root) is never sent: the gate knows
+        // those ids from the store, so it still withholds them once the node is gone.
         // Only for a delete that is the person's own event and that the chat policy
         // permits: a chat's unclassified delete is deliberately never queued (a retry
         // could not tell it from an ordinary node), and a cloud-originated delete is
@@ -2316,8 +2320,9 @@ where
         }
     }
 
-    /// Does this domain event concern one of core's built-in items, something filed
-    /// under one, or an edge with such a node at either end?
+    /// Does this domain event concern something that stays on the device (a device-only
+    /// item, the body filed beneath a seeded root, a seeded root's deletion, a root a
+    /// member's bind holds back), or an edge with such a node at either end?
     async fn withheld_as_built_in(&self, event: &DomainEvent) -> bool {
         let gate = &self.built_in_gate;
         match event {
@@ -3176,7 +3181,7 @@ where
                 );
                 self.queue_delete_retry(&node_id).await;
             }
-            // A built-in item's delete is never sent and owes the cloud nothing.
+            // A withheld delete is never sent and owes the cloud nothing.
             Err(e) if e.downcast_ref::<BuiltInWithheld>().is_some() => {
                 debug!(
                     node_id,
@@ -6850,10 +6855,10 @@ mod tests {
     /// on shutdown, as the live path would not send it; an ordinary delete beside them is.
     #[tokio::test]
     async fn built_in_and_seed_person_deletes_are_not_parked_on_cancel() {
-        use crate::built_in_policy::test_support::{put, seed};
+        use crate::built_in_policy::test_support::{device_only, put};
         use crate::chat_policy::test_support::local_store;
         let (_ldir, ns) = local_store().await;
-        let built_in = put(&ns, "text", "a seeded item", None, seed()).await;
+        let built_in = put(&ns, "tool-native", "a seeded item", None, device_only()).await;
         let gate = BuiltInGate::new(ns.clone());
         // Classified while it exists, then deleted locally.
         assert!(gate.withholds_node(&built_in).await);
@@ -6881,6 +6886,76 @@ mod tests {
             state.lock().await.pending_deletes().to_vec(),
             vec!["ordinary".to_string()]
         );
+    }
+
+    /// A gate built after a restart has never classified the roots it reads from the store;
+    /// a seeded root (or its body) deleted locally must still never be parked or sent, since
+    /// a delete the cloud accepts would remove it for the whole workspace. A plain node's
+    /// delete beside them still goes.
+    #[tokio::test]
+    async fn a_fresh_gate_parks_no_delete_of_a_seeded_root_or_its_body_but_a_plain_nodes() {
+        use crate::built_in_policy::test_support::{put, seed};
+        use crate::chat_policy::test_support::local_store;
+        let (_ldir, ns) = local_store().await;
+        let root = put(&ns, "text", "a seeded skill", None, seed()).await;
+        let body = put(&ns, "text", "its procedure", Some(&root), json!({})).await;
+        let own = put(&ns, "text", "mine", None, json!({})).await;
+        // Built from the store, with no event for any of them yet.
+        let gate = BuiltInGate::primed(ns.clone()).await;
+        for id in [&body, &root, &own] {
+            let version = ns.get_node(id).await.unwrap().unwrap().version;
+            ns.delete_node(id, version).await.unwrap();
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let script: Arc<crate::push::test_server::Script> =
+            Arc::new(|_, _| (200, "[]".to_string()));
+        let (base, _seen, state, _path) = delete_harness(script, dir.path()).await;
+        let cancel = CancellationToken::new();
+        let (tx, mut consumer) = consumer_with_queue(&base, state.clone(), cancel.clone());
+        consumer.built_in_gate = gate;
+        tx.send(env_delete(&root)).unwrap();
+        tx.send(env_delete(&body)).unwrap();
+        tx.send(env_delete(&own)).unwrap();
+        cancel.cancel();
+        consumer.run().await;
+
+        assert_eq!(state.lock().await.pending_deletes().to_vec(), vec![own]);
+    }
+
+    /// The live push of a delete: nothing reaches the cloud for a seeded root or its body a
+    /// fresh gate never classified, and the person's own node still goes.
+    #[tokio::test]
+    async fn the_live_consumer_sends_no_delete_of_a_seeded_root_a_fresh_gate_never_saw() {
+        use crate::built_in_policy::test_support::{put, seed};
+        use crate::chat_policy::test_support::local_store;
+        let (_dir, ns) = local_store().await;
+        let root = put(&ns, "text", "a seeded skill", None, seed()).await;
+        let body = put(&ns, "text", "its procedure", Some(&root), json!({})).await;
+        let own = put(&ns, "text", "mine", None, json!({})).await;
+        let gate = BuiltInGate::primed(ns.clone()).await;
+        for id in [&body, &root] {
+            let version = ns.get_node(id).await.unwrap().unwrap().version;
+            ns.delete_node(id, version).await.unwrap();
+        }
+        let (base, connections) = counting_cloud().await;
+        let (tx, cancel, handle) =
+            gated_consumer(&base, crate::chat_policy::ChatGate::by_type_only(), gate);
+        tx.send(env_delete(&root)).unwrap();
+        tx.send(env_delete(&body)).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(
+            connections.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "no delete of a seeded root or its body leaves the device"
+        );
+        tx.send(env_upsert(&own)).unwrap();
+        assert!(
+            settle(&connections).await > 0,
+            "the person's own node still syncs"
+        );
+        cancel.cancel();
+        let _ = handle.await;
     }
 
     /// A node created again under the id of a queued delete is a new note: that delete
@@ -10574,11 +10649,11 @@ mod tests {
     /// node still goes out right after, so the silence is the policy's.
     #[tokio::test]
     async fn the_live_consumer_sends_nothing_for_a_built_in_item() {
-        use crate::built_in_policy::test_support::{put, seed};
+        use crate::built_in_policy::test_support::{device_only, put};
         use crate::chat_policy::test_support::local_store;
         let (_dir, ns) = local_store().await;
-        let root = put(&ns, "text", "seeded skill", None, seed()).await;
-        let child = put(&ns, "text", "guidance", Some(&root), json!({})).await;
+        let root = put(&ns, "tool-native", "a native tool", None, device_only()).await;
+        let child = put(&ns, "text", "unrelated", None, json!({})).await;
         let own = put(&ns, "text", "mine", None, json!({})).await;
         let (base, connections) = counting_cloud().await;
         let (tx, cancel, handle) = gated_consumer(
@@ -10588,7 +10663,6 @@ mod tests {
         );
         for ev in [
             env_upsert(&root),
-            env_upsert(&child),
             env_upsert(&format!("node:{root}")),
             env_of(DomainEvent::RelationshipCreated {
                 relationship: rel("e1", &own, &root, "extends"),
@@ -10941,10 +11015,10 @@ mod tests {
     /// is: both are settled without a request, so neither stays in the record.
     #[tokio::test]
     async fn a_withheld_delete_leaves_the_record() {
-        use crate::built_in_policy::test_support::{put, seed};
+        use crate::built_in_policy::test_support::{device_only, put};
         use crate::chat_policy::test_support::local_store;
         let (_ldir, ns) = local_store().await;
-        let built_in = put(&ns, "text", "seeded", None, seed()).await;
+        let built_in = put(&ns, "tool-native", "seeded", None, device_only()).await;
         let dir = tempfile::tempdir().unwrap();
         let script: Arc<crate::push::test_server::Script> =
             Arc::new(|_, path| (500, format!("unexpected request: {path}")));
@@ -10988,10 +11062,10 @@ mod tests {
     /// a settled delete (the entry is dropped because the note is here), so it stays recorded.
     #[tokio::test]
     async fn the_drain_forgets_a_chat_entry_it_never_sends_and_keeps_a_note_that_is_here() {
-        use crate::built_in_policy::test_support::{put, seed};
+        use crate::built_in_policy::test_support::{device_only, put};
         use crate::chat_policy::test_support::local_store;
         let (_ldir, ns) = local_store().await;
-        let built_in = put(&ns, "text", "seeded", None, seed()).await;
+        let built_in = put(&ns, "tool-native", "seeded", None, device_only()).await;
         let dir = tempfile::tempdir().unwrap();
         let script: Arc<crate::push::test_server::Script> =
             Arc::new(|_, path| (500, format!("unexpected request: {path}")));

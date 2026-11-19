@@ -5121,10 +5121,10 @@ mod tests {
     /// built-in item, never leaves the device.
     #[tokio::test]
     async fn an_immutable_edge_touching_a_chat_or_a_built_in_item_is_refused_before_any_request() {
-        use crate::built_in_policy::test_support::{put, seed};
+        use crate::built_in_policy::test_support::{device_only, put};
         use crate::chat_policy::test_support::local_store;
         let (_dir, ns) = local_store().await;
-        let seeded = put(&ns, "text", "seeded", None, seed()).await;
+        let seeded = put(&ns, "tool-native", "seeded", None, device_only()).await;
         let own = put(&ns, "text", "mine", None, json!({})).await;
         let (writer, requests) = recording_writer(ChatGate::by_type_only()).await;
         let writer = writer.with_built_in_gate(BuiltInGate::new(ns));
@@ -5191,10 +5191,10 @@ mod tests {
     /// local store cannot classify is refused before any request, whatever path called.
     #[tokio::test]
     async fn the_writer_refuses_a_built_in_item_before_any_request() {
-        use crate::built_in_policy::test_support::{put, seed};
+        use crate::built_in_policy::test_support::{device_only, put};
         use crate::chat_policy::test_support::local_store;
         let (_dir, ns) = local_store().await;
-        let root = put(&ns, "text", "seeded", None, seed()).await;
+        let root = put(&ns, "tool-native", "seeded", None, device_only()).await;
         let own = put(&ns, "text", "mine", None, json!({})).await;
         let (writer, requests) = recording_writer(ChatGate::by_type_only()).await;
         let writer = writer.with_built_in_gate(BuiltInGate::new(ns));
@@ -5225,11 +5225,11 @@ mod tests {
     /// withholds is refused before any request, while an ordinary contact is sent.
     #[tokio::test]
     async fn a_contact_is_judged_by_the_built_in_backstop_before_it_is_sent() {
-        use crate::built_in_policy::test_support::{put, seed};
+        use crate::built_in_policy::test_support::{device_only, put};
         use crate::chat_policy::test_support::local_store;
         use crate::push::supabase::LocalParent;
         let (_dir, ns) = local_store().await;
-        let seeded = put(&ns, "person", "", None, seed()).await;
+        let seeded = put(&ns, "tool-native", "a tool", None, device_only()).await;
         let own = put(&ns, "person", "", None, json!({})).await;
         let (writer, requests) = recording_writer(ChatGate::by_type_only()).await;
         let writer = writer.with_built_in_gate(BuiltInGate::new(ns));
