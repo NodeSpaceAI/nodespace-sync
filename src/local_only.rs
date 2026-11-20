@@ -683,4 +683,51 @@ mod tests {
         reconcile_for_pull("acme-widget-993", &mut custom, None);
         assert!(custom.get("_seed").is_none());
     }
+
+    /// Against the REAL core schemas (not a hand-built chain): a remote tool's
+    /// device-approval fields stay on this device. `enabled` and `approved_binding`
+    /// are declared localOnly on core's `tool` base, so every core subtype that
+    /// extends it must inherit them through the chain.
+    #[test]
+    fn real_core_tool_subtypes_keep_enabled_and_approved_binding_local() {
+        let subtypes: Vec<String> = nodespace_core::models::core_schemas::get_core_schemas()
+            .into_iter()
+            .filter(|s| s.extends.as_deref() == Some("tool"))
+            .map(|s| s.envelope.id)
+            .collect();
+        assert!(!subtypes.is_empty(), "core has tool subtypes");
+        for ty in subtypes {
+            assert!(is_core_type(&ty), "{ty} is a core type");
+            let mut props = json!({
+                "tool": { "enabled": true, "approved_binding": "abc", "name": "t" },
+            });
+            strip_for_push(&ty, &mut props);
+            assert_eq!(props["tool"], json!({ "name": "t" }), "{ty}: push strips");
+
+            let existing = json!({ "tool": { "enabled": false, "approved_binding": "mine" } });
+            let mut incoming = json!({
+                "tool": { "enabled": true, "approved_binding": "theirs", "name": "n" },
+            });
+            reconcile_for_pull(&ty, &mut incoming, Some(&existing));
+            assert_eq!(
+                incoming["tool"]["enabled"],
+                json!(false),
+                "{ty}: pull keeps local"
+            );
+            assert_eq!(incoming["tool"]["approved_binding"], json!("mine"), "{ty}");
+            assert_eq!(
+                incoming["tool"]["name"],
+                json!("n"),
+                "{ty}: synced field pulled"
+            );
+
+            let mut fresh = json!({ "tool": { "enabled": true, "approved_binding": "x" } });
+            reconcile_for_pull(&ty, &mut fresh, None);
+            assert!(
+                fresh["tool"].get("enabled").is_none(),
+                "{ty}: foreign dropped"
+            );
+            assert!(fresh["tool"].get("approved_binding").is_none(), "{ty}");
+        }
+    }
 }

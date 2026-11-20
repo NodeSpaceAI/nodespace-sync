@@ -73,7 +73,7 @@ use clap::Parser;
 use nodespace_daemon::tray;
 use nodespace_daemon::{
     build_base_router, build_shared_services, incompatible_database, nodespace_dir, BaseServices,
-    DatabaseManager, DatabaseServiceImpl, DbManagerLayer,
+    DatabaseManager, DatabaseServiceImpl, DbManagerLayer, SecretServiceImpl,
 };
 use tokio::net::UnixListener;
 use tokio_util::sync::CancellationToken;
@@ -1177,6 +1177,7 @@ async fn run(
         local_agent: bundle.local_agent.clone(),
         embeddings: bundle.embeddings_service_grpc.clone(),
         database: DatabaseServiceImpl::new(manager.clone()),
+        secrets: SecretServiceImpl::keychain(),
     };
     // Install `DbManagerLayer` (ADR-053) so a request carrying an
     // `x-ns-database-id` header resolves + opens that database through the
