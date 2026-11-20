@@ -180,6 +180,77 @@ pub async fn fetch_reachable_node_ids(
     serde_json::from_str(&body).context("decode collection_reachable_node_ids response")
 }
 
+/// The most ids one `collection_restriction` call asks about. The server reads at most
+/// 5000 and silently ignores the rest; asking for fewer keeps each request small.
+pub const COLLECTION_RESTRICTION_CHUNK: usize = 200;
+
+/// Which of `candidates` the cloud says are RESTRICTED, via `POST
+/// /rest/v1/rpc/collection_restriction` (cloud migration 34), in chunks of
+/// [`COLLECTION_RESTRICTION_CHUNK`].
+///
+/// The answer is for ONE decision: may a top-level collection the person has no
+/// membership edge on be dropped from this device? Only an id the cloud answers
+/// `is_restricted: true` is returned. Everything else means KEEP: `false` (open to
+/// everyone), no row for the id (unreadable, past the server cap, inactive caller),
+/// and ANY failure of a call (HTTP error incl. the 404 of a tenant without migration
+/// 34, a timeout, a 5xx, an answer that does not parse). A failed chunk contributes
+/// nothing and is logged at warn level without ids or tokens. This function never
+/// falls back to a drop.
+pub async fn fetch_restricted_collections(
+    http: &reqwest::Client,
+    base_url: &str,
+    anon_key: &str,
+    schema: &str,
+    jwt: &str,
+    candidates: &[String],
+) -> BTreeSet<String> {
+    let mut restricted = BTreeSet::new();
+    for chunk in candidates.chunks(COLLECTION_RESTRICTION_CHUNK) {
+        let args = serde_json::json!({ "p_collections": chunk });
+        let answer = match call_membership_rpc(
+            http,
+            base_url,
+            anon_key,
+            schema,
+            jwt,
+            "collection_restriction",
+            &args,
+        )
+        .await
+        {
+            Ok((status, body)) if (200..300).contains(&status) => body,
+            Ok((status, _)) => {
+                tracing::warn!(
+                    status,
+                    "collection_restriction answered an error: keeping these collections"
+                );
+                continue;
+            }
+            Err(_) => {
+                tracing::warn!("collection_restriction call failed: keeping these collections");
+                continue;
+            }
+        };
+        #[derive(serde::Deserialize)]
+        struct Row {
+            collection_id: String,
+            is_restricted: bool,
+        }
+        let Ok(rows) = serde_json::from_str::<Vec<Row>>(&answer) else {
+            tracing::warn!(
+                "collection_restriction answer did not parse: keeping these collections"
+            );
+            continue;
+        };
+        restricted.extend(
+            rows.into_iter()
+                .filter(|r| r.is_restricted && chunk.contains(&r.collection_id))
+                .map(|r| r.collection_id),
+        );
+    }
+    restricted
+}
+
 /// Generic PostgREST call for a membership-operation RPC (M5): `POST
 /// /rest/v1/rpc/<rpc>` with `args` as the JSON body, forwarding the caller's JWT
 /// so the cloud RPC's own admin / last-admin / open-vs-restricted gates apply
@@ -708,6 +779,196 @@ mod tests {
             node_type,
             vec![&r#"in.("collection","sync-collection")"#.to_string()]
         );
+    }
+
+    /// A one-route HTTP mock for `collection_restriction`: answers `(status, body)` and
+    /// records the `p_collections` of every call.
+    async fn restriction_mock(
+        status: u16,
+        body: String,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<Vec<String>>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let calls: std::sync::Arc<std::sync::Mutex<Vec<Vec<String>>>> = Default::default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let recorded = calls.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let (recorded, body) = (recorded.clone(), body.clone());
+                tokio::spawn(async move {
+                    let mut raw = Vec::new();
+                    let mut buf = vec![0u8; 8192];
+                    loop {
+                        let n = sock.read(&mut buf).await.unwrap_or(0);
+                        raw.extend_from_slice(&buf[..n]);
+                        let text = String::from_utf8_lossy(&raw).to_string();
+                        if let Some((h, b)) = text.split_once("\r\n\r\n") {
+                            let want = h
+                                .lines()
+                                .find_map(|l| {
+                                    l.to_ascii_lowercase()
+                                        .strip_prefix("content-length:")
+                                        .and_then(|v| v.trim().parse::<usize>().ok())
+                                })
+                                .unwrap_or(0);
+                            if b.len() >= want {
+                                break;
+                            }
+                        }
+                        if n == 0 {
+                            break;
+                        }
+                    }
+                    let text = String::from_utf8_lossy(&raw).to_string();
+                    let (head, payload) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+                    assert!(head.starts_with("POST /rest/v1/rpc/collection_restriction "));
+                    assert!(head
+                        .to_ascii_lowercase()
+                        .contains("accept-profile: tenant_x"));
+                    assert!(head
+                        .to_ascii_lowercase()
+                        .contains("content-profile: tenant_x"));
+                    assert!(head
+                        .to_ascii_lowercase()
+                        .contains("authorization: bearer jwt"));
+                    assert!(head.to_ascii_lowercase().contains("apikey: k"));
+                    let asked: Vec<String> = serde_json::from_str::<serde_json::Value>(payload)
+                        .unwrap()["p_collections"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|v| v.as_str().unwrap().to_string())
+                        .collect();
+                    recorded.lock().unwrap().push(asked);
+                    let resp = format!(
+                        "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        (format!("http://{addr}"), calls)
+    }
+
+    async fn restricted_of(base: &str, ids: &[String]) -> BTreeSet<String> {
+        fetch_restricted_collections(&reqwest::Client::new(), base, "k", "tenant_x", "jwt", ids)
+            .await
+    }
+
+    #[tokio::test]
+    async fn restriction_only_true_rows_are_returned() {
+        let body = serde_json::json!([
+            { "collection_id": "a", "is_restricted": true },
+            { "collection_id": "b", "is_restricted": false },
+            { "collection_id": "not-asked", "is_restricted": true },
+        ])
+        .to_string();
+        let (base, calls) = restriction_mock(200, body).await;
+        let got = restricted_of(&base, &v(&["a", "b", "c"])).await;
+        assert_eq!(got, BTreeSet::from(["a".to_string()]), "c has no row: kept");
+        assert_eq!(*calls.lock().unwrap(), vec![v(&["a", "b", "c"])]);
+    }
+
+    #[tokio::test]
+    async fn restriction_empty_input_makes_no_call() {
+        let (base, calls) = restriction_mock(200, "[]".into()).await;
+        assert!(restricted_of(&base, &[]).await.is_empty());
+        assert!(calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn restriction_any_failure_returns_nothing() {
+        let rows = r#"[{"collection_id":"a","is_restricted":true}]"#;
+        for (name, status, body) in [
+            ("404 no migration 34", 404, r#"{"code":"PGRST202"}"#),
+            ("500", 500, rows),
+            ("401", 401, rows),
+            (
+                "not an array",
+                200,
+                r#"{"collection_id":"a","is_restricted":true}"#,
+            ),
+            ("row missing a field", 200, r#"[{"collection_id":"a"}]"#),
+            (
+                "is_restricted not a bool",
+                200,
+                r#"[{"collection_id":"a","is_restricted":"true"}]"#,
+            ),
+            (
+                "one bad row spoils the batch",
+                200,
+                r#"[{"collection_id":"a","is_restricted":true},{"x":1}]"#,
+            ),
+            ("empty body", 200, ""),
+        ] {
+            let (base, _) = restriction_mock(status, body.to_string()).await;
+            assert!(restricted_of(&base, &v(&["a"])).await.is_empty(), "{name}");
+        }
+        // Nobody listening: a transport failure is a keep too.
+        assert!(restricted_of("http://127.0.0.1:1", &v(&["a"]))
+            .await
+            .is_empty());
+    }
+
+    /// 200 ids are one call, 201 are two (200 + 1), 401 are three.
+    #[tokio::test]
+    async fn restriction_chunks_at_200_ids() {
+        for (n, sizes) in [
+            (200usize, vec![200usize]),
+            (201, vec![200, 1]),
+            (401, vec![200, 200, 1]),
+        ] {
+            let ids: Vec<String> = (0..n).map(|i| format!("id-{i}")).collect();
+            let all_true: Vec<_> = ids
+                .iter()
+                .map(|i| serde_json::json!({ "collection_id": i, "is_restricted": true }))
+                .collect();
+            let (base, calls) =
+                restriction_mock(200, serde_json::json!(all_true).to_string()).await;
+            let got = restricted_of(&base, &ids).await;
+            let seen: Vec<usize> = calls.lock().unwrap().iter().map(Vec::len).collect();
+            assert_eq!(seen, sizes, "{n} ids");
+            // The mock answers every id on each call; only ids of that chunk count.
+            assert_eq!(got.len(), n, "{n} ids: every chunk's answer is read");
+        }
+    }
+
+    /// A failed chunk keeps its own ids; another chunk's `true` still counts.
+    #[tokio::test]
+    async fn restriction_a_failed_chunk_does_not_cancel_the_others() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let ids: Vec<String> = (0..201).map(|i| format!("id-{i}")).collect();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut n = 0;
+            while let Ok((mut sock, _)) = listener.accept().await {
+                n += 1;
+                let mut buf = vec![0u8; 65536];
+                let _ = sock.read(&mut buf).await;
+                let (code, body) = if n == 1 {
+                    (500, "boom".to_string())
+                } else {
+                    (
+                        200,
+                        r#"[{"collection_id":"id-200","is_restricted":true}]"#.to_string(),
+                    )
+                };
+                let resp = format!(
+                    "HTTP/1.1 {code} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        let got = restricted_of(&format!("http://{addr}"), &ids).await;
+        assert_eq!(got, BTreeSet::from(["id-200".to_string()]));
     }
 
     #[tokio::test]
