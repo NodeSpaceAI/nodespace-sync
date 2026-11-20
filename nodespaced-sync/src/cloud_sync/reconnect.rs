@@ -1488,6 +1488,21 @@ pub async fn reconcile_membership(
                     )
                     .await;
                 }
+                let top_level = if hold_losses {
+                    top_level
+                } else {
+                    restricted_roots_only(
+                        &http,
+                        config,
+                        jwt,
+                        ns,
+                        own_person.as_deref(),
+                        &current,
+                        &accessible,
+                        top_level,
+                    )
+                    .await
+                };
                 diff_membership_with_access(&known, &current, &accessible, &top_level)
             } else {
                 warn!(
@@ -1771,6 +1786,62 @@ pub async fn reconcile_membership(
     }
 
     ReconcileWitness { cycle }
+}
+
+/// Narrow `top_level` to the roots the cloud-reported restriction lets the missing-edge
+/// rule drop (#1025). A root the person has no membership edge on is dropped for that
+/// alone only when the cloud answers that it is restricted: an OPEN collection has no
+/// person edges at all (opening it deletes them, and removing a member of an open one
+/// drops that edge) yet the person still has access.
+///
+/// Only the roots the rule can drop are asked about: accessible (an inaccessible one is
+/// lost on the probe alone), not in `current`, and not the default collection. The
+/// person's OWN private collection is never dropped by this rule: it reads restricted
+/// before the owner's own edge exists. Anything not answered `true` (open, no row, an
+/// error, a tenant without the function) is removed from the list, i.e. kept; it stays
+/// in `known`, so the next reconnect asks again.
+#[allow(clippy::too_many_arguments)]
+async fn restricted_roots_only(
+    http: &reqwest::Client,
+    config: &SyncConfig,
+    jwt: &str,
+    ns: &Arc<NodeService>,
+    own_person: Option<&str>,
+    current: &[String],
+    accessible: &[String],
+    top_level: Vec<String>,
+) -> Vec<String> {
+    let mut asked = Vec::new();
+    let mut keep = Vec::new();
+    for id in top_level {
+        let droppable_by_rule = !current.contains(&id)
+            && id != nodespace_sync::push::LEGACY_DEFAULT_COLLECTION_ID
+            && accessible.contains(&id);
+        if !droppable_by_rule {
+            keep.push(id);
+            continue;
+        }
+        let owned = match (own_person, ns.get_node(&id).await) {
+            (Some(own), Ok(Some(node))) => {
+                nodespace_sync::node_kinds::owner_person_id_of(&node.properties) == Some(own)
+            }
+            _ => false,
+        };
+        if !owned {
+            asked.push(id);
+        }
+    }
+    let restricted = nodespace_sync::pull::membership::fetch_restricted_collections(
+        http,
+        &config.base_url,
+        &config.anon_key,
+        &config.schema,
+        jwt,
+        &asked,
+    )
+    .await;
+    keep.extend(asked.into_iter().filter(|id| restricted.contains(id)));
+    keep
 }
 
 /// The collections of `known` that are roots on this device: filed under no other
@@ -4316,6 +4387,69 @@ mod tests {
         reachable: Vec<String>,
         rows: Vec<serde_json::Value>,
     ) -> String {
+        spawn_membership_cloud_restriction(
+            status,
+            probe_http,
+            Restriction::AllRestricted,
+            collections,
+            current,
+            reachable,
+            rows,
+        )
+        .await
+    }
+
+    /// How the mock answers `collection_restriction` (cloud migration 34).
+    #[derive(Clone)]
+    enum Restriction {
+        /// Every asked id is restricted: a tenant where each top-level collection is
+        /// restricted, so a missing own edge means the person was removed.
+        AllRestricted,
+        /// Exactly these rows are answered; an id not listed has no row.
+        Rows(Vec<(String, bool)>),
+        /// The RPC answers this HTTP status with an error body (404 = no migration 34).
+        Http(u16),
+        /// A 200 answer that is not the documented array.
+        Garbage,
+    }
+
+    /// Every id the mock was asked about, one entry per `collection_restriction` call.
+    type RestrictionCalls = Arc<std::sync::Mutex<Vec<Vec<String>>>>;
+
+    /// [`spawn_membership_cloud_full`] with the answer of `collection_restriction`.
+    async fn spawn_membership_cloud_restriction(
+        status: &'static str,
+        probe_http: u16,
+        restriction: Restriction,
+        collections: Vec<(String, String)>,
+        current: Vec<String>,
+        reachable: Vec<String>,
+        rows: Vec<serde_json::Value>,
+    ) -> String {
+        spawn_membership_cloud_recording(
+            status,
+            probe_http,
+            restriction,
+            Arc::default(),
+            collections,
+            current,
+            reachable,
+            rows,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn spawn_membership_cloud_recording(
+        status: &'static str,
+        probe_http: u16,
+        restriction: Restriction,
+        restriction_calls: RestrictionCalls,
+        collections: Vec<(String, String)>,
+        current: Vec<String>,
+        reachable: Vec<String>,
+        rows: Vec<serde_json::Value>,
+    ) -> String {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -4330,10 +4464,36 @@ mod tests {
                     reachable.clone(),
                     rows.clone(),
                 );
+                let (restriction, restriction_calls) =
+                    (restriction.clone(), restriction_calls.clone());
                 tokio::spawn(async move {
+                    // Read the whole request: a 200-id restriction call is larger than one
+                    // read and its body may follow the head in a later packet.
+                    let mut raw: Vec<u8> = Vec::new();
                     let mut buf = vec![0u8; 8192];
-                    let n = sock.read(&mut buf).await.unwrap_or(0);
-                    let head = String::from_utf8_lossy(&buf[..n]).to_string();
+                    loop {
+                        let n = sock.read(&mut buf).await.unwrap_or(0);
+                        raw.extend_from_slice(&buf[..n]);
+                        let text = String::from_utf8_lossy(&raw).to_string();
+                        let Some((h, b)) = text.split_once("\r\n\r\n") else {
+                            if n == 0 {
+                                break;
+                            }
+                            continue;
+                        };
+                        let want = h
+                            .lines()
+                            .find_map(|l| {
+                                l.to_ascii_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .and_then(|v| v.trim().parse::<usize>().ok())
+                            })
+                            .unwrap_or(0);
+                        if b.len() >= want || n == 0 {
+                            break;
+                        }
+                    }
+                    let head = String::from_utf8_lossy(&raw).to_string();
                     let target = head
                         .lines()
                         .next()
@@ -4346,7 +4506,38 @@ mod tests {
                             .find(|(k, _)| k == name)
                             .map(|(_, v)| v.into_owned())
                     };
+                    let mut restriction_http = 200;
                     let body = match url.path() {
+                        "/rest/v1/rpc/collection_restriction" => {
+                            let request = head.split("\r\n\r\n").nth(1).unwrap_or("");
+                            let asked: Vec<String> =
+                                serde_json::from_str::<serde_json::Value>(request)
+                                    .ok()
+                                    .and_then(|v| v["p_collections"].as_array().cloned())
+                                    .unwrap_or_default()
+                                    .iter()
+                                    .filter_map(|v| v.as_str().map(str::to_string))
+                                    .collect();
+                            restriction_calls.lock().unwrap().push(asked.clone());
+                            let row = |id: &str, r: bool| serde_json::json!({ "collection_id": id, "is_restricted": r });
+                            match &restriction {
+                                Restriction::AllRestricted => {
+                                    asked.iter().map(|id| row(id, true)).collect::<Vec<_>>().into()
+                                }
+                                Restriction::Rows(rows) => rows
+                                    .iter()
+                                    .filter(|(id, _)| asked.contains(id))
+                                    .map(|(id, r)| row(id, *r))
+                                    .collect::<Vec<_>>()
+                                    .into(),
+                                Restriction::Http(code) => {
+                                    restriction_http = *code;
+                                    serde_json::json!({ "code": "PGRST202", "message": "no function" })
+                                }
+                                Restriction::Garbage => serde_json::json!({ "oops": 1 }),
+                            }
+                            .to_string()
+                        }
                         "/rest/v1/rpc/my_tenant_memberships" => serde_json::json!([{
                             "tenant": "tenant_demo", "schema": "tenant_demo", "status": status
                         }])
@@ -4388,7 +4579,11 @@ mod tests {
                         && param("node_type").is_some()
                         && param("id").is_some()
                         && probe_http != 200;
-                    let code = if probe_failed { probe_http } else { 200 };
+                    let code = if probe_failed {
+                        probe_http
+                    } else {
+                        restriction_http
+                    };
                     let resp = format!(
                         "HTTP/1.1 {code} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
@@ -5168,6 +5363,238 @@ mod tests {
 
         assert!(ns.get_node(&coll(1)).await.unwrap().is_some());
         assert!(ns.get_node(&member_note(0, 1)).await.unwrap().is_some());
+        assert_eq!(st.lock().await.known_collections(), colls(&[1, 2]));
+    }
+
+    // ── #1025: the removal rule applies only to a collection the cloud says is restricted ──
+
+    /// The person's own edge on a top-level collection is gone but the collection is
+    /// open to everyone (opening it deletes every person edge): the person still has
+    /// access, so it and its documents stay on the device and stay known.
+    #[tokio::test]
+    async fn an_open_top_level_collection_whose_member_edge_is_gone_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, st) = filed_fixture(dir.path(), &[1, 2], &[(1, &[1]), (2, &[2])]).await;
+        let cloud = spawn_membership_cloud_restriction(
+            "active",
+            200,
+            Restriction::Rows(vec![(coll(1), false)]),
+            typed(&[1, 2]),
+            colls(&[2]),
+            vec![],
+            vec![],
+        )
+        .await;
+
+        reconcile_against(cloud, &ns, &st).await;
+
+        assert!(ns.get_node(&coll(1)).await.unwrap().is_some());
+        assert!(ns.get_node(&member_note(0, 1)).await.unwrap().is_some());
+        assert_eq!(st.lock().await.known_collections(), colls(&[1, 2]));
+    }
+
+    /// A restricted top-level collection the person was removed from is still dropped.
+    #[tokio::test]
+    async fn a_restricted_top_level_collection_the_person_was_removed_from_is_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, st) = filed_fixture(dir.path(), &[1, 2], &[(1, &[1]), (2, &[2])]).await;
+        let cloud = spawn_membership_cloud_restriction(
+            "active",
+            200,
+            Restriction::Rows(vec![(coll(1), true)]),
+            typed(&[1, 2]),
+            colls(&[2]),
+            vec![],
+            vec![],
+        )
+        .await;
+
+        reconcile_against(cloud, &ns, &st).await;
+
+        assert!(ns.get_node(&coll(1)).await.unwrap().is_none());
+        assert!(ns.get_node(&member_note(0, 1)).await.unwrap().is_none());
+        assert_eq!(st.lock().await.known_collections(), colls(&[2]));
+    }
+
+    /// Opened (edge gone, kept), then restricted again with the person not a member
+    /// (dropped at the next reconnect, because a kept collection stays known and is
+    /// asked about again). A member added back in between keeps it without any answer.
+    #[tokio::test]
+    async fn a_kept_collection_is_asked_about_again_and_a_re_added_member_keeps_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, st) = filed_fixture(dir.path(), &[1, 2], &[(1, &[1])]).await;
+        let open = || {
+            spawn_membership_cloud_restriction(
+                "active",
+                200,
+                Restriction::Rows(vec![(coll(1), false)]),
+                typed(&[1, 2]),
+                colls(&[2]),
+                vec![],
+                vec![],
+            )
+        };
+        reconcile_against(open().await, &ns, &st).await;
+        assert!(ns.get_node(&coll(1)).await.unwrap().is_some(), "open: kept");
+
+        // The person is added back: the edge reads again, nothing to ask.
+        let calls: RestrictionCalls = Arc::default();
+        let member = spawn_membership_cloud_recording(
+            "active",
+            200,
+            Restriction::Rows(vec![(coll(1), true)]),
+            calls.clone(),
+            typed(&[1, 2]),
+            colls(&[1, 2]),
+            vec![],
+            vec![],
+        )
+        .await;
+        reconcile_against(member, &ns, &st).await;
+        assert!(
+            ns.get_node(&coll(1)).await.unwrap().is_some(),
+            "re-added: kept"
+        );
+        assert!(
+            calls.lock().unwrap().is_empty(),
+            "a member is never asked about"
+        );
+
+        // Restricted again and the person is not a member: dropped.
+        let cloud = spawn_membership_cloud_restriction(
+            "active",
+            200,
+            Restriction::Rows(vec![(coll(1), true)]),
+            typed(&[1, 2]),
+            colls(&[2]),
+            vec![],
+            vec![],
+        )
+        .await;
+        reconcile_against(cloud, &ns, &st).await;
+        assert!(
+            ns.get_node(&coll(1)).await.unwrap().is_none(),
+            "restricted: dropped"
+        );
+        assert_eq!(st.lock().await.known_collections(), colls(&[2]));
+    }
+
+    /// No answer that says `restricted` keeps the collection: a tenant without
+    /// migration 34 (404), a server error, an answer that is not an array, and an id
+    /// the function returns no row for.
+    #[tokio::test]
+    async fn no_restricted_answer_keeps_the_collection() {
+        let cases: Vec<(&str, Restriction)> = vec![
+            ("404 no migration 34", Restriction::Http(404)),
+            ("500", Restriction::Http(500)),
+            ("401", Restriction::Http(401)),
+            ("garbage body", Restriction::Garbage),
+            ("no row", Restriction::Rows(vec![])),
+            (
+                "a row for another id only",
+                Restriction::Rows(vec![(coll(9), true)]),
+            ),
+        ];
+        for (name, restriction) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let (ns, st) = filed_fixture(dir.path(), &[1, 2], &[(1, &[1])]).await;
+            let cloud = spawn_membership_cloud_restriction(
+                "active",
+                200,
+                restriction,
+                typed(&[1, 2]),
+                colls(&[2]),
+                vec![],
+                vec![],
+            )
+            .await;
+
+            reconcile_against(cloud, &ns, &st).await;
+
+            assert!(
+                ns.get_node(&coll(1)).await.unwrap().is_some(),
+                "{name}: kept"
+            );
+            assert!(
+                ns.get_node(&member_note(0, 1)).await.unwrap().is_some(),
+                "{name}: its document is kept"
+            );
+            assert_eq!(
+                st.lock().await.known_collections(),
+                colls(&[1, 2]),
+                "{name}: stays known, asked again next reconnect"
+            );
+        }
+    }
+
+    /// One reconcile, several candidates: only the one answered `true` goes. The
+    /// one still joined and a sub-collection are never asked about.
+    #[tokio::test]
+    async fn a_mixed_batch_drops_only_the_restricted_collection() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, st) = filed_fixture(
+            dir.path(),
+            &[1, 2, 3, 4, 5, 6],
+            &[(1, &[1]), (2, &[2]), (3, &[3])],
+        )
+        .await;
+        let calls: RestrictionCalls = Arc::default();
+        let cloud = spawn_membership_cloud_recording(
+            "active",
+            200,
+            // 1 restricted; 2 open; 3 has no row (unreadable); 4-6 are joined.
+            Restriction::Rows(vec![(coll(1), true), (coll(2), false)]),
+            calls.clone(),
+            typed(&[1, 2, 3, 4, 5, 6]),
+            colls(&[4, 5, 6]),
+            vec![],
+            vec![],
+        )
+        .await;
+
+        reconcile_against(cloud, &ns, &st).await;
+
+        assert!(
+            ns.get_node(&coll(1)).await.unwrap().is_none(),
+            "restricted: dropped"
+        );
+        assert!(ns.get_node(&member_note(0, 1)).await.unwrap().is_none());
+        for n in [2, 3] {
+            assert!(ns.get_node(&coll(n)).await.unwrap().is_some(), "{n} kept");
+        }
+        assert_eq!(st.lock().await.known_collections(), colls(&[2, 3, 4, 5, 6]));
+        let asked: Vec<String> = calls.lock().unwrap().iter().flatten().cloned().collect();
+        assert_eq!(
+            asked,
+            colls(&[1, 2, 3]),
+            "only the three candidates are asked"
+        );
+    }
+
+    /// The person's own private collection reads restricted before their own edge
+    /// exists; it is never dropped for a missing edge, whatever the answer.
+    #[tokio::test]
+    async fn an_owned_private_collection_without_its_edge_yet_is_not_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, st) = membership_fixture(dir.path(), &[&coll(1), &coll(2)]).await;
+        st.lock().await.set_bound_person_id(ME, "uid-me");
+        private_row(&ns, &coll(1), ME).await;
+        ns.create_node(Node::new_with_id(
+            coll(2),
+            "collection".into(),
+            "a collection".into(),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+        let cloud = spawn_membership_cloud(typed(&[1, 2]), colls(&[2]), vec![], vec![]).await;
+
+        reconcile_against(cloud, &ns, &st).await;
+
+        assert!(
+            ns.get_node(&coll(1)).await.unwrap().is_some(),
+            "own collection stays"
+        );
         assert_eq!(st.lock().await.known_collections(), colls(&[1, 2]));
     }
 
