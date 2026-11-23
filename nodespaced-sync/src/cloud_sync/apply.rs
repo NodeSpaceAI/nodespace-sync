@@ -16335,10 +16335,17 @@ mod tests {
 
         // The field is still undeclared: a retry looks at each entry and touches nothing.
         let gate = apply.sync_state.lock().await.apply_gate();
+        // Even with the gate held by someone else the retry finishes: an entry whose field is
+        // still undeclared is skipped before the gate is asked for.
+        let held = gate.lock().await;
         let started = std::time::Instant::now();
-        assert_eq!(retry_parked_rows(ns, pe, oc).await, 0);
+        let retried = tokio::time::timeout(Duration::from_secs(10), retry_parked_rows(ns, pe, oc))
+            .await
+            .expect("the retry waited for the gate it did not need");
+        assert_eq!(retried, 0);
         let retry = started.elapsed();
         assert!(retry < Duration::from_secs(10), "the retry took {retry:?}");
+        drop(held);
         assert!(gate.try_lock().is_ok(), "the gate is free after the retry");
         assert_eq!(apply.sync_state.lock().await.parked_row_count(), 2000);
         assert!(
