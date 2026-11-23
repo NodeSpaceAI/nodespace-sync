@@ -696,6 +696,13 @@ mod tests {
             .map(|s| s.envelope.id)
             .collect();
         assert!(!subtypes.is_empty(), "core has tool subtypes");
+        // The three remote tool types are the ones a peer's approval must never reach.
+        for remote in ["tool-mcp", "tool-rest", "tool-cli"] {
+            assert!(
+                subtypes.iter().any(|s| s == remote),
+                "{remote} is a core subtype of tool: {subtypes:?}"
+            );
+        }
         for ty in subtypes {
             assert!(is_core_type(&ty), "{ty} is a core type");
             let mut props = json!({
@@ -728,6 +735,44 @@ mod tests {
                 "{ty}: foreign dropped"
             );
             assert!(fresh["tool"].get("approved_binding").is_none(), "{ty}");
+        }
+    }
+
+    /// Against the real core schemas: a nested object that merely carries a localOnly
+    /// field's name under the node's own bucket is not that field, so push and pull leave
+    /// it alone. Only the declaring bucket, the nested form of a chain type and the flat
+    /// key hold the field.
+    #[test]
+    fn real_core_unrelated_nested_objects_survive_push_and_pull() {
+        let declared = all_declared(local_only_fields(), &Entry::default());
+        for name in ["enabled", "transcript"] {
+            assert!(
+                declared.iter().any(|(_, n)| n == name),
+                "{name} is localOnly somewhere in core, so the cases below are not vacuous"
+            );
+        }
+        for (ty, props) in [
+            (
+                "tool-cli",
+                json!({ "tool-cli": { "other": { "enabled": 1 } } }),
+            ),
+            ("task", json!({ "task": { "transcript": "x" } })),
+        ] {
+            let mut pushed = props.clone();
+            strip_for_push(ty, &mut pushed);
+            assert_eq!(pushed, props, "{ty}: push keeps it");
+
+            let mut pulled = props.clone();
+            reconcile_for_pull(ty, &mut pulled, None);
+            assert_eq!(pulled, props, "{ty}: pull of a new node keeps it");
+
+            let existing = json!({ ty: { "other": { "enabled": 0 }, "transcript": "mine" } });
+            let mut pulled = props.clone();
+            reconcile_for_pull(ty, &mut pulled, Some(&existing));
+            assert_eq!(
+                pulled[ty], props[ty],
+                "{ty}: pull over a local node keeps it"
+            );
         }
     }
 }
