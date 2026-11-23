@@ -2378,6 +2378,12 @@ fn mark_pulled_row(
 
 #[cfg(test)]
 thread_local! {
+    /// How many parked rows the retry actually applied or tried to apply on this test thread.
+    static RETRY_ATTEMPTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+thread_local! {
     /// Makes [`read_local`] fail on this test thread, as a store with a transient read error would.
     static FAIL_LOCAL_READS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -2397,23 +2403,25 @@ async fn read_local(
     ns.get_node(id).await
 }
 
-/// Is `field` of `node_type` declared on this device now? `true` when it cannot be told (no
-/// field name, or the schema cannot be read): the row is then simply tried.
-async fn field_declared(ns: &Arc<NodeService>, node_type: &str, field: &str) -> bool {
+/// Is `field` of `node_type` declared on this device now? `None` when it cannot be told (no
+/// field name the refusal could be read from, a type with no schema, or a schema that cannot be
+/// read): such an entry is tried only when `retry_parked_rows` runs in full (a session start, a
+/// schema event), never on the tick, because a refused attempt can repeat forever.
+async fn field_declared(ns: &Arc<NodeService>, node_type: &str, field: &str) -> Option<bool> {
     if field.is_empty() {
-        return true;
+        return None;
     }
     // Entries parked by an earlier build carry the workspace's name for the type.
     let core_type = nodespace_sync::node_kinds::base_kind(node_type);
     // A type with no schema node (an unknown name resolves to an empty field list) is "cannot
-    // tell": the row is tried, never judged undeclared.
+    // tell": never judged undeclared.
     match ns.get_schema_node(core_type).await {
         Ok(Some(_)) => {}
-        _ => return true,
+        _ => return None,
     }
     match ns.resolve_field_owners(core_type).await {
-        Ok((fields, _, _)) => fields.iter().any(|f| f.name == field),
-        Err(_) => true,
+        Ok((fields, _, _)) => Some(fields.iter().any(|f| f.name == field)),
+        Err(_) => None,
     }
 }
 
@@ -2436,11 +2444,40 @@ pub async fn retry_parked_rows(
     pending_edges: &Arc<Mutex<PendingEdges>>,
     order_cache: &OrderCache,
 ) -> usize {
+    retry_parked(ns, pending_edges, order_cache, true).await
+}
+
+/// [`retry_parked_rows`] for the tick and a lagged event channel: only entries whose named
+/// field is now declared are tried. An entry whose field cannot be named (or whose type has no
+/// schema, or whose stored row is unreadable) waits for a session start or a schema event, so a
+/// row that keeps being refused is not applied, refused and re-parked every minute.
+pub async fn retry_parked_rows_declared_only(
+    ns: &Arc<NodeService>,
+    pending_edges: &Arc<Mutex<PendingEdges>>,
+    order_cache: &OrderCache,
+) -> usize {
+    retry_parked(ns, pending_edges, order_cache, false).await
+}
+
+/// The last "N rows are parked" summary logged, so an unchanged one is not logged again.
+static LAST_PARKED_SUMMARY: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+async fn retry_parked(
+    ns: &Arc<NodeService>,
+    pending_edges: &Arc<Mutex<PendingEdges>>,
+    order_cache: &OrderCache,
+    full: bool,
+) -> usize {
     let Some(state) = order_cache.lock().await.durable_handle() else {
         return 0;
     };
     let gate = state.lock().await.apply_gate();
-    let ids = state.lock().await.parked_ids();
+    // A released row whose table delete failed is deleted now that the store may work again.
+    let ids = {
+        let mut st = state.lock().await;
+        st.flush_parked_deletes();
+        st.parked_ids()
+    };
     let mut applied = 0;
     for id in ids {
         // Cheap checks first, outside the gate: an entry whose field is still undeclared
@@ -2448,8 +2485,11 @@ pub async fn retry_parked_rows(
         let Some(peek) = state.lock().await.parked_row(&id) else {
             continue;
         };
-        if !field_declared(ns, &peek.node_type, &peek.field).await {
-            continue;
+        match field_declared(ns, &peek.node_type, &peek.field).await {
+            Some(false) => continue,
+            Some(true) => {}
+            None if full && !peek.row.is_null() => {}
+            None => continue,
         }
         let _apply_step = gate.lock().await;
         // Re-read under the gate: gone (released by a delete or an apply) means nothing to do.
@@ -2482,33 +2522,38 @@ pub async fn retry_parked_rows(
             st.unpark_row_up_to(&id, i64::MAX);
             continue;
         }
-        if let Some(local) = &local {
-            // Journal only when the cloud row is going to overwrite the local one (the same
-            // version / time gate the apply uses), and the local row is not simply the content
-            // last synced.
-            let overwrites = classify_cloud_upsert(
-                local.version,
-                local.modified_at,
-                node.version,
-                node.modified_at,
-            ) == UpsertGate::Apply;
-            let unedited = synced_bases_of(order_cache, std::slice::from_ref(&id))
-                .await
-                .get(&id)
-                .is_some_and(|b| b.is_held_by(local));
-            if overwrites
-                && !unedited
-                && !record_superseded_edit(superseded_local_edit(
-                    local,
-                    ConflictCause::Occ,
+        // What the cloud row is about to overwrite, if anything: journaled AFTER the apply has
+        // actually landed (a refused or re-parked attempt overwrites nothing and journals
+        // nothing), only when the version / time gate lets the cloud row win and the local row is
+        // not simply the content last synced. The snapshot is the text that goes to the journal.
+        let superseded = match &local {
+            Some(local) => {
+                let overwrites = classify_cloud_upsert(
+                    local.version,
+                    local.modified_at,
                     node.version,
                     node.modified_at,
-                ))
-            {
-                warn!(node_id = %id, "a parked row stays parked: this device's edit of the node could not be saved to the conflict journal first");
-                continue;
+                ) == UpsertGate::Apply;
+                let unedited = synced_bases_of(order_cache, std::slice::from_ref(&id))
+                    .await
+                    .get(&id)
+                    .is_some_and(|b| b.is_held_by(local));
+                (overwrites && !unedited).then(|| {
+                    (
+                        local.clone(),
+                        superseded_local_edit(
+                            local,
+                            ConflictCause::Occ,
+                            node.version,
+                            node.modified_at,
+                        ),
+                    )
+                })
             }
-        }
+            None => None,
+        };
+        #[cfg(test)]
+        RETRY_ATTEMPTS.with(|n| n.set(n.get() + 1));
         let change = RemoteApply::NodeUpsert {
             node: Box::new(node),
         };
@@ -2535,6 +2580,9 @@ pub async fn retry_parked_rows(
                 if !a.parked {
                     applied += 1;
                     info!(node_id = %id, "a parked row applied: its field is declared now");
+                    if let Some((snapshot, edit)) = superseded {
+                        journal_or_restore(ns, &id, &snapshot, edit).await;
+                    }
                 }
             }
             Err(()) => {
@@ -2548,10 +2596,51 @@ pub async fn retry_parked_rows(
         }
     }
     let waiting = state.lock().await.parked_fields_summary();
-    if let Some(summary) = waiting {
-        warn!("{summary}");
+    {
+        let mut last = LAST_PARKED_SUMMARY
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if *last != waiting {
+            if let Some(summary) = &waiting {
+                warn!("{summary}");
+            }
+            *last = waiting;
+        }
     }
     applied
+}
+
+/// Journal the local edit a parked row's apply has just overwritten. If the journal cannot take
+/// it, the edit is put back on the node (it is the person's text) and the failure is logged
+/// loudly, so it is not lost.
+async fn journal_or_restore(
+    ns: &Arc<NodeService>,
+    id: &str,
+    snapshot: &nodespace_core::Node,
+    edit: SupersededEdit,
+) {
+    if record_superseded_edit(edit) {
+        return;
+    }
+    error!(node_id = %id, "a parked row overwrote this device's edit and the conflict journal could not take it: the edit is being put back on the node");
+    let restored = async {
+        let current = ns.get_node(id).await.ok().flatten()?;
+        ns.maintaining_system_fields(ns.update_node(
+            id,
+            current.version,
+            NodeUpdate {
+                content: Some(snapshot.content.clone()),
+                properties: Some(snapshot.properties.clone()),
+                ..Default::default()
+            },
+        ))
+        .await
+        .ok()
+    }
+    .await;
+    if restored.is_none() {
+        error!(node_id = %id, "the overwritten edit could not be put back either; its text was: {:?}", snapshot.content);
+    }
 }
 
 /// Apply one remote change. `Err(())` = hard failure, returned only when a
@@ -16481,6 +16570,119 @@ mod tests {
         );
     }
 
+    /// A row whose refused key cannot be named (a space in it): the retry tries it only in full
+    /// (session start, schema event), never on the tick; a refused attempt journals nothing and
+    /// writes nothing (the entry is unchanged), however many times it runs, even with the node
+    /// edited while parked.
+    #[tokio::test]
+    async fn an_unnameable_refused_key_is_not_retried_on_the_tick_and_journals_and_writes_nothing()
+    {
+        let (apply, dir) = parked_apply().await;
+        let (ns, pe, oc) = (&apply.ns, &apply.pending_edges, &apply.order_cache);
+        apply_node_upserts_batched(ns, pe, oc, &[peer_text(PK, "old", false, 5, 1)]).await;
+        let bad = RemoteApply::NodeUpsert {
+            node: Box::new(
+                serde_json::from_value(serde_json::json!({
+                    "id": PK, "node_type": "text", "content": "v6",
+                    "properties": { "text": { "bad field": 1 } },
+                    "version": 6, "modified_at": "2099-01-01T00:00:00+00:00", "sync_seq": 6,
+                }))
+                .unwrap(),
+            ),
+        };
+        apply_node_upserts_batched(ns, pe, oc, &[bad]).await;
+        assert_eq!(
+            apply.sync_state.lock().await.parked_row(PK).unwrap().field,
+            ""
+        );
+        edit(ns, PK, "my edit").await;
+        let writes = apply.sync_state.lock().await.parked_store_writes();
+        RETRY_ATTEMPTS.with(|n| n.set(0));
+        let journal = test_journal(dir.path());
+        for _ in 0..4 {
+            with_task_journal(journal.clone(), async {
+                retry_parked_rows_declared_only(ns, pe, oc).await
+            })
+            .await;
+        }
+        assert_eq!(
+            RETRY_ATTEMPTS.with(|n| n.get()),
+            0,
+            "the tick never tries it"
+        );
+        for _ in 0..4 {
+            let (applied, rows) = journal_rows_after_retry(&apply, dir.path()).await;
+            assert_eq!((applied, rows.len()), (0, 0), "{rows:?}");
+        }
+        assert_eq!(
+            RETRY_ATTEMPTS.with(|n| n.get()),
+            4,
+            "a full retry tries it, refused each time"
+        );
+        assert!(journal.read_all().is_empty());
+        let st = apply.sync_state.lock().await;
+        assert_eq!(
+            st.parked_store_writes(),
+            writes,
+            "an unchanged refusal writes nothing"
+        );
+        assert_eq!(st.parked_row_count(), 1);
+    }
+
+    /// A released row whose table delete failed is deleted by the next retry pass (the tick's
+    /// included), so a restart does not bring it back.
+    #[tokio::test]
+    async fn the_retry_pass_flushes_a_failed_delete_of_a_released_row() {
+        let (apply, dir) = parked_apply().await;
+        let (ns, pe, oc) = (&apply.ns, &apply.pending_edges, &apply.order_cache);
+        apply_node_upserts_batched(ns, pe, oc, &[peer_text(PK, "v2", true, 5, 2)]).await;
+        apply.sync_state.lock().await.block_parked_deletes(true);
+        assert!(apply_change(ns, pe, oc, peer_tombstone(PK, 3, 6))
+            .await
+            .is_ok());
+        assert_eq!(
+            apply.sync_state.lock().await.parked_row_count(),
+            0,
+            "released in memory"
+        );
+        apply.sync_state.lock().await.block_parked_deletes(false);
+        retry_parked_rows_declared_only(ns, pe, oc).await;
+        let restarted =
+            nodespace_sync::state::SyncStateManager::load(dir.path().join("sync_state.json"))
+                .unwrap();
+        assert_eq!(restarted.parked_row_count(), 0, "the row did not come back");
+    }
+
+    /// The (unreadable) placeholder is skipped before the gate on the tick.
+    #[tokio::test]
+    async fn the_tick_does_not_take_the_gate_for_an_unreadable_entry() {
+        let (apply, _dir) = parked_apply().await;
+        let (ns, pe, oc) = (&apply.ns, &apply.pending_edges, &apply.order_cache);
+        assert!(apply
+            .sync_state
+            .lock()
+            .await
+            .park_row(
+                PK,
+                serde_json::Value::Null,
+                "unreadable",
+                1,
+                false,
+                ("", "")
+            )
+            .unwrap());
+        let gate = apply.sync_state.lock().await.apply_gate();
+        let _held = gate.lock().await;
+        RETRY_ATTEMPTS.with(|n| n.set(0));
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            retry_parked_rows_declared_only(ns, pe, oc),
+        )
+        .await
+        .expect("the tick waited for the gate for an unreadable entry");
+        assert_eq!(RETRY_ATTEMPTS.with(|n| n.get()), 0);
+    }
+
     /// A read error is not "absent": with the node's existence recorded, a failed read leaves the
     /// entry parked and the node held (it is not taken for a delete made here), and a read error
     /// while parking halts the page instead of losing what the entry would have recorded.
@@ -16629,16 +16831,24 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(field_declared(ns, "sync-collection", "peerfield").await);
-        assert!(field_declared(ns, "collection", "peerfield").await);
-        assert!(!field_declared(ns, "collection", "other").await);
-        assert!(
-            field_declared(ns, "no-such-type", "anything").await,
-            "no schema: try it"
+        assert_eq!(
+            field_declared(ns, "sync-collection", "peerfield").await,
+            Some(true)
         );
-        assert!(
+        assert_eq!(
+            field_declared(ns, "collection", "peerfield").await,
+            Some(true)
+        );
+        assert_eq!(field_declared(ns, "collection", "other").await, Some(false));
+        assert_eq!(
+            field_declared(ns, "no-such-type", "anything").await,
+            None,
+            "no schema: cannot tell"
+        );
+        assert_eq!(
             field_declared(ns, "collection", "").await,
-            "no name: try it"
+            None,
+            "no name: cannot tell"
         );
     }
 

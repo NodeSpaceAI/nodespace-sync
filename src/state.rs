@@ -499,6 +499,8 @@ pub struct SyncStateManager {
     pending_row_deletes: HashSet<String>,
     /// The whole table still has to be emptied (a reset or an unbind could not do it).
     pending_clear: bool,
+    /// How many times a parked row was written to its table (tests read it).
+    parked_writes: u64,
     /// Whether a realtime pull gap is currently open — see [`Self::open_pull_gap`].
     /// While set, `advance_live_cursor` is suppressed.
     pull_gap_open: bool,
@@ -666,6 +668,7 @@ impl SyncStateManager {
             parked_bytes: 0,
             pending_row_deletes: HashSet::new(),
             pending_clear: false,
+            parked_writes: 0,
             pull_gap_open: false,
             pull_gap_generation: 0,
             subscription_covering: false,
@@ -1601,8 +1604,22 @@ impl SyncStateManager {
         field: (&str, &str),
     ) -> Result<bool, anyhow::Error> {
         self.flush_parked_deletes();
+        if self.pending_clear {
+            anyhow::bail!(
+                "the parked-rows table has not been emptied yet: nothing is parked until it is"
+            );
+        }
         let held = self.parked.get(node_id);
         if held.is_some_and(|h| h.version > version) {
+            return Ok(true);
+        }
+        // The same row refused for the same reason again: nothing to write.
+        if held.is_some_and(|h| {
+            h.version == version
+                && h.reason == reason
+                && h.field == field.0
+                && h.node_type == field.1
+        }) {
             return Ok(true);
         }
         // What the first parking saw stays: a node that was here then is still one that may
@@ -1628,6 +1645,9 @@ impl SyncStateManager {
             return Ok(false);
         }
         self.store_parked(node_id, &parked)?;
+        // A delete still pending for this id must not remove the row just stored.
+        self.pending_row_deletes.remove(node_id);
+        self.parked_writes += 1;
         self.parked_bytes = self
             .parked_bytes
             .saturating_sub(replaced)
@@ -1639,6 +1659,12 @@ impl SyncStateManager {
             .unwrap_or_else(|e| e.into_inner())
             .insert(node_id.to_string());
         Ok(true)
+    }
+
+    /// How many parked-row writes were made (tests).
+    #[doc(hidden)]
+    pub fn parked_store_writes(&self) -> u64 {
+        self.parked_writes
     }
 
     /// The parked row of one node.
@@ -1731,6 +1757,19 @@ impl SyncStateManager {
             self.pending_clear = true;
             tracing::error!("the parked-rows table could not be emptied (the workspace was reset or left); it is retried before the next parked-row write");
         }
+    }
+
+    /// Test hook (not for production code): make every DELETE on the parked-rows table fail
+    /// (`true`) or work again (`false`), as a store with a write fault would.
+    #[doc(hidden)]
+    pub fn block_parked_deletes(&self, block: bool) {
+        self.conn
+            .execute_batch(if block {
+                "CREATE TRIGGER IF NOT EXISTS parked_no_delete BEFORE DELETE ON parked_rows BEGIN SELECT RAISE(ABORT, 'blocked'); END;"
+            } else {
+                "DROP TRIGGER IF EXISTS parked_no_delete;"
+            })
+            .unwrap();
     }
 
     /// Test hook (not for production code): make the next parking fail, as a store that cannot be
@@ -6011,6 +6050,42 @@ mod tests {
         let mut mgr = reloaded;
         let huge = serde_json::json!({ "content": "x".repeat(MAX_PARKED_BYTES + 1) });
         assert!(!mgr.park_row("huge", huge, "r", 1, false, f).unwrap());
+    }
+
+    /// A delete that fails while the insert works: a node released and parked again is not deleted
+    /// by the stale pending delete, and nothing is parked while the table still has to be emptied.
+    #[test]
+    fn a_stale_pending_delete_does_not_remove_a_row_parked_again() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("s.json");
+        let mut mgr = SyncStateManager::load(path.clone()).unwrap();
+        let f = ("peerfield", "text");
+        assert!(mgr
+            .park_row("a", serde_json::json!({}), "r", 1, false, f)
+            .unwrap());
+        mgr.block_parked_deletes(true);
+        mgr.unpark_row_up_to("a", i64::MAX);
+        assert!(mgr
+            .park_row("a", serde_json::json!({}), "r", 2, false, f)
+            .unwrap());
+        mgr.block_parked_deletes(false);
+        mgr.flush_parked_deletes();
+        assert_eq!(mgr.parked_row_count(), 1);
+        let reloaded = SyncStateManager::load(path).unwrap();
+        assert_eq!(
+            reloaded.parked_row("a").unwrap().version,
+            2,
+            "the live row survived the flush"
+        );
+
+        // While the table has not been emptied nothing is parked.
+        let mut mgr = reloaded;
+        mgr.pending_clear = true;
+        mgr.block_parked_deletes(true);
+        assert!(mgr
+            .park_row("b", serde_json::json!({}), "r", 1, false, f)
+            .is_err());
+        assert!(mgr.parked_row("b").is_none());
     }
 
     #[test]

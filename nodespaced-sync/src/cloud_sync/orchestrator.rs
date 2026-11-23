@@ -839,7 +839,7 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
                         // The tick retries too (one schema read per parked entry, no write), so a
                         // declaration whose event was missed still lands within a minute.
                         _ = tick.tick() => {
-                            super::apply::retry_parked_rows(&a_ns, &a_pe, &a_oc).await;
+                            super::apply::retry_parked_rows_declared_only(&a_ns, &a_pe, &a_oc).await;
                             parked_pill_tick(&pill_state, &pill_tx, &retry_cancel, &mut overlay).await;
                         }
                         // A status published by anyone (the bridge re-emitting Connected on
@@ -852,7 +852,13 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
                         }
                         ev = events.recv() => {
                             if should_retry_parked(&ev) {
-                                super::apply::retry_parked_rows(&a_ns, &a_pe, &a_oc).await;
+                                // A lagged channel retries only what is known to be declared;
+                                // a schema event retries everything.
+                                if ev.is_ok() {
+                                    super::apply::retry_parked_rows(&a_ns, &a_pe, &a_oc).await;
+                                } else {
+                                    super::apply::retry_parked_rows_declared_only(&a_ns, &a_pe, &a_oc).await;
+                                }
                                 parked_pill_tick(&pill_state, &pill_tx, &retry_cancel, &mut overlay).await;
                             } else if ev.is_err() && !matches!(ev, Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) {
                                 return;
