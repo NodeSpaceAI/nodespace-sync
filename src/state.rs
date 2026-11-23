@@ -489,8 +489,16 @@ pub struct SyncStateManager {
     apply_gate: Arc<tokio::sync::Mutex<()>>,
     /// The parked rows (see [`SyncStateData::parked_rows`]), mirrored in the `parked_rows` table.
     parked: std::collections::BTreeMap<String, ParkedRow>,
-    /// Total stored bytes of `parked`.
+    /// Stored size of each parked row, and their total (kept exact: nothing is recomputed from
+    /// the rows, and every update is saturating).
+    parked_sizes: std::collections::BTreeMap<String, usize>,
     parked_bytes: usize,
+    /// Table rows whose delete failed after the entry was released: retried before every later
+    /// parked-row write, so a released row does not come back at the next load while the store
+    /// works again.
+    pending_row_deletes: HashSet<String>,
+    /// The whole table still has to be emptied (a reset or an unbind could not do it).
+    pending_clear: bool,
     /// Whether a realtime pull gap is currently open — see [`Self::open_pull_gap`].
     /// While set, `advance_live_cursor` is suppressed.
     pull_gap_open: bool,
@@ -654,7 +662,10 @@ impl SyncStateManager {
             collection_probe_failing: false,
             apply_gate: Arc::new(tokio::sync::Mutex::new(())),
             parked: std::collections::BTreeMap::new(),
+            parked_sizes: std::collections::BTreeMap::new(),
             parked_bytes: 0,
+            pending_row_deletes: HashSet::new(),
+            pending_clear: false,
             pull_gap_open: false,
             pull_gap_generation: 0,
             subscription_covering: false,
@@ -1459,38 +1470,60 @@ impl SyncStateManager {
     /// file into it), and hold their nodes back from every push (the hold is in memory, derived
     /// from the table, so it cannot be lost with a state file that was not saved).
     fn load_parked(&mut self) -> Result<(), anyhow::Error> {
-        let mut rows: Vec<(String, String)> = Vec::new();
+        let mut rows: Vec<(String, i64, String)> = Vec::new();
         {
             let mut stmt = self
                 .conn
-                .prepare("SELECT node_id, body FROM parked_rows")
+                .prepare("SELECT node_id, version, body FROM parked_rows")
                 .context("failed to prepare the parked rows read")?;
             let found = stmt
                 .query_map([], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
                 })
                 .context("failed to read the parked rows")?;
             for row in found {
                 rows.push(row.context("failed to read a parked row")?);
             }
         }
-        for (id, body) in rows {
-            match serde_json::from_str::<ParkedRow>(&body) {
-                Ok(parked) => {
-                    self.parked_bytes += body.len();
-                    self.parked.insert(id, parked);
+        for (id, version, body) in rows {
+            let parked = serde_json::from_str::<ParkedRow>(&body).unwrap_or_else(|e| {
+                // An unreadable row is kept, held and shown, never dropped: the cursor has
+                // passed it, so it is the only record of that row.
+                tracing::error!(node_id = %id, error = %e, "a parked row could not be read: its node stays held back and the status shows it");
+                ParkedRow {
+                    row: serde_json::Value::Null,
+                    reason: format!("the stored row could not be read: {e}"),
+                    version,
+                    existed_locally: false,
+                    field: String::new(),
+                    node_type: String::new(),
                 }
-                Err(e) => {
-                    tracing::warn!(node_id = %id, error = %e, "a parked row could not be read and is dropped")
-                }
-            }
+            });
+            self.parked_sizes.insert(id.clone(), body.len());
+            self.parked_bytes = self.parked_bytes.saturating_add(body.len());
+            self.parked.insert(id, parked);
         }
-        for (id, parked) in std::mem::take(&mut self.state.parked_rows) {
+        // Rows an earlier build kept in the state file move into the table, and the file is
+        // rewritten without them at once: left there until some later save, a row released and
+        // a restart in between would bring it back (a tombstoned one would recreate a node).
+        let legacy = std::mem::take(&mut self.state.parked_rows);
+        let migrated = !legacy.is_empty();
+        for (id, parked) in legacy {
             if !self.parked.contains_key(&id) {
                 self.store_parked(&id, &parked)?;
-                self.parked_bytes += serde_json::to_string(&parked)?.len();
+                let size = serde_json::to_string(&parked)?.len();
+                self.parked_sizes.insert(id.clone(), size);
+                self.parked_bytes = self.parked_bytes.saturating_add(size);
                 self.parked.insert(id, parked);
             }
+        }
+        if migrated {
+            self.save()
+                .context("failed to rewrite the state file without the migrated parked rows")?;
         }
         let held: Vec<String> = self.parked.keys().cloned().collect();
         let mut set = self
@@ -1501,15 +1534,54 @@ impl SyncStateManager {
         Ok(())
     }
 
+    /// Write a parked row to its table, durable against power loss before this returns: the
+    /// cursor lives in the fsynced state file, so a row the cursor has passed must not be a row
+    /// the disk may not have (the connection's usual `synchronous=NORMAL` survives a process
+    /// crash only). `synchronous=FULL` is set for this one write and put back.
     fn store_parked(&self, id: &str, parked: &ParkedRow) -> Result<(), anyhow::Error> {
         let body = serde_json::to_string(parked)?;
         self.conn
-            .execute(
-                "INSERT OR REPLACE INTO parked_rows (node_id, version, bytes, body) VALUES (?1, ?2, ?3, ?4)",
-                rusqlite::params![id, parked.version, body.len() as i64, body],
-            )
-            .context("failed to store a parked row")?;
+            .pragma_update(None, "synchronous", "FULL")
+            .context("failed to make the parked row write durable")?;
+        let written = self.conn.execute(
+            "INSERT OR REPLACE INTO parked_rows (node_id, version, bytes, body) VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![id, parked.version, body.len() as i64, body],
+        );
+        let restored = self.conn.pragma_update(None, "synchronous", "NORMAL");
+        written.context("failed to store a parked row")?;
+        restored.context("failed to restore the connection's synchronous setting")?;
         Ok(())
+    }
+
+    /// Retry the table deletes that failed earlier (a released row, a reset): until they
+    /// succeed the rows are gone from memory and from the hold, and would only come back at a
+    /// load. Called before every later parked-row write and by the retry pass.
+    pub fn flush_parked_deletes(&mut self) {
+        if self.pending_clear && self.empty_parked_table() {
+            self.pending_clear = false;
+        }
+        let ids: Vec<String> = self.pending_row_deletes.iter().cloned().collect();
+        for id in ids {
+            if self
+                .conn
+                .execute("DELETE FROM parked_rows WHERE node_id = ?1", [&id])
+                .is_ok()
+            {
+                self.pending_row_deletes.remove(&id);
+            }
+        }
+    }
+
+    /// Empty the table: a delete, and failing that dropping and recreating it.
+    fn empty_parked_table(&self) -> bool {
+        self.conn.execute("DELETE FROM parked_rows", []).is_ok()
+            || self
+                .conn
+                .execute_batch(
+                    "DROP TABLE IF EXISTS parked_rows;
+                     CREATE TABLE parked_rows (node_id TEXT PRIMARY KEY, version INTEGER NOT NULL, bytes INTEGER NOT NULL, body TEXT NOT NULL);",
+                )
+                .is_ok()
     }
 
     /// Set `row` (the cloud row of `node_id`, serialized) aside because core refused it, and
@@ -1528,6 +1600,7 @@ impl SyncStateManager {
         existed_locally: bool,
         field: (&str, &str),
     ) -> Result<bool, anyhow::Error> {
+        self.flush_parked_deletes();
         let held = self.parked.get(node_id);
         if held.is_some_and(|h| h.version > version) {
             return Ok(true);
@@ -1544,14 +1617,22 @@ impl SyncStateManager {
             node_type: field.1.to_string(),
         };
         let size = serde_json::to_string(&parked)?.len();
-        let replaced = held.map_or(0, |h| serde_json::to_string(h).map_or(0, |b| b.len()));
+        let replaced = self.parked_sizes.get(node_id).copied().unwrap_or(0);
         if held.is_none() && self.parked.len() >= MAX_PARKED_ROWS
-            || self.parked_bytes - replaced + size > MAX_PARKED_BYTES
+            || self
+                .parked_bytes
+                .saturating_sub(replaced)
+                .saturating_add(size)
+                > MAX_PARKED_BYTES
         {
             return Ok(false);
         }
         self.store_parked(node_id, &parked)?;
-        self.parked_bytes = self.parked_bytes - replaced + size;
+        self.parked_bytes = self
+            .parked_bytes
+            .saturating_sub(replaced)
+            .saturating_add(size);
+        self.parked_sizes.insert(node_id.to_string(), size);
         self.parked.insert(node_id.to_string(), parked);
         self.unconfirmed_roots
             .lock()
@@ -1624,16 +1705,17 @@ impl SyncStateManager {
             .get(node_id)
             .is_some_and(|held| held.version <= up_to)
         {
-            if let Some(gone) = self.parked.remove(node_id) {
-                self.parked_bytes -= serde_json::to_string(&gone)
-                    .map_or(0, |b| b.len())
-                    .min(self.parked_bytes);
-            }
+            self.parked.remove(node_id);
+            let size = self.parked_sizes.remove(node_id).unwrap_or(0);
+            self.parked_bytes = self.parked_bytes.saturating_sub(size);
             if let Err(e) = self
                 .conn
                 .execute("DELETE FROM parked_rows WHERE node_id = ?1", [node_id])
             {
-                tracing::warn!(node_id, error = %e, "a released parked row could not be deleted from its table; it is dropped again at the next release");
+                // Released in memory regardless (the node is not held, the row is not applied
+                // again); the table row is deleted as soon as the store allows it.
+                self.pending_row_deletes.insert(node_id.to_string());
+                tracing::error!(node_id, error = %e, "a released parked row could not be deleted from its table; the delete is retried before the next parked-row write");
             }
             self.confirm_root_in_cloud(node_id);
         }
@@ -1642,8 +1724,13 @@ impl SyncStateManager {
     /// Forget every parked row (the workspace's data was reset or left).
     fn clear_parked(&mut self) {
         self.parked.clear();
+        self.parked_sizes.clear();
         self.parked_bytes = 0;
-        let _ = self.conn.execute("DELETE FROM parked_rows", []);
+        self.pending_row_deletes.clear();
+        if !self.empty_parked_table() {
+            self.pending_clear = true;
+            tracing::error!("the parked-rows table could not be emptied (the workspace was reset or left); it is retried before the next parked-row write");
+        }
     }
 
     /// Test hook (not for production code): make the next parking fail, as a store that cannot be
@@ -5818,6 +5905,112 @@ mod tests {
             mgr.park_row("n0", row, "r", 2, false, f).unwrap(),
             "an existing entry may be replaced"
         );
+    }
+
+    /// A state file an earlier build wrote, with a parked row in it, is migrated into the table AND
+    /// rewritten without the row at once: a release followed by a restart before any other save
+    /// does not bring the row back.
+    #[test]
+    fn migrated_parked_rows_do_not_come_back_after_a_release_and_a_restart() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("s.json");
+        SyncStateManager::load(path.clone())
+            .unwrap()
+            .save()
+            .unwrap();
+        let mut raw: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        raw["parked_rows"] = serde_json::json!({ "old": {
+            "row": { "id": "old" }, "reason": "r", "version": 1,
+            "existed_locally": false, "field": "f", "node_type": "text"
+        }});
+        std::fs::write(&path, serde_json::to_string(&raw).unwrap()).unwrap();
+
+        let mut mgr = SyncStateManager::load(path.clone()).unwrap();
+        assert_eq!(mgr.parked_row_count(), 1, "migrated");
+        assert!(mgr.is_unconfirmed_root("old"));
+        mgr.unpark_row_up_to("old", i64::MAX);
+        assert_eq!(mgr.parked_row_count(), 0);
+        // No save in between: a restart.
+        drop(mgr);
+        let reloaded = SyncStateManager::load(path).unwrap();
+        assert_eq!(reloaded.parked_row_count(), 0, "not resurrected");
+        assert!(!reloaded.is_unconfirmed_root("old"));
+    }
+
+    /// A delete that fails after a release is retried before the next parked-row write; a reset
+    /// that cannot DELETE empties the table by dropping it; an unreadable stored row stays held
+    /// and shown; the byte accounting returns to zero; and the connection is back to
+    /// `synchronous=NORMAL` after the durable write.
+    #[test]
+    fn parked_row_store_failures_are_retried_loud_and_safe() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("s.json");
+        let mut mgr = SyncStateManager::load(path.clone()).unwrap();
+        let f = ("peerfield", "text");
+        assert!(mgr
+            .park_row("a", serde_json::json!({}), "r", 1, false, f)
+            .unwrap());
+        assert!(mgr
+            .park_row("b", serde_json::json!({}), "r", 1, false, f)
+            .unwrap());
+        let sync: i64 = mgr
+            .conn
+            .query_row("PRAGMA synchronous", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(sync, 1, "NORMAL again after the durable write");
+
+        // A delete that fails: released in memory, retried later.
+        mgr.conn
+            .execute_batch("CREATE TRIGGER no_delete BEFORE DELETE ON parked_rows BEGIN SELECT RAISE(ABORT, 'no'); END;")
+            .unwrap();
+        mgr.unpark_row_up_to("a", i64::MAX);
+        assert_eq!(mgr.parked_row_count(), 1);
+        assert!(!mgr.is_unconfirmed_root("a"));
+        assert_eq!(mgr.parked_bytes, mgr.parked_sizes.values().sum::<usize>());
+        mgr.conn.execute_batch("DROP TRIGGER no_delete").unwrap();
+        mgr.flush_parked_deletes();
+        assert_eq!(
+            SyncStateManager::load(path.clone())
+                .unwrap()
+                .parked_row_count(),
+            1,
+            "only b is left"
+        );
+
+        // A reset that cannot DELETE still empties the table.
+        mgr.conn
+            .execute_batch("CREATE TRIGGER no_delete BEFORE DELETE ON parked_rows BEGIN SELECT RAISE(ABORT, 'no'); END;")
+            .unwrap();
+        mgr.reset_workspace_data();
+        assert_eq!(mgr.parked_row_count(), 0);
+        assert_eq!(mgr.parked_bytes, 0);
+        assert_eq!(
+            SyncStateManager::load(path.clone())
+                .unwrap()
+                .parked_row_count(),
+            0
+        );
+
+        // An unreadable body is kept, held and shown, not dropped.
+        mgr.conn
+            .execute(
+                "INSERT INTO parked_rows (node_id, version, bytes, body) VALUES ('bad', 4, 3, 'xyz')",
+                [],
+            )
+            .unwrap();
+        let reloaded = SyncStateManager::load(path).unwrap();
+        assert_eq!(reloaded.parked_row("bad").unwrap().version, 4);
+        assert!(reloaded.is_unconfirmed_root("bad"));
+        assert!(reloaded
+            .parked_fields_summary()
+            .unwrap()
+            .contains("(unreadable)"));
+
+        // A single row larger than the limit never parks.
+        let mut mgr = reloaded;
+        let huge = serde_json::json!({ "content": "x".repeat(MAX_PARKED_BYTES + 1) });
+        assert!(!mgr.park_row("huge", huge, "r", 1, false, f).unwrap());
     }
 
     #[test]

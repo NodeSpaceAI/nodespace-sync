@@ -832,17 +832,31 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
                 parked_pill_tick(&pill_state, &pill_tx, &retry_cancel, &mut overlay).await;
                 let mut tick = tokio::time::interval(Duration::from_secs(60));
                 tick.tick().await;
+                let mut status_rx = pill_tx.subscribe();
                 loop {
                     tokio::select! {
                         _ = retry_cancel.cancelled() => return,
-                        _ = tick.tick() => parked_pill_tick(&pill_state, &pill_tx, &retry_cancel, &mut overlay).await,
-                        ev = events.recv() => match ev {
-                            Ok(env) if matches!(&env.event, DomainEvent::NodeUpdated { node_type, .. } if node_type == "schema") => {
+                        // The tick retries too (one schema read per parked entry, no write), so a
+                        // declaration whose event was missed still lands within a minute.
+                        _ = tick.tick() => {
+                            super::apply::retry_parked_rows(&a_ns, &a_pe, &a_oc).await;
+                            parked_pill_tick(&pill_state, &pill_tx, &retry_cancel, &mut overlay).await;
+                        }
+                        // A status published by anyone (the bridge re-emitting Connected on
+                        // progress, say) is looked at at once: the notice is put back over it.
+                        changed = status_rx.changed() => {
+                            if changed.is_err() {
+                                return;
+                            }
+                            parked_pill_tick(&pill_state, &pill_tx, &retry_cancel, &mut overlay).await;
+                        }
+                        ev = events.recv() => {
+                            if should_retry_parked(&ev) {
                                 super::apply::retry_parked_rows(&a_ns, &a_pe, &a_oc).await;
                                 parked_pill_tick(&pill_state, &pill_tx, &retry_cancel, &mut overlay).await;
+                            } else if ev.is_err() && !matches!(ev, Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) {
+                                return;
                             }
-                            Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
-                            Err(_) => return,
                         }
                     }
                 }
@@ -1739,7 +1753,42 @@ async fn parked_pill_tick(
     let summary = state.lock().await.parked_fields_summary();
     let current = tx.borrow().clone();
     if let Some(event) = parked_pill_step(&current, summary.as_deref(), overlay) {
-        publish_session_status(tx, cancel, event);
+        publish_if_unchanged(tx, cancel, &current, event);
+    }
+}
+
+/// Publish `event` only if the status showing is still `expected` (the one the decision was made
+/// from) and the session is not cancelled: a status published in between is not overwritten, the
+/// next evaluation looks at it. Returns whether it published.
+fn publish_if_unchanged(
+    tx: &watch::Sender<SyncStatusEvent>,
+    cancel: &CancellationToken,
+    expected: &SyncStatusEvent,
+    event: SyncStatusEvent,
+) -> bool {
+    tx.send_if_modified(|now| {
+        if cancel.is_cancelled() || *now != *expected {
+            return false;
+        }
+        *now = event;
+        true
+    })
+}
+
+/// Does this event from the domain-event channel mean a parked row may be able to apply now: a
+/// schema node created or updated (a field declared), or events missed (the channel lagged, so a
+/// declaration may have been one of them)?
+fn should_retry_parked(
+    ev: &Result<EventEnvelope, tokio::sync::broadcast::error::RecvError>,
+) -> bool {
+    match ev {
+        Ok(env) => matches!(
+            &env.event,
+            DomainEvent::NodeUpdated { node_type, .. } | DomainEvent::NodeCreated { node_type, .. }
+                if node_type == "schema"
+        ),
+        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => true,
+        Err(_) => false,
     }
 }
 
@@ -5501,6 +5550,34 @@ mod tests {
         assert_eq!(status_rx.borrow().reason, PbReason::Unspecified as i32);
     }
 
+    #[tokio::test]
+    async fn parked_rows_are_retried_on_a_schema_event_or_a_lagged_channel_only() {
+        use tokio::sync::broadcast::error::RecvError;
+        let envelope = |event: DomainEvent| EventEnvelope {
+            event,
+            metadata: nodespace_core::EventMetadata {
+                source_client_id: None,
+                playbook_context: None,
+            },
+        };
+        let created = |ty: &str| DomainEvent::NodeCreated {
+            node_id: "n".into(),
+            node_type: ty.into(),
+        };
+        let updated = |ty: &str| DomainEvent::NodeUpdated {
+            node_id: "n".into(),
+            node_type: ty.into(),
+            node: nodespace_core::Node::new(ty.into(), String::new(), serde_json::json!({})),
+            changed_properties: Vec::new(),
+        };
+        assert!(should_retry_parked(&Ok(envelope(created("schema")))));
+        assert!(should_retry_parked(&Ok(envelope(updated("schema")))));
+        assert!(should_retry_parked(&Err(RecvError::Lagged(3))));
+        assert!(!should_retry_parked(&Err(RecvError::Closed)));
+        assert!(!should_retry_parked(&Ok(envelope(created("text")))));
+        assert!(!should_retry_parked(&Ok(envelope(updated("text")))));
+    }
+
     #[test]
     fn the_parked_pill_overlays_only_connected_publishes_on_change_and_restores() {
         let event = |state: PbState, detail: &str| SyncStatusEvent {
@@ -5548,6 +5625,47 @@ mod tests {
         parked_pill_step(&connected, Some("text"), &mut overlay).unwrap();
         let syncing = event(PbState::Syncing, "5%");
         assert!(parked_pill_step(&syncing, None, &mut overlay).is_none());
+
+        // The bridge re-emits Connected over the notice: it is put back at once.
+        let mut overlay = None;
+        parked_pill_step(&connected, Some("text"), &mut overlay).unwrap();
+        let again = parked_pill_step(&connected, Some("text"), &mut overlay).expect("re-overlaid");
+        assert_eq!(again.state, PbState::Error as i32);
+    }
+
+    #[test]
+    fn a_status_published_in_between_is_not_overwritten_by_the_notice() {
+        let event = |detail: &str| SyncStatusEvent {
+            state: PbState::Connected as i32,
+            detail: detail.into(),
+            ..Default::default()
+        };
+        let (tx, _rx) = watch::channel(event("seen"));
+        let cancel = CancellationToken::new();
+        // Someone publishes after the notice's decision was made from "seen".
+        tx.send_modify(|now| *now = event("newer"));
+        assert!(!publish_if_unchanged(
+            &tx,
+            &cancel,
+            &event("seen"),
+            event("notice")
+        ));
+        assert_eq!(tx.borrow().detail, "newer");
+        assert!(publish_if_unchanged(
+            &tx,
+            &cancel,
+            &event("newer"),
+            event("notice")
+        ));
+        assert_eq!(tx.borrow().detail, "notice");
+        // And never after the session was cancelled.
+        cancel.cancel();
+        assert!(!publish_if_unchanged(
+            &tx,
+            &cancel,
+            &event("notice"),
+            event("late")
+        ));
     }
 
     #[test]

@@ -2287,18 +2287,28 @@ async fn park_refused_row(
     let reason = e.to_string();
     let field = undeclared_field(e, node);
     let mut state = state.lock().await;
+    // Core refuses against the row's core type (`collection`, `person`), not the workspace's
+    // name for it (`sync-collection`, `sync-person`): the entry and the status name the core type.
+    let core_type = nodespace_sync::node_kinds::base_kind(&node.node_type);
+    let row_bytes = row.to_string().len();
     match state.park_row(
         &node.id,
         row,
         &reason,
         node.version,
         existed,
-        (&field, &node.node_type),
+        (&field, core_type),
     ) {
         Ok(true) => {}
         Ok(false) => {
             let waiting = state.parked_fields_summary().unwrap_or_default();
-            error!(node_id = %node.id, field = %field, node_type = %node.node_type, "parked rows: too many rows (or too many bytes of them) are waiting for fields to be declared, so this one is not parked and the pull stops at it. {waiting}");
+            if row_bytes > nodespace_sync::state::MAX_PARKED_BYTES {
+                // Never parkable, whatever else is parked: dropping it would lose it, so the
+                // pull stops at it, loudly, until the row is made smaller in the workspace.
+                error!(node_id = %node.id, field = %field, node_type = %node.node_type, bytes = row_bytes, limit = nodespace_sync::state::MAX_PARKED_BYTES, "parked rows: this single row is larger than the parked-rows limit, so it can never be parked and the pull stops at it");
+            } else {
+                error!(node_id = %node.id, field = %field, node_type = %node.node_type, "parked rows: too many rows (or too many bytes of them) are waiting for fields to be declared, so this one is not parked and the pull stops at it. {waiting}");
+            }
             return false;
         }
         Err(store) => {
@@ -2393,7 +2403,15 @@ async fn field_declared(ns: &Arc<NodeService>, node_type: &str, field: &str) -> 
     if field.is_empty() {
         return true;
     }
-    match ns.resolve_field_owners(node_type).await {
+    // Entries parked by an earlier build carry the workspace's name for the type.
+    let core_type = nodespace_sync::node_kinds::base_kind(node_type);
+    // A type with no schema node (an unknown name resolves to an empty field list) is "cannot
+    // tell": the row is tried, never judged undeclared.
+    match ns.get_schema_node(core_type).await {
+        Ok(Some(_)) => {}
+        _ => return true,
+    }
+    match ns.resolve_field_owners(core_type).await {
         Ok((fields, _, _)) => fields.iter().any(|f| f.name == field),
         Err(_) => true,
     }
@@ -16534,6 +16552,94 @@ mod tests {
         assert_eq!(undeclared_field(&refusal(key), &hostile), "");
         // A name that is not a key of the row is not named either.
         assert_eq!(undeclared_field(&refusal("elsewhere"), &honest), "");
+    }
+
+    /// A row of the workspace's `sync-collection` or `sync-person` (core refuses against the core
+    /// type): parked under the core type, named so in the status, and applied by the retry once
+    /// the field is declared on that core type; a plain type is the same.
+    #[tokio::test]
+    async fn wire_typed_rows_park_under_their_core_type_and_apply_after_the_declaration() {
+        for (wire, core, content) in [
+            ("sync-collection", "collection", "Team"),
+            ("sync-person", "person", ""),
+            ("text", "text", "plain"),
+        ] {
+            let (apply, _dir) = parked_apply().await;
+            let (ns, pe, oc) = (&apply.ns, &apply.pending_edges, &apply.order_cache);
+            let row = RemoteApply::NodeUpsert {
+                node: Box::new(
+                    serde_json::from_value(serde_json::json!({
+                        "id": PK, "node_type": wire, "content": content,
+                        "properties": { core: { "peerfield": "theirs" } },
+                        "version": 1, "modified_at": "2099-01-01T00:00:00+00:00", "sync_seq": 5,
+                    }))
+                    .unwrap(),
+                ),
+            };
+            let out = apply_node_upserts_batched(ns, pe, oc, &[row]).await;
+            assert!(!out.halted, "{wire}: the row parks, the page does not halt");
+            let summary = {
+                let st = apply.sync_state.lock().await;
+                assert_eq!(st.parked_row_count(), 1, "{wire}: parked");
+                st.parked_fields_summary().unwrap()
+            };
+            assert!(
+                summary.contains(&format!("{core}.peerfield")) && !summary.contains("sync-"),
+                "{wire}: {summary}"
+            );
+            // Still undeclared: skipped, still parked.
+            assert_eq!(retry_parked_rows(ns, pe, oc).await, 0, "{wire}");
+            nodespace_core::schema::handle_update_schema(
+                ns,
+                serde_json::json!({
+                    "schema_id": core,
+                    "add_fields": [{ "name": "peerfield", "type": "text" }]
+                }),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                retry_parked_rows(ns, pe, oc).await,
+                1,
+                "{wire}: applies once declared"
+            );
+            let landed = ns.get_node(PK).await.unwrap().unwrap();
+            assert_eq!(landed.node_type, core, "{wire}");
+            assert_eq!(landed.properties[core]["peerfield"], "theirs", "{wire}");
+            assert_eq!(
+                apply.sync_state.lock().await.parked_row_count(),
+                0,
+                "{wire}"
+            );
+        }
+    }
+
+    /// An entry an earlier build parked under the workspace's type name is judged against the core
+    /// type, and a type with no schema is "cannot tell": it is tried, never skipped forever.
+    #[tokio::test]
+    async fn the_declared_check_uses_the_core_type_and_never_skips_on_an_unknown_one() {
+        let (apply, _dir) = parked_apply().await;
+        let ns = &apply.ns;
+        nodespace_core::schema::handle_update_schema(
+            ns,
+            serde_json::json!({
+                "schema_id": "collection",
+                "add_fields": [{ "name": "peerfield", "type": "text" }]
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(field_declared(ns, "sync-collection", "peerfield").await);
+        assert!(field_declared(ns, "collection", "peerfield").await);
+        assert!(!field_declared(ns, "collection", "other").await);
+        assert!(
+            field_declared(ns, "no-such-type", "anything").await,
+            "no schema: try it"
+        );
+        assert!(
+            field_declared(ns, "collection", "").await,
+            "no name: try it"
+        );
     }
 
     fn peer_text_at(
