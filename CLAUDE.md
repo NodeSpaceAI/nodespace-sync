@@ -174,6 +174,14 @@ under the bare names in the core type's own bucket: `auth_status` (enum `local`/
   - An older row never replaces a newer parked one. The entry is released by a successful apply, a gate-declined
     apply or an already-converged row of that version or a later one (page and per-row paths settle it the same
     way), and by a cloud tombstone or hard delete of the node, so a deleted row is never resurrected.
+  - Two retry modes: `retry_parked_rows` (session start, schema node created or updated) tries every entry whose
+    named field is declared AND every entry whose field cannot be named (a key with a space, over 64 chars; a type
+    with no schema); `retry_parked_rows_declared_only` (the one-minute tick, a lagged event channel) tries only the
+    first kind, so a row core keeps refusing is not applied, refused and re-parked every minute. An unreadable
+    stored row is tried only at session start. The retry pass also deletes table rows of released entries whose
+    delete failed. A row refused again for the same reason writes nothing, and the superseded local edit is
+    journaled only after the apply actually landed (if the journal cannot take it then, the edit is put back on
+    the node and the failure logged).
   - `apply::retry_parked_rows` (each session start, each schema node update) skips an entry whose named field is
     still undeclared (one schema read, no write), and takes the pull's `apply_gate` for one entry at a time,
     looking the entry up by id and re-reading it under the gate, so a tombstone, delete or newer row replayed
