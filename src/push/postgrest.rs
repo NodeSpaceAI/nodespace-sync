@@ -5670,7 +5670,7 @@ mod tests {
             }
             assert_eq!(
                 writer.typed_wire().level(),
-                2,
+                crate::typed_wire::PLUGIN_LEVEL,
                 "{case}: the new level is adopted"
             );
             let seen = sent(&requests);
@@ -5799,7 +5799,7 @@ mod tests {
         }
     }
 
-    /// A write that names a private collection's owner in the place only a level-2
+    /// A write that names a private collection's owner in the place only a level-3
     /// workspace reads is held to a fresh answer. A stale one is asked for again first; a
     /// workspace that was taken back to level 1 is sent the legacy shape; one that cannot be
     /// asked is sent the legacy shape too and the cached level is left alone; a fresh answer
@@ -5808,11 +5808,12 @@ mod tests {
     async fn an_owner_is_never_sent_in_the_plugin_place_on_a_stale_level() {
         use crate::push::test_server;
         // (probe answer, answer is stale, expected shape, expected level after, probes expected)
-        let cases: [(Option<&str>, bool, &str, i64, usize); 4] = [
-            (Some("1"), true, "legacy", 1, 1),  // taken back to level 1
-            (None, true, "legacy", 2, 1),       // cannot be asked
-            (Some("2"), true, "plugin", 2, 1),  // asked, still 2
-            (Some("1"), false, "plugin", 2, 0), // fresh: not asked
+        let cases: [(Option<&str>, bool, &str, i64, usize); 5] = [
+            (Some("1"), true, "legacy", 1, 1), // taken back to level 1 (migration 33 rolled back)
+            (Some("2"), true, "legacy", 2, 1), // the cloud of migration 33: reads the prefixed owner
+            (None, true, "legacy", 3, 1),      // cannot be asked
+            (Some("3"), true, "plugin", 3, 1), // asked, still 3
+            (Some("1"), false, "plugin", 3, 0), // fresh: not asked
         ];
         for (answer, stale, shape, level, probes) in cases {
             let script: Arc<test_server::Script> = Arc::new(move |_, path| {
@@ -6022,9 +6023,9 @@ mod tests {
                     );
                 }
                 match (nth, path.starts_with("/rest/v1/nodes?")) {
-                    // Another write's probe adopts level 2 while this one is in flight.
+                    // Another write's probe adopts the plugin level while this one is in flight.
                     (1, _) => {
-                        adopt.set_level(2);
+                        adopt.set_level(crate::typed_wire::PLUGIN_LEVEL);
                         (403, STANDING_REFUSAL.to_string())
                     }
                     (_, true) => (200, r#"[{"version":3}]"#.to_string()),

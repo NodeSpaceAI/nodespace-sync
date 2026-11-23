@@ -194,25 +194,14 @@ pub fn without_prefixed_state(properties: &Value) -> Cow<'_, Value> {
     Cow::Owned(owned)
 }
 
-/// Mark in `new` every prefixed state key `existing` holds as removed (`null`), the way
-/// [`retire_wire_buckets`] retires a bucket: core merges a property write into the stored
-/// properties and has no other way to remove a key.
-pub fn retire_prefixed_state(existing: &Value, new: &mut Value) {
-    for (bucket, old, _) in PREFIXED_STATE.iter() {
-        let held = existing
-            .get(*bucket)
-            .and_then(Value::as_object)
-            .is_some_and(|b| b.contains_key(*old));
-        if let (true, Some(b)) = (held, new.get_mut(*bucket).and_then(Value::as_object_mut)) {
-            b.insert((*old).to_string(), Value::Null);
-        }
-    }
-}
-
-/// Does a node's own `properties` still hold a prefixed state key (a database the build
-/// before ADR-112 wrote)?
+/// Does a node's own `properties` hold a prefixed state value that has no bare key yet (a
+/// database the build before ADR-112 wrote)? Core cannot remove a stored key, so once the bare
+/// key is written the prefixed one stays behind inert and is no longer reported.
 pub fn holds_prefixed_state(properties: &Value) -> bool {
-    matches!(without_prefixed_state(properties), Cow::Owned(_))
+    PREFIXED_STATE.iter().any(|(bucket, old, bare)| {
+        let b = properties.get(*bucket).and_then(Value::as_object);
+        b.is_some_and(|b| b.contains_key(*old) && !b.contains_key(*bare))
+    })
 }
 
 /// The person's `auth_status` (`local` or `bound`), when it carries a usable one.

@@ -138,6 +138,23 @@ under the bare names in the core type's own bucket: `auth_status` (enum `local`/
   `schema::declare_system_custom_fields`. A name the database already declares on either type is refused by core;
   the error names it, the write fails, and the database stays unbound. Declaring again is a no-op. Nothing removes
   the declarations (binding is one-way).
+- **A database an earlier build already bound** never goes through that first write, so the session start
+  (`sync_types::prepare_database`, called by the orchestrator and by the daemon for its default database) does the
+  same work for any database whose settings node is already `sync-database-settings`: it adds the settings fields
+  the older schema lacks (`db_stamp`, `db_generation`), declares the two state fields (idempotent), and moves the
+  values the build before ADR-112 stored under the prefixed keys to the bare keys (the old key is only ever read,
+  in `node_kinds::without_prefixed_state`). Both type declarations are checked first (`check_state_fields`):
+  both or neither. When it cannot (a name clash) the session does NOT carry on: it logs an error, shows the error
+  pill with the reason and parks. `db_stamp`/`db_generation` stay `user` fields: the extension path for `system`
+  declarations exists for core types only, and `update_schema` refuses a `system` field.
+- **Wire level.** The bare-key shape is `typed_wire_level() >= 3` (`typed_wire::PLUGIN_LEVEL`). Level 2 is the cloud
+  of migration 33, which reads the prefixed owner: against it this build speaks the legacy shape (which that cloud
+  refuses) and never sends a bare owner. A pulled row in the level 1, 2 or 3 spelling is read as private and lands
+  on the device under the bare key.
+- **A pulled row core refuses for an undeclared key** (a peer's custom field; schemas are device-only) is parked,
+  not fatal: `apply_change` stores the whole row in the sync state (`parked_rows`), holds the node back from every
+  push (it joins `unconfirmed_roots`, which the built-in gate reads), logs a warning once, and lets the cursor pass.
+  `apply::retry_parked_rows` applies it at each session start and whenever a schema node is updated.
 - **Written through core's path for `system` fields.** Core refuses a `system` field's value from any write outside
   `NodeService::maintaining_system_fields(..)`. Every write of Sync that carries a peer's row or Sync's own state
   (`cloud_sync/apply.rs`: the seeded-root `bulk_update`, `update_node`, `create_node`, the page's `bulk_create` and

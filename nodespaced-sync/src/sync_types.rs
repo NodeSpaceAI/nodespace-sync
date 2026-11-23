@@ -127,6 +127,10 @@ static DECLARE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 /// core, and the error names it, so the caller reports it and leaves the database
 /// unbound. Declaring a field Sync declared before, with the same type, changes nothing.
 pub async fn declare_state_fields(ns: &Arc<NodeService>) -> Result<(), NodeServiceError> {
+    // Steady state (every session start of a bound database): two reads, no lock, no write.
+    if state_fields_declared(ns).await? {
+        return Ok(());
+    }
     let _one_at_a_time = DECLARE_LOCK.lock().await;
     // Both or neither: read both schemas first, so a clash on the collection never leaves
     // the person's field declared behind a refused bind.
@@ -143,6 +147,24 @@ pub async fn declare_state_fields(ns: &Arc<NodeService>) -> Result<(), NodeServi
             })?;
     }
     Ok(())
+}
+
+/// Are both of Sync's state fields declared as Sync's own `system` fields already?
+async fn state_fields_declared(ns: &Arc<NodeService>) -> Result<bool, NodeServiceError> {
+    for (schema_id, field) in state_field_declarations() {
+        let Some(schema) = ns.get_schema_node(schema_id).await? else {
+            return Ok(false);
+        };
+        let ours = schema.custom_fields.iter().any(|f| {
+            f.name == field.name
+                && f.protection == SchemaProtectionLevel::System
+                && f.field_type == field.field_type
+        });
+        if !ours {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Does either core schema already declare one of Sync's names as something other than Sync's
@@ -373,7 +395,6 @@ async fn convert_node(
         };
         let mut properties = properties_from_wire(&node.properties).into_owned();
         retire_wire_buckets(&node.properties, &mut properties);
-        nodespace_sync::node_kinds::retire_prefixed_state(&node.properties, &mut properties);
         let update = NodeUpdate {
             properties: Some(properties),
             ..NodeUpdate::new().with_node_type(to.to_string())
@@ -808,9 +829,9 @@ mod tests {
     #[tokio::test]
     async fn a_database_bound_by_an_earlier_build_is_made_ready_at_the_session_start() {
         use crate::sync_settings::{
-            get_db_generation, get_db_stamp, set_db_generation, set_db_stamp, SETTINGS_NODE_ID,
-            SYNC_SETTINGS_TYPE,
+            get_db_generation, get_db_stamp, set_db_generation, set_db_stamp, SYNC_SETTINGS_TYPE,
         };
+        use nodespace_sync::device_local::SETTINGS_NODE_ID;
         let dir = tempfile::tempdir().unwrap();
         let ns = node_service(dir.path()).await;
         let state = state_in(dir.path());
@@ -820,8 +841,12 @@ mod tests {
             json!({
                 "name": SYNC_SETTINGS_TYPE,
                 "extends": "database-settings",
-                "fields": ["sync_enabled", "auth_status", "bound_tenant_schema", "bound_tenant_collection"]
-                    .map(|n| json!({ "name": n, "type": if n == "sync_enabled" { "boolean" } else { "text" }, "protection": "user", "indexed": false }))
+                "fields": [
+                    { "name": "sync_enabled", "type": "boolean", "protection": "user", "indexed": false },
+                    { "name": "auth_status", "type": "text", "protection": "user", "indexed": false },
+                    { "name": "bound_tenant_schema", "type": "text", "protection": "user", "indexed": false },
+                    { "name": "bound_tenant_collection", "type": "text", "protection": "user", "indexed": false }
+                ]
             }),
         )
         .await

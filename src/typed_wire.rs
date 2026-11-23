@@ -679,7 +679,7 @@ mod tests {
             let out = wire.conform_row(&device);
             assert_eq!(
                 out["node_type"],
-                if level == 1 {
+                if level == 1 || level == 2 {
                     "sync-collection"
                 } else {
                     "collection"
