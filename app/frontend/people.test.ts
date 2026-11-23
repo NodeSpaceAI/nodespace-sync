@@ -38,6 +38,7 @@ import {
   viewerRole,
   wasApplied,
   type Member,
+  type PeopleView,
   type PersonEntry,
   type PersonRow,
   type Role
@@ -445,7 +446,7 @@ describe('the view from the last good read', () => {
 });
 
 describe('a failed background read keeps the rows and says they are the last good read', () => {
-  const ready = { kind: 'ready', viewer: 'owner', rows: [] } as const;
+  const ready: Extract<PeopleView, { kind: 'ready' }> = { kind: 'ready', viewer: 'owner', rows: [] };
   const down = { ok: false, message: 'down' } as const;
   it('stamps the time of the last good read when the roster read fails, and keeps an earlier stamp', () => {
     expect(composeRefresh(ready, 'me@example.com', down, null, 5000)).toEqual({ ...ready, asOf: 5000 });
