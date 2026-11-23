@@ -16472,7 +16472,17 @@ mod tests {
         let applied = retry_parked_rows(ns, pe, oc).await;
         let parked_during = apply.sync_state.lock().await.parked_rows().len();
         // And a refused row met while reads fail is not parked either: the page halts.
-        let out = apply_node_upserts_batched(ns, pe, oc, &[peer_text(PK2, "x", true, 9, 1)]).await;
+        let other = RemoteApply::NodeUpsert {
+            node: Box::new(
+                serde_json::from_value(serde_json::json!({
+                    "id": PK2, "node_type": "text", "content": "x",
+                    "properties": { "text": { "otherfield": "theirs" } },
+                    "version": 1, "modified_at": "2099-01-01T00:00:00+00:00", "sync_seq": 9,
+                }))
+                .unwrap(),
+            ),
+        };
+        let out = apply_node_upserts_batched(ns, pe, oc, &[other]).await;
         FAIL_LOCAL_READS.with(|f| f.set(false));
         assert_eq!(applied, 0);
         assert_eq!(parked_during, 1, "the entry stays parked");
@@ -16559,9 +16569,13 @@ mod tests {
                 async move { retry_parked_rows(&ns, &pe, &oc).await }
             });
             // The retry has its snapshot and waits: it does not run ahead of the gate.
-            tokio::select! {
-                _ = &mut retry => panic!("the retry ran without the apply gate"),
-                _ = tokio::time::sleep(Duration::from_millis(150)) => {}
+            if declared {
+                // The retry has its field declared, so it has work: it must wait for the gate.
+                // (With the field undeclared it has none and finishes at once, touching nothing.)
+                tokio::select! {
+                    _ = &mut retry => panic!("the retry ran without the apply gate"),
+                    _ = tokio::time::sleep(Duration::from_millis(150)) => {}
+                }
             }
             assert!(
                 ns.get_node(PK).await.unwrap().is_none(),
