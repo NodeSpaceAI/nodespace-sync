@@ -9909,6 +9909,48 @@ mod tests {
         assert_eq!(svc.status_rx.borrow().state, PbState::AuthRequired as i32);
     }
 
+    /// The unbind and the sign-out cancel the session BEFORE they write `local`: with another
+    /// writer holding the `auth_status` lock, the call is stuck at that write and the session
+    /// is already cancelled, so a session still starting can never write `connected` behind it.
+    #[tokio::test]
+    async fn unbind_and_sign_out_cancel_the_session_before_they_write_local() {
+        for sign_out in [false, true] {
+            let worker = Arc::new(crate::auth::fake_worker::FakeWorker::start().await);
+            let (svc, _dir, _pg) = svc_for_worker(&worker, "").await;
+            legacy_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
+            let token = svc
+                .active
+                .lock()
+                .await
+                .as_ref()
+                .and_then(|s| s.cancel.clone())
+                .expect("a live session");
+            assert!(!token.is_cancelled());
+            let held = crate::sync_settings::AUTH_STATUS_LOCK.lock().await;
+            {
+                let call: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + '_>> =
+                    if sign_out {
+                        Box::pin(svc.do_sign_out())
+                    } else {
+                        Box::pin(async {
+                            bind_rpc(&svc, bind_request("", "")).await.unwrap();
+                        })
+                    };
+                let mut call = call;
+                tokio::select! {
+                    _ = &mut call => panic!("the call passed the auth_status write while it was held"),
+                    _ = tokio::time::sleep(Duration::from_millis(300)) => {}
+                }
+                assert!(
+                    token.is_cancelled(),
+                    "sign_out {sign_out}: the session is cancelled before `local` is written"
+                );
+                drop(held);
+                call.await;
+            }
+        }
+    }
+
     /// "Sign out and unbind": the database keeps everything it holds, including a
     /// local-only AI chat, goes back to local, and its keychain item is gone; the other
     /// workspace's database is untouched.

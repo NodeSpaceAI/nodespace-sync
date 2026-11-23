@@ -821,14 +821,38 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
             );
             let mut events = node_service.subscribe_to_events();
             let retry_cancel = cancel.clone();
+            let (pill_tx, pill_state) = (status_tx.clone(), handles.sync_state.clone());
+            let pill_email = user_email.clone();
             tokio::spawn(async move {
+                // The status pill says what to declare while any row is parked (published
+                // now, after each retry, and every minute: a row can be parked later by a
+                // pull, including the one that hits the cap and halts it).
+                let pill = || async {
+                    if let Some(detail) = pill_state.lock().await.parked_fields_summary() {
+                        publish_session_status(
+                            &pill_tx,
+                            &retry_cancel,
+                            SyncStatusEvent {
+                                state: PbState::Error as i32,
+                                detail,
+                                user_email: pill_email.clone(),
+                                ..Default::default()
+                            },
+                        );
+                    }
+                };
                 super::apply::retry_parked_rows(&a_ns, &a_pe, &a_oc).await;
+                pill().await;
+                let mut tick = tokio::time::interval(Duration::from_secs(60));
+                tick.tick().await;
                 loop {
                     tokio::select! {
                         _ = retry_cancel.cancelled() => return,
+                        _ = tick.tick() => pill().await,
                         ev = events.recv() => match ev {
                             Ok(env) if matches!(&env.event, DomainEvent::NodeUpdated { node_type, .. } if node_type == "schema") => {
                                 super::apply::retry_parked_rows(&a_ns, &a_pe, &a_oc).await;
+                                pill().await;
                             }
                             Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
                             Err(_) => return,

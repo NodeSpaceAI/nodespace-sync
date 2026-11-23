@@ -344,7 +344,7 @@ pub async fn set_auth_status(ns: &Arc<NodeService>, status: &str) -> Result<(), 
 /// Serialises every write of `auth_status` with the session's "connected" write, so the check
 /// "is this session still live" and the write it guards cannot be separated by an unbind or a
 /// sign-out. Whoever ends a session cancels its token FIRST and writes `local` second.
-static AUTH_STATUS_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+pub(crate) static AUTH_STATUS_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// The session's `connected` write: made only while `cancel` (the session's token) is not
 /// cancelled, checked under [`AUTH_STATUS_LOCK`]. Returns whether it wrote. A session that was
@@ -888,6 +888,23 @@ mod tests {
             assert!(get_bound_tenant(&ns).await.unwrap().is_none());
             assert!(ns.get_node(SYNC_SETTINGS_TYPE).await.unwrap().is_none());
         }
+    }
+
+    /// The `connected` write waits for the lock every `auth_status` write takes: while another
+    /// writer holds it the write does not happen.
+    #[tokio::test]
+    async fn the_connected_write_takes_the_auth_status_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = node_service(dir.path().join("db")).await;
+        let live = tokio_util::sync::CancellationToken::new();
+        let held = AUTH_STATUS_LOCK.lock().await;
+        let mut write = Box::pin(set_connected_unless_cancelled(&ns, &live));
+        tokio::select! {
+            _ = &mut write => panic!("the connected write did not wait for the lock"),
+            _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {}
+        }
+        drop(held);
+        assert!(write.await.unwrap());
     }
 
     /// The session's `connected` write that lands after an unbind or a sign-out (which cancel the

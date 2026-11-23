@@ -74,11 +74,25 @@ pub struct ParkedRow {
     /// is gone from the device at retry time was deleted here: it is dropped, not resurrected.
     #[serde(default)]
     pub existed_locally: bool,
+    /// The version of the local node when the row was first parked (`None` when there was no
+    /// local node). A different version at retry time means the person edited the node while
+    /// it was parked: that edit is journaled before the cloud row is applied over it.
+    #[serde(default)]
+    pub local_version: Option<i64>,
+    /// The undeclared field core refused (a plain identifier, or empty when it could not be
+    /// read) and the node type it was refused on, for the status text that tells the person
+    /// what to declare.
+    #[serde(default)]
+    pub field: String,
+    #[serde(default)]
+    pub node_type: String,
 }
 
-/// The most rows that may wait parked. More is refused (the pull halts, loudly) rather than
-/// letting the set grow without bound behind a field nobody declares.
-pub const MAX_PARKED_ROWS: usize = 500;
+/// The most rows that may wait parked. More is refused (the pull halts, loudly, with the field
+/// names in the log and on the status pill) rather than letting the set grow without bound behind
+/// a field nobody declares. A parked row is one cloud row (a few KB), so the cap keeps the state
+/// file in the low megabytes.
+pub const MAX_PARKED_ROWS: usize = 2000;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct SyncStateData {
@@ -1449,19 +1463,20 @@ impl SyncStateManager {
         row: serde_json::Value,
         reason: &str,
         version: i64,
-        existed_locally: bool,
+        local: Option<&nodespace_core::Node>,
+        field: (&str, &str),
     ) -> bool {
         match self.state.parked_rows.get(node_id) {
             Some(held) if held.version > version => return true,
             None if self.state.parked_rows.len() >= MAX_PARKED_ROWS => return false,
             _ => {}
         }
-        let existed = existed_locally
-            || self
-                .state
-                .parked_rows
-                .get(node_id)
-                .is_some_and(|held| held.existed_locally);
+        // What the first parking saw of the local node stays: an edit made since is still an
+        // edit when a newer row is parked over it.
+        let (existed, local_version) = match self.state.parked_rows.get(node_id) {
+            Some(held) => (held.existed_locally, held.local_version),
+            None => (local.is_some(), local.map(|n| n.version)),
+        };
         self.hold_unconfirmed_roots([&node_id.to_string()]);
         self.state.parked_rows.insert(
             node_id.to_string(),
@@ -1470,6 +1485,9 @@ impl SyncStateManager {
                 reason: reason.to_string(),
                 version,
                 existed_locally: existed,
+                local_version,
+                field: field.0.to_string(),
+                node_type: field.1.to_string(),
             },
         );
         true
@@ -1482,6 +1500,38 @@ impl SyncStateManager {
             .iter()
             .map(|(id, row)| (id.clone(), row.clone()))
             .collect()
+    }
+
+    /// The text for the status pill while rows are parked: which fields to declare, as plain
+    /// identifiers (`type.field`), at most ten. `None` when nothing is parked.
+    pub fn parked_fields_summary(&self) -> Option<String> {
+        if self.state.parked_rows.is_empty() {
+            return None;
+        }
+        let mut names: Vec<String> = self
+            .state
+            .parked_rows
+            .values()
+            .map(|p| {
+                if p.field.is_empty() {
+                    "(unreadable)".to_string()
+                } else {
+                    format!("{}.{}", p.node_type, p.field)
+                }
+            })
+            .collect();
+        names.sort();
+        names.dedup();
+        let more = names.len().saturating_sub(10);
+        names.truncate(10);
+        let mut list = names.join(", ");
+        if more > 0 {
+            list.push_str(&format!(" and {more} more"));
+        }
+        Some(format!(
+            "{} synced item(s) are waiting for fields this device does not have. Declare: {list}",
+            self.state.parked_rows.len()
+        ))
     }
 
     /// How many rows are parked.
@@ -5619,13 +5669,24 @@ mod tests {
         let dir = tempdir().unwrap();
         let mut mgr = SyncStateManager::load(dir.path().join("s.json")).unwrap();
         let row = serde_json::json!({ "id": "n" });
-        assert!(mgr.park_row("n", row.clone(), "r", 3, true));
+        let local = nodespace_core::Node::new("text".into(), "x".into(), serde_json::json!({}));
+        let f = ("peerfield", "text");
+        assert!(mgr.park_row("n", row.clone(), "r", 3, Some(&local), f));
         // An older row does not replace it; a newer one does, keeping `existed_locally`.
-        assert!(mgr.park_row("n", row.clone(), "older", 1, false));
+        assert!(mgr.park_row("n", row.clone(), "older", 1, None, f));
         assert_eq!(mgr.parked_rows()[0].1.version, 3);
-        assert!(mgr.park_row("n", row.clone(), "newer", 5, false));
+        assert!(mgr.park_row("n", row.clone(), "newer", 5, None, f));
         let held = mgr.parked_rows()[0].1.clone();
         assert_eq!((held.version, held.existed_locally), (5, true));
+        assert_eq!(
+            held.local_version,
+            Some(local.version),
+            "the first parking's view stays"
+        );
+        assert!(mgr
+            .parked_fields_summary()
+            .unwrap()
+            .contains("text.peerfield"));
         // The hold is not released by the "root landed" path while the entry stands.
         assert!(mgr.is_unconfirmed_root("n"));
         mgr.confirm_root_in_cloud("n");
@@ -5638,11 +5699,11 @@ mod tests {
         assert!(!mgr.is_unconfirmed_root("n"));
         // The cap.
         for i in 0..MAX_PARKED_ROWS {
-            assert!(mgr.park_row(&format!("n{i}"), row.clone(), "r", 1, false));
+            assert!(mgr.park_row(&format!("n{i}"), row.clone(), "r", 1, None, f));
         }
-        assert!(!mgr.park_row("one-too-many", row.clone(), "r", 1, false));
+        assert!(!mgr.park_row("one-too-many", row.clone(), "r", 1, None, f));
         assert!(
-            mgr.park_row("n0", row, "r", 2, false),
+            mgr.park_row("n0", row, "r", 2, None, f),
             "an existing entry may be replaced"
         );
     }
