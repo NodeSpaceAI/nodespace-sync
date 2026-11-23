@@ -152,18 +152,20 @@ under the bare names in the core type's own bucket: `auth_status` (enum `local`/
   refuses) and never sends a bare owner. A pulled row in the level 1, 2 or 3 spelling is read as private and lands
   on the device under the bare key.
 - **A pulled row core refuses for an undeclared key** (a peer's custom field; schemas are device-only) is parked,
-  not fatal: `apply_change` stores the whole row in the sync state (`parked_rows`), holds the node back from every
-  push (it joins `unconfirmed_roots`, which the built-in gate reads), logs a warning once, and lets the cursor pass.
-  `apply::retry_parked_rows` applies it at each session start and whenever a schema node is updated.
-- **Written through core's path for `system` fields.** Core refuses a `system` field's value from any write outside
-  `NodeService::maintaining_system_fields(..)`. Every write of Sync that carries a peer's row or Sync's own state
-  (`cloud_sync/apply.rs`: the seeded-root `bulk_update`, `update_node`, `create_node`, the page's `bulk_create` and
-  `bulk_update`; `sync_types::convert_node`) wraps exactly that one write in it. Never wrap a callback, a loop over
-  user code or anything that takes a user's input; the agent, the UI and the CLI must stay refused (core #4336).
-- `src/node_kinds.rs` holds the key names (`AUTH_STATUS`, `OWNER_PERSON_ID`), `with_auth_status` /
-  `with_owner_person_id` (which refuse a value outside the vocabulary) and the readers. The `sync-person` /
-  `sync-collection` schemas, behaviours, `normalize`, `RetypeBeforePush` and `local_type_for_cloud` are gone
-  (`nodespaced-sync/src/sync_types.rs` keeps the declarations, the `member_of` edge field and the one-time move below).
+  not fatal: `apply_change` stores the whole row in the sync state (`parked_rows`, with its version and whether the
+  node was on this device), holds the node back from every push (it joins `unconfirmed_roots`, which the built-in
+  gate reads), and lets the cursor pass; the row is not marked synced. Rules: an older row never replaces a newer
+  parked one; the entry is released only by a successful apply of that version or a later one (a normal pull of a
+  newer version releases it at once) and by a cloud tombstone or hard delete of the node (`i64::MAX`), so a deleted
+  row is never resurrected; a node the person deleted on this device while its row was parked is NOT brought back
+  by the retry (the entry is dropped; the delete is not pushed, because the node is held back and the device never
+  saw the field: the cloud keeps its copy and a later peer change arrives as a normal pull). A parked row that
+  cannot be saved, or the 501st parked row (`MAX_PARKED_ROWS`), halts the page instead of being skipped.
+  `apply::retry_parked_rows` runs at each session start and whenever a schema node is updated, and warns with the
+  count of rows still parked; there is no status-pill surface for them, the log is the visibility.
+- **`auth_status` writes are serialised** (`sync_settings::AUTH_STATUS_LOCK`): the session's `connected` write is
+  conditional on its token not being cancelled (`set_connected_unless_cancelled`), and an unbind or a sign-out
+  cancels the session BEFORE it writes `local`, so a session still starting never leaves `connected` behind.
 
 - The workspace's tenant schema still reads the owner as `properties.sync-collection.owner_person_id` (its access
   rules key on it) and names the kinds `sync-person`/`sync-collection`. `node_kinds::properties_to_wire` /

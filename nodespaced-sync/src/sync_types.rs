@@ -118,7 +118,7 @@ fn state_field_declarations() -> [(&'static str, SchemaField); 2] {
 
 /// Serialises declarations: two concurrent first writes would each find the field
 /// undeclared and the second would then be refused as a name clash with the first.
-static DECLARE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+pub(crate) static DECLARE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Declare Sync's two state fields on core's `person` and `collection` schemas, through
 /// core's path for an extension's `system` declarations. Run when Sync takes a database

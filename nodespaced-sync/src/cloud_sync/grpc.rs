@@ -1269,6 +1269,16 @@ impl CloudSyncSvc {
             super::status::complete_pending_wipe(&ns, &sync_state, &journal).await?;
         }
         let ns = super::write_tenant_binding(&self.manager, db_id, "", "", false).await?;
+        // Cancel the database's live session BEFORE writing `local`: a session still starting
+        // writes `connected` only while its token is live, under the lock `set_auth_status`
+        // takes, so `local` is always the last word.
+        if let Some(session) = self.active.lock().await.as_ref() {
+            if session.db_id == db_id {
+                if let Some(c) = &session.cancel {
+                    c.cancel();
+                }
+            }
+        }
         crate::sync_settings::set_auth_status(&ns, crate::sync_settings::AUTH_LOCAL).await?;
         // A seeded person archived ahead of an adoption that never ran is the
         // database's own person again once it is local-only.
@@ -2287,6 +2297,12 @@ impl CloudSyncSvc {
         // contradict `active_node_service`'s contract (never silently mutate a
         // database other than the one asked for) and would buy nothing: a switch away
         // from the boot database already reverted it through `deactivate`.
+        // The session is cancelled before `local` is written (see `unbind_locked`).
+        if let Some(session) = self.active.lock().await.as_ref() {
+            if let Some(c) = &session.cancel {
+                c.cancel();
+            }
+        }
         match self.active_node_service().await {
             Ok(ns) => {
                 if let Err(e) = crate::sync_settings::set_auth_status(&ns, "local").await {

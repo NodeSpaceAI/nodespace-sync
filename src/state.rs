@@ -66,7 +66,19 @@ pub struct ParkedRow {
     pub row: serde_json::Value,
     /// Why core refused it, for the person who has to declare the field.
     pub reason: String,
+    /// The row's cloud version: an older pulled row never replaces a newer parked one, and a
+    /// successful apply of an older row never releases a newer one.
+    #[serde(default)]
+    pub version: i64,
+    /// Did the node exist on this device when the row was parked? A parked entry whose node
+    /// is gone from the device at retry time was deleted here: it is dropped, not resurrected.
+    #[serde(default)]
+    pub existed_locally: bool,
 }
+
+/// The most rows that may wait parked. More is refused (the pull halts, loudly) rather than
+/// letting the set grow without bound behind a field nobody declares.
+pub const MAX_PARKED_ROWS: usize = 500;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct SyncStateData {
@@ -1406,6 +1418,10 @@ impl SyncStateManager {
     /// The workspace's copy of `node_id` arrived (or is known to be there): it is no
     /// longer held back.
     pub fn confirm_root_in_cloud(&mut self, node_id: &str) {
+        if self.state.parked_rows.contains_key(node_id) {
+            // A parked row keeps its hold until it is released by `unpark_row_up_to`.
+            return;
+        }
         let mut set = self
             .unconfirmed_roots
             .lock()
@@ -1424,16 +1440,39 @@ impl SyncStateManager {
     /// Does nothing for a root that is not held.
     /// Set `row` (the cloud row of `node_id`, serialized) aside because core refused it, and
     /// hold the node back from every push: the workspace keeps its copy untouched and this
-    /// device sends nothing about the node until the row applies. Caller persists via `save`.
-    pub fn park_row(&mut self, node_id: &str, row: serde_json::Value, reason: &str) {
+    /// device sends nothing about the node until the row applies. A row older than the one
+    /// already parked for the node does not replace it. Returns `false`, parking nothing, when
+    /// [`MAX_PARKED_ROWS`] other rows are already parked. Caller persists via `save`.
+    pub fn park_row(
+        &mut self,
+        node_id: &str,
+        row: serde_json::Value,
+        reason: &str,
+        version: i64,
+        existed_locally: bool,
+    ) -> bool {
+        match self.state.parked_rows.get(node_id) {
+            Some(held) if held.version > version => return true,
+            None if self.state.parked_rows.len() >= MAX_PARKED_ROWS => return false,
+            _ => {}
+        }
+        let existed = existed_locally
+            || self
+                .state
+                .parked_rows
+                .get(node_id)
+                .is_some_and(|held| held.existed_locally);
         self.hold_unconfirmed_roots([&node_id.to_string()]);
         self.state.parked_rows.insert(
             node_id.to_string(),
             ParkedRow {
                 row,
                 reason: reason.to_string(),
+                version,
+                existed_locally: existed,
             },
         );
+        true
     }
 
     /// The parked rows, by node id.
@@ -1445,14 +1484,34 @@ impl SyncStateManager {
             .collect()
     }
 
-    /// The parked row of `node_id` was applied (or superseded): the node is released from
-    /// the push hold. Caller persists via `save`.
-    pub fn unpark_row(&mut self, node_id: &str) {
-        if self.state.parked_rows.remove(node_id).is_some() {
+    /// How many rows are parked.
+    pub fn parked_row_count(&self) -> usize {
+        self.state.parked_rows.len()
+    }
+
+    /// The node's row (or a tombstone or delete of it) was applied: a parked entry of version
+    /// `up_to` or older is dropped and the node released from the push hold. A newer parked
+    /// entry stays. Pass `i64::MAX` for a delete, which supersedes any parked version. Caller
+    /// persists via `save`.
+    pub fn unpark_row_up_to(&mut self, node_id: &str, up_to: i64) {
+        if self
+            .state
+            .parked_rows
+            .get(node_id)
+            .is_some_and(|held| held.version <= up_to)
+        {
+            self.state.parked_rows.remove(node_id);
             self.confirm_root_in_cloud(node_id);
         }
     }
 
+    /// The workspace holds `node_id` and a pull kept this device's own row over it (a
+    /// person's edit of a seeded root): the hold goes, and so does the sweep mark a
+    /// member's bind stamped for the row. That mark claimed a point the device and the
+    /// workspace held the same content at, which they never did; left in place, the sweep
+    /// would read the workspace's row at a version tie as a plain fast-forward and write
+    /// the edit over its different content. With no mark the first-contact guard decides.
+    /// Does nothing for a root that is not held.
     pub fn release_kept_root(&mut self, node_id: &str) {
         if !self.is_unconfirmed_root(node_id) {
             return;
@@ -5553,6 +5612,39 @@ mod tests {
         assert!(!mgr.text_differs_from_synced("n1", &fp("same", serde_json::json!({}))));
         // Another text: an edit, recorded.
         assert!(mgr.text_differs_from_synced("n1", &fp("edited", serde_json::json!({}))));
+    }
+
+    #[test]
+    fn parked_rows_are_capped_versioned_and_released_with_their_push_hold() {
+        let dir = tempdir().unwrap();
+        let mut mgr = SyncStateManager::load(dir.path().join("s.json")).unwrap();
+        let row = serde_json::json!({ "id": "n" });
+        assert!(mgr.park_row("n", row.clone(), "r", 3, true));
+        // An older row does not replace it; a newer one does, keeping `existed_locally`.
+        assert!(mgr.park_row("n", row.clone(), "older", 1, false));
+        assert_eq!(mgr.parked_rows()[0].1.version, 3);
+        assert!(mgr.park_row("n", row.clone(), "newer", 5, false));
+        let held = mgr.parked_rows()[0].1.clone();
+        assert_eq!((held.version, held.existed_locally), (5, true));
+        // The hold is not released by the "root landed" path while the entry stands.
+        assert!(mgr.is_unconfirmed_root("n"));
+        mgr.confirm_root_in_cloud("n");
+        assert!(mgr.is_unconfirmed_root("n"));
+        // An apply of an older version leaves it; of this version or later releases both.
+        mgr.unpark_row_up_to("n", 4);
+        assert_eq!(mgr.parked_row_count(), 1);
+        mgr.unpark_row_up_to("n", 5);
+        assert_eq!(mgr.parked_row_count(), 0);
+        assert!(!mgr.is_unconfirmed_root("n"));
+        // The cap.
+        for i in 0..MAX_PARKED_ROWS {
+            assert!(mgr.park_row(&format!("n{i}"), row.clone(), "r", 1, false));
+        }
+        assert!(!mgr.park_row("one-too-many", row.clone(), "r", 1, false));
+        assert!(
+            mgr.park_row("n0", row, "r", 2, false),
+            "an existing entry may be replaced"
+        );
     }
 
     #[test]

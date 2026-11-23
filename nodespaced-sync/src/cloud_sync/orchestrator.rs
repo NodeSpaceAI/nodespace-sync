@@ -1097,7 +1097,12 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
         // session is authenticated and the identity is bound, and here — not per
         // sign-in path — because every path (PKCE, auto-signin, resume) spawns this
         // orchestrator. Sign-out reverts it to "local" (see `do_sign_out`).
-        if let Err(e) = crate::sync_settings::set_auth_status(&node_service, "connected").await {
+        // Conditional on this session still being live, under the lock the unbind and the
+        // sign-out take to write `local` after cancelling the session: a session that was
+        // cancelled while it was starting must not leave `connected` behind them.
+        if let Err(e) =
+            crate::sync_settings::set_connected_unless_cancelled(&node_service, &cancel).await
+        {
             warn!(error = %e, "orchestrator: reflecting auth_status=connected failed");
         }
 

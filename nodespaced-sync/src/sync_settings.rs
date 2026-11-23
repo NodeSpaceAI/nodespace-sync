@@ -175,6 +175,9 @@ pub(crate) async fn ensure_schema(ns: &Arc<NodeService>) -> Result<(), NodeServi
 
 /// Add the fields of [`schema_params`] the existing schema does not declare.
 async fn add_missing_fields(ns: &Arc<NodeService>) -> Result<(), NodeServiceError> {
+    // Under the declaration lock: two sessions starting together would each find the field
+    // missing and the second add would be refused as a name clash with the first.
+    let _one_at_a_time = crate::sync_types::DECLARE_LOCK.lock().await;
     let Some(schema) = ns.get_schema_node(SYNC_SETTINGS_TYPE).await? else {
         return Ok(());
     };
@@ -334,7 +337,40 @@ pub async fn get_auth_status(ns: &NodeService) -> Result<String, NodeServiceErro
 /// Set the auth status. A value other than `local` or `connected` is refused by
 /// the subtype's behaviour.
 pub async fn set_auth_status(ns: &Arc<NodeService>, status: &str) -> Result<(), NodeServiceError> {
+    let _serialised = AUTH_STATUS_LOCK.lock().await;
     write_fields(ns, vec![("auth_status", json!(status))]).await
+}
+
+/// Serialises every write of `auth_status` with the session's "connected" write, so the check
+/// "is this session still live" and the write it guards cannot be separated by an unbind or a
+/// sign-out. Whoever ends a session cancels its token FIRST and writes `local` second.
+static AUTH_STATUS_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// The session's `connected` write: made only while `cancel` (the session's token) is not
+/// cancelled, checked under [`AUTH_STATUS_LOCK`]. Returns whether it wrote. A session that was
+/// cancelled while it was starting (an unbind or a sign-out) never leaves `connected` behind
+/// the `local` those write after cancelling it.
+pub async fn set_connected_unless_cancelled(
+    ns: &Arc<NodeService>,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<bool, NodeServiceError> {
+    set_connected_after(ns, cancel, std::future::ready(())).await
+}
+
+/// [`set_connected_unless_cancelled`] after `before_lock` has run (a test holds the write
+/// back with it to reproduce an unbind that lands first).
+async fn set_connected_after(
+    ns: &Arc<NodeService>,
+    cancel: &tokio_util::sync::CancellationToken,
+    before_lock: impl std::future::Future<Output = ()>,
+) -> Result<bool, NodeServiceError> {
+    before_lock.await;
+    let _serialised = AUTH_STATUS_LOCK.lock().await;
+    if cancel.is_cancelled() {
+        return Ok(false);
+    }
+    write_fields(ns, vec![("auth_status", json!(AUTH_CONNECTED))]).await?;
+    Ok(true)
 }
 
 /// Read the cloud tenant this database is bound to: the workspace schema and the
@@ -852,6 +888,42 @@ mod tests {
             assert!(get_bound_tenant(&ns).await.unwrap().is_none());
             assert!(ns.get_node(SYNC_SETTINGS_TYPE).await.unwrap().is_none());
         }
+    }
+
+    /// The session's `connected` write that lands after an unbind or a sign-out (which cancel the
+    /// session and then write `local`) must not leave `connected` behind: the write is held back
+    /// until the unbind has finished and then sees the cancelled session.
+    #[tokio::test]
+    async fn a_connected_write_that_lands_after_the_unbind_is_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = node_service(dir.path().join("db")).await;
+        set_auth_status(&ns, AUTH_CONNECTED).await.unwrap();
+        let session = tokio_util::sync::CancellationToken::new();
+
+        let late = {
+            let (ns, session) = (ns.clone(), session.clone());
+            tokio::spawn(async move {
+                set_connected_after(
+                    &ns,
+                    &session,
+                    tokio::time::sleep(std::time::Duration::from_millis(150)),
+                )
+                .await
+            })
+        };
+        // The unbind: cancel the session first, then write local.
+        session.cancel();
+        set_auth_status(&ns, AUTH_LOCAL).await.unwrap();
+
+        assert!(
+            !late.await.unwrap().unwrap(),
+            "the late write did not happen"
+        );
+        assert_eq!(get_auth_status(&ns).await.unwrap(), AUTH_LOCAL);
+        // A live session still writes.
+        let live = tokio_util::sync::CancellationToken::new();
+        assert!(set_connected_unless_cancelled(&ns, &live).await.unwrap());
+        assert_eq!(get_auth_status(&ns).await.unwrap(), AUTH_CONNECTED);
     }
 
     /// The subtype's schema is created, and creating it again is harmless.
