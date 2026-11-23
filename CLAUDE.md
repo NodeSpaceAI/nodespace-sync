@@ -179,9 +179,15 @@ under the bare names in the core type's own bucket: `auth_status` (enum `local`/
     with no schema); `retry_parked_rows_declared_only` (the one-minute tick, a lagged event channel) tries only the
     first kind, so a row core keeps refusing is not applied, refused and re-parked every minute. An unreadable
     stored row is tried only at session start. The retry pass also deletes table rows of released entries whose
-    delete failed. A row refused again for the same reason writes nothing, and the superseded local edit is
-    journaled only after the apply actually landed (if the journal cannot take it then, the edit is put back on
-    the node and the failure logged).
+    delete failed. A row refused again for the same reason writes nothing. The superseded local edit of an entry expected to land
+    (its named field is declared) is journaled BEFORE the apply, so no crash between the write and the journal can
+    lose it (the journal drops an identical record; if the journal cannot take it nothing is applied and the row stays
+    parked; a spurious row is possible when the gate then keeps the local row). An entry whose field cannot be named
+    journals nothing up front, so a refused attempt journals nothing; if such a row lands the edit is journaled
+    right after, and if the journal cannot take it the edit's content is written back against the version the apply
+    landed at (a newer edit by the person wins) and, failing that, kept in memory and appended at the next retry
+    pass. Note text is never logged, only the node id and a length. "Applied" means written locally
+    (`Applied.local_version`).
   - `apply::retry_parked_rows` (each session start, each schema node update) skips an entry whose named field is
     still undeclared (one schema read, no write), and takes the pull's `apply_gate` for one entry at a time,
     looking the entry up by id and re-reading it under the gate, so a tombstone, delete or newer row replayed
