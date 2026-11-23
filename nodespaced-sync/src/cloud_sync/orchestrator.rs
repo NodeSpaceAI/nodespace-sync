@@ -822,37 +822,24 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
             let mut events = node_service.subscribe_to_events();
             let retry_cancel = cancel.clone();
             let (pill_tx, pill_state) = (status_tx.clone(), handles.sync_state.clone());
-            let pill_email = user_email.clone();
             tokio::spawn(async move {
-                // The status pill says what to declare while any row is parked (published
-                // now, after each retry, and every minute: a row can be parked later by a
-                // pull, including the one that hits the cap and halts it).
-                let pill = || async {
-                    if let Some(detail) = pill_state.lock().await.parked_fields_summary() {
-                        publish_session_status(
-                            &pill_tx,
-                            &retry_cancel,
-                            SyncStatusEvent {
-                                state: PbState::Error as i32,
-                                detail,
-                                user_email: pill_email.clone(),
-                                ..Default::default()
-                            },
-                        );
-                    }
-                };
+                // The status pill says what to declare while rows are parked: shown over a
+                // healthy (connected) state only, never over a real error, an offline or a
+                // syncing state, published only when the text changes, and the connected
+                // state it replaced is put back when the last row is released.
+                let mut overlay: Option<(String, SyncStatusEvent)> = None;
                 super::apply::retry_parked_rows(&a_ns, &a_pe, &a_oc).await;
-                pill().await;
+                parked_pill_tick(&pill_state, &pill_tx, &retry_cancel, &mut overlay).await;
                 let mut tick = tokio::time::interval(Duration::from_secs(60));
                 tick.tick().await;
                 loop {
                     tokio::select! {
                         _ = retry_cancel.cancelled() => return,
-                        _ = tick.tick() => pill().await,
+                        _ = tick.tick() => parked_pill_tick(&pill_state, &pill_tx, &retry_cancel, &mut overlay).await,
                         ev = events.recv() => match ev {
                             Ok(env) if matches!(&env.event, DomainEvent::NodeUpdated { node_type, .. } if node_type == "schema") => {
                                 super::apply::retry_parked_rows(&a_ns, &a_pe, &a_oc).await;
-                                pill().await;
+                                parked_pill_tick(&pill_state, &pill_tx, &retry_cancel, &mut overlay).await;
                             }
                             Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
                             Err(_) => return,
@@ -1739,6 +1726,67 @@ async fn end_rejected_session(
     publish_session_workspace(&handles.workspace_tx, cancel, String::new());
     announce_session_expired(&handles.user_email_tx, status_tx, cancel);
     true
+}
+
+/// One evaluation of the parked-rows notice: read the summary, and publish what
+/// [`parked_pill_step`] says, if anything.
+async fn parked_pill_tick(
+    state: &Arc<Mutex<nodespace_sync::state::SyncStateManager>>,
+    tx: &watch::Sender<SyncStatusEvent>,
+    cancel: &CancellationToken,
+    overlay: &mut Option<(String, SyncStatusEvent)>,
+) {
+    let summary = state.lock().await.parked_fields_summary();
+    let current = tx.borrow().clone();
+    if let Some(event) = parked_pill_step(&current, summary.as_deref(), overlay) {
+        publish_session_status(tx, cancel, event);
+    }
+}
+
+/// What to publish for the "rows are waiting for fields" notice, given the status now showing,
+/// the summary (`None` when nothing is parked) and the overlay this publisher has in place
+/// (the text it showed and the status it replaced). Pure: `None` means publish nothing.
+///
+/// - It replaces only a CONNECTED status that is not already showing this text.
+/// - It never replaces another state (an error, an offline or syncing state, a bind failure).
+/// - When nothing is parked any more and its own notice is still showing, the status it replaced
+///   is restored; if something else has replaced the notice since, nothing is published.
+fn parked_pill_step(
+    current: &SyncStatusEvent,
+    summary: Option<&str>,
+    overlay: &mut Option<(String, SyncStatusEvent)>,
+) -> Option<SyncStatusEvent> {
+    let showing_ours = overlay
+        .as_ref()
+        .is_some_and(|(text, _)| current.state == PbState::Error as i32 && current.detail == *text);
+    match summary {
+        Some(text) => {
+            if showing_ours && overlay.as_ref().is_some_and(|(shown, _)| shown == text) {
+                return None;
+            }
+            let base = if showing_ours {
+                overlay.as_ref().map(|(_, saved)| saved.clone())
+            } else if current.state == PbState::Connected as i32 {
+                Some(current.clone())
+            } else {
+                None
+            }?;
+            let mut event = base.clone();
+            event.state = PbState::Error as i32;
+            event.detail = text.to_string();
+            *overlay = Some((text.to_string(), base));
+            Some(event)
+        }
+        None => {
+            let restore = if showing_ours {
+                overlay.as_ref().map(|(_, saved)| saved.clone())
+            } else {
+                None
+            };
+            *overlay = None;
+            restore
+        }
+    }
 }
 
 /// The pill state and copy for a state that stops the session. The app pairs the
@@ -5451,6 +5499,55 @@ mod tests {
         announce_session_expired(&email_tx, &status_tx, &cancelled);
         assert_eq!(email_rx.borrow().as_str(), "me@example.com");
         assert_eq!(status_rx.borrow().reason, PbReason::Unspecified as i32);
+    }
+
+    #[test]
+    fn the_parked_pill_overlays_only_connected_publishes_on_change_and_restores() {
+        let event = |state: PbState, detail: &str| SyncStatusEvent {
+            state: state as i32,
+            detail: detail.to_string(),
+            user_email: "a@x".into(),
+            ..Default::default()
+        };
+        let connected = event(PbState::Connected, "all good");
+        let mut overlay = None;
+        // Over a connected status: the error state with the text, keeping the rest.
+        let shown = parked_pill_step(&connected, Some("N items. Declare: text.f"), &mut overlay)
+            .expect("overlaid");
+        assert_eq!(shown.state, PbState::Error as i32);
+        assert_eq!(shown.detail, "N items. Declare: text.f");
+        assert_eq!(shown.user_email, "a@x");
+        // The same text again publishes nothing (no duplicate event per tick).
+        assert!(parked_pill_step(&shown, Some("N items. Declare: text.f"), &mut overlay).is_none());
+        // A changed text updates it, over the status it replaced.
+        let changed =
+            parked_pill_step(&shown, Some("M items. Declare: text.g"), &mut overlay).unwrap();
+        assert_eq!(changed.detail, "M items. Declare: text.g");
+        // Nothing parked and the notice still showing: the connected status comes back.
+        let restored = parked_pill_step(&changed, None, &mut overlay).expect("restored");
+        assert_eq!(restored.state, PbState::Connected as i32);
+        assert_eq!(restored.detail, "all good");
+        assert!(overlay.is_none());
+        // Nothing parked and nothing of ours showing: nothing to publish.
+        assert!(parked_pill_step(&connected, None, &mut overlay).is_none());
+
+        // Never over another state: an error, offline, syncing, a bind failure.
+        for other in [
+            event(PbState::Error, "bind failed"),
+            event(PbState::Disconnected, ""),
+            event(PbState::Connecting, ""),
+            event(PbState::Syncing, "5%"),
+            event(PbState::AuthRequired, ""),
+        ] {
+            let mut overlay = None;
+            assert!(parked_pill_step(&other, Some("text"), &mut overlay).is_none());
+            assert!(overlay.is_none());
+        }
+        // Another status replaced the notice meanwhile: releasing the rows does not clobber it.
+        let mut overlay = None;
+        parked_pill_step(&connected, Some("text"), &mut overlay).unwrap();
+        let syncing = event(PbState::Syncing, "5%");
+        assert!(parked_pill_step(&syncing, None, &mut overlay).is_none());
     }
 
     #[test]

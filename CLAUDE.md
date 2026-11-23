@@ -152,26 +152,33 @@ under the bare names in the core type's own bucket: `auth_status` (enum `local`/
   refuses) and never sends a bare owner. A pulled row in the level 1, 2 or 3 spelling is read as private and lands
   on the device under the bare key.
 - **A pulled row core refuses for an undeclared key** (a peer's custom field; schemas are device-only) is parked,
-  not fatal: `apply_change` stores the whole row in the sync state (`parked_rows`: version, whether the node was on
-  this device and at which local version, the field and type core named), holds the node back from every push (it
-  joins `unconfirmed_roots`, which the built-in gate reads), and lets the cursor pass; the row is not marked synced.
+  not fatal: `apply_change` stores the whole row in its own table of the node-state database (`parked_rows`: one
+  insert or delete per row, never a rewrite of the state file; version, whether the node was on this device, the
+  field and type core named), holds the node back from every push (it joins `unconfirmed_roots`, which the built-in
+  gate reads; the hold is rebuilt from the table at load), and lets the cursor pass; the row is not marked synced.
   Rules:
+  - Limits: 2000 rows (`MAX_PARKED_ROWS`) and 32 MiB of stored rows (`MAX_PARKED_BYTES`). A row that cannot be stored,
+    a local node that cannot be read, or a row past a limit halts the page instead of being skipped (the log and the
+    status pill name the fields).
   - An older row never replaces a newer parked one. The entry is released by a successful apply, a gate-declined
     apply or an already-converged row of that version or a later one (page and per-row paths settle it the same
     way), and by a cloud tombstone or hard delete of the node, so a deleted row is never resurrected.
-  - `apply::retry_parked_rows` (each session start, each schema node update) takes the pull's `apply_gate` for each
-    entry and re-reads the entry under it, so a tombstone, delete or newer row replayed meanwhile is seen.
-  - A node edited here while parked has that edit journaled (conflict journal, cause `occ`) before the cloud row
-    lands over it; if the journal cannot take it the row stays parked.
+  - `apply::retry_parked_rows` (each session start, each schema node update) skips an entry whose named field is
+    still undeclared (one schema read, no write), and takes the pull's `apply_gate` for one entry at a time,
+    looking the entry up by id and re-reading it under the gate, so a tombstone, delete or newer row replayed
+    meanwhile is seen. A row it lands gets the same sync marks a pulled row gets (`mark_pulled_row`).
+  - A node edited here (before or while the row was parked) is journaled (conflict journal, cause `occ`) when the
+    retry is going to overwrite it, i.e. the version / time gate lets the cloud row win and the node is not simply
+    the content last synced (no record of one counts as edited); if the journal cannot take it the row stays parked.
   - A node deleted here while parked is NOT brought back and its delete is NOT pushed: the retry drops the entry and
     forgets the node's sync record (`forget_synced_id`, so lost-delete recovery never sends it), because this device
     never saw the field it would be deleting and a pushed delete would take a peer's newer content from everyone.
-    The cloud keeps its copy; a later change of it by a peer arrives as a normal pull.
-  - A parked row that cannot be saved, or the 2001st parked row (`MAX_PARKED_ROWS`, a few KB each, so low megabytes
-    of state), halts the page: the log names the fields and the status pill shows them.
-  - Visibility: while any row is parked the sync pill shows the error state with text naming the fields to declare
-    (`type.field`, at most ten), published at session start, after each retry and every minute; each parked row also
-    logs a warning once per process.
+    The cloud keeps its copy, and the node reappears here when a peer next changes it (a normal pull). Recreating
+    the same id before the retry makes the retry overwrite the recreated node (the row wins by version).
+  - Visibility: while rows are parked the sync pill shows the error state with text naming the fields to declare
+    (`type.field`, at most ten, plain identifiers that are keys the row really carries). It is shown only over a
+    connected status (never over an error, offline or syncing state), published only when the text changes, and the
+    connected status is put back when the last row is released. Each parked row also logs a warning once per process.
 - **`auth_status` writes are serialised** (`sync_settings::AUTH_STATUS_LOCK`): the session's `connected` write is
   conditional on its token not being cancelled (`set_connected_unless_cancelled`), and an unbind or a sign-out
   cancels the session BEFORE it writes `local`, so a session still starting never leaves `connected` behind.
