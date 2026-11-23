@@ -3712,7 +3712,10 @@ async fn seeded_root_write(
             current.version,
         ));
     }
-    ns.bulk_update(vec![(id.to_string(), update)]).await?;
+    // A pulled row carries peers' values of `system` fields (a chat's summary, a person's
+    // `auth_status`): core refuses them from any write outside this scope.
+    ns.maintaining_system_fields(ns.bulk_update(vec![(id.to_string(), update)]))
+        .await?;
     ns.get_node(id)
         .await?
         .ok_or_else(|| NodeServiceError::node_not_found(id))
@@ -3751,7 +3754,7 @@ async fn apply_node_upsert_inner(
         );
         // A node an earlier version held in the workspace's subtype bucket carries that
         // bucket still (core's property merge cannot remove a key): retire it, so it
-        // never disagrees with the `plugin:` key this row sets.
+        // never disagrees with the state field this row sets.
         if let Some(existing) = existing_props {
             nodespace_sync::node_kinds::retire_wire_buckets(existing, &mut p);
         }
@@ -3759,7 +3762,7 @@ async fn apply_node_upsert_inner(
     };
     // The row is applied under its core type: a person is a `person` and a collection a
     // `collection` (`SupabaseNode::to_core_node` already read the workspace's subtype
-    // name and bucket as the core type and the `plugin:` key; sync#992).
+    // name and bucket as the core type and the state field; sync#992).
     let existing_node = ns.get_node(id).await.ok().flatten();
     let update = |existing_props: Option<&serde_json::Value>| NodeUpdate {
         content: Some(core.content.clone()),
@@ -3790,15 +3793,19 @@ async fn apply_node_upsert_inner(
             if seeded_root {
                 seeded_root_write(ns, id, ver, update(existing_props.as_ref())).await
             } else {
-                ns.update_node(id, ver, update(existing_props.as_ref()))
-                    .await
+                ns.maintaining_system_fields(ns.update_node(
+                    id,
+                    ver,
+                    update(existing_props.as_ref()),
+                ))
+                .await
             }
         }
     };
     let write_create = |existing_props: Option<serde_json::Value>| {
         let reconciled_node = &reconciled_node;
         async move {
-            ns.create_node(reconciled_node(existing_props.as_ref()))
+            ns.maintaining_system_fields(ns.create_node(reconciled_node(existing_props.as_ref())))
                 .await
         }
     };
@@ -4632,11 +4639,11 @@ pub async fn apply_node_upserts_batched(
         .map(|n| n.id.clone())
         .chain(updates.iter().map(|(id, _)| id.clone()))
         .collect();
-    if let Err(e) = ns.bulk_create(creates).await {
+    if let Err(e) = ns.maintaining_system_fields(ns.bulk_create(creates)).await {
         warn!(error = %e, "batched apply: bulk_create failed — falling back to per-row");
         return apply_page_per_row(ns, pending_edges, order_cache, page).await;
     }
-    if let Err(e) = ns.bulk_update(updates).await {
+    if let Err(e) = ns.maintaining_system_fields(ns.bulk_update(updates)).await {
         warn!(error = %e, "batched apply: bulk_update failed — falling back to per-row");
         return apply_page_per_row(ns, pending_edges, order_cache, page).await;
     }
@@ -4960,6 +4967,7 @@ mod tests {
                 .map_err(|e| e.to_string())
                 .unwrap(),
         ));
+        crate::sync_types::declare_test_fields(&ns).await;
         let mut state = SyncStateManager::load(dir.path().join("sync_state.json")).unwrap();
         state.set_sync_cursor(cursor);
         (
@@ -7130,6 +7138,7 @@ mod tests {
                 .map_err(|e| e.to_string())
                 .unwrap(),
         ));
+        crate::sync_types::declare_test_fields(&ns).await;
         (ns, dir)
     }
 
@@ -11468,7 +11477,7 @@ mod tests {
             id.into(),
             "text".into(),
             content.into(),
-            serde_json::json!({"custom:mine": true}),
+            serde_json::json!({"mine": true}),
         ))
         .await
         .unwrap();
@@ -11501,7 +11510,7 @@ mod tests {
         assert_eq!(rows[0].losing_content.as_deref(), Some("my unsent edit"));
         assert_eq!(
             rows[0].losing_properties,
-            Some(serde_json::json!({"text": {"custom:mine": true}})),
+            Some(serde_json::json!({"text": {"mine": true}})),
             "the properties as the local store holds them"
         );
         assert_eq!(rows[0].winning_version, Some(4));
@@ -12580,7 +12589,7 @@ mod tests {
             ids.2.clone(),
             "text".into(),
             String::new(),
-            serde_json::json!({"custom:status": "done"}),
+            serde_json::json!({"flag": "done"}),
         ))
         .await
         .unwrap();
@@ -15229,7 +15238,7 @@ mod tests {
             id.into(),
             "date".into(),
             id.into(),
-            serde_json::json!({"custom:note": "cloud"}),
+            serde_json::json!({"note": "cloud"}),
         );
         // Not stored: written.
         let r = apply_node_upsert_forced(&ns, id, &cloud, 5, Some(0))
@@ -15257,7 +15266,7 @@ mod tests {
             .unwrap()
             .unwrap()
             .properties
-            .get("custom:note")
+            .get("note")
             .is_none());
     }
 
@@ -15277,7 +15286,7 @@ mod tests {
             id,
             v,
             nodespace_core::NodeUpdate::new()
-                .with_properties(serde_json::json!({"date": {"custom:note": "local"}})),
+                .with_properties(serde_json::json!({"date": {"note": "local"}})),
         )
         .await
         .unwrap();
@@ -15288,7 +15297,7 @@ mod tests {
             id.into(),
             "date".into(),
             id.into(),
-            serde_json::json!({"date": {"custom:note": "cloud"}}),
+            serde_json::json!({"date": {"note": "cloud"}}),
         );
         n.version = version;
         n.modified_at = "2020-01-01T00:00:00Z".parse().unwrap();
@@ -15302,7 +15311,7 @@ mod tests {
             .unwrap()
             .properties
             .get("date")
-            .and_then(|p| p.get("custom:note"))
+            .and_then(|p| p.get("note"))
             .cloned()
     }
 
@@ -15334,7 +15343,7 @@ mod tests {
                 serde_json::from_value(serde_json::json!({
                     "id": id,
                     "node_type": "date",
-                    "properties": {"date": {"custom:note": "cloud"}},
+                    "properties": {"date": {"note": "cloud"}},
                     "content": id,
                     "version": 1,
                     "modified_at": "2020-01-01T00:00:00+00:00",
@@ -15368,7 +15377,7 @@ mod tests {
         let seed = serde_json::json!({"_seed": {"key": "k", "config_version": "v"}});
         assert!(!has_user_data("", &seed));
         assert!(has_user_data("typed", &seed));
-        let with_field = serde_json::json!({"_seed": {"key": "k"}, "custom:status": "done"});
+        let with_field = serde_json::json!({"_seed": {"key": "k"}, "flag": "done"});
         assert!(has_user_data("", &with_field));
         assert!(has_user_data(
             "",
@@ -15512,6 +15521,21 @@ mod tests {
         )
         .await
         .unwrap();
+        let ns = Arc::new(nodespace_sync::echo::replicated_apply_service(&plain));
+        crate::sync_types::declare_state_fixture(&ns).await;
+        (ns, dir)
+    }
+
+    /// A database no Sync field is declared on: one Sync has not taken over.
+    async fn unbound_ns() -> (Arc<NodeService>, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Arc::new(SqliteStore::new(dir.path().join("db")).await.unwrap());
+        let plain = NodeService::new_with_extensions(
+            &mut store,
+            crate::sync_settings::daemon_extensions().data(),
+        )
+        .await
+        .unwrap();
         (
             Arc::new(nodespace_sync::echo::replicated_apply_service(&plain)),
             dir,
@@ -15598,7 +15622,7 @@ mod tests {
     }
 
     /// The bound person is a `person` here and `person` in the cloud: a pulled person row
-    /// leaves it a `person` and carries the status as `plugin:auth_status`, and any other
+    /// leaves it a `person` and carries the status as `auth_status`, and any other
     /// person is a `person` too.
     #[tokio::test]
     async fn apply_keeps_the_bound_person_a_person_on_a_person_row() {
@@ -15648,8 +15672,206 @@ mod tests {
         }
     }
 
+    /// The database as a bound one is: Sync's two `system` fields are declared.
+    async fn bound_ns() -> (Arc<NodeService>, tempfile::TempDir) {
+        let (ns, dir) = unbound_ns().await;
+        crate::sync_types::declare_state_fields(&ns).await.unwrap();
+        (ns, dir)
+    }
+
+    const PEER_PERSON: &str = "00000000-0000-4000-8000-0000000000d1";
+    const PEER_CHAT: &str = "00000000-0000-4000-8000-0000000000d2";
+
+    /// A page of peers' rows, each carrying a `system` field's value: a person's
+    /// `auth_status` and an AI chat's summary. Core refuses such a
+    /// value from any write outside `maintaining_system_fields`, so a pull that did not
+    /// write inside it would refuse the row and the cursor would stop in front of it.
+    fn peer_page(version: i64, summary: &str) -> Vec<RemoteApply> {
+        let row = |id: &str, node_type: &str, seq: i64, props: serde_json::Value| {
+            RemoteApply::NodeUpsert {
+                node: Box::new(
+                    serde_json::from_value(serde_json::json!({
+                        "id": id, "node_type": node_type,
+                    "content": if node_type == "person" { "" } else { "peer" },
+                    "properties": props,
+                        "version": version, "modified_at": "2099-01-01T00:00:00+00:00",
+                        "sync_seq": seq + 100 * version,
+                    }))
+                    .unwrap(),
+                ),
+            }
+        };
+        vec![
+            row(
+                PEER_PERSON,
+                "person",
+                10,
+                serde_json::json!({ "person": { "auth_status": "bound" } }),
+            ),
+            row(
+                PEER_CHAT,
+                "ai-chat-native",
+                12,
+                serde_json::json!({ "ai-chat": { "agent": "nodespace", "summary": summary } }),
+            ),
+        ]
+    }
+
+    /// After the core pin carries the `system` field guard, a pulled peer card (a person
+    /// with `auth_status`) and a chat summary still land: a
+    /// first pull (the batched creates), a changed pull (the batched updates) and the
+    /// per-row fallback that `apply_change` serves.
+    #[tokio::test]
+    async fn a_pulled_peer_card_and_chat_summary_apply_after_the_system_field_guard() {
+        let (ns, _dir) = bound_ns().await;
+        let pe = Arc::new(Mutex::new(PendingEdges::default()));
+        let setting = nodespace_sync::chat_policy::ChatSyncSetting::unknown();
+        setting.set_read(Some(true));
+        let oc = cache_with_setting(&ns, setting);
+
+        let first = apply_node_upserts_batched(&ns, &pe, &oc, &peer_page(1, "first")).await;
+        assert!(!first.halted, "the first page applies");
+        assert_eq!(first.applied_count, 2);
+        let chat = ns.get_node(PEER_CHAT).await.unwrap().unwrap();
+        assert_eq!(chat.properties["ai-chat"]["summary"], "first");
+        let person = ns.get_node(PEER_PERSON).await.unwrap().unwrap();
+        assert_eq!(
+            nodespace_sync::node_kinds::auth_status_of(&person.properties),
+            Some("bound")
+        );
+
+        // The peer changed the summary: the update path.
+        let second = apply_node_upserts_batched(&ns, &pe, &oc, &peer_page(2, "second")).await;
+        assert!(!second.halted, "the changed page applies");
+        assert_eq!(
+            ns.get_node(PEER_CHAT).await.unwrap().unwrap().properties["ai-chat"]["summary"],
+            "second"
+        );
+
+        // The per-row path (`apply_change`, which the page falls back to).
+        let third = peer_page(3, "third").remove(1);
+        assert!(apply_change(&ns, &pe, &oc, third).await.is_ok());
+        assert_eq!(
+            ns.get_node(PEER_CHAT).await.unwrap().unwrap().properties["ai-chat"]["summary"],
+            "third"
+        );
+
+        // The per-row path creating a chat this device has not seen (`create_node`).
+        let new_chat = RemoteApply::NodeUpsert {
+            node: Box::new(
+                serde_json::from_value(serde_json::json!({
+                    "id": "00000000-0000-4000-8000-0000000000d4", "node_type": "ai-chat-native",
+                    "content": "peer", "version": 1, "sync_seq": 200,
+                    "modified_at": "2099-01-01T00:00:00+00:00",
+                    "properties": { "ai-chat": { "agent": "nodespace", "summary": "new" } },
+                }))
+                .unwrap(),
+            ),
+        };
+        assert!(apply_change(&ns, &pe, &oc, new_chat).await.is_ok());
+        assert_eq!(
+            ns.get_node("00000000-0000-4000-8000-0000000000d4")
+                .await
+                .unwrap()
+                .unwrap()
+                .properties["ai-chat"]["summary"],
+            "new"
+        );
+    }
+
+    /// The pull's lift covers its own write only: afterwards a user-facing write of the
+    /// same fields is refused, and an ordinary field still writes.
+    #[tokio::test]
+    async fn the_system_field_guard_stays_active_for_user_facing_writes_after_a_pull() {
+        let (ns, _dir) = bound_ns().await;
+        let pe = Arc::new(Mutex::new(PendingEdges::default()));
+        let setting = nodespace_sync::chat_policy::ChatSyncSetting::unknown();
+        setting.set_read(Some(true));
+        let oc = cache_with_setting(&ns, setting);
+        assert!(
+            !apply_node_upserts_batched(&ns, &pe, &oc, &peer_page(1, "first"))
+                .await
+                .halted
+        );
+
+        let chat = ns.get_node(PEER_CHAT).await.unwrap().unwrap();
+        let refused = ns
+            .update_node(
+                PEER_CHAT,
+                chat.version,
+                NodeUpdate::new()
+                    .with_properties(serde_json::json!({ "ai-chat": { "summary": "mine" } })),
+            )
+            .await
+            .expect_err("a user-facing write of a chat summary is refused");
+        assert!(refused.to_string().contains("summary"), "{refused}");
+        let person = ns.get_node(PEER_PERSON).await.unwrap().unwrap();
+        let refused = ns
+            .update_node(
+                PEER_PERSON,
+                person.version,
+                NodeUpdate::new()
+                    .with_properties(serde_json::json!({ "person": { "auth_status": "local" } })),
+            )
+            .await
+            .expect_err("a user-facing write of auth_status is refused");
+        assert!(refused.to_string().contains("auth_status"), "{refused}");
+        let unchanged = ns.get_node(PEER_CHAT).await.unwrap().unwrap();
+        assert_eq!(unchanged.properties["ai-chat"]["summary"], "first");
+
+        // An ordinary field of the same node is not locked by any of it.
+        ns.update_node(
+            PEER_PERSON,
+            person.version,
+            NodeUpdate::new()
+                .with_properties(serde_json::json!({ "person": { "first_name": "Ada" } })),
+        )
+        .await
+        .expect("a user's own field writes");
+    }
+
+    /// Finding for the wedge question: a row core refuses makes `apply_change` fail and the
+    /// page `halted` with the cursor left in front of it, so every later row of the page
+    /// waits and the next reconnect meets the same refusal. Here the database is not
+    /// bound, so `auth_status` is undeclared and core refuses the key even inside the lift.
+    #[tokio::test]
+    async fn a_row_core_refuses_halts_the_page_and_the_cursor_stays_in_front_of_it() {
+        let (ns, _dir) = unbound_ns().await;
+        let pe = Arc::new(Mutex::new(PendingEdges::default()));
+        let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
+        let mut page = peer_page(1, "first");
+        // seq 4 (an ordinary note), then the person (seq 110, refused) and the chat (seq 112).
+        page.insert(
+            0,
+            RemoteApply::NodeUpsert {
+                node: Box::new(
+                    serde_json::from_value(serde_json::json!({
+                        "id": "00000000-0000-4000-8000-0000000000d3", "node_type": "text",
+                        "content": "fine", "properties": {}, "version": 1, "sync_seq": 4,
+                    }))
+                    .unwrap(),
+                ),
+            },
+        );
+        let out = apply_node_upserts_batched(&ns, &pe, &oc, &page).await;
+        assert!(out.halted, "the refused row halts the page");
+        assert_eq!(
+            out.applied_up_to,
+            Some(4),
+            "the cursor stops at the last row before the refused one"
+        );
+        assert!(
+            ns.get_node(PEER_CHAT).await.unwrap().is_none(),
+            "the rows behind the refused one wait"
+        );
+        assert!(
+            ns.get_node(PEER_PERSON).await.unwrap().is_none(),
+            "the person row is not written"
+        );
+    }
+
     /// A cloud row already typed `sync-collection` reaches a device that never held the
-    /// subtype: it is held as a `collection` with the owner under `plugin:owner_person_id`,
+    /// subtype: it is held as a `collection` with the owner under `owner_person_id`,
     /// and no schema is created.
     #[tokio::test]
     async fn apply_of_a_sync_collection_row_on_a_fresh_database_creates_no_schema() {
@@ -15752,7 +15974,7 @@ mod tests {
         assert!(ns.get_node("sync-collection").await.unwrap().is_none());
     }
 
-    /// A collection the device moved to the `plugin:` key after it was synced is still
+    /// A collection the device moved to the state field after it was synced is still
     /// "only what was last synced": the digest recorded under the workspace's bucket
     /// equals the digest of the local node, so a peer's newer edit arriving afterwards is
     /// applied, not held back as a local edit and pushed over.
@@ -15951,7 +16173,7 @@ mod tests {
         let n = ns.get_node(TYPED_COLL).await.unwrap().unwrap();
         assert_eq!(n.node_type, "collection");
         assert_eq!(
-            n.properties["collection"][nodespace_sync::node_kinds::PLUGIN_OWNER_PERSON_ID],
+            n.properties["collection"][nodespace_sync::node_kinds::OWNER_PERSON_ID],
             "p-1"
         );
 
@@ -15971,7 +16193,10 @@ mod tests {
             row["properties"]["sync-collection"]["owner_person_id"],
             "p-1"
         );
-        assert!(!row["properties"].to_string().contains("plugin:"));
+        assert!(
+            row["properties"]["collection"]["owner_person_id"].is_null(),
+            "the legacy shape carries the owner in the sync-collection bucket only"
+        );
     }
 
     /// The keys cut off a row are kept by the cloud (the writer puts them back), and
@@ -16005,11 +16230,11 @@ mod tests {
 
     /// A node still typed `sync-collection` when a pull reaches it (a device whose move off
     /// the subtypes has not run) is written as a `collection` with the old bucket retired,
-    /// so the bucket never disagrees with the `plugin:` key the row sets: the row pushed
+    /// so the bucket never disagrees with the state field the row sets: the row pushed
     /// afterwards names the new owner only.
     #[tokio::test]
     async fn a_pull_retires_the_old_subtype_bucket_a_node_still_holds() {
-        let (ns, _dir) = typed_ns().await;
+        let (ns, _dir) = unbound_ns().await;
         nodespace_core::schema::handle_create_schema(
             &ns,
             serde_json::json!({
@@ -16029,6 +16254,12 @@ mod tests {
             ))
             .await
             .unwrap();
+        // The subtype's own copy of the field goes and the core type declares it, as the bind
+        // and the move do; the node itself has not been moved yet.
+        crate::sync_types::drop_subtype_state_field(&ns, "sync-collection")
+            .await
+            .unwrap();
+        crate::sync_types::declare_state_fields(&ns).await.unwrap();
         let core = cloud_row(
             &id,
             "sync-collection",
@@ -16057,10 +16288,10 @@ mod tests {
 
     /// After the pull applies cloud rows of both names and the push builds the rows a
     /// bound database sends, no node of the database has a Sync subtype name, and the
-    /// rows sent carry none of Sync's `plugin:` keys (sync#992).
+    /// rows sent carry none of Sync's state fields (sync#992).
     #[tokio::test]
     async fn no_node_has_a_sync_subtype_name_after_pull_and_push() {
-        let (ns, _dir) = typed_ns().await;
+        let (ns, _dir) = unbound_ns().await;
         crate::sync_settings::set_bound_tenant(&ns, "tenant_test", "")
             .await
             .unwrap();
@@ -16083,12 +16314,14 @@ mod tests {
         }
         // A local node of each kind, as the person's own device makes them.
         let mine = ns
-            .create_node(Node::new(
-                "collection".into(),
-                "Mine".into(),
-                nodespace_sync::node_kinds::with_owner_person_id(&serde_json::json!({}), "p-1")
-                    .unwrap(),
-            ))
+            .maintaining_system_fields(
+                ns.create_node(Node::new(
+                    "collection".into(),
+                    "Mine".into(),
+                    nodespace_sync::node_kinds::with_owner_person_id(&serde_json::json!({}), "p-1")
+                        .unwrap(),
+                )),
+            )
             .await
             .unwrap();
 
@@ -16114,7 +16347,14 @@ mod tests {
                 row["node_type"] == "collection" || row["node_type"] == "person",
                 "{row}"
             );
-            assert!(!row["properties"].to_string().contains("plugin:"), "{row}");
+            assert!(
+                row["properties"]["collection"]["owner_person_id"].is_null(),
+                "{row}"
+            );
+            assert!(
+                row["properties"]["person"]["auth_status"].is_null(),
+                "{row}"
+            );
         }
         for schema in ["sync-collection", "sync-person"] {
             assert!(ns.get_node(schema).await.unwrap().is_none());

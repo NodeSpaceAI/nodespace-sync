@@ -63,7 +63,7 @@ fn write_canonical(value: &Value, out: &mut String) {
 /// text, properties (as pushed: the machine-bound ones already stripped) and
 /// lifecycle. The same inputs always give the same digest on every device. The
 /// workspace's subtype counts as its base type, an empty subtype bucket as absent, and
-/// Sync's `plugin:` keys count as the bucket field the workspace holds them in, so a
+/// Sync's state fields count as the bucket field the workspace holds them in, so a
 /// node digests the same on a device and as a cloud row, and as it did before the
 /// subtypes were removed (sync#992).
 pub fn content_fingerprint(
@@ -552,7 +552,7 @@ mod tests {
         );
     }
 
-    /// A collection's owner as `plugin:owner_person_id` (how a device holds it) digests the
+    /// A collection's owner as `owner_person_id` (how a device holds it) digests the
     /// same as the owner in the workspace's `sync-collection` bucket (how the cloud and an
     /// earlier version hold it), and so does a person's status: moving a database between
     /// the two shapes is not an edit (sync#992).
@@ -561,7 +561,7 @@ mod tests {
         let device = content_fingerprint(
             "collection",
             "Team",
-            &json!({ "collection": { "description": "d", "plugin:owner_person_id": "p" } }),
+            &json!({ "collection": { "description": "d", "owner_person_id": "p" } }),
             "active",
         );
         let cloud = content_fingerprint(
@@ -574,14 +574,14 @@ mod tests {
         let other_owner = content_fingerprint(
             "collection",
             "Team",
-            &json!({ "collection": { "description": "d", "plugin:owner_person_id": "q" } }),
+            &json!({ "collection": { "description": "d", "owner_person_id": "q" } }),
             "active",
         );
         assert!(!same_content(&device, &other_owner), "the owner is content");
         let bound = content_fingerprint(
             "person",
             "",
-            &json!({ "person": { "plugin:auth_status": "bound" } }),
+            &json!({ "person": { "auth_status": "bound" } }),
             "active",
         );
         let bound_cloud = content_fingerprint(
@@ -593,7 +593,7 @@ mod tests {
         let local_status = content_fingerprint(
             "person",
             "",
-            &json!({ "person": { "plugin:auth_status": "local" } }),
+            &json!({ "person": { "auth_status": "local" } }),
             "active",
         );
         assert!(same_content(&bound, &bound_cloud));

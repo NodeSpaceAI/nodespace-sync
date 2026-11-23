@@ -7847,7 +7847,7 @@ mod tests {
 
     /// A cloud row the workspace holds under its subtype name (and with the owner in its
     /// `sync-collection` bucket) is the same content as the local `collection` with the
-    /// `plugin:owner_person_id` key: the sweep writes nothing, so a database moved off the
+    /// `owner_person_id` key: the sweep writes nothing, so a database moved off the
     /// subtypes does not send every collection again.
     #[tokio::test]
     async fn a_cloud_row_under_the_subtype_name_is_not_rewritten() {
@@ -7855,12 +7855,17 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let ns = typed_local(dir.path()).await;
             let id = ns
-                .create_node(nodespace_core::Node::new(
-                    "collection".into(),
-                    "Team".into(),
-                    nodespace_sync::node_kinds::with_owner_person_id(&serde_json::json!({}), "p-1")
+                .maintaining_system_fields(
+                    ns.create_node(nodespace_core::Node::new(
+                        "collection".into(),
+                        "Team".into(),
+                        nodespace_sync::node_kinds::with_owner_person_id(
+                            &serde_json::json!({}),
+                            "p-1",
+                        )
                         .unwrap(),
-                ))
+                    )),
+                )
                 .await
                 .unwrap();
             // This device pushed it at its creation version; a write of the same text
@@ -7979,7 +7984,7 @@ mod tests {
 
     /// A collection made here, never pushed, goes out as `sync-collection` to a typed
     /// workspace and as `collection` to any other, with its owner in the bucket the workspace reads (`sync-collection.owner_person_id`)
-    /// and no `plugin:` key; locally it stays a `collection` and no schema is created.
+    /// and no state field; locally it stays a `collection` and no schema is created.
     #[tokio::test]
     async fn a_collection_goes_out_by_the_workspaces_type_name_with_its_owner_in_the_workspaces_bucket(
     ) {
@@ -7987,12 +7992,17 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let ns = typed_local(dir.path()).await;
             let id = ns
-                .create_node(nodespace_core::Node::new(
-                    "collection".into(),
-                    "Team".into(),
-                    nodespace_sync::node_kinds::with_owner_person_id(&serde_json::json!({}), "p-1")
+                .maintaining_system_fields(
+                    ns.create_node(nodespace_core::Node::new(
+                        "collection".into(),
+                        "Team".into(),
+                        nodespace_sync::node_kinds::with_owner_person_id(
+                            &serde_json::json!({}),
+                            "p-1",
+                        )
                         .unwrap(),
-                ))
+                    )),
+                )
                 .await
                 .unwrap();
             let script: Arc<CloudScript> = Arc::new(|method, path| match method {
@@ -8037,12 +8047,12 @@ mod tests {
                 "level {level}"
             );
             assert!(
-                !body["p_node"]["properties"].to_string().contains("plugin:"),
-                "level {level}: no plugin: key reaches the workspace"
+                body["p_node"]["properties"]["collection"]["owner_person_id"].is_null(),
+                "level {level}: the owner never rides in the core bucket on this path"
             );
             assert_eq!(
-                local.properties["collection"]["plugin:owner_person_id"], "p-1",
-                "the device keeps the plugin: key"
+                local.properties["collection"]["owner_person_id"], "p-1",
+                "the device keeps the state field"
             );
             for schema in ["sync-collection", "sync-person"] {
                 assert!(
@@ -8066,12 +8076,17 @@ mod tests {
         let make = |name: &'static str| {
             let ns = ns.clone();
             async move {
-                ns.create_node(nodespace_core::Node::new(
-                    "collection".into(),
-                    name.into(),
-                    nodespace_sync::node_kinds::with_owner_person_id(&serde_json::json!({}), "p-1")
+                ns.maintaining_system_fields(
+                    ns.create_node(nodespace_core::Node::new(
+                        "collection".into(),
+                        name.into(),
+                        nodespace_sync::node_kinds::with_owner_person_id(
+                            &serde_json::json!({}),
+                            "p-1",
+                        )
                         .unwrap(),
-                ))
+                    )),
+                )
                 .await
                 .unwrap()
             }
@@ -8104,15 +8119,17 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ns = typed_local(dir.path()).await;
         let person = ns
-            .create_node(nodespace_core::Node::new(
-                "person".into(),
-                String::new(),
-                nodespace_sync::node_kinds::with_auth_status(
-                    &serde_json::json!({ "person": { "first_name": "Ada" } }),
-                    "bound",
-                )
-                .unwrap(),
-            ))
+            .maintaining_system_fields(
+                ns.create_node(nodespace_core::Node::new(
+                    "person".into(),
+                    String::new(),
+                    nodespace_sync::node_kinds::with_auth_status(
+                        &serde_json::json!({ "person": { "first_name": "Ada" } }),
+                        "bound",
+                    )
+                    .unwrap(),
+                )),
+            )
             .await
             .unwrap();
         let script: Arc<CloudScript> = Arc::new(|method, path| match method {
@@ -12055,16 +12072,18 @@ mod tests {
         let sync_person = make("person", "").await;
         let note = make("text", "doc").await;
         let current = ns.get_node(&sync_person).await.unwrap().unwrap();
-        ns.update_node(
-            &current.id,
-            current.version,
-            nodespace_core::NodeUpdate {
-                properties: Some(
-                    nodespace_sync::node_kinds::with_auth_status(&current.properties, "bound")
-                        .unwrap(),
-                ),
-                ..Default::default()
-            },
+        ns.maintaining_system_fields(
+            ns.update_node(
+                &current.id,
+                current.version,
+                nodespace_core::NodeUpdate {
+                    properties: Some(
+                        nodespace_sync::node_kinds::with_auth_status(&current.properties, "bound")
+                            .unwrap(),
+                    ),
+                    ..Default::default()
+                },
+            ),
         )
         .await
         .unwrap();
@@ -15117,12 +15136,12 @@ mod tests {
         ))
         .await
         .unwrap();
-        ns.create_node(Node::new_with_id(
+        ns.maintaining_system_fields(ns.create_node(Node::new_with_id(
             MEMBER.into(),
             "person".into(),
             String::new(),
             nodespace_sync::node_kinds::with_auth_status(&serde_json::json!({}), "bound").unwrap(),
-        ))
+        )))
         .await
         .unwrap();
         ns
@@ -16368,7 +16387,7 @@ mod wire_shape_tests {
             "c1".into(),
             "collection".into(),
             "Mine".into(),
-            json!({ "collection": { "description": "d", "plugin:owner_person_id": "p-1" } }),
+            json!({ "collection": { "description": "d", "owner_person_id": "p-1" } }),
         );
         let legacy = probe(
             "sync-collection",
@@ -16376,18 +16395,18 @@ mod wire_shape_tests {
         );
         let plugin = probe(
             "collection",
-            json!({ "collection": { "description": "d", "plugin:owner_person_id": "p-1" } }),
+            json!({ "collection": { "description": "d", "owner_person_id": "p-1" } }),
         );
         assert!(cloud_row_matches(&legacy, &node));
         assert!(cloud_row_matches(&plugin, &node));
         let other_owner = probe(
             "collection",
-            json!({ "collection": { "description": "d", "plugin:owner_person_id": "p-2" } }),
+            json!({ "collection": { "description": "d", "owner_person_id": "p-2" } }),
         );
         assert!(!cloud_row_matches(&other_owner, &node));
         let other_text = probe(
             "collection",
-            json!({ "collection": { "description": "x", "plugin:owner_person_id": "p-1" } }),
+            json!({ "collection": { "description": "x", "owner_person_id": "p-1" } }),
         );
         assert!(!cloud_row_matches(&other_text, &node));
     }

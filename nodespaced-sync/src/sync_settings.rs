@@ -151,6 +151,8 @@ fn schema_params() -> Value {
             field("auth_status", "text"),
             field("bound_tenant_schema", "text"),
             field("bound_tenant_collection", "text"),
+            field("db_stamp", "text"),
+            field("db_generation", "number"),
         ]
     })
 }
@@ -204,6 +206,9 @@ async fn write_fields_once(
     let update = if node.node_type == SYNC_SETTINGS_TYPE {
         NodeUpdate::new()
     } else {
+        // Declare Sync's person/collection fields first: a refusal (a name clash)
+        // leaves the singleton as it was, so the database stays unbound.
+        crate::sync_types::declare_state_fields(ns).await?;
         ensure_schema(ns).await?;
         properties.insert(
             "required_extensions".to_string(),
@@ -335,8 +340,8 @@ pub async fn set_bound_tenant(
 
 /// The stamp this database carries for the sync state that tracks it (see
 /// [`nodespace_sync::state::SyncStateData::db_stamp`]), or `None` when it holds none.
-/// The field is written with the other Sync fields on the settings node; the subtype's
-/// schema need not declare it (a database created before it existed takes it too).
+/// The field is written with the other Sync fields on the settings node, and the subtype's
+/// schema declares it: core takes only the fields a type declares.
 pub async fn get_db_stamp(ns: &NodeService) -> Result<Option<String>, NodeServiceError> {
     Ok(read_field(ns, "db_stamp")
         .await?
@@ -730,6 +735,90 @@ mod tests {
             settings(&ns).await.properties[BASE_SETTINGS_TYPE]["required_extensions"],
             json!(["other", SYNC_EXTENSION_ID])
         );
+    }
+
+    /// The first Sync write declares Sync's two `system` fields on person and collection, in the
+    /// same step that adds `sync` to `required_extensions`.
+    #[tokio::test]
+    async fn the_first_write_declares_the_person_and_collection_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = node_service(dir.path().join("db")).await;
+        for schema in ["person", "collection"] {
+            let node = ns.get_schema_node(schema).await.unwrap().unwrap();
+            assert!(node.custom_fields.is_empty(), "{schema} before the bind");
+        }
+        set_sync_enabled(&ns, true).await.unwrap();
+        let person = ns.get_schema_node("person").await.unwrap().unwrap();
+        let collection = ns.get_schema_node("collection").await.unwrap().unwrap();
+        assert_eq!(
+            person
+                .custom_fields
+                .iter()
+                .map(|f| f.name.as_str())
+                .collect::<Vec<_>>(),
+            ["auth_status"]
+        );
+        assert_eq!(
+            collection
+                .custom_fields
+                .iter()
+                .map(|f| f.name.as_str())
+                .collect::<Vec<_>>(),
+            ["owner_person_id"]
+        );
+        assert!(
+            person
+                .custom_fields
+                .iter()
+                .chain(&collection.custom_fields)
+                .all(|f| f.protection
+                    == nodespace_core::models::schema::SchemaProtectionLevel::System)
+        );
+        // A second write declares nothing again.
+        set_sync_enabled(&ns, false).await.unwrap();
+        assert_eq!(
+            ns.get_schema_node("person")
+                .await
+                .unwrap()
+                .unwrap()
+                .custom_fields
+                .len(),
+            1
+        );
+    }
+
+    /// A database that already declares either name is not taken over: the write fails with the
+    /// clash reported, and the settings node is untouched (still a plain `database-settings`
+    /// node that requires no extension), so the database stays unbound.
+    #[tokio::test]
+    async fn a_name_clash_refuses_the_bind_and_leaves_the_database_unbound() {
+        for (schema, name) in [("person", "auth_status"), ("collection", "owner_person_id")] {
+            let dir = tempfile::tempdir().unwrap();
+            let ns = node_service(dir.path().join("db")).await;
+            nodespace_core::schema::handle_update_schema(
+                &ns,
+                json!({ "schema_id": schema, "add_fields": [{ "name": name, "type": "text" }] }),
+            )
+            .await
+            .unwrap();
+
+            let error = set_sync_enabled(&ns, true)
+                .await
+                .expect_err("a clash refuses the bind")
+                .to_string();
+            assert!(error.contains(name) && error.contains(schema), "{error}");
+            let node = settings(&ns).await;
+            assert_eq!(node.node_type, BASE_SETTINGS_TYPE, "still unbound");
+            assert!(
+                node.properties[BASE_SETTINGS_TYPE]["required_extensions"]
+                    .as_array()
+                    .is_none_or(|ids| !ids.contains(&json!(SYNC_EXTENSION_ID))),
+                "sync is not required: {}",
+                node.properties
+            );
+            assert!(get_bound_tenant(&ns).await.unwrap().is_none());
+            assert!(ns.get_node(SYNC_SETTINGS_TYPE).await.unwrap().is_none());
+        }
     }
 
     /// The subtype's schema is created, and creating it again is harmless.

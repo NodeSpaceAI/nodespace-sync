@@ -11,7 +11,7 @@
 //! The wire names are decided in one place, [`TypedWire::wire_type`]: a person is
 //! always `person` on the wire, and a collection (either name) is `sync-collection`
 //! when the cloud is typed-capable and `collection` otherwise. Every writer that sends a
-//! node row passes it through [`TypedWire::conform_row`], which also writes Sync's `plugin:` keys in the bucket
+//! node row passes it through [`TypedWire::conform_row`], which also writes Sync's state fields in the bucket
 //! the workspace reads them from ([`crate::node_kinds::properties_to_wire`]).
 
 use std::borrow::Cow;
@@ -28,7 +28,7 @@ use crate::node_kinds::{COLLECTION, PERSON, WIRE_SYNC_COLLECTION, WIRE_SYNC_PERS
 pub const REQUIRED_LEVEL: i64 = 1;
 
 /// The lowest `typed_wire_level()` at which the cloud reads the shape a device holds
-/// (the `plugin:` keys, the types `person` and `collection`, `sync.permission` alone).
+/// (the state fields, the types `person` and `collection`, `sync.permission` alone).
 pub const PLUGIN_LEVEL: i64 = 2;
 
 /// The shape Sync's per-node state takes on the wire for one workspace.
@@ -47,7 +47,7 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 /// private collection's owner in the place only such a workspace reads. An older answer
 /// is asked for again first, and when the workspace cannot be asked the write is sent in
 /// the legacy shape: a workspace taken back to level 1 (or one this session has lost
-/// touch with) would otherwise read a collection with a `plugin:` owner and no legacy one
+/// touch with) would otherwise read a collection with a declared owner and no legacy one
 /// as open to every member. The other writes carry no owner and do not wait for it.
 pub const ANSWER_TTL: Duration = Duration::from_secs(60);
 
@@ -222,7 +222,7 @@ impl TypedWire {
 
     /// `properties` as this workspace reads them: the legacy buckets at
     /// [`WireShape::Legacy`] ([`crate::node_kinds::properties_to_wire`]); at
-    /// [`WireShape::Plugin`] the `plugin:` keys in the type's own bucket, with no bucket
+    /// [`WireShape::Plugin`] the state fields in the type's own bucket, with no bucket
     /// of the subtypes left (a live one becomes the key, a retired mark is dropped:
     /// [`crate::node_kinds::properties_from_wire`]). Borrowed when nothing changes.
     fn properties_on_wire<'a>(shape: WireShape, properties: &'a Value) -> Cow<'a, Value> {
@@ -547,14 +547,14 @@ mod tests {
         assert!(!wire.is_typed());
     }
 
-    /// Sync's `plugin:` keys leave in the bucket the workspace reads, for a row and for a
+    /// Sync's state fields leave in the bucket the workspace reads, for a row and for a
     /// patch, whatever the capability says; a row without them is left as it is.
     #[test]
     fn a_row_and_a_patch_carry_the_plugin_keys_in_the_workspaces_bucket() {
         for wire in [TypedWire::default(), TypedWire::with_level(1)] {
             let row = json!({
                 "id": "c", "node_type": "collection", "content": "x",
-                "properties": { "collection": { "plugin:owner_person_id": "p-1" } }
+                "properties": { "collection": { "owner_person_id": "p-1" } }
             });
             let out = wire.conform_row(&row);
             assert_eq!(
@@ -569,10 +569,10 @@ mod tests {
                 out["properties"],
                 json!({ "sync-collection": { "owner_person_id": "p-1" } })
             );
-            assert!(row["properties"]["collection"]["plugin:owner_person_id"] == "p-1");
+            assert!(row["properties"]["collection"]["owner_person_id"] == "p-1");
             let patch = json!({
                 "node_type": "person",
-                "properties": { "person": { "plugin:auth_status": "bound" } }
+                "properties": { "person": { "auth_status": "bound" } }
             });
             assert_eq!(
                 wire.conform_patch(&patch)["properties"],
@@ -585,7 +585,7 @@ mod tests {
         let closed = TypedWire::default();
         let patch = json!({
             "node_type": "sync-collection",
-            "properties": { "collection": { "plugin:owner_person_id": "p-1" } }
+            "properties": { "collection": { "owner_person_id": "p-1" } }
         });
         let out = closed.conform_patch(&patch);
         assert!(out.get("node_type").is_none());
@@ -597,11 +597,11 @@ mod tests {
 
     // ---- the two wire shapes, by level (sync #1017, stage 1) ------------------------
 
-    /// What a device builds for a private collection: the owner as a `plugin:` key.
+    /// What a device builds for a private collection: the owner as a state field.
     fn device_private_collection() -> Value {
         json!({
             "id": "c1", "node_type": "collection", "content": "Mine",
-            "properties": { "collection": { "description": "d", "plugin:owner_person_id": "p-1" } }
+            "properties": { "collection": { "description": "d", "owner_person_id": "p-1" } }
         })
     }
 
@@ -637,7 +637,7 @@ mod tests {
     }
 
     /// The leak this change must never open: a workspace that reads the legacy shape takes
-    /// a collection with no legacy owner for an open one, so a `plugin:` owner must never
+    /// a collection with no legacy owner for an open one, so a declared owner must never
     /// reach it, on any write path, at any level below the plugin level.
     #[test]
     fn no_legacy_level_ever_puts_a_plugin_owner_on_the_wire() {
@@ -653,18 +653,18 @@ mod tests {
                 let row = json!({
                     "id": "n", "node_type": ty, "content": "x",
                     "properties": {
-                        "collection": { "plugin:owner_person_id": "p-1" },
-                        "person": { "plugin:auth_status": "bound" },
+                        "collection": { "owner_person_id": "p-1" },
+                        "person": { "auth_status": "bound" },
                     }
                 });
                 let sent = wire.conform_row(&row).to_string();
                 assert!(
-                    !sent.contains("plugin:owner_person_id"),
+                    !crate::node_kinds::state_in_core_bucket(&sent),
                     "{level} {ty}: {sent}"
                 );
                 let patch = wire.conform_patch(&row).to_string();
                 assert!(
-                    !patch.contains("plugin:owner_person_id"),
+                    !crate::node_kinds::state_in_core_bucket(&patch),
                     "{level} {ty}: {patch}"
                 );
             }
@@ -693,7 +693,7 @@ mod tests {
             assert_eq!(out["node_type"], "collection");
             assert_eq!(
                 out["properties"],
-                json!({ "collection": { "description": "d", "plugin:owner_person_id": "p-1" } })
+                json!({ "collection": { "description": "d", "owner_person_id": "p-1" } })
             );
             let sent = out.to_string();
             assert!(
@@ -722,7 +722,7 @@ mod tests {
         assert_eq!(out["node_type"], "person");
         assert_eq!(
             out["properties"],
-            json!({ "person": { "plugin:auth_status": "bound" } })
+            json!({ "person": { "auth_status": "bound" } })
         );
         // The marks a move leaves on a node that once held a subtype bucket are not sent:
         // a workspace that reads this shape refuses a write that carries the bucket.
@@ -742,7 +742,7 @@ mod tests {
         let out = wire.conform_row(&live).into_owned();
         assert_eq!(
             out["properties"],
-            json!({ "collection": { "plugin:owner_person_id": "p-9" } })
+            json!({ "collection": { "owner_person_id": "p-9" } })
         );
     }
 
@@ -755,7 +755,7 @@ mod tests {
         wire.record(&Probe::Unreachable("timeout".into()), "t");
         assert_eq!(wire.shape(), WireShape::Legacy);
         let sent = wire.conform_row(&device_private_collection()).to_string();
-        assert!(!sent.contains("plugin:owner_person_id"), "{sent}");
+        assert!(!crate::node_kinds::state_in_core_bucket(&sent), "{sent}");
 
         wire.record(&Probe::Level(PLUGIN_LEVEL), "t");
         assert_eq!(wire.shape(), WireShape::Plugin);
@@ -872,11 +872,13 @@ mod tests {
             legacy["properties"]["sync-collection"]["owner_person_id"],
             "p-1"
         );
-        assert!(!legacy.to_string().contains("plugin:owner_person_id"));
+        assert!(!crate::node_kinds::state_in_core_bucket(
+            &legacy.to_string()
+        ));
         let patch = wire
             .conform_patch_as(WireShape::Legacy, &device)
             .into_owned();
-        assert!(!patch.to_string().contains("plugin:owner_person_id"));
+        assert!(!crate::node_kinds::state_in_core_bucket(&patch.to_string()));
         let edge = json!({ "relationship_type": "member_of",
             "properties": { "permission": "modify", "sync": { "permission": "modify" } } });
         assert!(matches!(

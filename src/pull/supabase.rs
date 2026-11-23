@@ -78,7 +78,7 @@ impl SupabaseNode {
     ///
     /// The node is the way a device holds the row (sync#992): the workspace's
     /// `sync-person` / `sync-collection` is the core type, and the field of its bucket
-    /// is the `plugin:` key of the core type's bucket.
+    /// is the state field of the core type's bucket.
     pub fn to_core_node(&self) -> Node {
         // TEXT id columns: `nodes.id` IS the local id (date page `2026-06-08`,
         // core-schema slug, or UUID) — no `__sym_id` restore (ADR-037).
@@ -181,7 +181,7 @@ impl RemoteApply {
     /// row itself, or an edge with it at either end? A node row that names an owner counts
     /// too, whatever its id: that owner marker is what makes a collection private. The
     /// owner is read in either shape the workspace can hold: the `owner_person_id` of the
-    /// `sync-collection` field group, or the `plugin:owner_person_id` key of the
+    /// `sync-collection` field group, or the `owner_person_id` key of the
     /// `collection` bucket (present and not JSON null). A typed collection with an empty or ownerless group is an ordinary shared
     /// collection and is applied. A local store that does not register the
     /// sync-collection type cannot hold it, so such a row is never applied (the owner's
@@ -752,7 +752,7 @@ mod tests {
             let core = node.to_core_node();
             assert_eq!(core.node_type, "collection", "{wire_name}");
             assert_eq!(
-                core.properties["collection"]["plugin:owner_person_id"], "p-1",
+                core.properties["collection"]["owner_person_id"], "p-1",
                 "{wire_name}"
             );
         }
@@ -812,7 +812,7 @@ mod tests {
     }
 
     /// A workspace that reads the shape a device holds names a private collection's owner
-    /// as a `plugin:` key of the `collection` bucket. The row is as private as one that
+    /// as a state field of the `collection` bucket. The row is as private as one that
     /// names it in the legacy bucket: an admin can read another member's private row, and
     /// applying it here would show it on this device.
     #[test]
@@ -828,23 +828,21 @@ mod tests {
         for ty in ["collection", "sync-collection"] {
             let private = |props: Value| node(ty, props).concerns_private_collection(Some("mine"));
             assert!(private(
-                json!({ "collection": { "plugin:owner_person_id": "someone" } })
+                json!({ "collection": { "owner_person_id": "someone" } })
             ));
             // The same test as the cloud's: any value but JSON null names an owner.
             for owner in [json!(""), json!("  "), json!(7), json!(true)] {
                 assert!(
-                    private(json!({ "collection": { "plugin:owner_person_id": owner } })),
+                    private(json!({ "collection": { "owner_person_id": owner } })),
                     "{ty} {owner}"
                 );
             }
             assert!(!private(
-                json!({ "collection": { "plugin:owner_person_id": null } })
+                json!({ "collection": { "owner_person_id": null } })
             ));
             assert!(!private(json!({ "collection": { "description": "d" } })));
             assert!(!private(json!({ "collection": "x" })));
-            assert!(!private(
-                json!({ "person": { "plugin:owner_person_id": "x" } })
-            ));
+            assert!(!private(json!({ "person": { "owner_person_id": "x" } })));
             assert!(private(
                 json!({ "sync-collection": { "owner_person_id": "someone" } })
             ));
@@ -875,7 +873,7 @@ mod tests {
         .to_core_node();
         let plugin = row(
             "collection",
-            json!({ "collection": { "description": "d", "plugin:owner_person_id": "p-1" } }),
+            json!({ "collection": { "description": "d", "owner_person_id": "p-1" } }),
         )
         .to_core_node();
         assert_eq!(legacy.node_type, "collection");
@@ -883,14 +881,10 @@ mod tests {
         assert_eq!(legacy.properties, plugin.properties);
         assert_eq!(
             plugin.properties,
-            json!({ "collection": { "description": "d", "plugin:owner_person_id": "p-1" } })
+            json!({ "collection": { "description": "d", "owner_person_id": "p-1" } })
         );
-        let person = row(
-            "person",
-            json!({ "person": { "plugin:auth_status": "bound" } }),
-        )
-        .to_core_node();
-        assert_eq!(person.properties["person"]["plugin:auth_status"], "bound");
+        let person = row("person", json!({ "person": { "auth_status": "bound" } })).to_core_node();
+        assert_eq!(person.properties["person"]["auth_status"], "bound");
     }
 
     /// A change on the settings node, or on a `has_role` edge or an edge with the
@@ -949,7 +943,7 @@ mod tests {
 
     /// A row of the workspace is read into the node a device holds (sync#992): its
     /// subtype name is the core type, and the field of its subtype bucket is the
-    /// `plugin:` key of the core bucket.
+    /// state field of the core bucket.
     #[test]
     fn a_workspace_row_is_read_as_the_core_type_with_plugin_keys() {
         let node = |node_type: &str, props: Value| {
@@ -966,7 +960,7 @@ mod tests {
         assert_eq!(coll.node_type, "collection");
         assert_eq!(
             coll.properties,
-            json!({ "collection": { "description": "d", "plugin:owner_person_id": "p-1" } })
+            json!({ "collection": { "description": "d", "owner_person_id": "p-1" } })
         );
         let person = node(
             "person",
@@ -975,7 +969,7 @@ mod tests {
         assert_eq!(person.node_type, "person");
         assert_eq!(
             person.properties,
-            json!({ "person": { "plugin:auth_status": "bound" } })
+            json!({ "person": { "auth_status": "bound" } })
         );
         let text = node("text", json!({ "text": { "x": 1 } }));
         assert_eq!(text.node_type, "text");

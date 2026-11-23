@@ -126,23 +126,35 @@ The daemon composes core through `DaemonExtensions` (`nodespaced-sync/src/sync_s
 - The settings node and its `has_role` edge never leave the device: `nodespace_sync::device_local`
   defines the rule, and every push and pull path asks it.
 
-### Person and collection state is `plugin:` keys on core's types (ADR-105)
+### Person and collection state is two declared `system` custom fields on core's types (ADR-112 section 12)
 
 A person is a `person` and a collection is a `collection`, bound or not; binding retypes nothing. Sync's
-per-node state is stored under the `plugin:` prefix in the core type's own bucket, undeclared:
-`plugin:auth_status` (`local`/`bound`) on a person and `plugin:owner_person_id` on a collection
-(`src/node_kinds.rs`: the key names, `with_auth_status`/`with_owner_person_id`, which refuse a value outside the
-vocabulary, and the readers). The `sync-person`/`sync-collection` schemas, behaviours, `normalize`,
-`RetypeBeforePush` and `local_type_for_cloud` are gone (`nodespaced-sync/src/sync_types.rs` keeps only the
-`member_of` edge field and the one-time move below).
+per-node state is declared on core's own schemas, in `custom_fields` with `protection: system`, and stored
+under the bare names in the core type's own bucket: `auth_status` (enum `local`/`bound`) in
+`properties.person` and `owner_person_id` in `properties.collection`. No prefixed key exists anywhere.
+
+- **Declared at bind.** The first Sync write (`sync_settings::write_fields_once`, the one that adds `sync` to
+  `required_extensions`) calls `sync_types::declare_state_fields` BEFORE it retypes the settings node, through core's
+  `schema::declare_system_custom_fields`. A name the database already declares on either type is refused by core;
+  the error names it, the write fails, and the database stays unbound. Declaring again is a no-op. Nothing removes
+  the declarations (binding is one-way).
+- **Written through core's path for `system` fields.** Core refuses a `system` field's value from any write outside
+  `NodeService::maintaining_system_fields(..)`. Every write of Sync that carries a peer's row or Sync's own state
+  (`cloud_sync/apply.rs`: the seeded-root `bulk_update`, `update_node`, `create_node`, the page's `bulk_create` and
+  `bulk_update`; `sync_types::convert_node`) wraps exactly that one write in it. Never wrap a callback, a loop over
+  user code or anything that takes a user's input; the agent, the UI and the CLI must stay refused (core #4336).
+- `src/node_kinds.rs` holds the key names (`AUTH_STATUS`, `OWNER_PERSON_ID`), `with_auth_status` /
+  `with_owner_person_id` (which refuse a value outside the vocabulary) and the readers. The `sync-person` /
+  `sync-collection` schemas, behaviours, `normalize`, `RetypeBeforePush` and `local_type_for_cloud` are gone
+  (`nodespaced-sync/src/sync_types.rs` keeps the declarations, the `member_of` edge field and the one-time move below).
 
 - The workspace's tenant schema still reads the owner as `properties.sync-collection.owner_person_id` (its access
   rules key on it) and names the kinds `sync-person`/`sync-collection`. `node_kinds::properties_to_wire` /
   `properties_from_wire` convert at the device boundary and are the only code that names those: `node_row`
   (every push row), `TypedWire::conform_row`/`conform_patch`, `SupabaseNode::to_core_node` (every pull) and the
-  content fingerprint. Delete them when the workspace accepts the `plugin:` keys.
+  content fingerprint. Delete them when the workspace reads the bare keys (the wire flip, #1009).
 - `sync_types::migrate_legacy_subtypes` (session start, any database) moves a database that ran the subtype
-  version: each `sync-collection`/`sync-person` node becomes `collection`/`person` with the `plugin:` key, a node
+  version: each `sync-collection`/`sync-person` node becomes `collection`/`person` with the declared field, a node
   the cloud holds with nothing to push is recorded as converged, and the two legacy schemas are deleted once no
   node of their type is left. Until then the legacy schema ids stay device-local
   (`device_local::LEGACY_EXTENSION_SCHEMA_IDS`).

@@ -2657,6 +2657,7 @@ mod tests {
                 .map_err(|e| e.to_string())
                 .unwrap(),
         ));
+        crate::sync_types::declare_state_fixture(&ns).await;
         let place = |id: &str, ty: &str, parent: Option<&str>| nodespace_core::CreateNodeParams {
             id: Some(id.to_string()),
             node_type: ty.to_string(),
@@ -2785,6 +2786,7 @@ mod tests {
                 .map_err(|e| e.to_string())
                 .unwrap(),
         ));
+        crate::sync_types::declare_state_fixture(&ns).await;
         (ns, dir)
     }
 
@@ -2914,6 +2916,7 @@ mod tests {
                 .map_err(|e| e.to_string())
                 .unwrap(),
         ));
+        crate::sync_types::declare_state_fixture(&ns).await;
         let place = |id: &str, ty: &str, parent: Option<&str>| nodespace_core::CreateNodeParams {
             id: Some(id.to_string()),
             node_type: ty.to_string(),
@@ -2980,6 +2983,7 @@ mod tests {
                 .map_err(|e| e.to_string())
                 .unwrap(),
         ));
+        crate::sync_types::declare_state_fixture(&ns).await;
 
         // collection → child → grandchild, linked by has_child edges.
         let mk = |id: &str, content: &str| {
@@ -3078,6 +3082,7 @@ mod tests {
                 .map_err(|e| e.to_string())
                 .unwrap(),
         ));
+        crate::sync_types::declare_state_fixture(&ns).await;
 
         let body = r#"{"code":"42501","message":"cannot delete a node you cannot access","hint":"access_refused"}"#;
         let (addr, mut req_rx) = mock_postgrest(http_response("403 Forbidden", body)).await;
@@ -3170,6 +3175,7 @@ mod tests {
                 .map_err(|e| e.to_string())
                 .unwrap(),
         ));
+        crate::sync_types::declare_state_fixture(&ns).await;
 
         let body = r#"{"code":"42501","message":"cannot delete a node you cannot access","hint":"access_refused"}"#;
         let (addr, _req_rx) = mock_postgrest(http_response("403 Forbidden", body)).await;
@@ -3355,6 +3361,7 @@ mod tests {
                 .map_err(|e| e.to_string())
                 .unwrap(),
         ));
+        crate::sync_types::declare_state_fixture(&ns).await;
 
         // Local state left by a prior online session: a collection subtree we still
         // hold locally and still show as a member of.
@@ -3457,6 +3464,7 @@ mod tests {
         let ns = Arc::new(nodespace_sync::echo::replicated_apply_service(
             &NodeService::new(&mut store).await.unwrap(),
         ));
+        crate::sync_types::declare_state_fixture(&ns).await;
         let sync_state = Arc::new(Mutex::new(
             SyncStateManager::load(dir.path().join("state.json")).unwrap(),
         ));
@@ -3561,6 +3569,7 @@ mod tests {
         let ns = Arc::new(nodespace_sync::echo::replicated_apply_service(
             &NodeService::new(&mut store).await.unwrap(),
         ));
+        crate::sync_types::declare_state_fixture(&ns).await;
         for (id, content) in [(REPLAY_PARENT, "parent"), (REPLAY_SIBLING, "sibling")] {
             ns.create_node(Node::new_with_id(
                 id.into(),
@@ -4611,6 +4620,7 @@ mod tests {
             .await
             .unwrap(),
         ));
+        crate::sync_types::declare_state_fixture(&ns).await;
         let sync_state = Arc::new(Mutex::new(
             SyncStateManager::load(dir.join("state.json")).unwrap(),
         ));

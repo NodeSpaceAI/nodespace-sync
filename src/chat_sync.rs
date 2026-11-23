@@ -210,12 +210,12 @@ impl PreferenceClient {
                 .get("is_deleted")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
-            // The owner as the workspace holds it: the `plugin:` key of the `collection`
+            // The owner as the workspace holds it: the state field of the `collection`
             // bucket (a workspace that reads the shape a device holds), or the field of
             // the legacy `sync-collection` bucket. A row never names both at once: the
             // workspace refuses a legacy-shaped write once it reads the other shape.
             owner_person_id: r
-                .pointer("/properties/collection/plugin:owner_person_id")
+                .pointer("/properties/collection/owner_person_id")
                 .or_else(|| r.pointer("/properties/sync-collection/owner_person_id"))
                 .and_then(Value::as_str)
                 .map(str::to_string),
@@ -985,8 +985,8 @@ mod tests {
     }
 
     /// A workspace that reads the shape a device holds is sent the private collection as
-    /// a `collection` with the owner as a `plugin:` key, and nothing of the legacy shape;
-    /// a workspace that reads the legacy shape is never sent the `plugin:` key.
+    /// a `collection` with the owner as a state field, and nothing of the legacy shape;
+    /// a workspace that reads the legacy shape is never sent the state field.
     #[tokio::test]
     async fn the_private_collection_follows_the_shape_the_workspace_reads() {
         for level in [1, 2] {
@@ -1008,7 +1008,7 @@ mod tests {
                 assert_eq!(body["node_type"], "collection");
                 assert_eq!(
                     body["properties"],
-                    json!({ "collection": { "plugin:owner_person_id": "person-a" } })
+                    json!({ "collection": { "owner_person_id": "person-a" } })
                 );
                 assert!(
                     !seen[0].body.contains("sync-collection"),
@@ -1021,7 +1021,11 @@ mod tests {
                     body["properties"]["sync-collection"]["owner_person_id"],
                     "person-a"
                 );
-                assert!(!seen[0].body.contains("plugin:"), "{}", seen[0].body);
+                assert!(
+                    body["properties"]["collection"].is_null(),
+                    "{}",
+                    seen[0].body
+                );
             }
         }
     }
@@ -1037,8 +1041,7 @@ mod tests {
                 r#"[{{"node_type":"collection","version":1,"created_by":"{by}","is_deleted":false,"properties":{props}}}]"#
             )
         };
-        let plugin =
-            |owner: &str| format!(r#"{{"collection":{{"plugin:owner_person_id":"{owner}"}}}}"#);
+        let plugin = |owner: &str| format!(r#"{{"collection":{{"owner_person_id":"{owner}"}}}}"#);
         let legacy =
             |owner: &str| format!(r#"{{"sync-collection":{{"owner_person_id":"{owner}"}}}}"#);
         for (found, expect_ok) in [

@@ -1128,6 +1128,8 @@ mod tests {
                     .map_err(|e| e.to_string())
                     .unwrap(),
             ));
+            crate::sync_types::declare_state_fixture(&ns).await;
+            crate::sync_types::declare_test_fields(&ns).await;
             let state = Arc::new(Mutex::new(
                 SyncStateManager::load(dir.path().join("state.json")).unwrap(),
             ));
@@ -2468,7 +2470,7 @@ mod tests {
         db.add_with(
             "mine",
             "a note I wrote after the cloud stopped taking my writes",
-            serde_json::json!({"custom:mood": "tired"}),
+            serde_json::json!({"mood": "tired"}),
         )
         .await;
         db.child_of("mine", "ws-parent").await;
@@ -2496,7 +2498,7 @@ mod tests {
             n.content,
             "a note I wrote after the cloud stopped taking my writes"
         );
-        assert_eq!(n.properties["text"]["custom:mood"], "tired");
+        assert_eq!(n.properties["text"]["mood"], "tired");
         assert_eq!(n.parent_id.as_deref(), Some(uid("ws-parent").as_str()));
         assert_eq!(n.reason, UnsyncedReason::NeverSynced);
         assert_eq!(n.workspace.as_deref(), Some("Acme"));

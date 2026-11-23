@@ -2,14 +2,15 @@
 //! (sync#992, ADR-105).
 //!
 //! On a device a person is a `person` and a collection is a `collection`, before and
-//! after a database is bound. Sync's state on them lives under the `plugin:` prefix:
-//! `plugin:auth_status` in a person's `person` bucket and `plugin:owner_person_id` in a
-//! collection's `collection` bucket ([`PLUGIN_AUTH_STATUS`], [`PLUGIN_OWNER_PERSON_ID`]).
+//! after a database is bound. Sync's state on them is two declared `system` custom fields
+//! (ADR-112 section 12), stored under their bare names:
+//! `auth_status` in a person's `person` bucket and `owner_person_id` in a
+//! collection's `collection` bucket ([`AUTH_STATUS`], [`OWNER_PERSON_ID`]).
 //!
 //! The workspace's tenant schema still reads that state, and names the two kinds, in
 //! the shape of ADR-083: a type `sync-person` / `sync-collection` and a bucket of the
 //! same name (`properties.sync-collection.owner_person_id`), which its access rules key
-//! on. Until the workspace accepts the `plugin:` keys, this module is the one place
+//! on. Until the workspace accepts the state fields, this module is the one place
 //! that knows both shapes: [`properties_to_wire`] and [`properties_from_wire`] convert
 //! a node's properties at the device boundary, and nothing else in Sync names the
 //! workspace's subtypes. Delete the conversion with the workspace's change.
@@ -30,10 +31,10 @@ pub const COLLECTION: &str = "collection";
 pub const WIRE_SYNC_COLLECTION: &str = "sync-collection";
 
 /// The key of a person's Sync state: `local` or `bound`.
-pub const PLUGIN_AUTH_STATUS: &str = "plugin:auth_status";
+pub const AUTH_STATUS: &str = "auth_status";
 
 /// The key of a collection's owner: the person a private collection belongs to.
-pub const PLUGIN_OWNER_PERSON_ID: &str = "plugin:owner_person_id";
+pub const OWNER_PERSON_ID: &str = "owner_person_id";
 
 /// Every type name of the person kind, as a row of the workspace can carry it.
 pub const PERSON_KINDS: [&str; 2] = [PERSON, WIRE_SYNC_PERSON];
@@ -78,40 +79,38 @@ pub fn is_owner_person_id(value: &Value) -> bool {
     value.as_str().is_some_and(|s| !s.trim().is_empty())
 }
 
-/// `properties` with the person's `plugin:auth_status` set to `status` in the `person`
+/// `properties` with the person's `auth_status` set to `status` in the `person`
 /// bucket, other keys kept. A status outside `local`/`bound` is refused: the key is
 /// stored undeclared, so this is where its vocabulary is held.
 pub fn with_auth_status(properties: &Value, status: &str) -> Result<Value, String> {
     if !is_auth_status(&Value::String(status.to_string())) {
         return Err(format!(
-            "Invalid {PLUGIN_AUTH_STATUS} {status:?}: must be one of local, bound"
+            "Invalid {AUTH_STATUS} {status:?}: must be one of local, bound"
         ));
     }
-    with_plugin_key(
+    with_state_key(
         properties,
         PERSON,
-        PLUGIN_AUTH_STATUS,
+        AUTH_STATUS,
         Value::String(status.to_string()),
     )
 }
 
-/// `properties` with the collection's `plugin:owner_person_id` set to `owner` in the
+/// `properties` with the collection's `owner_person_id` set to `owner` in the
 /// `collection` bucket, other keys kept. An empty owner is refused.
 pub fn with_owner_person_id(properties: &Value, owner: &str) -> Result<Value, String> {
     if owner.trim().is_empty() {
-        return Err(format!(
-            "{PLUGIN_OWNER_PERSON_ID} must be a non-empty string"
-        ));
+        return Err(format!("{OWNER_PERSON_ID} must be a non-empty string"));
     }
-    with_plugin_key(
+    with_state_key(
         properties,
         COLLECTION,
-        PLUGIN_OWNER_PERSON_ID,
+        OWNER_PERSON_ID,
         Value::String(owner.to_string()),
     )
 }
 
-fn with_plugin_key(
+fn with_state_key(
     properties: &Value,
     bucket: &str,
     key: &str,
@@ -133,11 +132,41 @@ fn with_plugin_key(
     Ok(owned)
 }
 
+/// Is `key` the field Sync declares in `bucket` (`auth_status` in `person`,
+/// `owner_person_id` in `collection`)?
+pub fn is_sync_state_key(bucket: &str, key: &str) -> bool {
+    STATE_FIELDS
+        .iter()
+        .any(|f| f.core_bucket == bucket && f.state_key == key)
+}
+
+/// Test helper: does any object in the JSON `text` (a row, a patch, a request body) hold Sync's
+/// state in the place a device holds it: `owner_person_id` in a `collection` bucket or
+/// `auth_status` in a `person` bucket? The legacy wire shape holds the same values in the
+/// `sync-collection` / `sync-person` buckets, which this does not count.
+#[cfg(test)]
+pub(crate) fn state_in_core_bucket(text: &str) -> bool {
+    fn walk(v: &Value) -> bool {
+        match v {
+            Value::Object(m) => {
+                STATE_FIELDS.iter().any(|f| {
+                    m.get(f.core_bucket)
+                        .and_then(Value::as_object)
+                        .is_some_and(|b| b.contains_key(f.state_key))
+                }) || m.values().any(walk)
+            }
+            Value::Array(a) => a.iter().any(walk),
+            _ => false,
+        }
+    }
+    walk(&serde_json::from_str::<Value>(text).expect("a JSON body"))
+}
+
 /// The person's `auth_status` (`local` or `bound`), when it carries a usable one.
 pub fn auth_status_of(properties: &Value) -> Option<&str> {
     properties
         .get(PERSON)?
-        .get(PLUGIN_AUTH_STATUS)
+        .get(AUTH_STATUS)
         .filter(|v| is_auth_status(v))?
         .as_str()
 }
@@ -146,7 +175,7 @@ pub fn auth_status_of(properties: &Value) -> Option<&str> {
 pub fn owner_person_id_of(properties: &Value) -> Option<&str> {
     properties
         .get(COLLECTION)?
-        .get(PLUGIN_OWNER_PERSON_ID)
+        .get(OWNER_PERSON_ID)
         .filter(|v| is_owner_person_id(v))?
         .as_str()
         .map(str::trim)
@@ -162,7 +191,7 @@ pub fn names_an_owner_on_wire(properties: &Value) -> bool {
             .and_then(|b| b.get(key))
             .is_some_and(|o| !o.is_null())
     };
-    present(WIRE_SYNC_COLLECTION, "owner_person_id") || present(COLLECTION, PLUGIN_OWNER_PERSON_ID)
+    present(WIRE_SYNC_COLLECTION, "owner_person_id") || present(COLLECTION, OWNER_PERSON_ID)
 }
 
 /// `properties` in the one shape two rows are compared in, whichever shape each came in
@@ -181,9 +210,9 @@ fn is_retired(value: &Value) -> bool {
 
 /// One field of Sync's per-node state and where the workspace keeps it.
 struct StateField {
-    /// The core bucket the `plugin:` key lives in, on a device.
+    /// The core bucket the state field lives in, on a device.
     core_bucket: &'static str,
-    plugin_key: &'static str,
+    state_key: &'static str,
     /// The workspace's bucket and field for the same value.
     wire_bucket: &'static str,
     wire_field: &'static str,
@@ -193,23 +222,23 @@ struct StateField {
 const STATE_FIELDS: [StateField; 2] = [
     StateField {
         core_bucket: PERSON,
-        plugin_key: PLUGIN_AUTH_STATUS,
+        state_key: AUTH_STATUS,
         wire_bucket: WIRE_SYNC_PERSON,
         wire_field: "auth_status",
         usable: is_auth_status,
     },
     StateField {
         core_bucket: COLLECTION,
-        plugin_key: PLUGIN_OWNER_PERSON_ID,
+        state_key: OWNER_PERSON_ID,
         wire_bucket: WIRE_SYNC_COLLECTION,
         wire_field: "owner_person_id",
         usable: is_owner_person_id,
     },
 ];
 
-/// `properties` with Sync's `plugin:` keys written the way the workspace reads them: a
-/// usable `plugin:auth_status` / `plugin:owner_person_id` becomes the field of the
-/// `sync-person` / `sync-collection` bucket, and the `plugin:` key is removed from its
+/// `properties` with Sync's state fields written the way the workspace reads them: a
+/// usable `auth_status` / `owner_person_id` becomes the field of the
+/// `sync-person` / `sync-collection` bucket, and the state field is removed from its
 /// core bucket (the bucket too, when nothing else is in it). An unusable value is not
 /// sent. A bucket of the workspace's that holds `null` is the mark [`retire_wire_buckets`]
 /// leaves on a node that once held one: it is dropped. Borrowed when there is nothing to
@@ -219,7 +248,7 @@ pub fn properties_to_wire(properties: &Value) -> Cow<'_, Value> {
         properties
             .get(f.core_bucket)
             .and_then(Value::as_object)
-            .is_some_and(|b| b.contains_key(f.plugin_key))
+            .is_some_and(|b| b.contains_key(f.state_key))
     };
     let retired = |f: &StateField| properties.get(f.wire_bucket).is_some_and(is_retired);
     if !STATE_FIELDS.iter().any(|f| has_key(f) || retired(f)) {
@@ -239,7 +268,7 @@ pub fn properties_to_wire(properties: &Value) -> Cow<'_, Value> {
         let taken = map
             .get_mut(f.core_bucket)
             .and_then(Value::as_object_mut)
-            .and_then(|b| b.remove(f.plugin_key));
+            .and_then(|b| b.remove(f.state_key));
         if map
             .get(f.core_bucket)
             .and_then(Value::as_object)
@@ -264,7 +293,7 @@ pub fn properties_to_wire(properties: &Value) -> Cow<'_, Value> {
 
 /// Mark in `new` every bucket of the workspace's that `existing` holds and `new` does not
 /// as retired (`null`). Core merges a property write into the stored properties and has
-/// no way to remove a key, so a node moved from a subtype's bucket to the `plugin:` key
+/// no way to remove a key, so a node moved from a subtype's bucket to the state field
 /// would otherwise keep the old bucket beside the new key, and a later change of the key
 /// would leave the two disagreeing. A retired bucket is inert: [`properties_to_wire`]
 /// drops it and the content digest ignores it. The write also carries the core bucket
@@ -299,7 +328,7 @@ pub fn retire_wire_buckets(existing: &Value, new: &mut Value) {
 }
 
 /// `properties` of a row of the workspace as a device holds them: the usable field of a
-/// `sync-person` / `sync-collection` bucket becomes the `plugin:` key of the core
+/// `sync-person` / `sync-collection` bucket becomes the state field of the core
 /// bucket, and the bucket is removed (its other keys are the workspace's, kept by the
 /// push, which puts the workspace's own keys back before a write). Borrowed when there
 /// is no such bucket.
@@ -324,7 +353,7 @@ pub fn properties_from_wire(properties: &Value) -> Cow<'_, Value> {
                 .entry(f.core_bucket)
                 .or_insert_with(|| Value::Object(Map::new()));
             if let Some(bucket) = bucket.as_object_mut() {
-                bucket.insert(f.plugin_key.to_string(), value);
+                bucket.insert(f.state_key.to_string(), value);
             }
         }
     }
@@ -439,11 +468,11 @@ mod tests {
     }
 
     #[test]
-    fn plugin_keys_become_the_workspaces_bucket_on_the_way_out() {
+    fn state_keys_become_the_workspaces_bucket_on_the_way_out() {
         use serde_json::json;
         let local = json!({
-            "collection": { "description": "d", PLUGIN_OWNER_PERSON_ID: "p-1" },
-            "person": { PLUGIN_AUTH_STATUS: "bound", "first_name": "Ada" },
+            "collection": { "description": "d", OWNER_PERSON_ID: "p-1" },
+            "person": { AUTH_STATUS: "bound", "first_name": "Ada" },
         });
         assert_eq!(
             *properties_to_wire(&local),
@@ -455,7 +484,7 @@ mod tests {
             })
         );
         // A core bucket left empty goes with its key; idempotent; borrowed when nothing to do.
-        let only = json!({ "collection": { PLUGIN_OWNER_PERSON_ID: "p-1" } });
+        let only = json!({ "collection": { OWNER_PERSON_ID: "p-1" } });
         let wire = properties_to_wire(&only).into_owned();
         assert_eq!(
             wire,
@@ -464,22 +493,21 @@ mod tests {
         assert!(matches!(properties_to_wire(&wire), Cow::Borrowed(_)));
         // An unusable value is not sent, and its key never reaches the workspace.
         for bad in [json!(null), json!("  "), json!(3)] {
-            let local =
-                json!({ "collection": { PLUGIN_OWNER_PERSON_ID: bad, "description": "d" } });
+            let local = json!({ "collection": { OWNER_PERSON_ID: bad, "description": "d" } });
             assert_eq!(
                 *properties_to_wire(&local),
                 json!({ "collection": { "description": "d" } })
             );
         }
         assert_eq!(
-            *properties_to_wire(&json!({ "person": { PLUGIN_AUTH_STATUS: "connected" } })),
+            *properties_to_wire(&json!({ "person": { AUTH_STATUS: "connected" } })),
             json!({})
         );
         assert_eq!(*properties_to_wire(&json!(null)), json!(null));
     }
 
     #[test]
-    fn the_workspaces_bucket_becomes_plugin_keys_on_the_way_in() {
+    fn the_workspaces_bucket_becomes_state_keys_on_the_way_in() {
         use serde_json::json;
         let wire = json!({
             "collection": { "description": "d" },
@@ -489,8 +517,8 @@ mod tests {
         assert_eq!(
             *properties_from_wire(&wire),
             json!({
-                "collection": { "description": "d", PLUGIN_OWNER_PERSON_ID: "p-1" },
-                "person": { PLUGIN_AUTH_STATUS: "bound" },
+                "collection": { "description": "d", OWNER_PERSON_ID: "p-1" },
+                "person": { AUTH_STATUS: "bound" },
             })
         );
         // An unusable field and an empty bucket leave no key and no bucket.
@@ -509,7 +537,7 @@ mod tests {
         let plain = json!({ "collection": { "description": "d" } });
         assert!(matches!(properties_from_wire(&plain), Cow::Borrowed(_)));
         // Round trip.
-        let local = json!({ "collection": { "description": "d", PLUGIN_OWNER_PERSON_ID: "p-1" } });
+        let local = json!({ "collection": { "description": "d", OWNER_PERSON_ID: "p-1" } });
         assert_eq!(*properties_from_wire(&properties_to_wire(&local)), local);
     }
 
@@ -530,11 +558,11 @@ mod tests {
         assert_eq!(owner_person_id_of(&c), Some("p-1"));
         assert!(with_auth_status(&json!(3), "bound").is_err());
         assert_eq!(
-            auth_status_of(&json!({ "person": { PLUGIN_AUTH_STATUS: "x" } })),
+            auth_status_of(&json!({ "person": { AUTH_STATUS: "x" } })),
             None
         );
         assert_eq!(
-            owner_person_id_of(&json!({ "collection": { PLUGIN_OWNER_PERSON_ID: "" } })),
+            owner_person_id_of(&json!({ "collection": { OWNER_PERSON_ID: "" } })),
             None
         );
     }
@@ -573,7 +601,8 @@ mod tests {
             "collection": { "description": "d" },
             "sync-collection": { "owner_person_id": "p-1" }
         });
-        let plugin = serde_json::json!({ "collection": { "description": "d", "plugin:owner_person_id": "p-1" } });
+        let plugin =
+            serde_json::json!({ "collection": { "description": "d", "owner_person_id": "p-1" } });
         assert_eq!(canonical_properties(&legacy), canonical_properties(&plugin));
         assert_eq!(
             canonical_properties(&canonical_properties(&plugin)),
@@ -591,10 +620,10 @@ mod tests {
         assert!(names_an_owner_on_wire(&plugin));
         assert!(!names_an_owner_on_wire(&retired));
         assert!(!names_an_owner_on_wire(
-            &serde_json::json!({ "collection": { "plugin:owner_person_id": null } })
+            &serde_json::json!({ "collection": { "owner_person_id": null } })
         ));
         assert!(!names_an_owner_on_wire(
-            &serde_json::json!({ "person": { "plugin:owner_person_id": "p" } })
+            &serde_json::json!({ "person": { "owner_person_id": "p" } })
         ));
     }
 }

@@ -689,7 +689,7 @@ let privateCollection = "", cloudOnlyChat = "";
 await step("10f", "'Sync AI chats' is off by default for M: the private collection exists, the preference row does not say on, turning on needs the confirmed count, and the cloud's own chat (written while off) is not pulled", "sync", async () => {
   if (!mHasNode) throw new Blocked("M never pulled the shared node (step 10)", "sync");
   const info = await until("M's setting read from the workspace", async () => { const i = await chatSyncOf(dM); return i.value === "OFF" && i.privateCollectionReady ? i : null; }, 90000, 1000);
-  const [pc] = await q(`select n.id from ${SCHEMA}.nodes n join ${SCHEMA}.auth_identities a on a.person_node_id = coalesce(n.properties->'collection'->>'plugin:owner_person_id', n.properties->'sync-collection'->>'owner_person_id') where a.supabase_uid = $1 and n.node_type in ('collection', 'sync-collection')`, [M.id]);
+  const [pc] = await q(`select n.id from ${SCHEMA}.nodes n join ${SCHEMA}.auth_identities a on a.person_node_id = coalesce(n.properties->'collection'->>'owner_person_id', n.properties->'sync-collection'->>'owner_person_id') where a.supabase_uid = $1 and n.node_type in ('collection', 'sync-collection')`, [M.id]);
   if (!pc) throw new Error("no private collection for M in the workspace");
   privateCollection = pc.id;
   const [ok] = await q(`select ${SCHEMA}.is_private_collection_of($1, $2::uuid) as ok`, [privateCollection, M.id]);
@@ -980,7 +980,7 @@ await step("10x", "the private-collection owner rule holds for both names: a pri
   return `own person: accepted for both names; O's person: refused for both (${res["sync-collection other"].slice(0, 100)})`;
 });
 
-await step("10y", "a workspace that answers typed_wire_level() = 2 (the shape a device holds): collections reach the cloud as 'collection', a private collection carries its owner as plugin:owner_person_id, no row or bucket of the old subtypes exists, a member_of edge carries its tier at sync.permission only, and the owner rule holds on the plugin key", "sync", async () => {
+await step("10y", "a workspace that answers typed_wire_level() = 2 (the shape a device holds): collections reach the cloud as 'collection', a private collection carries its owner as owner_person_id, no row or bucket of the old subtypes exists, a member_of edge carries its tier at sync.permission only, and the owner rule holds on the bare key", "sync", async () => {
   if (wireLevel !== 2) return `skipped: the rig's workspace answers typed_wire_level() = ${wireLevel}; this step needs 2 (the cloud repo's migration that makes the workspace read the shape a device holds)`;
   if (!mHasNode) throw new Blocked("M never pulled the shared node (step 10)", "sync");
   if (!privateCollection) throw new Blocked("step 10f did not find M's private collection", "sync");
@@ -991,15 +991,15 @@ await step("10y", "a workspace that answers typed_wire_level() = 2 (the shape a 
   const old = await q(`select count(*)::int n from ${SCHEMA}.nodes where node_type in ('sync-collection', 'sync-person') or properties ? 'sync-collection' or properties ? 'sync-person'`);
   if (Number(old[0].n) !== 0) throw new Error(`${old[0].n} row(s) of the old subtypes or with an old bucket are in the workspace`);
   const [pO, pM] = [await personOf(O.id), await personOf(M.id)];
-  const [own] = await q(`select node_type, properties->'collection'->>'plugin:owner_person_id' as owner from ${SCHEMA}.nodes where id = $1`, [privateCollection]);
+  const [own] = await q(`select node_type, properties->'collection'->>'owner_person_id' as owner from ${SCHEMA}.nodes where id = $1`, [privateCollection]);
   if (own?.node_type !== "collection" || own?.owner !== pM) throw new Error(`M's private collection is ${JSON.stringify(own)} in the cloud, not a collection owned by M's person`);
   const topTier = await q(`select count(*)::int n from ${SCHEMA}.relationships where relationship_type = 'member_of' and properties ? 'permission'`);
   if (Number(topTier[0].n) !== 0) throw new Error(`${topTier[0].n} member_of edge(s) carry a top-level permission`);
-  const insert = (owner: string) => tryAs(M.id, `insert into ${SCHEMA}.nodes (id, node_type, content, properties, version, created_by) values ('${crypto.randomUUID()}', 'collection', 'private coll', '{"collection": {"plugin:owner_person_id": "${owner}"}}'::jsonb, 1, '${M.id}'::uuid)`);
+  const insert = (owner: string) => tryAs(M.id, `insert into ${SCHEMA}.nodes (id, node_type, content, properties, version, created_by) values ('${crypto.randomUUID()}', 'collection', 'private coll', '{"collection": {"owner_person_id": "${owner}"}}'::jsonb, 1, '${M.id}'::uuid)`);
   const [mine, theirs] = [await insert(pM), await insert(pO)];
   if (mine !== "ok") throw new Error(`M's private collection naming M's own person was refused: ${mine}`);
   if (!/^42501\b.*a private collection can only be owned by the person who creates it/.test(theirs)) throw new Error(`M's private collection naming O's person was not refused by the owner rule (42501): ${theirs}`);
-  return `collections arrive as collection; M's private collection is owned through plugin:owner_person_id; no old subtype row or bucket; no top-level tier on a member_of edge; owner rule: own accepted, O's person refused (${theirs.slice(0, 100)})`;
+  return `collections arrive as collection; M's private collection is owned through owner_person_id; no old subtype row or bucket; no top-level tier on a member_of edge; owner rule: own accepted, O's person refused (${theirs.slice(0, 100)})`;
 });
 
 const shared = async (label: string) => { // a fresh open node made by O and pulled by M, so each conflict starts settled
