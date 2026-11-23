@@ -828,6 +828,10 @@ async fn run(
     let (shared, _model_task) = build_shared_services(sync_settings::daemon_extensions())
         .await
         .context("build shared services")?;
+    // The check that asks the person at the screen and the in-memory approval key, once,
+    // before any database is opened: core refuses every remote-tool approval and every
+    // credential change in a daemon that did not install them.
+    let presence = nodespace_daemon::install_approval_services(&shared);
     // A launched agent session is told where this daemon serves, so the `nodespace`
     // commands run inside it reach this daemon.
     shared
@@ -1177,7 +1181,9 @@ async fn run(
         local_agent: bundle.local_agent.clone(),
         embeddings: bundle.embeddings_service_grpc.clone(),
         database: DatabaseServiceImpl::new(manager.clone()),
-        secrets: SecretServiceImpl::keychain(),
+        // Asks the person at the screen through the check installed above before a
+        // credential is set or deleted.
+        secrets: SecretServiceImpl::keychain_with_presence(presence),
     };
     // Install `DbManagerLayer` (ADR-053) so a request carrying an
     // `x-ns-database-id` header resolves + opens that database through the
@@ -2200,6 +2206,90 @@ mod tests {
         assert_eq!(
             sites, 1,
             "the Unix serving path must use owner_only_incoming"
+        );
+    }
+
+    // Core refuses every remote-tool approval and every credential change in a daemon that
+    // did not install its approval services (the check that asks the person at the screen
+    // and the in-memory approval key) after building the shared services and before opening
+    // a database; a credential service built without that check refuses every change. The
+    // serving code is inline in `run`, so this pins the source like the test above: every
+    // production call that builds the shared services installs them and builds the
+    // credential service with the installed check, nothing builds an unchecked one, and in
+    // `run` the order is build, install, then the database registry and the default
+    // database. The sources are read at run time, and the needles are built from fragments
+    // so this test does not match itself.
+    #[test]
+    fn every_serve_path_installs_the_approval_services_before_opening_a_database() {
+        let build = ["build_shared", "_services("].concat();
+        let install = [
+            "let presence = nodespace_daemon::",
+            "install_approval_services(&shared);",
+        ]
+        .concat();
+        let checked = ["SecretServiceImpl::", "keychain_with_presence(presence)"].concat();
+        let unchecked = [
+            ["SecretServiceImpl::", "keychain()"].concat(),
+            ["SecretServiceImpl::", "new("].concat(),
+            ["SecretServiceImpl::", "with_gate("].concat(),
+            ["UserPresence::", "not_installed"].concat(),
+        ];
+        let test_module = ["#[cfg(test)]\nmod ", "tests"].concat();
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut dirs = vec![src.clone()];
+        let (mut builds, mut installs, mut services) = (0, 0, 0);
+        while let Some(d) = dirs.pop() {
+            for e in std::fs::read_dir(&d).unwrap() {
+                let path = e.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if path.extension().is_some_and(|x| x == "rs") {
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    let production = text.find(&test_module).map_or(&text[..], |i| &text[..i]);
+                    builds += production.matches(&build).count();
+                    installs += production.matches(&install).count();
+                    services += production.matches(&checked).count();
+                    for needle in &unchecked {
+                        assert!(
+                            !production.contains(needle.as_str()),
+                            "{} builds a credential service without the installed check ({needle})",
+                            path.display()
+                        );
+                    }
+                }
+            }
+        }
+        assert!(builds >= 1, "no call that builds the shared services found");
+        assert_eq!(
+            installs, builds,
+            "every call that builds the shared services must install the approval services"
+        );
+        assert_eq!(
+            services, builds,
+            "every serve path must build its credential service with the installed check"
+        );
+
+        let main = std::fs::read_to_string(src.join("main.rs")).unwrap();
+        let start = main.find("async fn run(").expect("run is in main.rs");
+        let end = main[start..].find("\n}\n").expect("run ends") + start;
+        let run = &main[start..end];
+        let at = |needle: &str| {
+            run.find(needle)
+                .unwrap_or_else(|| panic!("run does not contain {needle}"))
+        };
+        let built = at(&build);
+        let installed = at(&install);
+        let registry = at("DatabaseManager::load(");
+        let opened = at("open_default_or_record_refusal(");
+        let credentials = at(&checked);
+        assert!(
+            built < installed && installed < registry && registry < opened,
+            "run must install the approval services right after building the shared services \
+             and before the database registry and the default database are opened"
+        );
+        assert!(
+            installed < credentials,
+            "run builds its credential service with the check it installed"
         );
     }
 }
