@@ -3457,7 +3457,7 @@ dependencies = [
 [[package]]
 name = "nodespace-agent"
 version = "0.3.11"
-source = "git+https://github.com/NodeSpaceAI/nodespace-core.git?rev=53db066ec96ce793b106747871ae958247eab2ec#53db066ec96ce793b106747871ae958247eab2ec"
+source = "git+https://github.com/NodeSpaceAI/nodespace-core.git?rev=aad9e765847f973e410cff887971d15ad47d765a#aad9e765847f973e410cff887971d15ad47d765a"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3494,7 +3494,7 @@ dependencies = [
 [[package]]
 name = "nodespace-app-build"
 version = "0.3.11"
-source = "git+https://github.com/NodeSpaceAI/nodespace-core.git?rev=53db066ec96ce793b106747871ae958247eab2ec#53db066ec96ce793b106747871ae958247eab2ec"
+source = "git+https://github.com/NodeSpaceAI/nodespace-core.git?rev=aad9e765847f973e410cff887971d15ad47d765a#aad9e765847f973e410cff887971d15ad47d765a"
 dependencies = [
  "serde_json",
 ]
@@ -3502,7 +3502,7 @@ dependencies = [
 [[package]]
 name = "nodespace-app-lib"
 version = "0.3.11"
-source = "git+https://github.com/NodeSpaceAI/nodespace-core.git?rev=53db066ec96ce793b106747871ae958247eab2ec#53db066ec96ce793b106747871ae958247eab2ec"
+source = "git+https://github.com/NodeSpaceAI/nodespace-core.git?rev=aad9e765847f973e410cff887971d15ad47d765a#aad9e765847f973e410cff887971d15ad47d765a"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -3542,7 +3542,7 @@ dependencies = [
 [[package]]
 name = "nodespace-core"
 version = "0.3.11"
-source = "git+https://github.com/NodeSpaceAI/nodespace-core.git?rev=53db066ec96ce793b106747871ae958247eab2ec#53db066ec96ce793b106747871ae958247eab2ec"
+source = "git+https://github.com/NodeSpaceAI/nodespace-core.git?rev=aad9e765847f973e410cff887971d15ad47d765a#aad9e765847f973e410cff887971d15ad47d765a"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3552,6 +3552,7 @@ dependencies = [
  "chrono",
  "cron",
  "futures",
+ "getrandom 0.4.2",
  "hmac",
  "keyring",
  "libsql",
@@ -3579,11 +3580,12 @@ dependencies = [
 [[package]]
 name = "nodespace-daemon"
 version = "0.3.11"
-source = "git+https://github.com/NodeSpaceAI/nodespace-core.git?rev=53db066ec96ce793b106747871ae958247eab2ec#53db066ec96ce793b106747871ae958247eab2ec"
+source = "git+https://github.com/NodeSpaceAI/nodespace-core.git?rev=aad9e765847f973e410cff887971d15ad47d765a#aad9e765847f973e410cff887971d15ad47d765a"
 dependencies = [
  "anyhow",
  "async-stream",
  "async-trait",
+ "block2",
  "chrono",
  "dirs 5.0.1",
  "hyper-util",
@@ -3594,6 +3596,9 @@ dependencies = [
  "nodespace-nlp-engine",
  "nodespace-proto",
  "nodespace-types",
+ "objc2",
+ "objc2-foundation",
+ "objc2-local-authentication",
  "prost 0.13.5",
  "serde",
  "serde_json",
@@ -3617,7 +3622,7 @@ dependencies = [
 [[package]]
 name = "nodespace-nlp-engine"
 version = "0.3.11"
-source = "git+https://github.com/NodeSpaceAI/nodespace-core.git?rev=53db066ec96ce793b106747871ae958247eab2ec#53db066ec96ce793b106747871ae958247eab2ec"
+source = "git+https://github.com/NodeSpaceAI/nodespace-core.git?rev=aad9e765847f973e410cff887971d15ad47d765a#aad9e765847f973e410cff887971d15ad47d765a"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3641,7 +3646,7 @@ dependencies = [
 [[package]]
 name = "nodespace-proto"
 version = "0.3.11"
-source = "git+https://github.com/NodeSpaceAI/nodespace-core.git?rev=53db066ec96ce793b106747871ae958247eab2ec#53db066ec96ce793b106747871ae958247eab2ec"
+source = "git+https://github.com/NodeSpaceAI/nodespace-core.git?rev=aad9e765847f973e410cff887971d15ad47d765a#aad9e765847f973e410cff887971d15ad47d765a"
 dependencies = [
  "prost 0.13.5",
  "protoc-bin-vendored",
@@ -3697,7 +3702,7 @@ dependencies = [
 [[package]]
 name = "nodespace-types"
 version = "0.3.11"
-source = "git+https://github.com/NodeSpaceAI/nodespace-core.git?rev=53db066ec96ce793b106747871ae958247eab2ec#53db066ec96ce793b106747871ae958247eab2ec"
+source = "git+https://github.com/NodeSpaceAI/nodespace-core.git?rev=aad9e765847f973e410cff887971d15ad47d765a#aad9e765847f973e410cff887971d15ad47d765a"
 dependencies = [
  "chrono",
  "serde",
@@ -4025,6 +4030,17 @@ dependencies = [
  "bitflags 2.11.1",
  "objc2",
  "objc2-core-foundation",
+]
+
+[[package]]
+name = "objc2-local-authentication"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e48e0b8b339e0d9d2ed4416b7f93f9d4daadff7d4dd797f89867cde11aeac607"
+dependencies = [
+ "block2",
+ "objc2",
+ "objc2-foundation",
 ]
 
 [[package]]
