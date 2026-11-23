@@ -52,7 +52,7 @@ concurrency:
 jobs:
   build-sync-pkg-macos:
     name: Build the Sync .pkg (macOS, Apple Silicon)
-    runs-on: macos-14 # Apple Silicon
+    runs-on: macos-latest # Apple Silicon (the label core's release uses; macos-14 is no longer provided)
     timeout-minutes: 90
     env:
       # Same Developer ID team as core (a different team re-prompts for saved permissions and
@@ -130,7 +130,16 @@ jobs:
       - name: Install protobuf
         run: |
           export HOMEBREW_NO_REQUIRE_TAP_TRUST=1
+          brew untap aws/tap azure/bicep 2>/dev/null || true
           brew install protobuf
+          # The macos-latest image ships Homebrew openssl@4, which cmake finds for
+          # llama.cpp's vendored cpp-httplib; that httplib does not compile against
+          # OpenSSL 4 (X509_NAME const mismatch). Point cmake's FindOpenSSL at
+          # openssl@3 for every later step, as core's release workflow does.
+          # (Removing openssl@4 breaks tools linked against it, e.g. the esbuild
+          # postinstall aborts.)
+          brew install openssl@3
+          echo "OPENSSL_ROOT_DIR=$(brew --prefix openssl@3)" >> "$GITHUB_ENV"
 
       - name: Download the embedding model for bundling
         env:
