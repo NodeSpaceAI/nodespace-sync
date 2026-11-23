@@ -4151,6 +4151,13 @@ fn is_node_not_found_error(e: &NodeServiceError) -> bool {
     msg.starts_with("Node not found:")
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many pages this test thread applied row by row (the batched write failed or the
+    /// page could not be batched).
+    static PER_ROW_PAGES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Outcome of applying one page of node upserts — see [`apply_node_upserts_batched`].
 pub struct PageApplyOutcome {
     /// Highest `sync_seq` in this page treated as caught-up (durably applied,
@@ -4237,6 +4244,8 @@ async fn apply_page_per_row(
     order_cache: &OrderCache,
     page: &[RemoteApply],
 ) -> PageApplyOutcome {
+    #[cfg(test)]
+    PER_ROW_PAGES.with(|n| n.set(n.get() + 1));
     let mut applied_up_to: Option<u64> = None;
     let mut applied_count = 0usize;
     let mut halted = false;
@@ -15729,8 +15738,14 @@ mod tests {
         setting.set_read(Some(true));
         let oc = cache_with_setting(&ns, setting);
 
+        PER_ROW_PAGES.with(|n| n.set(0));
         let first = apply_node_upserts_batched(&ns, &pe, &oc, &peer_page(1, "first")).await;
         assert!(!first.halted, "the first page applies");
+        assert_eq!(
+            PER_ROW_PAGES.with(|n| n.get()),
+            0,
+            "the batched create took the page: it did not fall back to per-row"
+        );
         assert_eq!(first.applied_count, 2);
         let chat = ns.get_node(PEER_CHAT).await.unwrap().unwrap();
         assert_eq!(chat.properties["ai-chat"]["summary"], "first");
@@ -15743,6 +15758,11 @@ mod tests {
         // The peer changed the summary: the update path.
         let second = apply_node_upserts_batched(&ns, &pe, &oc, &peer_page(2, "second")).await;
         assert!(!second.halted, "the changed page applies");
+        assert_eq!(
+            PER_ROW_PAGES.with(|n| n.get()),
+            0,
+            "the batched update took the page: it did not fall back to per-row"
+        );
         assert_eq!(
             ns.get_node(PEER_CHAT).await.unwrap().unwrap().properties["ai-chat"]["summary"],
             "second"
