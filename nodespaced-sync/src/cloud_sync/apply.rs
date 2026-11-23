@@ -16387,14 +16387,18 @@ mod tests {
             apply_node_upserts_batched(ns, pe, oc, &[peer_text(id, "old", false, 5, 1)]).await;
             apply_node_upserts_batched(ns, pe, oc, &[peer_text(id, "v3", true, 6, 3)]).await;
             assert!(apply.sync_state.lock().await.is_unconfirmed_root(id));
-            let local = ns.get_node(id).await.unwrap().unwrap();
-            ns.update_node(
-                id,
-                local.version,
-                NodeUpdate::new().with_content("local edit".to_string()),
-            )
-            .await
-            .unwrap();
+            // Several local edits: the local row is ahead of the newer cloud version.
+            for _ in 0..5 {
+                let local = ns.get_node(id).await.unwrap().unwrap();
+                ns.update_node(
+                    id,
+                    local.version,
+                    NodeUpdate::new().with_content("local edit".to_string()),
+                )
+                .await
+                .unwrap();
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
             // Newer version, but an older timestamp than the local edit: the gate declines it.
             let newer = peer_text_at(id, "v4", false, 7, 4, "2000-01-01T00:00:00+00:00");
             if per_row {
