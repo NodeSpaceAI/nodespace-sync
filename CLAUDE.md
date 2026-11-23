@@ -157,6 +157,17 @@ under the bare names in the core type's own bucket: `auth_status` (enum `local`/
   field and type core named), holds the node back from every push (it joins `unconfirmed_roots`, which the built-in
   gate reads; the hold is rebuilt from the table at load), and lets the cursor pass; the row is not marked synced.
   Rules:
+  - Durability: each insert is made with `synchronous=FULL` for that write (then back to NORMAL), so a parked row
+    is on disk before the cursor, which lives in the fsynced state file, can pass it, power loss included (2000
+    parks take about 1.7 s). A release or a reset whose table delete fails is released in memory at once and the delete
+    is retried before every later parked-row write (the table is dropped and recreated if DELETE keeps failing); if
+    the process dies before the retry succeeds the row reloads held, and only a later apply or tombstone releases
+    it. A stored row that cannot be read is kept, held and shown as `(unreadable)`, never dropped. Rows an earlier
+    build kept in the state file are moved into the table and the file is rewritten without them at once.
+  - The entry and the status name the CORE type (`collection`, not the workspace's `sync-collection`), and a type
+    with no schema node is "cannot tell", so the retry tries the row instead of skipping it.
+  - A single row larger than the byte limit can never be parked: the pull stops at it, loudly (the log names the
+    node and its size) until the row is made smaller in the workspace; dropping it would lose it.
   - Limits: 2000 rows (`MAX_PARKED_ROWS`) and 32 MiB of stored rows (`MAX_PARKED_BYTES`). A row that cannot be stored,
     a local node that cannot be read, or a row past a limit halts the page instead of being skipped (the log and the
     status pill name the fields).
@@ -178,7 +189,7 @@ under the bare names in the core type's own bucket: `auth_status` (enum `local`/
   - Visibility: while rows are parked the sync pill shows the error state with text naming the fields to declare
     (`type.field`, at most ten, plain identifiers that are keys the row really carries). It is shown only over a
     connected status (never over an error, offline or syncing state), published only when the text changes, and the
-    connected status is put back when the last row is released. Each parked row also logs a warning once per process.
+    connected status is put back when the last row is released. The retry also runs on a schema node created or updated, on a lagged event channel and on a one-minute tick, and the notice is put back at once when another status replaces it (compare-and-set on the status it read). Each parked row also logs a warning once per process.
 - **`auth_status` writes are serialised** (`sync_settings::AUTH_STATUS_LOCK`): the session's `connected` write is
   conditional on its token not being cancelled (`set_connected_unless_cancelled`), and an unbind or a sign-out
   cancels the session BEFORE it writes `local`, so a session still starting never leaves `connected` behind.
