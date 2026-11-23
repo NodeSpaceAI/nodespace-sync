@@ -2478,6 +2478,7 @@ async fn retry_parked(
         st.flush_parked_deletes();
         st.parked_ids()
     };
+    retry_unjournaled_edits();
     let mut applied = 0;
     for id in ids {
         // Cheap checks first, outside the gate: an entry whose field is still undeclared
@@ -2485,12 +2486,14 @@ async fn retry_parked(
         let Some(peek) = state.lock().await.parked_row(&id) else {
             continue;
         };
-        match field_declared(ns, &peek.node_type, &peek.field).await {
+        // `expected_to_land`: the named field is declared, so the apply is expected to go through;
+        // an entry whose field cannot be named is only tried, and may be refused again.
+        let expected_to_land = match field_declared(ns, &peek.node_type, &peek.field).await {
             Some(false) => continue,
-            Some(true) => {}
-            None if full && !peek.row.is_null() => {}
+            Some(true) => true,
+            None if full && !peek.row.is_null() => false,
             None => continue,
-        }
+        };
         let _apply_step = gate.lock().await;
         // Re-read under the gate: gone (released by a delete or an apply) means nothing to do.
         let Some(entry) = state.lock().await.parked_row(&id) else {
@@ -2522,10 +2525,14 @@ async fn retry_parked(
             st.unpark_row_up_to(&id, i64::MAX);
             continue;
         }
-        // What the cloud row is about to overwrite, if anything: journaled AFTER the apply has
-        // actually landed (a refused or re-parked attempt overwrites nothing and journals
-        // nothing), only when the version / time gate lets the cloud row win and the local row is
-        // not simply the content last synced. The snapshot is the text that goes to the journal.
+        // What the cloud row is about to overwrite, if anything: only when the version / time gate
+        // lets the cloud row win and the local row is not simply the content last synced. For an
+        // entry expected to land it is journaled BEFORE the apply (nothing else holds the edit
+        // across a crash between the write and a later journal append; the journal drops an
+        // identical record, so a repeat is harmless; if it cannot be journaled nothing is applied).
+        // For an entry that may be refused again (its field cannot be named) nothing is journaled
+        // up front, so a refused attempt journals nothing; if such a row does land, the edit is
+        // journaled right after, and put back on the node if the journal cannot take it.
         let superseded = match &local {
             Some(local) => {
                 let overwrites = classify_cloud_upsert(
@@ -2552,6 +2559,14 @@ async fn retry_parked(
             }
             None => None,
         };
+        if expected_to_land {
+            if let Some((_, edit)) = &superseded {
+                if !record_superseded_edit(edit.clone()) {
+                    warn!(node_id = %id, "a parked row stays parked: this device's edit of the node could not be saved to the conflict journal first");
+                    continue;
+                }
+            }
+        }
         #[cfg(test)]
         RETRY_ATTEMPTS.with(|n| n.set(n.get() + 1));
         let change = RemoteApply::NodeUpsert {
@@ -2577,11 +2592,15 @@ async fn retry_parked(
                         mark_pulled_row(&mut st, sid, *cloud_v, content, &a);
                     }
                 }
-                if !a.parked {
+                // Landed means written locally: a refused, re-parked, kept-local or already-converged
+                // outcome is neither counted nor journaled after the fact.
+                if let Some(landed) = a.local_version {
                     applied += 1;
                     info!(node_id = %id, "a parked row applied: its field is declared now");
-                    if let Some((snapshot, edit)) = superseded {
-                        journal_or_restore(ns, &id, &snapshot, edit).await;
+                    if !expected_to_land {
+                        if let Some((snapshot, edit)) = superseded {
+                            journal_or_restore(ns, &id, &snapshot, edit, landed).await;
+                        }
                     }
                 }
             }
@@ -2610,36 +2629,73 @@ async fn retry_parked(
     applied
 }
 
-/// Journal the local edit a parked row's apply has just overwritten. If the journal cannot take
-/// it, the edit is put back on the node (it is the person's text) and the failure is logged
-/// loudly, so it is not lost.
+/// Superseded edits the journal could not take and that could not be put back on their node: kept
+/// here (never in a log) and appended again at the next retry pass.
+#[cfg(not(test))]
+static UNJOURNALED_EDITS: std::sync::Mutex<Vec<SupersededEdit>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+thread_local! {
+    /// Per test thread, so tests running in parallel do not drain each other's edits.
+    static UNJOURNALED_EDITS: std::cell::RefCell<Vec<SupersededEdit>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Run `f` on the held edits.
+fn with_unjournaled<R>(f: impl FnOnce(&mut Vec<SupersededEdit>) -> R) -> R {
+    #[cfg(not(test))]
+    {
+        f(&mut UNJOURNALED_EDITS.lock().unwrap_or_else(|p| p.into_inner()))
+    }
+    #[cfg(test)]
+    {
+        UNJOURNALED_EDITS.with(|v| f(&mut v.borrow_mut()))
+    }
+}
+
+/// Append the edits [`UNJOURNALED_EDITS`] holds, keeping those the journal still refuses.
+fn retry_unjournaled_edits() {
+    let held: Vec<SupersededEdit> = with_unjournaled(std::mem::take);
+    let still: Vec<SupersededEdit> = held
+        .into_iter()
+        .filter(|edit| !record_superseded_edit(edit.clone()))
+        .collect();
+    if !still.is_empty() {
+        with_unjournaled(|v| v.extend(still));
+    }
+}
+
+/// Journal the local edit an unnamed-field parked row's apply has just overwritten (a row that
+/// landed). If the journal cannot take it, the edit's CONTENT is put back on the node, written
+/// against the version the apply landed at, so a newer edit by the person is a version conflict
+/// and is kept (properties are not written back: they would replace the cloud fields the apply
+/// just brought in). If that fails too, the edit stays in memory and is appended again at the
+/// next retry pass. Only the node id and a length are ever logged, never the text.
 async fn journal_or_restore(
     ns: &Arc<NodeService>,
     id: &str,
     snapshot: &nodespace_core::Node,
     edit: SupersededEdit,
+    landed_version: i64,
 ) {
-    if record_superseded_edit(edit) {
+    if record_superseded_edit(edit.clone()) {
         return;
     }
-    error!(node_id = %id, "a parked row overwrote this device's edit and the conflict journal could not take it: the edit is being put back on the node");
-    let restored = async {
-        let current = ns.get_node(id).await.ok().flatten()?;
-        ns.maintaining_system_fields(ns.update_node(
+    error!(node_id = %id, "a parked row overwrote this device's edit and the conflict journal could not take it: the edit's content is being put back on the node");
+    let restored = ns
+        .update_node(
             id,
-            current.version,
+            landed_version,
             NodeUpdate {
                 content: Some(snapshot.content.clone()),
-                properties: Some(snapshot.properties.clone()),
                 ..Default::default()
             },
-        ))
+        )
         .await
-        .ok()
-    }
-    .await;
-    if restored.is_none() {
-        error!(node_id = %id, "the overwritten edit could not be put back either; its text was: {:?}", snapshot.content);
+        .is_ok();
+    if !restored {
+        error!(node_id = %id, bytes = snapshot.content.len(), "the overwritten edit could not be put back either; it is kept in memory and appended to the journal at the next retry pass");
+        with_unjournaled(|v| v.push(edit));
     }
 }
 
@@ -16507,6 +16563,122 @@ mod tests {
         .unwrap();
     }
 
+    /// A journal whose directory cannot be created: every record fails.
+    fn broken_journal(dir: &std::path::Path) -> Arc<ConflictJournal> {
+        std::fs::write(dir.join("not-a-dir"), b"x").unwrap();
+        Arc::new(ConflictJournal::at(
+            dir.join("not-a-dir").join("journal.jsonl"),
+            ConflictJournal::DEFAULT_MAX_BYTES,
+            nodespace_sync::conflict_journal::notice_channel(),
+        ))
+    }
+
+    /// An entry expected to land (its field is declared) journals the edit BEFORE it applies: with a
+    /// journal that cannot take it, nothing is applied and the edit stays; once the journal works
+    /// the edit is journaled and the row lands.
+    #[tokio::test]
+    async fn a_declared_parked_row_is_not_applied_over_an_edit_the_journal_cannot_take() {
+        let (apply, dir) = parked_apply().await;
+        let (ns, pe, oc) = (&apply.ns, &apply.pending_edges, &apply.order_cache);
+        apply_node_upserts_batched(ns, pe, oc, &[peer_text(PK, "old", false, 5, 1)]).await;
+        edit(ns, PK, "my edit").await;
+        apply_node_upserts_batched(ns, pe, oc, &[peer_text(PK, "v6", true, 6, 6)]).await;
+        declare_peerfield(ns).await;
+
+        let broken = broken_journal(dir.path());
+        let applied =
+            with_task_journal(broken, async { retry_parked_rows(ns, pe, oc).await }).await;
+        assert_eq!(
+            applied, 0,
+            "nothing applied while the edit cannot be journaled"
+        );
+        assert_eq!(ns.get_node(PK).await.unwrap().unwrap().content, "my edit");
+        assert_eq!(
+            apply.sync_state.lock().await.parked_row_count(),
+            1,
+            "still parked"
+        );
+
+        let (applied, rows) = journal_rows_after_retry(&apply, dir.path()).await;
+        assert_eq!(applied, 1);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].losing_content.as_deref(), Some("my edit"));
+        assert_eq!(ns.get_node(PK).await.unwrap().unwrap().content, "v6");
+    }
+
+    /// A row whose field cannot be named lands (nothing refuses it); the edit it overwrote is
+    /// journaled right after, and if the journal cannot take it the content is put back on the
+    /// node.
+    #[tokio::test]
+    async fn an_unnamed_row_that_lands_puts_the_edit_back_when_the_journal_fails() {
+        let (apply, dir) = parked_apply().await;
+        let (ns, pe, oc) = (&apply.ns, &apply.pending_edges, &apply.order_cache);
+        apply_node_upserts_batched(ns, pe, oc, &[peer_text(PK, "old", false, 5, 1)]).await;
+        edit(ns, PK, "my edit").await;
+        let row = serde_json::to_value(
+            serde_json::from_value::<nodespace_sync::pull::supabase::SupabaseNode>(
+                serde_json::json!({
+                    "id": PK, "node_type": "text", "content": "cloud v6", "properties": {},
+                    "version": 6, "modified_at": "2099-01-01T00:00:00+00:00", "sync_seq": 6,
+                }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(apply
+            .sync_state
+            .lock()
+            .await
+            .park_row(PK, row, "r", 6, true, ("", ""))
+            .unwrap());
+
+        let broken = broken_journal(dir.path());
+        let applied =
+            with_task_journal(broken, async { retry_parked_rows(ns, pe, oc).await }).await;
+        assert_eq!(applied, 1, "it landed");
+        assert_eq!(
+            ns.get_node(PK).await.unwrap().unwrap().content,
+            "my edit",
+            "the journal failed, so the person's content was put back"
+        );
+        assert!(with_unjournaled(|v| v.is_empty()));
+    }
+
+    /// The write-back is against the version the apply landed at: a newer edit by the person is a
+    /// conflict and is kept, and the overwritten edit waits in memory and is appended at the next
+    /// retry pass (no text in a log).
+    #[tokio::test]
+    async fn a_newer_edit_is_kept_over_the_write_back_and_the_old_one_is_journaled_later() {
+        let (apply, dir) = parked_apply().await;
+        let (ns, pe, oc) = (&apply.ns, &apply.pending_edges, &apply.order_cache);
+        apply_node_upserts_batched(ns, pe, oc, &[peer_text(PK, "cloud", false, 5, 1)]).await;
+        let snapshot = ns.get_node(PK).await.unwrap().unwrap();
+        let landed = snapshot.version;
+        edit(ns, PK, "newer edit").await;
+        let lost = superseded_local_edit(
+            &snapshot,
+            ConflictCause::Occ,
+            6,
+            "2099-01-01T00:00:00Z".parse().unwrap(),
+        );
+        let broken = broken_journal(dir.path());
+        with_task_journal(broken, async {
+            journal_or_restore(ns, PK, &snapshot, lost, landed).await
+        })
+        .await;
+        assert_eq!(
+            ns.get_node(PK).await.unwrap().unwrap().content,
+            "newer edit",
+            "kept"
+        );
+        assert_eq!(with_unjournaled(|v| v.len()), 1, "held in memory");
+
+        let (_, rows) = journal_rows_after_retry(&apply, dir.path()).await;
+        assert_eq!(rows.len(), 1, "appended at the next retry pass: {rows:?}");
+        assert_eq!(rows[0].losing_content.as_deref(), Some("cloud"));
+        assert!(with_unjournaled(|v| v.is_empty()));
+    }
+
     /// The journal is written only when the cloud row is going to overwrite a local edit: not
     /// while the field is still undeclared (nothing is applied), not when the gate keeps the
     /// local row; and it is written for an edit made before the row was parked too.
@@ -16534,7 +16706,8 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
         declare_peerfield(ns).await;
-        let (_, rows) = journal_rows_after_retry(&apply, dir.path()).await;
+        let (applied, rows) = journal_rows_after_retry(&apply, dir.path()).await;
+        assert_eq!(applied, 0, "kept local, so not counted as applied");
         assert!(rows.is_empty(), "the gate kept the local edit: {rows:?}");
         assert_eq!(ns.get_node(PK).await.unwrap().unwrap().content, "my edit");
 
