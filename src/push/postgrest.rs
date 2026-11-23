@@ -5344,7 +5344,7 @@ mod tests {
             "id": "c1", "node_type": "collection", "content": "Mine", "version": 1,
             "properties": { "collection": { "owner_person_id": "p-1" } }
         });
-        for level in [0, 1, 2] {
+        for level in [0, 1, 2, 3] {
             let script: Arc<test_server::Script> = Arc::new(|_, path| match path {
                 "/rest/v1/rpc/insert_node_with_member_of" | "/rest/v1/nodes" => {
                     (201, String::new())
@@ -5378,7 +5378,7 @@ mod tests {
                 .collect();
             assert_eq!(bodies.len(), 3, "level {level}: {seen:?}");
             for body in bodies {
-                if level >= 2 {
+                if level >= crate::typed_wire::PLUGIN_LEVEL {
                     assert!(
                         crate::node_kinds::state_in_core_bucket(body),
                         "level {level}: {body}"
@@ -5431,7 +5431,7 @@ mod tests {
                 first["properties"]["sync"]["permission"], "readOnly",
                 "level {level}"
             );
-            if level >= 2 {
+            if level >= crate::typed_wire::PLUGIN_LEVEL {
                 assert!(
                     first["properties"].get("permission").is_none(),
                     "level {level}"
@@ -5480,7 +5480,7 @@ mod tests {
                 }
             });
             let (base, _seen, requests) = test_server::spawn_recording(script).await;
-            let writer = writer_with_level(base, 2);
+            let writer = writer_with_level(base, crate::typed_wire::PLUGIN_LEVEL);
             // Ours lacks the owner and the newer key, and has dropped the description.
             writer
                 .update_node(
@@ -5537,7 +5537,7 @@ mod tests {
                 }
             });
             let (base, _seen, requests) = test_server::spawn_recording(script).await;
-            let writer = writer_with_level(base, 2);
+            let writer = writer_with_level(base, crate::typed_wire::PLUGIN_LEVEL);
             writer
                 .update_node(
                     "jwt",
@@ -5602,7 +5602,7 @@ mod tests {
             let script: Arc<test_server::Script> =
                 Arc::new(move |nth, path| {
                     if path == "/rest/v1/rpc/typed_wire_level" {
-                        return (200, "2".to_string());
+                        return (200, "3".to_string());
                     }
                     if path.contains("select=") {
                         return (200, json!([{
@@ -5781,7 +5781,7 @@ mod tests {
             let status = if body.contains("42501") { 403 } else { 400 };
             let script: Arc<test_server::Script> = Arc::new(move |_, path| {
                 if path == "/rest/v1/rpc/typed_wire_level" {
-                    (200, "2".to_string())
+                    (200, "3".to_string())
                 } else {
                     (status, body.to_string())
                 }
@@ -5826,7 +5826,7 @@ mod tests {
                 }
             });
             let (base, _seen, requests) = test_server::spawn_recording(script).await;
-            let writer = writer_with_level(base, 2);
+            let writer = writer_with_level(base, crate::typed_wire::PLUGIN_LEVEL);
             if stale {
                 writer
                     .typed_wire()
@@ -5872,7 +5872,7 @@ mod tests {
         use crate::push::test_server;
         let script: Arc<test_server::Script> = Arc::new(|_, _| (201, String::new()));
         let (base, _seen, requests) = test_server::spawn_recording(script).await;
-        let writer = writer_with_level(base, 2);
+        let writer = writer_with_level(base, crate::typed_wire::PLUGIN_LEVEL);
         writer
             .typed_wire()
             .backdate_answer(crate::typed_wire::ANSWER_TTL);
@@ -5906,7 +5906,7 @@ mod tests {
             }
         });
         let (base, _seen, requests) = test_server::spawn_recording(script).await;
-        let writer = writer_with_level(base, 2);
+        let writer = writer_with_level(base, crate::typed_wire::PLUGIN_LEVEL);
         writer
             .typed_wire()
             .backdate_answer(crate::typed_wire::ANSWER_TTL);
@@ -5951,7 +5951,7 @@ mod tests {
             }
         });
         let (base, _seen, requests) = test_server::spawn_recording(script).await;
-        let writer = writer_with_level(base, 2);
+        let writer = writer_with_level(base, crate::typed_wire::PLUGIN_LEVEL);
         let patch = json!({ "node_type": "person", "content": "Ann B",
             "properties": { "person": { "email": "a@x" } } });
         writer.update_node("jwt", "p1", &patch, 2, 3).await.unwrap();
@@ -5980,13 +5980,13 @@ mod tests {
         use crate::push::test_server;
         let script: Arc<test_server::Script> = Arc::new(|_, path| {
             if path == "/rest/v1/rpc/typed_wire_level" {
-                (200, "2".to_string())
+                (200, "3".to_string())
             } else {
                 (403, STANDING_REFUSAL.to_string())
             }
         });
         let (base, _seen, requests) = test_server::spawn_recording(script).await;
-        let writer = writer_with_level(base, 2);
+        let writer = writer_with_level(base, crate::typed_wire::PLUGIN_LEVEL);
         let out = writer.insert_node("jwt", &owner_row(), 1).await.unwrap();
         assert!(matches!(out, WriteOutcome::NotApplied), "{out:?}");
         let seen = sent(&requests);
@@ -6138,7 +6138,7 @@ mod tests {
             }
         });
         let (base, _seen, requests) = test_server::spawn_recording(script).await;
-        let writer = writer_with_level(base, 2);
+        let writer = writer_with_level(base, crate::typed_wire::PLUGIN_LEVEL);
         writer
             .typed_wire()
             .backdate_answer(crate::typed_wire::ANSWER_TTL);

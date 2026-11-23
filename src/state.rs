@@ -58,6 +58,16 @@ use crate::error::NodeSyncState;
 /// Per-node sync state does **not** live here — it is kept in the embedded
 /// SQLite table (see [`SyncStateManager`]). Only the small, atomic-write-durable
 /// metadata below is serialised to disk.
+/// A pulled row set aside because core refused one of its keys (see
+/// [`SyncStateData::parked_rows`]).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ParkedRow {
+    /// The cloud row exactly as it arrived (a serialized `SupabaseNode`).
+    pub row: serde_json::Value,
+    /// Why core refused it, for the person who has to declare the field.
+    pub reason: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct SyncStateData {
     /// Cursor position in the cloud change stream.
@@ -243,6 +253,14 @@ pub struct SyncStateData {
     /// root the cloud may not hold. Cleared per root when the pull lands it.
     #[serde(default)]
     pub unconfirmed_roots: Vec<String>,
+
+    /// Pulled rows this device could not apply because core refuses a key their type does
+    /// not declare here (a peer's custom field: core's schemas are device-only, so the
+    /// declaration does not sync). The row is kept whole, the node is held back from every
+    /// push (it is also in `unconfirmed_roots`), and the cursor goes past it; each session
+    /// start and each schema change tries it again.
+    #[serde(default)]
+    pub parked_rows: std::collections::BTreeMap<String, ParkedRow>,
 
     /// When this database first bound a person to its workspace. Nodes created at or
     /// after this instant and never pushed are the "locally created never-synced nodes
@@ -1368,6 +1386,7 @@ impl SyncStateManager {
         self.clear_bound_person_id();
         self.state.workspace_name = None;
         self.clear_unconfirmed_roots();
+        self.state.parked_rows.clear();
     }
 
     /// Record seeded roots as held back until the workspace's copy arrives (a member's
@@ -1403,6 +1422,37 @@ impl SyncStateManager {
     /// would read the workspace's row at a version tie as a plain fast-forward and write
     /// the edit over its different content. With no mark the first-contact guard decides.
     /// Does nothing for a root that is not held.
+    /// Set `row` (the cloud row of `node_id`, serialized) aside because core refused it, and
+    /// hold the node back from every push: the workspace keeps its copy untouched and this
+    /// device sends nothing about the node until the row applies. Caller persists via `save`.
+    pub fn park_row(&mut self, node_id: &str, row: serde_json::Value, reason: &str) {
+        self.hold_unconfirmed_roots([&node_id.to_string()]);
+        self.state.parked_rows.insert(
+            node_id.to_string(),
+            ParkedRow {
+                row,
+                reason: reason.to_string(),
+            },
+        );
+    }
+
+    /// The parked rows, by node id.
+    pub fn parked_rows(&self) -> Vec<(String, ParkedRow)> {
+        self.state
+            .parked_rows
+            .iter()
+            .map(|(id, row)| (id.clone(), row.clone()))
+            .collect()
+    }
+
+    /// The parked row of `node_id` was applied (or superseded): the node is released from
+    /// the push hold. Caller persists via `save`.
+    pub fn unpark_row(&mut self, node_id: &str) {
+        if self.state.parked_rows.remove(node_id).is_some() {
+            self.confirm_root_in_cloud(node_id);
+        }
+    }
+
     pub fn release_kept_root(&mut self, node_id: &str) {
         if !self.is_unconfirmed_root(node_id) {
             return;
@@ -1558,6 +1608,7 @@ impl SyncStateManager {
     /// persists via `save`.
     pub fn reset_workspace_data(&mut self) {
         self.clear_unconfirmed_roots();
+        self.state.parked_rows.clear();
         for id in self.nodes.keys().cloned().collect::<Vec<_>>() {
             self.removed.insert(id);
         }

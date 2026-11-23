@@ -295,7 +295,7 @@ async fn tie_state_to_database(
         st.release_dropped_held_removals(journal);
     }
     if let Err(e) = crate::sync_settings::set_db_stamp(node_service, &fresh).await {
-        warn!(error = %e, "sync state: could not write the database stamp — the old one stands");
+        error!(error = %e, "sync state: could not write the database stamp — the old one stands, and restore detection for this database is not working");
         return;
     }
     {
@@ -337,7 +337,7 @@ async fn bump_write_generation(
         .max()
         .map_or(1, |g| g.saturating_add(1));
     if let Err(e) = crate::sync_settings::set_db_generation(node_service, next).await {
-        warn!(error = %e, "sync state: could not write the database write generation — the old one stands");
+        error!(error = %e, "sync state: could not write the database write generation — the old one stands, and restore detection for this database is not working");
         return false;
     }
     let mut st = sync_state.lock().await;
@@ -649,10 +649,30 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
         // subtypes is moved to core's types before any push of the session (sync#992).
         // Nothing is retyped otherwise: a person and a collection keep their core types.
         if let Err(e) =
-            crate::sync_types::migrate_legacy_subtypes(&sync_service_local, &handles.sync_state)
-                .await
+            crate::sync_types::prepare_database(&sync_service_local, &handles.sync_state).await
         {
-            warn!(error = %e, "could not move the database off the Sync subtypes; the next session tries again");
+            // Not a warning to carry on past: without the declarations core refuses every
+            // pulled row that carries Sync's state, so the session does not start. The pill
+            // says why, and the session waits for a new sign-in or the next recheck.
+            error!(error = %e, schema = %config.schema, "the database is not ready for Sync: parking the session");
+            let user_email = jwt_email(&token.access_token).unwrap_or_default();
+            publish_session_status(
+                &status_tx,
+                &cancel,
+                SyncStatusEvent {
+                    state: PbState::Error as i32,
+                    detail: format!("Sync cannot use this database: {e}"),
+                    user_email,
+                    ..Default::default()
+                },
+            );
+            park_until_recheck(
+                &cancel,
+                handles.token_store.wait_for_change(),
+                poll_interval(Gate::Suspended),
+            )
+            .await;
+            continue;
         }
         settle_typed_wire(&config, &token.access_token, &typed_wire).await;
 
@@ -789,6 +809,34 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
         };
         // What the catch-up cycles below share with that live path.
         let live_edges = LiveEdges::new(apply.pending_edges.clone(), apply.order_cache.clone());
+
+        // Rows set aside because this device does not declare a field they carry: tried
+        // again now (a session start) and whenever a schema changes, so a row applies as
+        // soon as its field is declared.
+        let parked_retry = {
+            let (a_ns, a_pe, a_oc) = (
+                apply.ns.clone(),
+                apply.pending_edges.clone(),
+                apply.order_cache.clone(),
+            );
+            let mut events = node_service.subscribe_to_events();
+            let retry_cancel = cancel.clone();
+            tokio::spawn(async move {
+                super::apply::retry_parked_rows(&a_ns, &a_pe, &a_oc).await;
+                loop {
+                    tokio::select! {
+                        _ = retry_cancel.cancelled() => return,
+                        ev = events.recv() => match ev {
+                            Ok(env) if matches!(&env.event, DomainEvent::NodeUpdated { node_type, .. } if node_type == "schema") => {
+                                super::apply::retry_parked_rows(&a_ns, &a_pe, &a_oc).await;
+                            }
+                            Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                            Err(_) => return,
+                        }
+                    }
+                }
+            })
+        };
 
         // Consent gate for the LIVE push consumer. The sweep half of the push
         // path re-checks `get_sync_enabled` on every pass, but the live
@@ -1499,6 +1547,7 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
         gap_catch_up_task.abort();
         bulk_catch_up_task.abort();
         push_gate.abort();
+        parked_retry.abort();
         chat_policy.abort();
         // Await the aborted sweep before the next iteration spawns a replacement
         // (C1). `abort` only flags cancellation at the next poll, so a sweep

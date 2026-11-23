@@ -28,8 +28,12 @@ use crate::node_kinds::{COLLECTION, PERSON, WIRE_SYNC_COLLECTION, WIRE_SYNC_PERS
 pub const REQUIRED_LEVEL: i64 = 1;
 
 /// The lowest `typed_wire_level()` at which the cloud reads the shape a device holds
-/// (the state fields, the types `person` and `collection`, `sync.permission` alone).
-pub const PLUGIN_LEVEL: i64 = 2;
+/// (the declared state fields under their bare names, the types `person` and `collection`,
+/// `sync.permission` alone). Level 2 is the cloud of migration 33, which reads the owner at
+/// the prefixed key this build does not send: against it this build uses the legacy shape,
+/// which that cloud refuses, and never sends a bare owner to it (a private collection would
+/// read as open to every member).
+pub const PLUGIN_LEVEL: i64 = 3;
 
 /// The shape Sync's per-node state takes on the wire for one workspace.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -619,21 +623,24 @@ mod tests {
     #[test]
     fn the_shape_follows_the_level_and_a_fresh_handle_speaks_the_legacy_one() {
         assert_eq!(TypedWire::default().shape(), WireShape::Legacy);
-        for level in [i64::MIN, -1, 0, 1] {
+        for level in [i64::MIN, -1, 0, 1, 2] {
             assert_eq!(
                 TypedWire::with_level(level).shape(),
                 WireShape::Legacy,
                 "{level}"
             );
         }
-        for level in [2, 3, i64::MAX] {
+        for level in [3, 4, i64::MAX] {
             assert_eq!(
                 TypedWire::with_level(level).shape(),
                 WireShape::Plugin,
                 "{level}"
             );
         }
-        assert_eq!(PLUGIN_LEVEL, 2);
+        assert_eq!(
+            PLUGIN_LEVEL, 3,
+            "level 2 is the cloud that reads the prefixed owner"
+        );
     }
 
     /// The leak this change must never open: a workspace that reads the legacy shape takes
@@ -641,7 +648,7 @@ mod tests {
     /// reach it, on any write path, at any level below the plugin level.
     #[test]
     fn no_legacy_level_ever_puts_a_plugin_owner_on_the_wire() {
-        for level in [0, 1] {
+        for level in [0, 1, 2] {
             let wire = TypedWire::with_level(level);
             for ty in [
                 "collection",
@@ -775,8 +782,8 @@ mod tests {
             WireShape::Legacy,
             "a workspace taken back reads the old shape"
         );
-        assert_eq!(classify(200, "2"), Probe::Level(2));
-        assert_eq!(classify(200, "[2]"), Probe::Level(2));
+        assert_eq!(classify(200, "3"), Probe::Level(3));
+        assert_eq!(classify(200, "[3]"), Probe::Level(3));
         assert!(matches!(classify(200, "two"), Probe::Unreachable(_)));
     }
 

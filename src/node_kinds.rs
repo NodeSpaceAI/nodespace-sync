@@ -162,6 +162,59 @@ pub(crate) fn state_in_core_bucket(text: &str) -> bool {
     walk(&serde_json::from_str::<Value>(text).expect("a JSON body"))
 }
 
+/// The prefixed spellings of Sync's two state fields, as the build before ADR-112 stored them
+/// on a device and as the cloud of migration 33 (`typed_wire_level()` 2) still holds them:
+/// `(core bucket, prefixed key, bare key)`. They are only ever READ, to carry a value to its
+/// bare key and to keep a row that names a prefixed owner private; nothing writes them.
+const PREFIXED_STATE: [(&str, &str, &str); 2] = [
+    (PERSON, "plugin:auth_status", AUTH_STATUS),
+    (COLLECTION, "plugin:owner_person_id", OWNER_PERSON_ID),
+];
+
+/// `properties` with a prefixed state key moved to its bare name in the same bucket (the
+/// bare key wins when both are present). Borrowed when there is none.
+pub fn without_prefixed_state(properties: &Value) -> Cow<'_, Value> {
+    let has = |(bucket, old, _): &(&str, &str, &str)| {
+        properties
+            .get(*bucket)
+            .and_then(Value::as_object)
+            .is_some_and(|b| b.contains_key(*old))
+    };
+    if !PREFIXED_STATE.iter().any(has) {
+        return Cow::Borrowed(properties);
+    }
+    let mut owned = properties.clone();
+    for (bucket, old, bare) in PREFIXED_STATE.iter().filter(|e| has(e)) {
+        if let Some(b) = owned.get_mut(*bucket).and_then(Value::as_object_mut) {
+            if let Some(value) = b.remove(*old) {
+                b.entry(bare.to_string()).or_insert(value);
+            }
+        }
+    }
+    Cow::Owned(owned)
+}
+
+/// Mark in `new` every prefixed state key `existing` holds as removed (`null`), the way
+/// [`retire_wire_buckets`] retires a bucket: core merges a property write into the stored
+/// properties and has no other way to remove a key.
+pub fn retire_prefixed_state(existing: &Value, new: &mut Value) {
+    for (bucket, old, _) in PREFIXED_STATE.iter() {
+        let held = existing
+            .get(*bucket)
+            .and_then(Value::as_object)
+            .is_some_and(|b| b.contains_key(*old));
+        if let (true, Some(b)) = (held, new.get_mut(*bucket).and_then(Value::as_object_mut)) {
+            b.insert((*old).to_string(), Value::Null);
+        }
+    }
+}
+
+/// Does a node's own `properties` still hold a prefixed state key (a database the build
+/// before ADR-112 wrote)?
+pub fn holds_prefixed_state(properties: &Value) -> bool {
+    matches!(without_prefixed_state(properties), Cow::Owned(_))
+}
+
 /// The person's `auth_status` (`local` or `bound`), when it carries a usable one.
 pub fn auth_status_of(properties: &Value) -> Option<&str> {
     properties
@@ -191,7 +244,9 @@ pub fn names_an_owner_on_wire(properties: &Value) -> bool {
             .and_then(|b| b.get(key))
             .is_some_and(|o| !o.is_null())
     };
-    present(WIRE_SYNC_COLLECTION, "owner_person_id") || present(COLLECTION, OWNER_PERSON_ID)
+    present(WIRE_SYNC_COLLECTION, "owner_person_id")
+        || present(COLLECTION, OWNER_PERSON_ID)
+        || present(COLLECTION, "plugin:owner_person_id")
 }
 
 /// `properties` in the one shape two rows are compared in, whichever shape each came in
@@ -244,6 +299,13 @@ const STATE_FIELDS: [StateField; 2] = [
 /// leaves on a node that once held one: it is dropped. Borrowed when there is nothing to
 /// convert, and idempotent.
 pub fn properties_to_wire(properties: &Value) -> Cow<'_, Value> {
+    match without_prefixed_state(properties) {
+        Cow::Borrowed(plain) => to_wire_inner(plain),
+        Cow::Owned(renamed) => Cow::Owned(to_wire_inner(&renamed).into_owned()),
+    }
+}
+
+fn to_wire_inner(properties: &Value) -> Cow<'_, Value> {
     let has_key = |f: &StateField| {
         properties
             .get(f.core_bucket)
@@ -333,6 +395,13 @@ pub fn retire_wire_buckets(existing: &Value, new: &mut Value) {
 /// push, which puts the workspace's own keys back before a write). Borrowed when there
 /// is no such bucket.
 pub fn properties_from_wire(properties: &Value) -> Cow<'_, Value> {
+    match without_prefixed_state(properties) {
+        Cow::Borrowed(plain) => from_wire_inner(plain),
+        Cow::Owned(renamed) => Cow::Owned(from_wire_inner(&renamed).into_owned()),
+    }
+}
+
+fn from_wire_inner(properties: &Value) -> Cow<'_, Value> {
     let has_bucket = |f: &StateField| properties.get(f.wire_bucket).is_some();
     if !STATE_FIELDS.iter().any(has_bucket) {
         return Cow::Borrowed(properties);
@@ -504,6 +573,34 @@ mod tests {
             json!({})
         );
         assert_eq!(*properties_to_wire(&json!(null)), json!(null));
+    }
+
+    #[test]
+    fn a_prefixed_state_key_is_carried_to_its_bare_name_in_both_directions() {
+        let old = serde_json::json!({
+            "collection": { "description": "d", "plugin:owner_person_id": "p-1" },
+            "person": { "plugin:auth_status": "bound" }
+        });
+        assert!(holds_prefixed_state(&old));
+        let bare = serde_json::json!({
+            "collection": { "description": "d", "owner_person_id": "p-1" },
+            "person": { "auth_status": "bound" }
+        });
+        assert_eq!(*without_prefixed_state(&old), bare);
+        assert_eq!(*properties_from_wire(&old), bare);
+        assert!(!holds_prefixed_state(&bare));
+        // A legacy-shape push never carries the prefixed key either.
+        assert_eq!(
+            properties_to_wire(&old)["sync-collection"]["owner_person_id"],
+            "p-1"
+        );
+        assert!(names_an_owner_on_wire(&old));
+        // The bare key wins over a stale prefixed one.
+        let both = serde_json::json!({ "collection": { "owner_person_id": "new", "plugin:owner_person_id": "old" } });
+        assert_eq!(
+            without_prefixed_state(&both)["collection"]["owner_person_id"],
+            "new"
+        );
     }
 
     #[test]

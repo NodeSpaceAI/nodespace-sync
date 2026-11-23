@@ -21,7 +21,7 @@ use std::sync::Arc;
 use anyhow::{bail, Result};
 use chrono::{DateTime, Utc};
 use nodespace_core::Node;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -41,7 +41,7 @@ fn default_lifecycle() -> String {
 
 /// A cloud `nodes` row as carried in a `postgres_changes` `record`. Mirrors the
 /// T1 schema columns; `access_tags` does not exist (RLS replaces it).
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SupabaseNode {
     pub id: String,
     pub node_type: String,
@@ -846,6 +846,60 @@ mod tests {
             assert!(private(
                 json!({ "sync-collection": { "owner_person_id": "someone" } })
             ));
+        }
+    }
+
+    /// A private collection pulled from a workspace at wire level 1 (the `sync-collection`
+    /// bucket), 2 (the prefixed key of migration 33) or 3 (the bare key) is private in every
+    /// one of them and lands on the device with the owner under the bare key, so a cloud
+    /// that still holds the previous spelling never makes a private collection read as open.
+    #[test]
+    fn a_private_collection_is_private_and_lands_bare_at_wire_levels_1_2_and_3() {
+        let shapes = [
+            (
+                1,
+                "sync-collection",
+                json!({ "sync-collection": { "owner_person_id": "p-1" } }),
+            ),
+            (
+                2,
+                "collection",
+                json!({ "collection": { "plugin:owner_person_id": "p-1" } }),
+            ),
+            (
+                3,
+                "collection",
+                json!({ "collection": { "owner_person_id": "p-1" } }),
+            ),
+        ];
+        for (level, ty, props) in shapes {
+            let change = change(
+                "nodes",
+                "INSERT",
+                json!({ "id": "c1", "node_type": ty, "content": "Mine", "version": 1, "properties": props }),
+                Value::Null,
+            );
+            assert!(
+                change.concerns_private_collection(Some("mine")),
+                "level {level}"
+            );
+            let RemoteApply::NodeUpsert { node } = &change else {
+                panic!("a node upsert")
+            };
+            let core = node.to_core_node();
+            assert_eq!(core.node_type, "collection", "level {level}");
+            assert_eq!(
+                crate::node_kinds::owner_person_id_of(&core.properties),
+                Some("p-1"),
+                "level {level}"
+            );
+            assert!(
+                !core.properties["collection"]
+                    .as_object()
+                    .unwrap()
+                    .contains_key("plugin:owner_person_id"),
+                "level {level}: the prefixed key is not kept"
+            );
         }
     }
 

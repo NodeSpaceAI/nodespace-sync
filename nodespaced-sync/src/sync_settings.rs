@@ -157,19 +157,52 @@ fn schema_params() -> Value {
     })
 }
 
-/// Create the subtype's schema in this database if it is not there yet. A
-/// behaviour alone does not make a type known: until the schema exists, a node
-/// cannot be retyped to it.
-async fn ensure_schema(ns: &Arc<NodeService>) -> Result<(), NodeServiceError> {
+/// Create the subtype's schema in this database if it is not there yet, and add the fields
+/// an older build's copy of it lacks (a database bound before `db_stamp` and `db_generation`
+/// were declared). A behaviour alone does not make a type known: until the schema exists, a
+/// node cannot be retyped to it.
+pub(crate) async fn ensure_schema(ns: &Arc<NodeService>) -> Result<(), NodeServiceError> {
     if ns.get_node(SYNC_SETTINGS_TYPE).await?.is_some() {
-        return Ok(());
+        return add_missing_fields(ns).await;
     }
     match nodespace_core::schema::handle_create_schema(ns, schema_params()).await {
         Ok(_) => Ok(()),
         // A concurrent writer created it between the check and the create.
-        Err(_) if ns.get_node(SYNC_SETTINGS_TYPE).await?.is_some() => Ok(()),
+        Err(_) if ns.get_node(SYNC_SETTINGS_TYPE).await?.is_some() => add_missing_fields(ns).await,
         Err(e) => Err(failure("create the sync-database-settings schema", e)),
     }
+}
+
+/// Add the fields of [`schema_params`] the existing schema does not declare.
+async fn add_missing_fields(ns: &Arc<NodeService>) -> Result<(), NodeServiceError> {
+    let Some(schema) = ns.get_schema_node(SYNC_SETTINGS_TYPE).await? else {
+        return Ok(());
+    };
+    let missing: Vec<Value> = schema_params()["fields"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|f| {
+            let name = f["name"].as_str().unwrap_or_default();
+            !schema.fields.iter().any(|have| have.name == name)
+        })
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    nodespace_core::schema::handle_update_schema(
+        ns,
+        json!({ "schema_id": SYNC_SETTINGS_TYPE, "add_fields": missing }),
+    )
+    .await
+    .map(|_| ())
+    .map_err(|e| {
+        failure(
+            "add the missing fields to the sync-database-settings schema",
+            e,
+        )
+    })
 }
 
 /// The `required_extensions` the settings node lists, with `sync` added.

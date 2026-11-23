@@ -2220,6 +2220,94 @@ fn first_report_of(key: &str) -> bool {
     seen.insert(key.to_string())
 }
 
+/// Is `e` core's refusal of a key the node's type does not declare (ADR-112 section 11)?
+fn is_undeclared_key_refusal(e: &NodeServiceError) -> bool {
+    let text = e.to_string();
+    text.contains("is not a field of the type") && text.contains("no schema in its chain declares")
+}
+
+/// Set a pulled row aside in the durable sync state because core refused one of its keys,
+/// and hold its node back from every push. Logged at warn level with the row and the reason,
+/// once per row per process. Returns whether the row was recorded (it needs the durable
+/// state; without it the caller keeps the old behaviour and fails the row).
+async fn park_refused_row(
+    order_cache: &OrderCache,
+    node: &nodespace_sync::pull::supabase::SupabaseNode,
+    e: &NodeServiceError,
+) -> bool {
+    let durable = order_cache.lock().await.durable_handle();
+    let Some(state) = durable else {
+        return false;
+    };
+    let Ok(row) = serde_json::to_value(node) else {
+        return false;
+    };
+    let reason = e.to_string();
+    let mut state = state.lock().await;
+    state.park_row(&node.id, row, &reason);
+    if let Err(save) = state.save() {
+        warn!(error = %save, "parked row: the sync state could not be saved; the row is parked for this run only");
+    }
+    if first_report_of(&format!("parked:{}", node.id)) {
+        warn!(
+            node_id = %node.id,
+            node_type = %node.node_type,
+            reason = %reason,
+            "a pulled row was set aside: this database does not declare a field the row carries. Declare the field on the type and it applies at the next session start; until then the workspace's copy stays untouched and this device sends nothing about the node"
+        );
+    }
+    true
+}
+
+/// Try every parked row again (at a session start and when a schema changes): a row whose
+/// field has been declared applies and leaves the parked set; one that is still refused
+/// stays. Rows apply through the ordinary [`apply_change`], so every gate holds. Returns how
+/// many were applied.
+pub async fn retry_parked_rows(
+    ns: &Arc<NodeService>,
+    pending_edges: &Arc<Mutex<PendingEdges>>,
+    order_cache: &OrderCache,
+) -> usize {
+    let Some(state) = order_cache.lock().await.durable_handle() else {
+        return 0;
+    };
+    let parked = state.lock().await.parked_rows();
+    let mut applied = 0;
+    for (id, parked_row) in parked {
+        let Ok(node) = serde_json::from_value::<nodespace_sync::pull::supabase::SupabaseNode>(
+            parked_row.row.clone(),
+        ) else {
+            warn!(node_id = %id, "parked row: the stored row could not be read; it stays parked");
+            continue;
+        };
+        // The node stays held back from the push for the whole retry: the entry's reason is
+        // blanked (not removed), and `apply_change` fills it in again if core refuses the
+        // row once more. A blank reason afterwards means the row was applied.
+        state.lock().await.park_row(&id, parked_row.row.clone(), "");
+        let change = RemoteApply::NodeUpsert {
+            node: Box::new(node),
+        };
+        let result = apply_change(ns, pending_edges, order_cache, change).await;
+        let mut st = state.lock().await;
+        let reparked = st
+            .parked_rows()
+            .into_iter()
+            .any(|(pid, p)| pid == id && !p.reason.is_empty());
+        if result.is_ok() && !reparked {
+            st.unpark_row(&id);
+            applied += 1;
+            info!(node_id = %id, "a parked row applied: its field is declared now");
+        } else if !reparked {
+            // A different failure: keep it parked with the old reason.
+            st.park_row(&id, parked_row.row.clone(), &parked_row.reason);
+        }
+        if let Err(e) = st.save() {
+            warn!(error = %e, "parked rows: the sync state could not be saved");
+        }
+    }
+    applied
+}
+
 /// Apply one remote change. `Err(())` = hard failure, returned only when a
 /// **node** upsert/delete fails — so the reconnect replay can stop advancing the
 /// cursor past an unapplied row (a failed row is retried next reconnect, never
@@ -2314,6 +2402,19 @@ pub async fn apply_change(
                     // is held no longer, so the edit it kept goes through the ordinary
                     // push and conflict path instead of being withheld for good.
                     release_held_roots(order_cache, [&core.id]).await;
+                }
+                // Core refuses a key the row's type does not declare on this device (a peer's
+                // custom field: schemas are device-only, so the declaration did not sync).
+                // That is not a reason to stop the pull for good: the row is set aside whole,
+                // the node is held back from every push (the workspace's copy is never
+                // touched), and the cursor goes on. It applies again once the field is
+                // declared (see `retry_parked_rows`).
+                Err(e) if is_undeclared_key_refusal(&e) => {
+                    if park_refused_row(order_cache, &node, &e).await {
+                        return Ok(Applied::no_node(true));
+                    }
+                    error!(node_id = %core.id, error = %e, "apply: node upsert refused and the row could not be parked");
+                    return Err(());
                 }
                 Err(e) => {
                     error!(node_id = %core.id, error = %e, "apply: node upsert failed");
@@ -15796,6 +15897,162 @@ mod tests {
                 .unwrap()
                 .properties["ai-chat"]["summary"],
             "new"
+        );
+    }
+
+    /// A text row of a peer, carrying `peerfield` (undeclared here) in `bucket`.
+    fn peer_text(id: &str, content: &str, with_field: bool, seq: i64, version: i64) -> RemoteApply {
+        RemoteApply::NodeUpsert {
+            node: Box::new(
+                serde_json::from_value(serde_json::json!({
+                    "id": id, "node_type": "text", "content": content,
+                    "properties": if with_field { serde_json::json!({ "text": { "peerfield": "theirs" } }) } else { serde_json::json!({}) },
+                    "version": version, "modified_at": "2099-01-01T00:00:00+00:00", "sync_seq": seq,
+                }))
+                .unwrap(),
+            ),
+        }
+    }
+
+    /// A pulled row carrying a field this device does not declare (a peer's custom field:
+    /// core's schemas are device-only) no longer halts the pull. A page of three applies rows
+    /// one and three, sets row two aside whole and holds its node back from every push, the
+    /// cursor goes past it, and it applies once the field is declared.
+    #[tokio::test]
+    async fn a_row_with_an_undeclared_field_is_parked_and_applies_once_the_field_is_declared() {
+        const R1: &str = "00000000-0000-4000-8000-0000000000f1";
+        const R2: &str = "00000000-0000-4000-8000-0000000000f2";
+        const R3: &str = "00000000-0000-4000-8000-0000000000f3";
+        let (mut apply, _dir) = daemon_apply(0).await;
+        apply.order_cache = Arc::new(Mutex::new(EdgeCache::persistent(&apply.sync_state).await));
+        let page = [
+            peer_text(R1, "one", false, 10, 1),
+            peer_text(R2, "two", true, 11, 1),
+            peer_text(R3, "three", false, 12, 1),
+        ];
+
+        let out =
+            apply_node_upserts_batched(&apply.ns, &apply.pending_edges, &apply.order_cache, &page)
+                .await;
+        assert!(!out.halted, "the refused row does not halt the page");
+        assert_eq!(
+            out.applied_up_to,
+            Some(12),
+            "the cursor passes the parked row"
+        );
+        assert!(out.gate_declined.contains(R2), "it is not marked synced");
+        assert_eq!(apply.ns.get_node(R1).await.unwrap().unwrap().content, "one");
+        assert_eq!(
+            apply.ns.get_node(R3).await.unwrap().unwrap().content,
+            "three"
+        );
+        assert!(
+            apply.ns.get_node(R2).await.unwrap().is_none(),
+            "nothing of it is written"
+        );
+        let handle = {
+            let st = apply.sync_state.lock().await;
+            assert_eq!(st.parked_rows().len(), 1);
+            assert!(st.parked_rows()[0].1.reason.contains("peerfield"));
+            assert!(st.is_unconfirmed_root(R2), "held back from every push");
+            st.unconfirmed_roots_handle()
+        };
+        let gate = nodespace_sync::built_in_policy::BuiltInGate::new(apply.ns.clone())
+            .with_unconfirmed_roots(handle);
+        assert!(
+            gate.withholds_node(R2).await,
+            "the push path withholds the parked node"
+        );
+
+        // Still undeclared: a retry changes nothing and the row stays parked and held.
+        let again = retry_parked_rows(&apply.ns, &apply.pending_edges, &apply.order_cache).await;
+        assert_eq!(again, 0);
+        assert_eq!(apply.sync_state.lock().await.parked_rows().len(), 1);
+        assert!(apply.sync_state.lock().await.is_unconfirmed_root(R2));
+
+        // The person declares the field; the row applies and the hold goes.
+        nodespace_core::schema::handle_update_schema(
+            &apply.ns,
+            serde_json::json!({
+                "schema_id": "text",
+                "add_fields": [{ "name": "peerfield", "type": "text" }]
+            }),
+        )
+        .await
+        .unwrap();
+        let applied = retry_parked_rows(&apply.ns, &apply.pending_edges, &apply.order_cache).await;
+        assert_eq!(applied, 1);
+        let row = apply.ns.get_node(R2).await.unwrap().unwrap();
+        assert_eq!(row.content, "two");
+        assert_eq!(row.properties["text"]["peerfield"], "theirs");
+        let st = apply.sync_state.lock().await;
+        assert!(st.parked_rows().is_empty());
+        assert!(!st.is_unconfirmed_root(R2), "released from the push hold");
+    }
+
+    /// The same refusal on a row this device already holds: the local row is left exactly as
+    /// it was, nothing about it is pushed while it is parked (a PATCH would replace the
+    /// cloud's properties wholesale and clear the field this device cannot hold), and the
+    /// cursor goes on.
+    #[tokio::test]
+    async fn a_parked_update_leaves_the_local_row_alone_and_is_never_pushed_back() {
+        const R: &str = "00000000-0000-4000-8000-0000000000f4";
+        let (mut apply, _dir) = daemon_apply(0).await;
+        apply.order_cache = Arc::new(Mutex::new(EdgeCache::persistent(&apply.sync_state).await));
+        let (pe, oc) = (apply.pending_edges.clone(), apply.order_cache.clone());
+        let first =
+            apply_node_upserts_batched(&apply.ns, &pe, &oc, &[peer_text(R, "old", false, 5, 1)])
+                .await;
+        assert!(!first.halted);
+        let before = apply.ns.get_node(R).await.unwrap().unwrap();
+
+        let out =
+            apply_node_upserts_batched(&apply.ns, &pe, &oc, &[peer_text(R, "new", true, 6, 2)])
+                .await;
+        assert!(!out.halted);
+        assert_eq!(out.applied_up_to, Some(6));
+        let after = apply.ns.get_node(R).await.unwrap().unwrap();
+        assert_eq!(after.content, "old");
+        assert_eq!(after.version, before.version, "the local row is untouched");
+        let st = apply.sync_state.lock().await;
+        assert!(st.is_unconfirmed_root(R), "its pushes are held");
+        let gate = nodespace_sync::built_in_policy::BuiltInGate::new(apply.ns.clone())
+            .with_unconfirmed_roots(st.unconfirmed_roots_handle());
+        assert!(gate.withholds_node(R).await);
+        // It is not a delete either: the local node is still there, so no local delete is owed.
+        assert!(apply.ns.get_node(R).await.unwrap().is_some());
+    }
+
+    /// A pulled update of a seeded root goes through the batched update (it must not stamp the
+    /// seed's edit mark), and carries a peer's `system` field value like any other row.
+    #[tokio::test]
+    async fn a_pulled_update_of_a_seeded_root_carries_a_system_field() {
+        let (ns, _dir) = bound_ns().await;
+        let id = ns
+            .create_node(Node::new_with_id(
+                PEER_PERSON.into(),
+                "person".into(),
+                String::new(),
+                serde_json::json!({ "_seed": { "key": "k", "config_version": "v" } }),
+            ))
+            .await
+            .unwrap();
+        let core = cloud_row(
+            &id,
+            "person",
+            5,
+            "",
+            serde_json::json!({
+                "person": { "auth_status": "bound" },
+                "_seed": { "key": "k", "config_version": "v" }
+            }),
+        );
+        let applied = apply_node_upsert(&ns, &id, &core, 5, None).await.unwrap();
+        assert!(matches!(applied, UpsertApplied::Written(_)), "{applied:?}");
+        let n = ns.get_node(&id).await.unwrap().unwrap();
+        assert_eq!(
+            nodespace_sync::node_kinds::auth_status_of(&n.properties),
+            Some("bound")
         );
     }
 

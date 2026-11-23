@@ -28,6 +28,7 @@
 //! left and no reader of their names remains.
 
 use std::collections::HashMap;
+use std::ops::Not;
 use std::sync::Arc;
 
 use nodespace_core::extensions::EdgeFieldDeclaration;
@@ -127,6 +128,9 @@ static DECLARE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 /// unbound. Declaring a field Sync declared before, with the same type, changes nothing.
 pub async fn declare_state_fields(ns: &Arc<NodeService>) -> Result<(), NodeServiceError> {
     let _one_at_a_time = DECLARE_LOCK.lock().await;
+    // Both or neither: read both schemas first, so a clash on the collection never leaves
+    // the person's field declared behind a refused bind.
+    check_state_fields(ns).await?;
     for (schema, field) in state_field_declarations() {
         let name = field.name.clone();
         nodespace_core::schema::declare_system_custom_fields(ns, schema, vec![field])
@@ -139,6 +143,38 @@ pub async fn declare_state_fields(ns: &Arc<NodeService>) -> Result<(), NodeServi
             })?;
     }
     Ok(())
+}
+
+/// Does either core schema already declare one of Sync's names as something other than Sync's
+/// own `system` field? Reads both schemas and changes nothing; the error names every clash.
+pub async fn check_state_fields(ns: &Arc<NodeService>) -> Result<(), NodeServiceError> {
+    let mut clashes = Vec::new();
+    for (schema_id, field) in state_field_declarations() {
+        let Some(schema) = ns.get_schema_node(schema_id).await? else {
+            continue;
+        };
+        let ours = |f: &&SchemaField| {
+            f.name == field.name
+                && f.protection == SchemaProtectionLevel::System
+                && f.field_type == field.field_type
+        };
+        let taken = schema.fields.iter().any(|f| f.name == field.name)
+            || schema
+                .custom_fields
+                .iter()
+                .any(|f| f.name == field.name && ours(&f).not());
+        if taken {
+            clashes.push(format!("'{}' on '{schema_id}'", field.name));
+        }
+    }
+    if clashes.is_empty() {
+        Ok(())
+    } else {
+        Err(NodeServiceError::InitializationError(format!(
+            "Sync cannot take this database over: {} already declared (not by Sync); nothing was declared",
+            clashes.join(" and ")
+        )))
+    }
 }
 
 /// Test databases: the fields a test's nodes carry that a bare core type does not declare
@@ -214,6 +250,67 @@ pub(crate) async fn drop_subtype_state_field(
     })
 }
 
+/// Make a database that Sync already owns ready for this build, at the start of a session:
+/// the settings subtype's schema gains the fields it lacks, Sync's two state fields are
+/// declared on `person` and `collection` (a database bound by an earlier build never had
+/// them, and the first-write path only declares for a database it takes over), the values
+/// the build before ADR-112 stored under the prefixed keys move to the bare ones, and a
+/// database from the subtype version is moved to core's types. A database Sync has not taken
+/// over is left alone: its first Sync write does all of it. An `Err` means the database
+/// cannot be used by this build (for example a name clash) and the caller must say so.
+pub async fn prepare_database(
+    ns: &Arc<NodeService>,
+    sync_state: &Arc<Mutex<SyncStateManager>>,
+) -> Result<Migrated, NodeServiceError> {
+    let owned = ns
+        .get_node(nodespace_sync::device_local::SETTINGS_NODE_ID)
+        .await?
+        .is_some_and(|n| n.node_type == crate::sync_settings::SYNC_SETTINGS_TYPE);
+    if !owned {
+        return migrate_legacy_subtypes(ns, sync_state).await;
+    }
+    crate::sync_settings::ensure_schema(ns).await?;
+    check_state_fields(ns).await?;
+    for subtype in [WIRE_SYNC_COLLECTION, WIRE_SYNC_PERSON] {
+        drop_subtype_state_field(ns, subtype).await?;
+    }
+    declare_state_fields(ns).await?;
+    let mut report = migrate_legacy_subtypes(ns, sync_state).await?;
+    let moved = migrate_prefixed_state(ns, sync_state).await?;
+    report.prefixed_moved = moved.0;
+    report.failed += moved.1;
+    Ok(report)
+}
+
+/// Move the value a node holds under a prefixed key (the build before ADR-112) to the bare
+/// key, inside core's scope for `system` fields, and retire the prefixed key. Returns
+/// `(moved, failed)`; a node that fails is tried again at the next session.
+async fn migrate_prefixed_state(
+    ns: &Arc<NodeService>,
+    sync_state: &Arc<Mutex<SyncStateManager>>,
+) -> Result<(usize, usize), NodeServiceError> {
+    let (mut moved, mut failed) = (0, 0);
+    for ty in [PERSON, COLLECTION] {
+        for node in ns.query_nodes_by_type(ty, true).await? {
+            if !nodespace_sync::node_kinds::holds_prefixed_state(&node.properties) {
+                continue;
+            }
+            match convert_node(ns, sync_state, &node.id, ty, ty).await {
+                Ok(Some(_)) => moved += 1,
+                Ok(None) => {}
+                Err(e) => {
+                    warn!(node_id = %node.id, error = %e, "could not move a node's Sync state to the bare key; it is tried again next session");
+                    failed += 1;
+                }
+            }
+        }
+    }
+    if moved > 0 {
+        info!(moved, "moved Sync's person and collection state from the prefixed keys to the declared fields");
+    }
+    Ok((moved, failed))
+}
+
 /// How many times a conversion re-reads a node after losing the optimistic version
 /// check to a concurrent writer.
 const CONVERT_ATTEMPTS: usize = 4;
@@ -227,6 +324,8 @@ pub struct Migrated {
     pub persons: usize,
     /// Legacy schemas removed.
     pub schemas_removed: usize,
+    /// Nodes whose state moved from a prefixed key to the declared field.
+    pub prefixed_moved: usize,
     /// Nodes or schemas that could not be moved this pass; the next session tries again.
     pub failed: usize,
 }
@@ -274,6 +373,7 @@ async fn convert_node(
         };
         let mut properties = properties_from_wire(&node.properties).into_owned();
         retire_wire_buckets(&node.properties, &mut properties);
+        nodespace_sync::node_kinds::retire_prefixed_state(&node.properties, &mut properties);
         let update = NodeUpdate {
             properties: Some(properties),
             ..NodeUpdate::new().with_node_type(to.to_string())
@@ -376,6 +476,9 @@ pub async fn migrate_legacy_subtypes(
         // declaration of up the chain, so those copies go first: the stored values stay
         // and are moved to the core type's field below.
         if !declared {
+            // Check first, then drop, then declare: a clash on the core types must not cost
+            // the subtypes their copy of the field.
+            check_state_fields(ns).await?;
             for subtype in [WIRE_SYNC_COLLECTION, WIRE_SYNC_PERSON] {
                 drop_subtype_state_field(ns, subtype).await?;
             }
@@ -697,6 +800,127 @@ mod tests {
         assert!(bad.is_err(), "the enum declaration enforces auth_status");
     }
 
+    /// A database an earlier build already bound: the settings schema lacks `db_stamp` and
+    /// `db_generation`, the person and collection declare nothing, and a person and a
+    /// collection hold their state under the prefixed keys. The session start makes it ready:
+    /// the missing fields are added (so the stamp and generation write instead of failing),
+    /// the state fields are declared, and the prefixed values move to the bare keys.
+    #[tokio::test]
+    async fn a_database_bound_by_an_earlier_build_is_made_ready_at_the_session_start() {
+        use crate::sync_settings::{
+            get_db_generation, get_db_stamp, set_db_generation, set_db_stamp, SETTINGS_NODE_ID,
+            SYNC_SETTINGS_TYPE,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let ns = node_service(dir.path()).await;
+        let state = state_in(dir.path());
+        // The settings subtype as the earlier build created it: four fields.
+        nodespace_core::schema::handle_create_schema(
+            &ns,
+            json!({
+                "name": SYNC_SETTINGS_TYPE,
+                "extends": "database-settings",
+                "fields": ["sync_enabled", "auth_status", "bound_tenant_schema", "bound_tenant_collection"]
+                    .map(|n| json!({ "name": n, "type": if n == "sync_enabled" { "boolean" } else { "text" }, "protection": "user", "indexed": false }))
+            }),
+        )
+        .await
+        .unwrap();
+        let settings = ns.get_node(SETTINGS_NODE_ID).await.unwrap().unwrap();
+        ns.update_node(
+            SETTINGS_NODE_ID,
+            settings.version,
+            NodeUpdate::new()
+                .with_node_type(SYNC_SETTINGS_TYPE.to_string())
+                .with_properties(json!({ "required_extensions": ["sync"], "sync_enabled": true })),
+        )
+        .await
+        .unwrap();
+        // Its person and collection hold the state under the prefixed keys, as the earlier
+        // core accepted them (written beneath validation, as that build's store held them).
+        let person = create(
+            &ns,
+            "person",
+            "",
+            json!({ "person": { "first_name": "Ada" } }),
+        )
+        .await;
+        let coll = create(&ns, "collection", "Mine", json!({})).await;
+        for (node, bucket, key, value) in [
+            (&person, "person", "plugin:auth_status", "bound"),
+            (&coll, "collection", "plugin:owner_person_id", "p-1"),
+        ] {
+            let mut props = node.properties.clone();
+            props[bucket] = props
+                .get(bucket)
+                .cloned()
+                .filter(Value::is_object)
+                .unwrap_or_else(|| json!({}));
+            props[bucket][key] = json!(value);
+            ns.store()
+                .update_node(
+                    &node.id,
+                    NodeUpdate::new().with_properties(props),
+                    None,
+                    nodespace_sync::echo::REPLICATED_APPLY_WRITE_CONTEXT,
+                )
+                .await
+                .unwrap();
+        }
+
+        // Before: the writes the restore check relies on fail.
+        assert!(set_db_stamp(&ns, "stamp").await.is_err());
+        assert!(set_db_generation(&ns, 1).await.is_err());
+
+        let report = prepare_database(&ns, &state).await.unwrap();
+        assert_eq!(report.prefixed_moved, 2);
+        assert_eq!(report.failed, 0);
+
+        set_db_stamp(&ns, "stamp").await.unwrap();
+        set_db_generation(&ns, 7).await.unwrap();
+        assert_eq!(get_db_stamp(&ns).await.unwrap().as_deref(), Some("stamp"));
+        assert_eq!(get_db_generation(&ns).await.unwrap(), Some(7));
+        for (schema, name) in [("person", AUTH_STATUS), ("collection", OWNER_PERSON_ID)] {
+            let node = ns.get_schema_node(schema).await.unwrap().unwrap();
+            assert!(node
+                .custom_fields
+                .iter()
+                .any(|f| f.name == name && f.protection == SchemaProtectionLevel::System));
+        }
+        let person = ns.get_node(&person.id).await.unwrap().unwrap();
+        let coll = ns.get_node(&coll.id).await.unwrap().unwrap();
+        assert_eq!(auth_status_of(&person.properties), Some("bound"));
+        assert_eq!(owner_person_id_of(&coll.properties), Some("p-1"));
+        assert!(!nodespace_sync::node_kinds::holds_prefixed_state(
+            &person.properties
+        ));
+        assert!(!nodespace_sync::node_kinds::holds_prefixed_state(
+            &coll.properties
+        ));
+        assert_eq!(person.properties["person"]["first_name"], "Ada");
+        // Again: nothing left to do.
+        let again = prepare_database(&ns, &state).await.unwrap();
+        assert_eq!(again.prefixed_moved, 0);
+    }
+
+    /// A clash on the collection (the second type) declares nothing on the person either, and
+    /// the check changes nothing.
+    #[tokio::test]
+    async fn a_clash_on_the_collection_declares_nothing_on_the_person() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = node_service(dir.path()).await;
+        nodespace_core::schema::handle_update_schema(
+            &ns,
+            json!({ "schema_id": "collection", "add_fields": [{ "name": OWNER_PERSON_ID, "type": "text" }] }),
+        )
+        .await
+        .unwrap();
+        assert!(declare_state_fields(&ns).await.is_err());
+        let person = ns.get_schema_node("person").await.unwrap().unwrap();
+        assert!(person.custom_fields.is_empty(), "both or neither");
+        assert!(check_state_fields(&ns).await.is_err());
+    }
+
     /// A name the database already declares on either type is refused by core and reported,
     /// naming the field and the type.
     #[tokio::test]
@@ -936,7 +1160,8 @@ mod tests {
                 collections: 2,
                 persons: 1,
                 schemas_removed: 2,
-                failed: 0
+                failed: 0,
+                ..Default::default()
             }
         );
 

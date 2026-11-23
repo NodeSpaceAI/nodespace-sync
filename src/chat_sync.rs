@@ -989,7 +989,7 @@ mod tests {
     /// a workspace that reads the legacy shape is never sent the state field.
     #[tokio::test]
     async fn the_private_collection_follows_the_shape_the_workspace_reads() {
-        for level in [1, 2] {
+        for level in [1, 2, 3] {
             let script: Arc<test_server::Script> = Arc::new(|_, _| (201, String::new()));
             let (base, _seen, requests) = test_server::spawn_recording(script).await;
             let writer = PostgrestWriter::new(
@@ -1004,7 +1004,7 @@ mod tests {
                 .unwrap();
             let seen = requests.lock().unwrap();
             let body: Value = serde_json::from_str(&seen[0].body).unwrap();
-            if level >= 2 {
+            if level >= crate::typed_wire::PLUGIN_LEVEL {
                 assert_eq!(body["node_type"], "collection");
                 assert_eq!(
                     body["properties"],
@@ -1063,8 +1063,9 @@ mod tests {
             });
             let (base, _seen, _requests) = test_server::spawn_recording(script).await;
             let writer = PostgrestWriter::new(
-                PostgrestConfig::new(base.clone(), "anon", "tenant_test")
-                    .with_typed_wire(crate::typed_wire::TypedWire::with_level(2)),
+                PostgrestConfig::new(base.clone(), "anon", "tenant_test").with_typed_wire(
+                    crate::typed_wire::TypedWire::with_level(crate::typed_wire::PLUGIN_LEVEL),
+                ),
                 Arc::new(EchoGuard::new()),
             )
             .with_chat_gate(ChatGate::by_type_only().with_setting(ChatSyncSetting::unknown()));
