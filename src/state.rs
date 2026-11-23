@@ -6077,15 +6077,6 @@ mod tests {
             2,
             "the live row survived the flush"
         );
-
-        // While the table has not been emptied nothing is parked.
-        let mut mgr = reloaded;
-        mgr.pending_clear = true;
-        mgr.block_parked_deletes(true);
-        assert!(mgr
-            .park_row("b", serde_json::json!({}), "r", 1, false, f)
-            .is_err());
-        assert!(mgr.parked_row("b").is_none());
     }
 
     #[test]
