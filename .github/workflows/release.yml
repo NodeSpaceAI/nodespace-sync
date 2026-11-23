@@ -41,6 +41,11 @@ name: Release Sync installer
 
 on:
   workflow_dispatch:
+    inputs:
+      skip_notarization:
+        description: "Sign the .pkg but do NOT notarize or staple it (use only while Apple notarization is unavailable; the result is for the team's own Macs, not for general distribution; rerun without it once notarization works)"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -202,6 +207,7 @@ jobs:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          SKIP_NOTARIZATION: ${{ inputs.skip_notarization && '1' || '0' }}
         run: bash scripts/build-sync-pkg.sh
 
       - name: Upload the installer
@@ -215,6 +221,7 @@ jobs:
       - name: Publish the installer to the releases repository
         env:
           GH_TOKEN: ${{ secrets.RELEASES_REPO_PAT }}
+          NOTARIZATION_NOTE: ${{ inputs.skip_notarization && 'Signed, NOT notarized (Apple notarization was unavailable for this build).' || 'Signed and notarized by Apple.' }}
         run: |
           set -euo pipefail
           pkg="$(ls target/pkg-output/*.pkg)"
@@ -236,5 +243,5 @@ jobs:
           [[ "$sha" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::could not compute the SHA-256"; exit 1; }
           gh release create "$tag" "$out/NodeSpace-Sync.pkg" "$out/NodeSpace-Sync.pkg.sha256" \
             --repo "$RELEASES_REPO" --title "NodeSpace Sync ${version}" --latest \
-            --notes "NodeSpace Sync ${version} for Apple Silicon Macs. Signed and notarized by Apple. SHA-256: ${sha}"
+            --notes "NodeSpace Sync ${version} for Apple Silicon Macs. ${NOTARIZATION_NOTE} SHA-256: ${sha}"
           echo "Published ${tag} to ${RELEASES_REPO}. Next: set SYNC_LATEST_VERSION=${version} and SYNC_LATEST_SHA256=${sha} on the Worker and redeploy."
