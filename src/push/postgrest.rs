@@ -5380,7 +5380,7 @@ mod tests {
             for body in bodies {
                 if level >= 2 {
                     assert!(
-                        crate::node_kinds::state_in_core_bucket(&body),
+                        crate::node_kinds::state_in_core_bucket(body),
                         "level {level}: {body}"
                     );
                     assert!(
@@ -5389,7 +5389,7 @@ mod tests {
                     );
                 } else {
                     assert!(
-                        !crate::node_kinds::state_in_core_bucket(&body),
+                        !crate::node_kinds::state_in_core_bucket(body),
                         "level {level} must never be sent a plugin owner: {body}"
                     );
                     assert!(body.contains("owner_person_id"), "level {level}: {body}");
@@ -5842,14 +5842,14 @@ mod tests {
             match shape {
                 "legacy" => {
                     assert!(
-                        !crate::node_kinds::state_in_core_bucket(&body),
+                        !crate::node_kinds::state_in_core_bucket(body),
                         "{answer:?}: {body}"
                     );
                     assert!(body.contains("owner_person_id"), "{answer:?}: {body}");
                 }
                 _ => {
                     assert!(
-                        crate::node_kinds::state_in_core_bucket(&body),
+                        crate::node_kinds::state_in_core_bucket(body),
                         "{answer:?}: {body}"
                     );
                     assert!(!body.contains("sync-collection"), "{answer:?}: {body}");
