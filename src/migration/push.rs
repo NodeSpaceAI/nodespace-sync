@@ -51,6 +51,10 @@ pub fn node_row(node: &Node) -> Value {
     crate::local_only::strip_for_push(&node.node_type, &mut properties);
     // The marks a database converted from the subtypes keeps are inert and never sent.
     let properties = crate::node_kinds::without_retired_marks(&properties).into_owned();
+    // Core cannot remove a stored key, so a node whose state was moved to its bare key (or
+    // that a database not yet moved still holds) can carry the prefixed key too: only the
+    // bare key is sent, the bare value winning.
+    let properties = crate::node_kinds::without_prefixed_state(&properties).into_owned();
     json!({
         "id": node.id,
         "node_type": node.node_type,
@@ -787,6 +791,45 @@ mod tests {
             node_row(&person)["properties"],
             json!({ "person": { "auth_status": "bound" } })
         );
+    }
+
+    /// Core cannot remove a stored key, so a node whose state was moved to its bare key
+    /// still holds the prefixed one beside it, and a node of a database not yet moved holds
+    /// only the prefixed one. Either way the row built for the wire carries the bare key
+    /// alone (the bare value wins) and is not in a retired shape.
+    #[test]
+    fn node_row_never_carries_a_prefixed_state_key() {
+        let cases = [
+            (
+                "collection",
+                json!({ "collection": { "description": "d", "plugin:owner_person_id": "old", "owner_person_id": "p" } }),
+                json!({ "collection": { "description": "d", "owner_person_id": "p" } }),
+            ),
+            (
+                "person",
+                json!({ "person": { "plugin:auth_status": "local", "auth_status": "bound" } }),
+                json!({ "person": { "auth_status": "bound" } }),
+            ),
+            (
+                "collection",
+                json!({ "collection": { "plugin:owner_person_id": "p" } }),
+                json!({ "collection": { "owner_person_id": "p" } }),
+            ),
+            (
+                "person",
+                json!({ "person": { "plugin:auth_status": "bound" } }),
+                json!({ "person": { "auth_status": "bound" } }),
+            ),
+        ];
+        for (ty, held, expected) in cases {
+            let node = Node::new_with_id("n1".into(), ty.into(), String::new(), held.clone());
+            let row = node_row(&node);
+            assert_eq!(row["properties"], expected, "{held}");
+            assert!(
+                crate::node_kinds::retired_shape(ty, &row["properties"]).is_none(),
+                "{held}"
+            );
+        }
     }
 
     /// A refused node is reported the first time this process sees it and never

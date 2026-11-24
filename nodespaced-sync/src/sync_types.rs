@@ -923,6 +923,22 @@ mod tests {
             &coll.properties
         ));
         assert_eq!(person.properties["person"]["first_name"], "Ada");
+        // Core cannot remove a stored key, so the prefixed one may still sit beside the bare
+        // one; what is pushed carries the bare key alone and the writer accepts it.
+        for node in [&person, &coll] {
+            let row = nodespace_sync::migration::push::node_row(node);
+            assert!(!row["properties"].to_string().contains("plugin:"), "{row}");
+            assert!(
+                nodespace_sync::node_kinds::retired_shape(
+                    row["node_type"].as_str().unwrap(),
+                    &row["properties"]
+                )
+                .is_none(),
+                "{row}"
+            );
+        }
+        let row = nodespace_sync::migration::push::node_row(&coll);
+        assert_eq!(row["properties"]["collection"]["owner_person_id"], "p-1");
         // Again: nothing left to do.
         let again = prepare_database(&ns, &state).await.unwrap();
         assert_eq!(again.prefixed_moved, 0);

@@ -10,6 +10,7 @@
 //!   `src/device_local.rs` for the old schema ids);
 //! - the digest of a node, which stays the same as the one earlier builds recorded
 //!   (`src/merge.rs`, its test);
+//! - the row builder's test that a stale prefixed key is dropped (`src/migration/push.rs`);
 //! - tests of the refusal itself: a row in a retired shape is refused by the writer
 //!   (`src/push/postgrest.rs`) and set aside by the pull (`nodespaced-sync/src/cloud_sync/apply.rs`).
 //!
@@ -29,7 +30,11 @@ const RETIRED: [&str; 4] = [
 ];
 
 /// Files that may spell a retired name outside a comment, and why.
-const ALLOWED: [(&str, &str); 6] = [
+const ALLOWED: [(&str, &str); 7] = [
+    (
+        "src/migration/push.rs",
+        "the row builder test: a stale prefixed key is never sent",
+    ),
     (
         "src/node_kinds.rs",
         "the constants and the local-database conversion",
@@ -98,6 +103,27 @@ fn sources() -> Vec<(String, String)> {
         .collect()
 }
 
+/// The identifiers that hold the retired names: production code outside the allow-list may
+/// not use them either (tests, below the file's `mod tests`, may, to build a refused row).
+const RETIRED_IDENTS: [&str; 2] = ["LEGACY_SYNC_", "LEGACY_EXTENSION_"];
+
+/// The non-comment lines of `text` above its test module that use a retired identifier.
+fn offending_idents(text: &str) -> Vec<(usize, String)> {
+    let lines: Vec<&str> = text.lines().collect();
+    let test_start = lines
+        .windows(2)
+        .position(|w| w[0].trim() == "#[cfg(test)]" && w[1].trim_start().starts_with("mod tests"))
+        .unwrap_or(lines.len());
+    lines
+        .iter()
+        .enumerate()
+        .take(test_start)
+        .filter(|(_, line)| !line.trim_start().starts_with("//"))
+        .filter(|(_, line)| RETIRED_IDENTS.iter().any(|id| line.contains(id)))
+        .map(|(i, line)| (i + 1, line.trim().to_string()))
+        .collect()
+}
+
 /// The lines of `text` that spell a retired name outside a comment: `(line number, line)`.
 fn offending_lines(text: &str) -> Vec<(usize, String)> {
     text.lines()
@@ -121,7 +147,10 @@ fn no_source_spells_a_retired_name_outside_the_allow_list() {
         if ALLOWED.iter().any(|(path, _)| path == rel) {
             continue;
         }
-        for (n, line) in offending_lines(text) {
+        for (n, line) in offending_lines(text)
+            .into_iter()
+            .chain(offending_idents(text))
+        {
             violations.push(format!("{rel}:{n}: {line}"));
         }
     }
@@ -166,4 +195,17 @@ fn the_scan_finds_a_retired_name_and_skips_a_comment() {
             "{name}"
         );
     }
+}
+
+#[test]
+fn the_identifier_scan_skips_the_test_module_and_comments() {
+    let src = "// LEGACY_SYNC_X\nlet a = LEGACY_SYNC_COLLECTION;\n#[cfg(test)]\nmod tests {\n    let b = LEGACY_SYNC_PERSON;\n}\n";
+    assert_eq!(
+        offending_idents(src),
+        vec![(2, "let a = LEGACY_SYNC_COLLECTION;".to_string())]
+    );
+    assert_eq!(
+        offending_idents("use x::LEGACY_EXTENSION_SCHEMA_IDS;\n").len(),
+        1
+    );
 }

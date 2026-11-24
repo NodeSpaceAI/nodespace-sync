@@ -17602,6 +17602,36 @@ mod tests {
         retired_rows_are_parked_not_applied(true).await;
     }
 
+    /// A retired row core WOULD accept (the database still has a `sync-collection` schema,
+    /// as a database not yet moved off the subtypes does) is still parked by a batched page,
+    /// not written: the batch must not rely on core refusing it.
+    #[tokio::test]
+    async fn a_batched_page_parks_a_retired_row_that_core_would_accept() {
+        let (apply, _dir) = parked_apply().await;
+        let (ns, pe, oc) = (&apply.ns, &apply.pending_edges, &apply.order_cache);
+        let retired = nodespace_sync::node_kinds::LEGACY_SYNC_COLLECTION;
+        nodespace_core::schema::handle_create_schema(
+            ns,
+            serde_json::json!({ "name": retired, "extends": "collection", "fields": [] }),
+        )
+        .await
+        .unwrap();
+        let id = "00000000-0000-4000-8000-00000000e0ff";
+        let page = vec![RemoteApply::NodeUpsert {
+            node: Box::new(
+                serde_json::from_value(serde_json::json!({
+                    "id": id, "node_type": retired, "content": "C", "properties": {},
+                    "version": 1, "modified_at": "2099-01-01T00:00:00+00:00", "sync_seq": 5,
+                }))
+                .unwrap(),
+            ),
+        }];
+        let out = apply_node_upserts_batched(ns, pe, oc, &page).await;
+        assert!(!out.halted);
+        assert!(ns.get_node(id).await.unwrap().is_none(), "not written");
+        assert_eq!(apply.sync_state.lock().await.parked_row_count(), 1);
+    }
+
     /// A tombstone or hard delete of a row parked for its shape releases the entry, like any
     /// parked row: a deleted row is never brought back.
     #[tokio::test]

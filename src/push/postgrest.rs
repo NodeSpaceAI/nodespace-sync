@@ -5435,6 +5435,59 @@ mod tests {
         assert!(sent(&requests).is_empty(), "{:?}", sent(&requests));
     }
 
+    /// A node that still holds a prefixed state key beside (or instead of) its bare key is
+    /// pushed, on the insert and the update path, with the bare key alone: the row builder
+    /// is what every push path sends, and the writer accepts what it builds.
+    #[tokio::test]
+    async fn a_node_holding_a_stale_prefixed_key_is_pushed_in_the_bare_shape() {
+        use crate::push::test_server;
+        let held = [
+            (
+                "collection",
+                json!({ "collection": { "plugin:owner_person_id": "p-1", "owner_person_id": "p-1" } }),
+            ),
+            (
+                "collection",
+                json!({ "collection": { "plugin:owner_person_id": "p-1" } }),
+            ),
+            (
+                "person",
+                json!({ "person": { "plugin:auth_status": "bound", "auth_status": "bound" } }),
+            ),
+            (
+                "person",
+                json!({ "person": { "plugin:auth_status": "bound" } }),
+            ),
+        ];
+        for (ty, props) in held {
+            let script: Arc<test_server::Script> = Arc::new(|_, path| match path {
+                "/rest/v1/nodes" => (201, String::new()),
+                p if p.starts_with("/rest/v1/nodes") => (200, r#"[{"version":2}]"#.to_string()),
+                _ => (500, format!("unexpected request: {path}")),
+            });
+            let (base, _seen, requests) = test_server::spawn_recording(script).await;
+            let writer = writer_with_level(base, crate::typed_wire::REQUIRED_LEVEL);
+            let node = nodespace_core::Node::new_with_id(
+                "n1".into(),
+                ty.into(),
+                "x".into(),
+                props.clone(),
+            );
+            let row = crate::migration::push::node_row(&node);
+            writer.insert_node("jwt", &row, 1).await.unwrap();
+            writer.update_node("jwt", "n1", &row, 1, 2).await.unwrap();
+            let writes: Vec<String> = sent(&requests)
+                .into_iter()
+                .filter(|(l, _)| l.starts_with("POST") || l.starts_with("PATCH"))
+                .map(|(_, b)| b)
+                .collect();
+            assert_eq!(writes.len(), 2, "{props}");
+            for body in writes {
+                assert!(!body.contains("plugin:"), "{props}: {body}");
+            }
+        }
+    }
+
     /// Every public writer method that sends a row or an edge asks first whether the
     /// workspace is upgraded: a path added later without the check is caught here.
     #[test]
