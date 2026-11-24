@@ -295,7 +295,7 @@ async fn tie_state_to_database(
         st.release_dropped_held_removals(journal);
     }
     if let Err(e) = crate::sync_settings::set_db_stamp(node_service, &fresh).await {
-        warn!(error = %e, "sync state: could not write the database stamp — the old one stands");
+        error!(error = %e, "sync state: could not write the database stamp — the old one stands, and restore detection for this database is not working");
         return;
     }
     {
@@ -337,7 +337,7 @@ async fn bump_write_generation(
         .max()
         .map_or(1, |g| g.saturating_add(1));
     if let Err(e) = crate::sync_settings::set_db_generation(node_service, next).await {
-        warn!(error = %e, "sync state: could not write the database write generation — the old one stands");
+        error!(error = %e, "sync state: could not write the database write generation — the old one stands, and restore detection for this database is not working");
         return false;
     }
     let mut st = sync_state.lock().await;
@@ -649,10 +649,30 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
         // subtypes is moved to core's types before any push of the session (sync#992).
         // Nothing is retyped otherwise: a person and a collection keep their core types.
         if let Err(e) =
-            crate::sync_types::migrate_legacy_subtypes(&sync_service_local, &handles.sync_state)
-                .await
+            crate::sync_types::prepare_database(&sync_service_local, &handles.sync_state).await
         {
-            warn!(error = %e, "could not move the database off the Sync subtypes; the next session tries again");
+            // Not a warning to carry on past: without the declarations core refuses every
+            // pulled row that carries Sync's state, so the session does not start. The pill
+            // says why, and the session waits for a new sign-in or the next recheck.
+            error!(error = %e, schema = %config.schema, "the database is not ready for Sync: parking the session");
+            let user_email = jwt_email(&token.access_token).unwrap_or_default();
+            publish_session_status(
+                &status_tx,
+                &cancel,
+                SyncStatusEvent {
+                    state: PbState::Error as i32,
+                    detail: format!("Sync cannot use this database: {e}"),
+                    user_email,
+                    ..Default::default()
+                },
+            );
+            park_until_recheck(
+                &cancel,
+                handles.token_store.wait_for_change(),
+                poll_interval(Gate::Suspended),
+            )
+            .await;
+            continue;
         }
         settle_typed_wire(&config, &token.access_token, &typed_wire).await;
 
@@ -789,6 +809,65 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
         };
         // What the catch-up cycles below share with that live path.
         let live_edges = LiveEdges::new(apply.pending_edges.clone(), apply.order_cache.clone());
+
+        // Rows set aside because this device does not declare a field they carry: tried
+        // again now (a session start) and whenever a schema changes, so a row applies as
+        // soon as its field is declared.
+        let parked_retry = {
+            let (a_ns, a_pe, a_oc) = (
+                apply.ns.clone(),
+                apply.pending_edges.clone(),
+                apply.order_cache.clone(),
+            );
+            let mut events = node_service.subscribe_to_events();
+            let retry_cancel = cancel.clone();
+            let (pill_tx, pill_state) = (status_tx.clone(), handles.sync_state.clone());
+            tokio::spawn(async move {
+                // The status pill says what to declare while rows are parked: shown over a
+                // healthy (connected) state only, never over a real error, an offline or a
+                // syncing state, published only when the text changes, and the connected
+                // state it replaced is put back when the last row is released.
+                let mut overlay: Option<(String, SyncStatusEvent)> = None;
+                super::apply::retry_parked_rows(&a_ns, &a_pe, &a_oc).await;
+                parked_pill_tick(&pill_state, &pill_tx, &retry_cancel, &mut overlay).await;
+                let mut tick = tokio::time::interval(Duration::from_secs(60));
+                tick.tick().await;
+                let mut status_rx = pill_tx.subscribe();
+                loop {
+                    tokio::select! {
+                        _ = retry_cancel.cancelled() => return,
+                        // The tick retries too (one schema read per parked entry, no write), so a
+                        // declaration whose event was missed still lands within a minute.
+                        _ = tick.tick() => {
+                            super::apply::retry_parked_rows_declared_only(&a_ns, &a_pe, &a_oc).await;
+                            parked_pill_tick(&pill_state, &pill_tx, &retry_cancel, &mut overlay).await;
+                        }
+                        // A status published by anyone (the bridge re-emitting Connected on
+                        // progress, say) is looked at at once: the notice is put back over it.
+                        changed = status_rx.changed() => {
+                            if changed.is_err() {
+                                return;
+                            }
+                            parked_pill_tick(&pill_state, &pill_tx, &retry_cancel, &mut overlay).await;
+                        }
+                        ev = events.recv() => {
+                            if should_retry_parked(&ev) {
+                                // A lagged channel retries only what is known to be declared;
+                                // a schema event retries everything.
+                                if ev.is_ok() {
+                                    super::apply::retry_parked_rows(&a_ns, &a_pe, &a_oc).await;
+                                } else {
+                                    super::apply::retry_parked_rows_declared_only(&a_ns, &a_pe, &a_oc).await;
+                                }
+                                parked_pill_tick(&pill_state, &pill_tx, &retry_cancel, &mut overlay).await;
+                            } else if ev.is_err() && !matches!(ev, Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) {
+                                return;
+                            }
+                        }
+                    }
+                }
+            })
+        };
 
         // Consent gate for the LIVE push consumer. The sweep half of the push
         // path re-checks `get_sync_enabled` on every pass, but the live
@@ -1049,7 +1128,12 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
         // session is authenticated and the identity is bound, and here — not per
         // sign-in path — because every path (PKCE, auto-signin, resume) spawns this
         // orchestrator. Sign-out reverts it to "local" (see `do_sign_out`).
-        if let Err(e) = crate::sync_settings::set_auth_status(&node_service, "connected").await {
+        // Conditional on this session still being live, under the lock the unbind and the
+        // sign-out take to write `local` after cancelling the session: a session that was
+        // cancelled while it was starting must not leave `connected` behind them.
+        if let Err(e) =
+            crate::sync_settings::set_connected_unless_cancelled(&node_service, &cancel).await
+        {
             warn!(error = %e, "orchestrator: reflecting auth_status=connected failed");
         }
 
@@ -1499,6 +1583,7 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
         gap_catch_up_task.abort();
         bulk_catch_up_task.abort();
         push_gate.abort();
+        parked_retry.abort();
         chat_policy.abort();
         // Await the aborted sweep before the next iteration spawns a replacement
         // (C1). `abort` only flags cancellation at the next poll, so a sweep
@@ -1661,6 +1746,102 @@ async fn end_rejected_session(
     publish_session_workspace(&handles.workspace_tx, cancel, String::new());
     announce_session_expired(&handles.user_email_tx, status_tx, cancel);
     true
+}
+
+/// One evaluation of the parked-rows notice: read the summary, and publish what
+/// [`parked_pill_step`] says, if anything.
+async fn parked_pill_tick(
+    state: &Arc<Mutex<nodespace_sync::state::SyncStateManager>>,
+    tx: &watch::Sender<SyncStatusEvent>,
+    cancel: &CancellationToken,
+    overlay: &mut Option<(String, SyncStatusEvent)>,
+) {
+    let summary = state.lock().await.parked_fields_summary();
+    let current = tx.borrow().clone();
+    if let Some(event) = parked_pill_step(&current, summary.as_deref(), overlay) {
+        publish_if_unchanged(tx, cancel, &current, event);
+    }
+}
+
+/// Publish `event` only if the status showing is still `expected` (the one the decision was made
+/// from) and the session is not cancelled: a status published in between is not overwritten, the
+/// next evaluation looks at it. Returns whether it published.
+fn publish_if_unchanged(
+    tx: &watch::Sender<SyncStatusEvent>,
+    cancel: &CancellationToken,
+    expected: &SyncStatusEvent,
+    event: SyncStatusEvent,
+) -> bool {
+    tx.send_if_modified(|now| {
+        if cancel.is_cancelled() || *now != *expected {
+            return false;
+        }
+        *now = event;
+        true
+    })
+}
+
+/// Does this event from the domain-event channel mean a parked row may be able to apply now: a
+/// schema node created or updated (a field declared), or events missed (the channel lagged, so a
+/// declaration may have been one of them)?
+fn should_retry_parked(
+    ev: &Result<EventEnvelope, tokio::sync::broadcast::error::RecvError>,
+) -> bool {
+    match ev {
+        Ok(env) => matches!(
+            &env.event,
+            DomainEvent::NodeUpdated { node_type, .. } | DomainEvent::NodeCreated { node_type, .. }
+                if node_type == "schema"
+        ),
+        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => true,
+        Err(_) => false,
+    }
+}
+
+/// What to publish for the "rows are waiting for fields" notice, given the status now showing,
+/// the summary (`None` when nothing is parked) and the overlay this publisher has in place
+/// (the text it showed and the status it replaced). Pure: `None` means publish nothing.
+///
+/// - It replaces only a CONNECTED status that is not already showing this text.
+/// - It never replaces another state (an error, an offline or syncing state, a bind failure).
+/// - When nothing is parked any more and its own notice is still showing, the status it replaced
+///   is restored; if something else has replaced the notice since, nothing is published.
+fn parked_pill_step(
+    current: &SyncStatusEvent,
+    summary: Option<&str>,
+    overlay: &mut Option<(String, SyncStatusEvent)>,
+) -> Option<SyncStatusEvent> {
+    let showing_ours = overlay
+        .as_ref()
+        .is_some_and(|(text, _)| current.state == PbState::Error as i32 && current.detail == *text);
+    match summary {
+        Some(text) => {
+            if showing_ours && overlay.as_ref().is_some_and(|(shown, _)| shown == text) {
+                return None;
+            }
+            let base = if showing_ours {
+                overlay.as_ref().map(|(_, saved)| saved.clone())
+            } else if current.state == PbState::Connected as i32 {
+                Some(current.clone())
+            } else {
+                None
+            }?;
+            let mut event = base.clone();
+            event.state = PbState::Error as i32;
+            event.detail = text.to_string();
+            *overlay = Some((text.to_string(), base));
+            Some(event)
+        }
+        None => {
+            let restore = if showing_ours {
+                overlay.as_ref().map(|(_, saved)| saved.clone())
+            } else {
+                None
+            };
+            *overlay = None;
+            restore
+        }
+    }
 }
 
 /// The pill state and copy for a state that stops the session. The app pairs the
@@ -5375,6 +5556,124 @@ mod tests {
         assert_eq!(status_rx.borrow().reason, PbReason::Unspecified as i32);
     }
 
+    #[tokio::test]
+    async fn parked_rows_are_retried_on_a_schema_event_or_a_lagged_channel_only() {
+        use tokio::sync::broadcast::error::RecvError;
+        let envelope = |event: DomainEvent| EventEnvelope {
+            event,
+            metadata: nodespace_core::EventMetadata {
+                source_client_id: None,
+                playbook_context: None,
+            },
+        };
+        let created = |ty: &str| DomainEvent::NodeCreated {
+            node_id: "n".into(),
+            node_type: ty.into(),
+        };
+        let updated = |ty: &str| DomainEvent::NodeUpdated {
+            node_id: "n".into(),
+            node_type: ty.into(),
+            node: nodespace_core::Node::new(ty.into(), String::new(), serde_json::json!({})),
+            changed_properties: Vec::new(),
+        };
+        assert!(should_retry_parked(&Ok(envelope(created("schema")))));
+        assert!(should_retry_parked(&Ok(envelope(updated("schema")))));
+        assert!(should_retry_parked(&Err(RecvError::Lagged(3))));
+        assert!(!should_retry_parked(&Err(RecvError::Closed)));
+        assert!(!should_retry_parked(&Ok(envelope(created("text")))));
+        assert!(!should_retry_parked(&Ok(envelope(updated("text")))));
+    }
+
+    #[test]
+    fn the_parked_pill_overlays_only_connected_publishes_on_change_and_restores() {
+        let event = |state: PbState, detail: &str| SyncStatusEvent {
+            state: state as i32,
+            detail: detail.to_string(),
+            user_email: "a@x".into(),
+            ..Default::default()
+        };
+        let connected = event(PbState::Connected, "all good");
+        let mut overlay = None;
+        // Over a connected status: the error state with the text, keeping the rest.
+        let shown = parked_pill_step(&connected, Some("N items. Declare: text.f"), &mut overlay)
+            .expect("overlaid");
+        assert_eq!(shown.state, PbState::Error as i32);
+        assert_eq!(shown.detail, "N items. Declare: text.f");
+        assert_eq!(shown.user_email, "a@x");
+        // The same text again publishes nothing (no duplicate event per tick).
+        assert!(parked_pill_step(&shown, Some("N items. Declare: text.f"), &mut overlay).is_none());
+        // A changed text updates it, over the status it replaced.
+        let changed =
+            parked_pill_step(&shown, Some("M items. Declare: text.g"), &mut overlay).unwrap();
+        assert_eq!(changed.detail, "M items. Declare: text.g");
+        // Nothing parked and the notice still showing: the connected status comes back.
+        let restored = parked_pill_step(&changed, None, &mut overlay).expect("restored");
+        assert_eq!(restored.state, PbState::Connected as i32);
+        assert_eq!(restored.detail, "all good");
+        assert!(overlay.is_none());
+        // Nothing parked and nothing of ours showing: nothing to publish.
+        assert!(parked_pill_step(&connected, None, &mut overlay).is_none());
+
+        // Never over another state: an error, offline, syncing, a bind failure.
+        for other in [
+            event(PbState::Error, "bind failed"),
+            event(PbState::Disconnected, ""),
+            event(PbState::Connecting, ""),
+            event(PbState::Syncing, "5%"),
+            event(PbState::AuthRequired, ""),
+        ] {
+            let mut overlay = None;
+            assert!(parked_pill_step(&other, Some("text"), &mut overlay).is_none());
+            assert!(overlay.is_none());
+        }
+        // Another status replaced the notice meanwhile: releasing the rows does not clobber it.
+        let mut overlay = None;
+        parked_pill_step(&connected, Some("text"), &mut overlay).unwrap();
+        let syncing = event(PbState::Syncing, "5%");
+        assert!(parked_pill_step(&syncing, None, &mut overlay).is_none());
+
+        // The bridge re-emits Connected over the notice: it is put back at once.
+        let mut overlay = None;
+        parked_pill_step(&connected, Some("text"), &mut overlay).unwrap();
+        let again = parked_pill_step(&connected, Some("text"), &mut overlay).expect("re-overlaid");
+        assert_eq!(again.state, PbState::Error as i32);
+    }
+
+    #[test]
+    fn a_status_published_in_between_is_not_overwritten_by_the_notice() {
+        let event = |detail: &str| SyncStatusEvent {
+            state: PbState::Connected as i32,
+            detail: detail.into(),
+            ..Default::default()
+        };
+        let (tx, _rx) = watch::channel(event("seen"));
+        let cancel = CancellationToken::new();
+        // Someone publishes after the notice's decision was made from "seen".
+        tx.send_modify(|now| *now = event("newer"));
+        assert!(!publish_if_unchanged(
+            &tx,
+            &cancel,
+            &event("seen"),
+            event("notice")
+        ));
+        assert_eq!(tx.borrow().detail, "newer");
+        assert!(publish_if_unchanged(
+            &tx,
+            &cancel,
+            &event("newer"),
+            event("notice")
+        ));
+        assert_eq!(tx.borrow().detail, "notice");
+        // And never after the session was cancelled.
+        cancel.cancel();
+        assert!(!publish_if_unchanged(
+            &tx,
+            &cancel,
+            &event("notice"),
+            event("late")
+        ));
+    }
+
     #[test]
     fn terminal_pill_maps_state_to_the_documented_copy() {
         // Removal → EVICTED with the removed copy (the app adds "Sign out and unbind").
@@ -7847,7 +8146,7 @@ mod tests {
 
     /// A cloud row the workspace holds under its subtype name (and with the owner in its
     /// `sync-collection` bucket) is the same content as the local `collection` with the
-    /// `plugin:owner_person_id` key: the sweep writes nothing, so a database moved off the
+    /// `owner_person_id` key: the sweep writes nothing, so a database moved off the
     /// subtypes does not send every collection again.
     #[tokio::test]
     async fn a_cloud_row_under_the_subtype_name_is_not_rewritten() {
@@ -7855,12 +8154,17 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let ns = typed_local(dir.path()).await;
             let id = ns
-                .create_node(nodespace_core::Node::new(
-                    "collection".into(),
-                    "Team".into(),
-                    nodespace_sync::node_kinds::with_owner_person_id(&serde_json::json!({}), "p-1")
+                .maintaining_system_fields(
+                    ns.create_node(nodespace_core::Node::new(
+                        "collection".into(),
+                        "Team".into(),
+                        nodespace_sync::node_kinds::with_owner_person_id(
+                            &serde_json::json!({}),
+                            "p-1",
+                        )
                         .unwrap(),
-                ))
+                    )),
+                )
                 .await
                 .unwrap();
             // This device pushed it at its creation version; a write of the same text
@@ -7979,7 +8283,7 @@ mod tests {
 
     /// A collection made here, never pushed, goes out as `sync-collection` to a typed
     /// workspace and as `collection` to any other, with its owner in the bucket the workspace reads (`sync-collection.owner_person_id`)
-    /// and no `plugin:` key; locally it stays a `collection` and no schema is created.
+    /// and no state field; locally it stays a `collection` and no schema is created.
     #[tokio::test]
     async fn a_collection_goes_out_by_the_workspaces_type_name_with_its_owner_in_the_workspaces_bucket(
     ) {
@@ -7987,12 +8291,17 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let ns = typed_local(dir.path()).await;
             let id = ns
-                .create_node(nodespace_core::Node::new(
-                    "collection".into(),
-                    "Team".into(),
-                    nodespace_sync::node_kinds::with_owner_person_id(&serde_json::json!({}), "p-1")
+                .maintaining_system_fields(
+                    ns.create_node(nodespace_core::Node::new(
+                        "collection".into(),
+                        "Team".into(),
+                        nodespace_sync::node_kinds::with_owner_person_id(
+                            &serde_json::json!({}),
+                            "p-1",
+                        )
                         .unwrap(),
-                ))
+                    )),
+                )
                 .await
                 .unwrap();
             let script: Arc<CloudScript> = Arc::new(|method, path| match method {
@@ -8037,12 +8346,12 @@ mod tests {
                 "level {level}"
             );
             assert!(
-                !body["p_node"]["properties"].to_string().contains("plugin:"),
-                "level {level}: no plugin: key reaches the workspace"
+                body["p_node"]["properties"]["collection"]["owner_person_id"].is_null(),
+                "level {level}: the owner never rides in the core bucket on this path"
             );
             assert_eq!(
-                local.properties["collection"]["plugin:owner_person_id"], "p-1",
-                "the device keeps the plugin: key"
+                local.properties["collection"]["owner_person_id"], "p-1",
+                "the device keeps the state field"
             );
             for schema in ["sync-collection", "sync-person"] {
                 assert!(
@@ -8066,12 +8375,17 @@ mod tests {
         let make = |name: &'static str| {
             let ns = ns.clone();
             async move {
-                ns.create_node(nodespace_core::Node::new(
-                    "collection".into(),
-                    name.into(),
-                    nodespace_sync::node_kinds::with_owner_person_id(&serde_json::json!({}), "p-1")
+                ns.maintaining_system_fields(
+                    ns.create_node(nodespace_core::Node::new(
+                        "collection".into(),
+                        name.into(),
+                        nodespace_sync::node_kinds::with_owner_person_id(
+                            &serde_json::json!({}),
+                            "p-1",
+                        )
                         .unwrap(),
-                ))
+                    )),
+                )
                 .await
                 .unwrap()
             }
@@ -8104,15 +8418,17 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ns = typed_local(dir.path()).await;
         let person = ns
-            .create_node(nodespace_core::Node::new(
-                "person".into(),
-                String::new(),
-                nodespace_sync::node_kinds::with_auth_status(
-                    &serde_json::json!({ "person": { "first_name": "Ada" } }),
-                    "bound",
-                )
-                .unwrap(),
-            ))
+            .maintaining_system_fields(
+                ns.create_node(nodespace_core::Node::new(
+                    "person".into(),
+                    String::new(),
+                    nodespace_sync::node_kinds::with_auth_status(
+                        &serde_json::json!({ "person": { "first_name": "Ada" } }),
+                        "bound",
+                    )
+                    .unwrap(),
+                )),
+            )
             .await
             .unwrap();
         let script: Arc<CloudScript> = Arc::new(|method, path| match method {
@@ -12055,16 +12371,18 @@ mod tests {
         let sync_person = make("person", "").await;
         let note = make("text", "doc").await;
         let current = ns.get_node(&sync_person).await.unwrap().unwrap();
-        ns.update_node(
-            &current.id,
-            current.version,
-            nodespace_core::NodeUpdate {
-                properties: Some(
-                    nodespace_sync::node_kinds::with_auth_status(&current.properties, "bound")
-                        .unwrap(),
-                ),
-                ..Default::default()
-            },
+        ns.maintaining_system_fields(
+            ns.update_node(
+                &current.id,
+                current.version,
+                nodespace_core::NodeUpdate {
+                    properties: Some(
+                        nodespace_sync::node_kinds::with_auth_status(&current.properties, "bound")
+                            .unwrap(),
+                    ),
+                    ..Default::default()
+                },
+            ),
         )
         .await
         .unwrap();
@@ -15117,12 +15435,12 @@ mod tests {
         ))
         .await
         .unwrap();
-        ns.create_node(Node::new_with_id(
+        ns.maintaining_system_fields(ns.create_node(Node::new_with_id(
             MEMBER.into(),
             "person".into(),
             String::new(),
             nodespace_sync::node_kinds::with_auth_status(&serde_json::json!({}), "bound").unwrap(),
-        ))
+        )))
         .await
         .unwrap();
         ns
@@ -16368,7 +16686,7 @@ mod wire_shape_tests {
             "c1".into(),
             "collection".into(),
             "Mine".into(),
-            json!({ "collection": { "description": "d", "plugin:owner_person_id": "p-1" } }),
+            json!({ "collection": { "description": "d", "owner_person_id": "p-1" } }),
         );
         let legacy = probe(
             "sync-collection",
@@ -16376,18 +16694,18 @@ mod wire_shape_tests {
         );
         let plugin = probe(
             "collection",
-            json!({ "collection": { "description": "d", "plugin:owner_person_id": "p-1" } }),
+            json!({ "collection": { "description": "d", "owner_person_id": "p-1" } }),
         );
         assert!(cloud_row_matches(&legacy, &node));
         assert!(cloud_row_matches(&plugin, &node));
         let other_owner = probe(
             "collection",
-            json!({ "collection": { "description": "d", "plugin:owner_person_id": "p-2" } }),
+            json!({ "collection": { "description": "d", "owner_person_id": "p-2" } }),
         );
         assert!(!cloud_row_matches(&other_owner, &node));
         let other_text = probe(
             "collection",
-            json!({ "collection": { "description": "x", "plugin:owner_person_id": "p-1" } }),
+            json!({ "collection": { "description": "x", "owner_person_id": "p-1" } }),
         );
         assert!(!cloud_row_matches(&other_text, &node));
     }

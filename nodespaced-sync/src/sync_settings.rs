@@ -151,23 +151,61 @@ fn schema_params() -> Value {
             field("auth_status", "text"),
             field("bound_tenant_schema", "text"),
             field("bound_tenant_collection", "text"),
+            field("db_stamp", "text"),
+            field("db_generation", "number"),
         ]
     })
 }
 
-/// Create the subtype's schema in this database if it is not there yet. A
-/// behaviour alone does not make a type known: until the schema exists, a node
-/// cannot be retyped to it.
-async fn ensure_schema(ns: &Arc<NodeService>) -> Result<(), NodeServiceError> {
+/// Create the subtype's schema in this database if it is not there yet, and add the fields
+/// an older build's copy of it lacks (a database bound before `db_stamp` and `db_generation`
+/// were declared). A behaviour alone does not make a type known: until the schema exists, a
+/// node cannot be retyped to it.
+pub(crate) async fn ensure_schema(ns: &Arc<NodeService>) -> Result<(), NodeServiceError> {
     if ns.get_node(SYNC_SETTINGS_TYPE).await?.is_some() {
-        return Ok(());
+        return add_missing_fields(ns).await;
     }
     match nodespace_core::schema::handle_create_schema(ns, schema_params()).await {
         Ok(_) => Ok(()),
         // A concurrent writer created it between the check and the create.
-        Err(_) if ns.get_node(SYNC_SETTINGS_TYPE).await?.is_some() => Ok(()),
+        Err(_) if ns.get_node(SYNC_SETTINGS_TYPE).await?.is_some() => add_missing_fields(ns).await,
         Err(e) => Err(failure("create the sync-database-settings schema", e)),
     }
+}
+
+/// Add the fields of [`schema_params`] the existing schema does not declare.
+async fn add_missing_fields(ns: &Arc<NodeService>) -> Result<(), NodeServiceError> {
+    // Under the declaration lock: two sessions starting together would each find the field
+    // missing and the second add would be refused as a name clash with the first.
+    let _one_at_a_time = crate::sync_types::DECLARE_LOCK.lock().await;
+    let Some(schema) = ns.get_schema_node(SYNC_SETTINGS_TYPE).await? else {
+        return Ok(());
+    };
+    let missing: Vec<Value> = schema_params()["fields"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|f| {
+            let name = f["name"].as_str().unwrap_or_default();
+            !schema.fields.iter().any(|have| have.name == name)
+        })
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    nodespace_core::schema::handle_update_schema(
+        ns,
+        json!({ "schema_id": SYNC_SETTINGS_TYPE, "add_fields": missing }),
+    )
+    .await
+    .map(|_| ())
+    .map_err(|e| {
+        failure(
+            "add the missing fields to the sync-database-settings schema",
+            e,
+        )
+    })
 }
 
 /// The `required_extensions` the settings node lists, with `sync` added.
@@ -204,6 +242,9 @@ async fn write_fields_once(
     let update = if node.node_type == SYNC_SETTINGS_TYPE {
         NodeUpdate::new()
     } else {
+        // Declare Sync's person/collection fields first: a refusal (a name clash)
+        // leaves the singleton as it was, so the database stays unbound.
+        crate::sync_types::declare_state_fields(ns).await?;
         ensure_schema(ns).await?;
         properties.insert(
             "required_extensions".to_string(),
@@ -296,7 +337,40 @@ pub async fn get_auth_status(ns: &NodeService) -> Result<String, NodeServiceErro
 /// Set the auth status. A value other than `local` or `connected` is refused by
 /// the subtype's behaviour.
 pub async fn set_auth_status(ns: &Arc<NodeService>, status: &str) -> Result<(), NodeServiceError> {
+    let _serialised = AUTH_STATUS_LOCK.lock().await;
     write_fields(ns, vec![("auth_status", json!(status))]).await
+}
+
+/// Serialises every write of `auth_status` with the session's "connected" write, so the check
+/// "is this session still live" and the write it guards cannot be separated by an unbind or a
+/// sign-out. Whoever ends a session cancels its token FIRST and writes `local` second.
+pub(crate) static AUTH_STATUS_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// The session's `connected` write: made only while `cancel` (the session's token) is not
+/// cancelled, checked under [`AUTH_STATUS_LOCK`]. Returns whether it wrote. A session that was
+/// cancelled while it was starting (an unbind or a sign-out) never leaves `connected` behind
+/// the `local` those write after cancelling it.
+pub async fn set_connected_unless_cancelled(
+    ns: &Arc<NodeService>,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<bool, NodeServiceError> {
+    set_connected_after(ns, cancel, std::future::ready(())).await
+}
+
+/// [`set_connected_unless_cancelled`] after `before_lock` has run (a test holds the write
+/// back with it to reproduce an unbind that lands first).
+async fn set_connected_after(
+    ns: &Arc<NodeService>,
+    cancel: &tokio_util::sync::CancellationToken,
+    before_lock: impl std::future::Future<Output = ()>,
+) -> Result<bool, NodeServiceError> {
+    before_lock.await;
+    let _serialised = AUTH_STATUS_LOCK.lock().await;
+    if cancel.is_cancelled() {
+        return Ok(false);
+    }
+    write_fields(ns, vec![("auth_status", json!(AUTH_CONNECTED))]).await?;
+    Ok(true)
 }
 
 /// Read the cloud tenant this database is bound to: the workspace schema and the
@@ -335,8 +409,8 @@ pub async fn set_bound_tenant(
 
 /// The stamp this database carries for the sync state that tracks it (see
 /// [`nodespace_sync::state::SyncStateData::db_stamp`]), or `None` when it holds none.
-/// The field is written with the other Sync fields on the settings node; the subtype's
-/// schema need not declare it (a database created before it existed takes it too).
+/// The field is written with the other Sync fields on the settings node, and the subtype's
+/// schema declares it: core takes only the fields a type declares.
 pub async fn get_db_stamp(ns: &NodeService) -> Result<Option<String>, NodeServiceError> {
     Ok(read_field(ns, "db_stamp")
         .await?
@@ -730,6 +804,143 @@ mod tests {
             settings(&ns).await.properties[BASE_SETTINGS_TYPE]["required_extensions"],
             json!(["other", SYNC_EXTENSION_ID])
         );
+    }
+
+    /// The first Sync write declares Sync's two `system` fields on person and collection, in the
+    /// same step that adds `sync` to `required_extensions`.
+    #[tokio::test]
+    async fn the_first_write_declares_the_person_and_collection_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = node_service(dir.path().join("db")).await;
+        for schema in ["person", "collection"] {
+            let node = ns.get_schema_node(schema).await.unwrap().unwrap();
+            assert!(node.custom_fields.is_empty(), "{schema} before the bind");
+        }
+        set_sync_enabled(&ns, true).await.unwrap();
+        let person = ns.get_schema_node("person").await.unwrap().unwrap();
+        let collection = ns.get_schema_node("collection").await.unwrap().unwrap();
+        assert_eq!(
+            person
+                .custom_fields
+                .iter()
+                .map(|f| f.name.as_str())
+                .collect::<Vec<_>>(),
+            ["auth_status"]
+        );
+        assert_eq!(
+            collection
+                .custom_fields
+                .iter()
+                .map(|f| f.name.as_str())
+                .collect::<Vec<_>>(),
+            ["owner_person_id"]
+        );
+        assert!(
+            person
+                .custom_fields
+                .iter()
+                .chain(&collection.custom_fields)
+                .all(|f| f.protection
+                    == nodespace_core::models::schema::SchemaProtectionLevel::System)
+        );
+        // A second write declares nothing again.
+        set_sync_enabled(&ns, false).await.unwrap();
+        assert_eq!(
+            ns.get_schema_node("person")
+                .await
+                .unwrap()
+                .unwrap()
+                .custom_fields
+                .len(),
+            1
+        );
+    }
+
+    /// A database that already declares either name is not taken over: the write fails with the
+    /// clash reported, and the settings node is untouched (still a plain `database-settings`
+    /// node that requires no extension), so the database stays unbound.
+    #[tokio::test]
+    async fn a_name_clash_refuses_the_bind_and_leaves_the_database_unbound() {
+        for (schema, name) in [("person", "auth_status"), ("collection", "owner_person_id")] {
+            let dir = tempfile::tempdir().unwrap();
+            let ns = node_service(dir.path().join("db")).await;
+            nodespace_core::schema::handle_update_schema(
+                &ns,
+                json!({ "schema_id": schema, "add_fields": [{ "name": name, "type": "text" }] }),
+            )
+            .await
+            .unwrap();
+
+            let error = set_sync_enabled(&ns, true)
+                .await
+                .expect_err("a clash refuses the bind")
+                .to_string();
+            assert!(error.contains(name) && error.contains(schema), "{error}");
+            let node = settings(&ns).await;
+            assert_eq!(node.node_type, BASE_SETTINGS_TYPE, "still unbound");
+            assert!(
+                node.properties[BASE_SETTINGS_TYPE]["required_extensions"]
+                    .as_array()
+                    .is_none_or(|ids| !ids.contains(&json!(SYNC_EXTENSION_ID))),
+                "sync is not required: {}",
+                node.properties
+            );
+            assert!(get_bound_tenant(&ns).await.unwrap().is_none());
+            assert!(ns.get_node(SYNC_SETTINGS_TYPE).await.unwrap().is_none());
+        }
+    }
+
+    /// The `connected` write waits for the lock every `auth_status` write takes: while another
+    /// writer holds it the write does not happen.
+    #[tokio::test]
+    async fn the_connected_write_takes_the_auth_status_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = node_service(dir.path().join("db")).await;
+        let live = tokio_util::sync::CancellationToken::new();
+        let held = AUTH_STATUS_LOCK.lock().await;
+        let mut write = Box::pin(set_connected_unless_cancelled(&ns, &live));
+        tokio::select! {
+            _ = &mut write => panic!("the connected write did not wait for the lock"),
+            _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {}
+        }
+        drop(held);
+        assert!(write.await.unwrap());
+    }
+
+    /// The session's `connected` write that lands after an unbind or a sign-out (which cancel the
+    /// session and then write `local`) must not leave `connected` behind: the write is held back
+    /// until the unbind has finished and then sees the cancelled session.
+    #[tokio::test]
+    async fn a_connected_write_that_lands_after_the_unbind_is_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = node_service(dir.path().join("db")).await;
+        set_auth_status(&ns, AUTH_CONNECTED).await.unwrap();
+        let session = tokio_util::sync::CancellationToken::new();
+
+        let late = {
+            let (ns, session) = (ns.clone(), session.clone());
+            tokio::spawn(async move {
+                set_connected_after(
+                    &ns,
+                    &session,
+                    tokio::time::sleep(std::time::Duration::from_millis(150)),
+                )
+                .await
+            })
+        };
+        // The unbind: cancel the session first, then write local.
+        session.cancel();
+        set_auth_status(&ns, AUTH_LOCAL).await.unwrap();
+
+        assert!(
+            !late.await.unwrap().unwrap(),
+            "the late write did not happen"
+        );
+        assert_eq!(get_auth_status(&ns).await.unwrap(), AUTH_LOCAL);
+        // A live session still writes.
+        let live = tokio_util::sync::CancellationToken::new();
+        assert!(set_connected_unless_cancelled(&ns, &live).await.unwrap());
+        assert_eq!(get_auth_status(&ns).await.unwrap(), AUTH_CONNECTED);
     }
 
     /// The subtype's schema is created, and creating it again is harmless.

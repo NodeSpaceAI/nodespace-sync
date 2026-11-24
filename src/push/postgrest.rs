@@ -836,8 +836,8 @@ impl PostgrestWriter {
     /// private collection's owner is held to more when the answer was [`PLUGIN_LEVEL`]
     /// or more: if the answer is older than [`crate::typed_wire::ANSWER_TTL`] the
     /// workspace is asked again first, and when it cannot be asked the write goes in the
-    /// legacy shape. A workspace taken back to level 1 reads a collection with a `plugin:`
-    /// owner and no legacy one as open to every member, so a stale level never sends it.
+    /// legacy shape. A workspace taken back to level 1 reads a collection with an owner in the core
+    /// bucket and no legacy one as open to every member, so a stale level never sends it.
     async fn shape_for(&self, jwt: &str, row: Option<&Value>) -> crate::typed_wire::WireShape {
         use crate::typed_wire::WireShape;
         let wire = &self.config.typed_wire;
@@ -996,7 +996,7 @@ impl PostgrestWriter {
                     } else {
                         crate::node_kinds::COLLECTION
                     };
-                    self.keep_cloud_plugin_keys(jwt, id, expected_version, &mut body_obj, bucket)
+                    self.keep_cloud_state_keys(jwt, id, expected_version, &mut body_obj, bucket)
                         .await?;
                 }
             }
@@ -1097,14 +1097,14 @@ impl PostgrestWriter {
     }
 
     /// [`Self::keep_cloud_bucket`] for a workspace that reads the shape a device holds
-    /// ([`crate::typed_wire::WireShape::Plugin`]). Sync's state is a `plugin:` key of the
-    /// type's own `bucket`, next to the core fields, so only the cloud row's `plugin:`
-    /// keys are put back (a core field this device removed stays removed, as before the
+    /// ([`crate::typed_wire::WireShape::Plugin`]). Sync's state is a declared `system`
+    /// custom field of the type's own `bucket`, next to the core fields, so only the cloud
+    /// row's value of that field (`auth_status`, `owner_person_id`) is put back (a core field this device removed stays removed, as before the
     /// flip). Our value wins, except that a usable owner of the cloud's is never
     /// replaced by an absent, null or unusable one of ours: a PATCH replaces `properties`
     /// wholesale and the cloud refuses to clear or change the owner of a private
     /// collection.
-    async fn keep_cloud_plugin_keys(
+    async fn keep_cloud_state_keys(
         &self,
         jwt: &str,
         id: &str,
@@ -1131,11 +1131,11 @@ impl PostgrestWriter {
         let Some(props) = patch.get_mut("properties").and_then(Value::as_object_mut) else {
             return Ok(());
         };
-        let their_plugin: Vec<(String, Value)> = theirs
+        let their_state: Vec<(String, Value)> = theirs
             .into_iter()
-            .filter(|(k, _)| k.starts_with("plugin:"))
+            .filter(|(k, _)| crate::node_kinds::is_sync_state_key(bucket, k))
             .collect();
-        if their_plugin.is_empty() {
+        if their_state.is_empty() {
             return Ok(());
         }
         let ours = props
@@ -1148,8 +1148,8 @@ impl PostgrestWriter {
             return Ok(());
         };
         let owner_usable = |v: Option<&Value>| v.is_some_and(crate::node_kinds::is_owner_person_id);
-        for (key, value) in their_plugin {
-            let keep_theirs = if key == crate::node_kinds::PLUGIN_OWNER_PERSON_ID {
+        for (key, value) in their_state {
+            let keep_theirs = if key == crate::node_kinds::OWNER_PERSON_ID {
                 !owner_usable(ours.get(&key)) && owner_usable(Some(&value))
             } else {
                 !ours.contains_key(&key)
@@ -5335,16 +5335,16 @@ mod tests {
     // ---- the two wire shapes, by level (sync #1017, stage 1) ------------------------
 
     /// What each write path of the writer sends, by the workspace's level: a device's
-    /// private collection (the `plugin:` owner) must not reach a workspace that reads the
+    /// private collection (the owner in the core bucket) must not reach a workspace that reads the
     /// legacy shape, and one that reads the shape a device holds is sent that shape only.
     #[tokio::test]
     async fn every_write_path_sends_the_shape_the_workspace_reads() {
         use crate::push::test_server;
         let device = json!({
             "id": "c1", "node_type": "collection", "content": "Mine", "version": 1,
-            "properties": { "collection": { "plugin:owner_person_id": "p-1" } }
+            "properties": { "collection": { "owner_person_id": "p-1" } }
         });
-        for level in [0, 1, 2] {
+        for level in [0, 1, 2, 3] {
             let script: Arc<test_server::Script> = Arc::new(|_, path| match path {
                 "/rest/v1/rpc/insert_node_with_member_of" | "/rest/v1/nodes" => {
                     (201, String::new())
@@ -5364,7 +5364,7 @@ mod tests {
                     "jwt",
                     "c1",
                     &json!({ "node_type": "collection", "content": "T2",
-                        "properties": { "collection": { "plugin:owner_person_id": "p-1" } } }),
+                        "properties": { "collection": { "owner_person_id": "p-1" } } }),
                     1,
                     2,
                 )
@@ -5378,9 +5378,9 @@ mod tests {
                 .collect();
             assert_eq!(bodies.len(), 3, "level {level}: {seen:?}");
             for body in bodies {
-                if level >= 2 {
+                if level >= crate::typed_wire::PLUGIN_LEVEL {
                     assert!(
-                        body.contains("plugin:owner_person_id"),
+                        crate::node_kinds::state_in_core_bucket(body),
                         "level {level}: {body}"
                     );
                     assert!(
@@ -5389,7 +5389,7 @@ mod tests {
                     );
                 } else {
                     assert!(
-                        !body.contains("plugin:owner_person_id"),
+                        !crate::node_kinds::state_in_core_bucket(body),
                         "level {level} must never be sent a plugin owner: {body}"
                     );
                     assert!(body.contains("owner_person_id"), "level {level}: {body}");
@@ -5431,7 +5431,7 @@ mod tests {
                 first["properties"]["sync"]["permission"], "readOnly",
                 "level {level}"
             );
-            if level >= 2 {
+            if level >= crate::typed_wire::PLUGIN_LEVEL {
                 assert!(
                     first["properties"].get("permission").is_none(),
                     "level {level}"
@@ -5459,17 +5459,17 @@ mod tests {
     }
 
     /// A PATCH replaces `properties` wholesale. At the plugin level the cloud row's
-    /// `plugin:` keys are put back (the owner above all), a core field this device removed
+    /// Sync state (the owner above all) is put back, any other key this device removed
     /// stays removed, and a row that moved on (another version) is not merged.
     #[tokio::test]
-    async fn a_plugin_level_patch_keeps_the_plugin_keys_of_the_cloud_bucket_and_nothing_else() {
+    async fn a_plugin_level_patch_keeps_the_sync_state_of_the_cloud_bucket_and_nothing_else() {
         use crate::push::test_server;
         for (cloud_version, merged) in [(2, true), (9, false)] {
             let cloud = json!([{
                 "content": "T", "node_type": "collection", "lifecycle_status": "active",
                 "version": cloud_version, "is_deleted": false,
                 "properties": { "collection": {
-                    "plugin:owner_person_id": "p-1", "plugin:newer": 7, "description": "old" } },
+                    "owner_person_id": "p-1", "newer": 7, "description": "old" } },
             }])
             .to_string();
             let script: Arc<test_server::Script> = Arc::new(move |_, path| {
@@ -5480,7 +5480,7 @@ mod tests {
                 }
             });
             let (base, _seen, requests) = test_server::spawn_recording(script).await;
-            let writer = writer_with_level(base, 2);
+            let writer = writer_with_level(base, crate::typed_wire::PLUGIN_LEVEL);
             // Ours lacks the owner and the newer key, and has dropped the description.
             writer
                 .update_node(
@@ -5498,12 +5498,11 @@ mod tests {
             let body: Value = serde_json::from_str(&patch.body).unwrap();
             let bucket = &body["properties"]["collection"];
             assert_eq!(bucket["name"], "kept");
-            assert_eq!(
-                bucket.get("plugin:owner_person_id").is_some(),
-                merged,
-                "{bucket}"
+            assert_eq!(bucket.get("owner_person_id").is_some(), merged, "{bucket}");
+            assert!(
+                bucket.get("newer").is_none(),
+                "only Sync's declared state is put back, not any other key: {bucket}"
             );
-            assert_eq!(bucket.get("plugin:newer").is_some(), merged, "{bucket}");
             assert!(
                 bucket.get("description").is_none(),
                 "a removed core field stays removed"
@@ -5519,15 +5518,15 @@ mod tests {
         use crate::push::test_server;
         for (ours, expect) in [
             (json!({}), "p-1"),
-            (json!({ "plugin:owner_person_id": null }), "p-1"),
-            (json!({ "plugin:owner_person_id": "  " }), "p-1"),
-            (json!({ "plugin:owner_person_id": 5 }), "p-1"),
-            (json!({ "plugin:owner_person_id": "p-2" }), "p-2"),
+            (json!({ "owner_person_id": null }), "p-1"),
+            (json!({ "owner_person_id": "  " }), "p-1"),
+            (json!({ "owner_person_id": 5 }), "p-1"),
+            (json!({ "owner_person_id": "p-2" }), "p-2"),
         ] {
             let cloud = json!([{
                 "content": "T", "node_type": "collection", "lifecycle_status": "active",
                 "version": 2, "is_deleted": false,
-                "properties": { "collection": { "plugin:owner_person_id": "p-1" } },
+                "properties": { "collection": { "owner_person_id": "p-1" } },
             }])
             .to_string();
             let script: Arc<test_server::Script> = Arc::new(move |_, path| {
@@ -5538,7 +5537,7 @@ mod tests {
                 }
             });
             let (base, _seen, requests) = test_server::spawn_recording(script).await;
-            let writer = writer_with_level(base, 2);
+            let writer = writer_with_level(base, crate::typed_wire::PLUGIN_LEVEL);
             writer
                 .update_node(
                     "jwt",
@@ -5554,7 +5553,7 @@ mod tests {
             let patch = seen.iter().find(|r| r.head.starts_with("PATCH")).unwrap();
             let body: Value = serde_json::from_str(&patch.body).unwrap();
             assert_eq!(
-                body["properties"]["collection"]["plugin:owner_person_id"], expect,
+                body["properties"]["collection"]["owner_person_id"], expect,
                 "ours {ours}"
             );
         }
@@ -5568,7 +5567,7 @@ mod tests {
     fn owner_row() -> Value {
         json!({
             "id": "c1", "node_type": "collection", "content": "Mine", "version": 1,
-            "properties": { "collection": { "plugin:owner_person_id": "p-1" } }
+            "properties": { "collection": { "owner_person_id": "p-1" } }
         })
     }
 
@@ -5603,13 +5602,13 @@ mod tests {
             let script: Arc<test_server::Script> =
                 Arc::new(move |nth, path| {
                     if path == "/rest/v1/rpc/typed_wire_level" {
-                        return (200, "2".to_string());
+                        return (200, "3".to_string());
                     }
                     if path.contains("select=") {
                         return (200, json!([{
                         "content": "T", "node_type": "collection", "lifecycle_status": "active",
                         "version": 2, "is_deleted": false,
-                        "properties": { "collection": { "plugin:owner_person_id": "p-1" } },
+                        "properties": { "collection": { "owner_person_id": "p-1" } },
                     }]).to_string());
                     }
                     // The first write of every kind is the legacy one the workspace now refuses.
@@ -5651,7 +5650,7 @@ mod tests {
                 }
                 "patch" => {
                     let patch = json!({ "node_type": "collection", "content": "T2",
-                        "properties": { "collection": { "plugin:owner_person_id": "p-1" } } });
+                        "properties": { "collection": { "owner_person_id": "p-1" } } });
                     let out = writer.update_node("jwt", "c1", &patch, 2, 3).await.unwrap();
                     assert!(
                         matches!(out, WriteOutcome::Applied { .. }),
@@ -5671,7 +5670,7 @@ mod tests {
             }
             assert_eq!(
                 writer.typed_wire().level(),
-                2,
+                crate::typed_wire::PLUGIN_LEVEL,
                 "{case}: the new level is adopted"
             );
             let seen = sent(&requests);
@@ -5717,12 +5716,12 @@ mod tests {
                     writes[0].1
                 );
                 assert!(
-                    !writes[0].1.contains("plugin:owner_person_id"),
+                    !crate::node_kinds::state_in_core_bucket(&writes[0].1),
                     "{case}: {}",
                     writes[0].1
                 );
                 assert!(
-                    writes[1].1.contains("plugin:owner_person_id"),
+                    crate::node_kinds::state_in_core_bucket(&writes[1].1),
                     "{case}: {}",
                     writes[1].1
                 );
@@ -5782,7 +5781,7 @@ mod tests {
             let status = if body.contains("42501") { 403 } else { 400 };
             let script: Arc<test_server::Script> = Arc::new(move |_, path| {
                 if path == "/rest/v1/rpc/typed_wire_level" {
-                    (200, "2".to_string())
+                    (200, "3".to_string())
                 } else {
                     (status, body.to_string())
                 }
@@ -5800,7 +5799,7 @@ mod tests {
         }
     }
 
-    /// A write that names a private collection's owner in the place only a level-2
+    /// A write that names a private collection's owner in the place only a level-3
     /// workspace reads is held to a fresh answer. A stale one is asked for again first; a
     /// workspace that was taken back to level 1 is sent the legacy shape; one that cannot be
     /// asked is sent the legacy shape too and the cached level is left alone; a fresh answer
@@ -5809,11 +5808,12 @@ mod tests {
     async fn an_owner_is_never_sent_in_the_plugin_place_on_a_stale_level() {
         use crate::push::test_server;
         // (probe answer, answer is stale, expected shape, expected level after, probes expected)
-        let cases: [(Option<&str>, bool, &str, i64, usize); 4] = [
-            (Some("1"), true, "legacy", 1, 1),  // taken back to level 1
-            (None, true, "legacy", 2, 1),       // cannot be asked
-            (Some("2"), true, "plugin", 2, 1),  // asked, still 2
-            (Some("1"), false, "plugin", 2, 0), // fresh: not asked
+        let cases: [(Option<&str>, bool, &str, i64, usize); 5] = [
+            (Some("1"), true, "legacy", 1, 1), // taken back to level 1 (migration 33 rolled back)
+            (Some("2"), true, "legacy", 2, 1), // the cloud of migration 33: reads the prefixed owner
+            (None, true, "legacy", 3, 1),      // cannot be asked
+            (Some("3"), true, "plugin", 3, 1), // asked, still 3
+            (Some("1"), false, "plugin", 3, 0), // fresh: not asked
         ];
         for (answer, stale, shape, level, probes) in cases {
             let script: Arc<test_server::Script> = Arc::new(move |_, path| {
@@ -5827,7 +5827,7 @@ mod tests {
                 }
             });
             let (base, _seen, requests) = test_server::spawn_recording(script).await;
-            let writer = writer_with_level(base, 2);
+            let writer = writer_with_level(base, crate::typed_wire::PLUGIN_LEVEL);
             if stale {
                 writer
                     .typed_wire()
@@ -5843,14 +5843,14 @@ mod tests {
             match shape {
                 "legacy" => {
                     assert!(
-                        !body.contains("plugin:owner_person_id"),
+                        !crate::node_kinds::state_in_core_bucket(body),
                         "{answer:?}: {body}"
                     );
                     assert!(body.contains("owner_person_id"), "{answer:?}: {body}");
                 }
                 _ => {
                     assert!(
-                        body.contains("plugin:owner_person_id"),
+                        crate::node_kinds::state_in_core_bucket(body),
                         "{answer:?}: {body}"
                     );
                     assert!(!body.contains("sync-collection"), "{answer:?}: {body}");
@@ -5873,7 +5873,7 @@ mod tests {
         use crate::push::test_server;
         let script: Arc<test_server::Script> = Arc::new(|_, _| (201, String::new()));
         let (base, _seen, requests) = test_server::spawn_recording(script).await;
-        let writer = writer_with_level(base, 2);
+        let writer = writer_with_level(base, crate::typed_wire::PLUGIN_LEVEL);
         writer
             .typed_wire()
             .backdate_answer(crate::typed_wire::ANSWER_TTL);
@@ -5907,12 +5907,12 @@ mod tests {
             }
         });
         let (base, _seen, requests) = test_server::spawn_recording(script).await;
-        let writer = writer_with_level(base, 2);
+        let writer = writer_with_level(base, crate::typed_wire::PLUGIN_LEVEL);
         writer
             .typed_wire()
             .backdate_answer(crate::typed_wire::ANSWER_TTL);
         let patch = json!({ "node_type": "collection", "content": "T2",
-            "properties": { "collection": { "plugin:owner_person_id": "p-1" } } });
+            "properties": { "collection": { "owner_person_id": "p-1" } } });
         writer.update_node("jwt", "c1", &patch, 2, 3).await.unwrap();
         let seen = sent(&requests);
         let body: Value =
@@ -5927,30 +5927,32 @@ mod tests {
             body["properties"]["sync-collection"]["newer_key"], 7,
             "the legacy cloud key"
         );
-        assert!(!body.to_string().contains("plugin:"), "{body}");
+        assert!(body["properties"]["collection"].is_null(), "{body}");
     }
 
-    /// At the plugin level a PATCH of a person puts the cloud's `plugin:` keys of the
-    /// `person` bucket back too. Any `plugin:` key a device removed comes back (no device
-    /// removes one today); a core field it removed stays removed.
+    /// At the plugin level a PATCH of a person puts the cloud's `auth_status` of the
+    /// `person` bucket back too; any other key a device removed stays removed.
     #[tokio::test]
-    async fn a_plugin_level_patch_of_a_person_keeps_the_plugin_keys_of_the_person_bucket() {
+    async fn a_plugin_level_patch_of_a_person_keeps_the_sync_state_of_the_person_bucket() {
         use crate::push::test_server;
-        let script: Arc<test_server::Script> =
-            Arc::new(|_, path| {
-                if path.contains("select=") {
-                    (200, json!([{
-                    "content": "Ann", "node_type": "person", "lifecycle_status": "active",
-                    "version": 2, "is_deleted": false,
-                    "properties": { "person": {
-                        "plugin:auth_status": "bound", "plugin:other": 1, "nickname": "A" } },
-                }]).to_string())
-                } else {
-                    (200, r#"[{"version":3}]"#.to_string())
-                }
-            });
+        let script: Arc<test_server::Script> = Arc::new(|_, path| {
+            if path.contains("select=") {
+                (
+                    200,
+                    json!([{
+                        "content": "Ann", "node_type": "person", "lifecycle_status": "active",
+                        "version": 2, "is_deleted": false,
+                        "properties": { "person": {
+                            "auth_status": "bound", "other": 1, "nickname": "A" } },
+                    }])
+                    .to_string(),
+                )
+            } else {
+                (200, r#"[{"version":3}]"#.to_string())
+            }
+        });
         let (base, _seen, requests) = test_server::spawn_recording(script).await;
-        let writer = writer_with_level(base, 2);
+        let writer = writer_with_level(base, crate::typed_wire::PLUGIN_LEVEL);
         let patch = json!({ "node_type": "person", "content": "Ann B",
             "properties": { "person": { "email": "a@x" } } });
         writer.update_node("jwt", "p1", &patch, 2, 3).await.unwrap();
@@ -5960,8 +5962,11 @@ mod tests {
                 .unwrap();
         let bucket = &body["properties"]["person"];
         assert_eq!(bucket["email"], "a@x");
-        assert_eq!(bucket["plugin:auth_status"], "bound");
-        assert_eq!(bucket["plugin:other"], 1);
+        assert_eq!(bucket["auth_status"], "bound");
+        assert!(
+            bucket.get("other").is_none(),
+            "only Sync's state is put back"
+        );
         assert!(
             bucket.get("nickname").is_none(),
             "a removed core field stays removed"
@@ -5976,13 +5981,13 @@ mod tests {
         use crate::push::test_server;
         let script: Arc<test_server::Script> = Arc::new(|_, path| {
             if path == "/rest/v1/rpc/typed_wire_level" {
-                (200, "2".to_string())
+                (200, "3".to_string())
             } else {
                 (403, STANDING_REFUSAL.to_string())
             }
         });
         let (base, _seen, requests) = test_server::spawn_recording(script).await;
-        let writer = writer_with_level(base, 2);
+        let writer = writer_with_level(base, crate::typed_wire::PLUGIN_LEVEL);
         let out = writer.insert_node("jwt", &owner_row(), 1).await.unwrap();
         assert!(matches!(out, WriteOutcome::NotApplied), "{out:?}");
         let seen = sent(&requests);
@@ -6012,15 +6017,15 @@ mod tests {
                         json!([{
                             "content": "T", "node_type": "collection", "lifecycle_status": "active",
                             "version": 2, "is_deleted": false,
-                            "properties": { "collection": { "plugin:owner_person_id": "p-1" } },
+                            "properties": { "collection": { "owner_person_id": "p-1" } },
                         }])
                         .to_string(),
                     );
                 }
                 match (nth, path.starts_with("/rest/v1/nodes?")) {
-                    // Another write's probe adopts level 2 while this one is in flight.
+                    // Another write's probe adopts the plugin level while this one is in flight.
                     (1, _) => {
-                        adopt.set_level(2);
+                        adopt.set_level(crate::typed_wire::PLUGIN_LEVEL);
                         (403, STANDING_REFUSAL.to_string())
                     }
                     (_, true) => (200, r#"[{"version":3}]"#.to_string()),
@@ -6062,7 +6067,7 @@ mod tests {
                 }
                 "patch" => {
                     let patch = json!({ "node_type": "collection", "content": "T2",
-                        "properties": { "collection": { "plugin:owner_person_id": "p-1" } } });
+                        "properties": { "collection": { "owner_person_id": "p-1" } } });
                     let out = writer.update_node("jwt", "c1", &patch, 2, 3).await.unwrap();
                     assert!(
                         matches!(out, WriteOutcome::Applied { .. }),
@@ -6106,7 +6111,7 @@ mod tests {
                     writes[0].1
                 );
                 assert!(
-                    writes[1].1.contains("plugin:owner_person_id"),
+                    crate::node_kinds::state_in_core_bucket(&writes[1].1),
                     "{case}: {}",
                     writes[1].1
                 );
@@ -6134,7 +6139,7 @@ mod tests {
             }
         });
         let (base, _seen, requests) = test_server::spawn_recording(script).await;
-        let writer = writer_with_level(base, 2);
+        let writer = writer_with_level(base, crate::typed_wire::PLUGIN_LEVEL);
         writer
             .typed_wire()
             .backdate_answer(crate::typed_wire::ANSWER_TTL);

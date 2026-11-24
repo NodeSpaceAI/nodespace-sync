@@ -469,6 +469,8 @@ mod tests {
         let ns = Arc::new(nodespace_sync::echo::replicated_apply_service(
             &NodeService::new(&mut store).await.unwrap(),
         ));
+        crate::sync_types::declare_state_fixture(&ns).await;
+        crate::sync_types::declare_test_fields(&ns).await;
         let token_store = TokenStore::new();
         if signed_in {
             token_store
@@ -1161,7 +1163,7 @@ mod tests {
             CHILD.into(),
             "task".into(),
             String::new(),
-            serde_json::json!({"custom:stage": "open", "custom:due": "2026-10-09"}),
+            serde_json::json!({"stage": "open", "deadline": "2026-10-09"}),
         ))
         .await
         .unwrap();
@@ -1363,7 +1365,7 @@ mod tests {
     /// snapshot guard, so a refused delete of a date page can still be restored.
     #[tokio::test]
     async fn snapshot_zero_treats_a_virtual_date_row_as_absent() {
-        let body = r#"[{"id":"2026-10-08","node_type":"date","content":"2026-10-08","properties":{"custom:note":"kept"},"version":3,"modified_at":"2099-01-01T00:00:00Z","sync_seq":9,"is_deleted":false}]"#;
+        let body = r#"[{"id":"2026-10-08","node_type":"date","content":"2026-10-08","properties":{"note":"kept"},"version":3,"modified_at":"2099-01-01T00:00:00Z","sync_seq":9,"is_deleted":false}]"#;
         let (r, ns, _dir) = resolver(serve_always(200, body).await, true).await;
         assert!(
             ns.get_node("2026-10-08").await.unwrap().is_some(),
@@ -1381,13 +1383,13 @@ mod tests {
     #[tokio::test]
     async fn replace_restores_a_deleted_date_page_although_its_sync_mark_is_current() {
         const DAY: &str = "2026-10-08";
-        let body = r#"[{"id":"2026-10-08","node_type":"date","content":"2026-10-08","properties":{"custom:note":"kept"},"version":3,"modified_at":"2099-01-01T00:00:00Z","sync_seq":9,"is_deleted":false}]"#;
+        let body = r#"[{"id":"2026-10-08","node_type":"date","content":"2026-10-08","properties":{"note":"kept"},"version":3,"modified_at":"2099-01-01T00:00:00Z","sync_seq":9,"is_deleted":false}]"#;
         let (r, ns, _dir) = resolver(serve_always(200, body).await, true).await;
         ns.create_node(Node::new_with_id(
             DAY.into(),
             "date".into(),
             DAY.into(),
-            serde_json::json!({"custom:note": "synced"}),
+            serde_json::json!({"note": "synced"}),
         ))
         .await
         .unwrap();
@@ -2092,7 +2094,7 @@ mod tests {
     #[tokio::test]
     async fn a_persisted_date_row_with_untouched_content_is_past_snapshot_zero() {
         const DATE: &str = "2026-10-08";
-        let body = r#"[{"id":"2026-10-08","node_type":"date","content":"2026-10-08","properties":{"custom:note":"cloud"},"version":3,"modified_at":"2099-01-01T00:00:00Z","sync_seq":9,"is_deleted":false}]"#;
+        let body = r#"[{"id":"2026-10-08","node_type":"date","content":"2026-10-08","properties":{"note":"cloud"},"version":3,"modified_at":"2099-01-01T00:00:00Z","sync_seq":9,"is_deleted":false}]"#;
         let (r, ns, _dir) = resolver(serve_always(200, body).await, true).await;
         // Not stored: the synthesised row is no row.
         assert!(ns.get_node(DATE).await.unwrap().is_some());
@@ -2127,7 +2129,7 @@ mod tests {
             .unwrap()
             .unwrap()
             .properties
-            .get("custom:note")
+            .get("note")
             .is_none());
     }
 
@@ -2152,7 +2154,7 @@ mod tests {
             "2026-10-08",
             v,
             nodespace_core::NodeUpdate {
-                properties: Some(serde_json::json!({"custom:note": "typed"})),
+                properties: Some(serde_json::json!({"note": "typed"})),
                 ..Default::default()
             },
         )

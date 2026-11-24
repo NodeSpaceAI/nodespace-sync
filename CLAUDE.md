@@ -126,23 +126,95 @@ The daemon composes core through `DaemonExtensions` (`nodespaced-sync/src/sync_s
 - The settings node and its `has_role` edge never leave the device: `nodespace_sync::device_local`
   defines the rule, and every push and pull path asks it.
 
-### Person and collection state is `plugin:` keys on core's types (ADR-105)
+### Person and collection state is two declared `system` custom fields on core's types (ADR-112 section 12)
 
 A person is a `person` and a collection is a `collection`, bound or not; binding retypes nothing. Sync's
-per-node state is stored under the `plugin:` prefix in the core type's own bucket, undeclared:
-`plugin:auth_status` (`local`/`bound`) on a person and `plugin:owner_person_id` on a collection
-(`src/node_kinds.rs`: the key names, `with_auth_status`/`with_owner_person_id`, which refuse a value outside the
-vocabulary, and the readers). The `sync-person`/`sync-collection` schemas, behaviours, `normalize`,
-`RetypeBeforePush` and `local_type_for_cloud` are gone (`nodespaced-sync/src/sync_types.rs` keeps only the
-`member_of` edge field and the one-time move below).
+per-node state is declared on core's own schemas, in `custom_fields` with `protection: system`, and stored
+under the bare names in the core type's own bucket: `auth_status` (enum `local`/`bound`) in
+`properties.person` and `owner_person_id` in `properties.collection`. No prefixed key exists anywhere.
+
+- **Declared at bind.** The first Sync write (`sync_settings::write_fields_once`, the one that adds `sync` to
+  `required_extensions`) calls `sync_types::declare_state_fields` BEFORE it retypes the settings node, through core's
+  `schema::declare_system_custom_fields`. A name the database already declares on either type is refused by core;
+  the error names it, the write fails, and the database stays unbound. Declaring again is a no-op. Nothing removes
+  the declarations (binding is one-way).
+- **A database an earlier build already bound** never goes through that first write, so the session start
+  (`sync_types::prepare_database`, called by the orchestrator and by the daemon for its default database) does the
+  same work for any database whose settings node is already `sync-database-settings`: it adds the settings fields
+  the older schema lacks (`db_stamp`, `db_generation`), declares the two state fields (idempotent), and moves the
+  values the build before ADR-112 stored under the prefixed keys to the bare keys (the old key is only ever read,
+  in `node_kinds::without_prefixed_state`). Both type declarations are checked first (`check_state_fields`):
+  both or neither. When it cannot (a name clash) the session does NOT carry on: it logs an error, shows the error
+  pill with the reason and parks. `db_stamp`/`db_generation` stay `user` fields: the extension path for `system`
+  declarations exists for core types only, and `update_schema` refuses a `system` field.
+- **Wire level.** The bare-key shape is `typed_wire_level() >= 3` (`typed_wire::PLUGIN_LEVEL`). Level 2 is the cloud
+  of migration 33, which reads the prefixed owner: against it this build speaks the legacy shape (which that cloud
+  refuses) and never sends a bare owner. A pulled row in the level 1, 2 or 3 spelling is read as private and lands
+  on the device under the bare key.
+- **A pulled row core refuses for an undeclared key** (a peer's custom field; schemas are device-only) is parked,
+  not fatal: `apply_change` stores the whole row in its own table of the node-state database (`parked_rows`: one
+  insert or delete per row, never a rewrite of the state file; version, whether the node was on this device, the
+  field and type core named), holds the node back from every push (it joins `unconfirmed_roots`, which the built-in
+  gate reads; the hold is rebuilt from the table at load), and lets the cursor pass; the row is not marked synced.
+  Rules:
+  - Durability: each insert is made with `synchronous=FULL` for that write (then back to NORMAL), so a parked row
+    is on disk before the cursor, which lives in the fsynced state file, can pass it, power loss included (2000
+    parks take about 1.7 s). A release or a reset whose table delete fails is released in memory at once and the delete
+    is retried before every later parked-row write (the table is dropped and recreated if DELETE keeps failing); if
+    the process dies before the retry succeeds the row reloads held, and only a later apply or tombstone releases
+    it. A stored row that cannot be read is kept, held and shown as `(unreadable)`, never dropped. Rows an earlier
+    build kept in the state file are moved into the table and the file is rewritten without them at once.
+  - The entry and the status name the CORE type (`collection`, not the workspace's `sync-collection`), and a type
+    with no schema node is "cannot tell", so the retry tries the row instead of skipping it.
+  - A single row larger than the byte limit can never be parked: the pull stops at it, loudly (the log names the
+    node and its size) until the row is made smaller in the workspace; dropping it would lose it.
+  - Limits: 2000 rows (`MAX_PARKED_ROWS`) and 32 MiB of stored rows (`MAX_PARKED_BYTES`). A row that cannot be stored,
+    a local node that cannot be read, or a row past a limit halts the page instead of being skipped (the log and the
+    status pill name the fields).
+  - An older row never replaces a newer parked one. The entry is released by a successful apply, a gate-declined
+    apply or an already-converged row of that version or a later one (page and per-row paths settle it the same
+    way), and by a cloud tombstone or hard delete of the node, so a deleted row is never resurrected.
+  - Two retry modes: `retry_parked_rows` (session start, schema node created or updated) tries every entry whose
+    named field is declared AND every entry whose field cannot be named (a key with a space, over 64 chars; a type
+    with no schema); `retry_parked_rows_declared_only` (the one-minute tick, a lagged event channel) tries only the
+    first kind, so a row core keeps refusing is not applied, refused and re-parked every minute. An unreadable
+    stored row is tried only at session start. The retry pass also deletes table rows of released entries whose
+    delete failed. A row refused again for the same reason writes nothing. The superseded local edit of an entry expected to land
+    (its named field is declared) is journaled BEFORE the apply, so no crash between the write and the journal can
+    lose it (the journal drops an identical record; if the journal cannot take it nothing is applied and the row stays
+    parked; a spurious row is possible when the gate then keeps the local row). An entry whose field cannot be named
+    journals nothing up front, so a refused attempt journals nothing; if such a row lands the edit is journaled
+    right after, and if the journal cannot take it the edit's content is written back against the version the apply
+    landed at (a newer edit by the person wins) and, failing that, kept in memory and appended at the next retry
+    pass. Note text is never logged, only the node id and a length. "Applied" means written locally
+    (`Applied.local_version`).
+  - `apply::retry_parked_rows` (each session start, each schema node update) skips an entry whose named field is
+    still undeclared (one schema read, no write), and takes the pull's `apply_gate` for one entry at a time,
+    looking the entry up by id and re-reading it under the gate, so a tombstone, delete or newer row replayed
+    meanwhile is seen. A row it lands gets the same sync marks a pulled row gets (`mark_pulled_row`).
+  - A node edited here (before or while the row was parked) is journaled (conflict journal, cause `occ`) when the
+    retry is going to overwrite it, i.e. the version / time gate lets the cloud row win and the node is not simply
+    the content last synced (no record of one counts as edited); if the journal cannot take it the row stays parked.
+  - A node deleted here while parked is NOT brought back and its delete is NOT pushed: the retry drops the entry and
+    forgets the node's sync record (`forget_synced_id`, so lost-delete recovery never sends it), because this device
+    never saw the field it would be deleting and a pushed delete would take a peer's newer content from everyone.
+    The cloud keeps its copy, and the node reappears here when a peer next changes it (a normal pull). Recreating
+    the same id before the retry makes the retry overwrite the recreated node (the row wins by version).
+  - Visibility: while rows are parked the sync pill shows the error state with text naming the fields to declare
+    (`type.field`, at most ten, plain identifiers that are keys the row really carries). It is shown only over a
+    connected status (never over an error, offline or syncing state), published only when the text changes, and the
+    connected status is put back when the last row is released. The retry also runs on a schema node created or updated, on a lagged event channel and on a one-minute tick, and the notice is put back at once when another status replaces it (compare-and-set on the status it read). Each parked row also logs a warning once per process.
+- **`auth_status` writes are serialised** (`sync_settings::AUTH_STATUS_LOCK`): the session's `connected` write is
+  conditional on its token not being cancelled (`set_connected_unless_cancelled`), and an unbind or a sign-out
+  cancels the session BEFORE it writes `local`, so a session still starting never leaves `connected` behind.
 
 - The workspace's tenant schema still reads the owner as `properties.sync-collection.owner_person_id` (its access
   rules key on it) and names the kinds `sync-person`/`sync-collection`. `node_kinds::properties_to_wire` /
   `properties_from_wire` convert at the device boundary and are the only code that names those: `node_row`
   (every push row), `TypedWire::conform_row`/`conform_patch`, `SupabaseNode::to_core_node` (every pull) and the
-  content fingerprint. Delete them when the workspace accepts the `plugin:` keys.
+  content fingerprint. Delete them when the workspace reads the bare keys (the wire flip, #1009).
 - `sync_types::migrate_legacy_subtypes` (session start, any database) moves a database that ran the subtype
-  version: each `sync-collection`/`sync-person` node becomes `collection`/`person` with the `plugin:` key, a node
+  version: each `sync-collection`/`sync-person` node becomes `collection`/`person` with the declared field, a node
   the cloud holds with nothing to push is recorded as converged, and the two legacy schemas are deleted once no
   node of their type is left. Until then the legacy schema ids stay device-local
   (`device_local::LEGACY_EXTENSION_SCHEMA_IDS`).

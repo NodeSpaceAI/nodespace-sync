@@ -2,7 +2,7 @@
 //! (never authorization). The explicit bind itself lives in `bind.rs`. The rest of
 //! this file is compiled for tests only: it is the retired local-person adoption
 //! scaffolding (stamp the profile onto the seeded person, flip the `auth_status`
-//! marker, adopt the cloud person on a conflict). `auth_status` is `plugin:auth_status`
+//! marker, adopt the cloud person on a conflict). `auth_status` is `auth_status`
 //! in the `person` bucket of a plain `person` (sync#992); name and email sit beside it.
 
 #[cfg(test)]
@@ -24,7 +24,7 @@ const AUTH_LOCAL: &str = "local";
 #[cfg(test)]
 const AUTH_BOUND: &str = "bound";
 
-/// The `auth_status` a person carries in `plugin:auth_status` (sync#992).
+/// The `auth_status` a person carries in `auth_status` (sync#992).
 #[cfg(test)]
 fn auth_status_of(person: &nodespace_core::Node) -> Option<&str> {
     nodespace_sync::node_kinds::auth_status_of(&person.properties)
@@ -326,7 +326,7 @@ async fn mark_person_bound(
 }
 
 /// The bound-marker write, built from a node's CURRENT properties: flip
-/// `plugin:auth_status` → `"bound"` in its `person` bucket, leaving every other field
+/// `auth_status` → `"bound"` in its `person` bucket, leaving every other field
 /// as-is. Non-object properties are written back unchanged (the pre-existing tolerance).
 #[cfg(test)]
 fn bound_marker_update(person: &nodespace_core::Node) -> NodeUpdate {
@@ -409,7 +409,9 @@ mod tests {
         )
         .await
         .unwrap();
-        Arc::new(nodespace_sync::echo::replicated_apply_service(&ns))
+        let ns = Arc::new(nodespace_sync::echo::replicated_apply_service(&ns));
+        crate::sync_types::declare_state_fixture(&ns).await;
+        ns
     }
 
     /// 1a: when the Supabase account is already bound to a cloud PersonNode,
@@ -873,7 +875,7 @@ mod tests {
         );
     }
 
-    /// The properties of a person holding `status` as its `plugin:auth_status`.
+    /// The properties of a person holding `status` as its `auth_status`.
     fn local_status(status: &str) -> serde_json::Value {
         nodespace_sync::node_kinds::with_auth_status(&serde_json::json!({}), status).unwrap()
     }
@@ -890,7 +892,7 @@ mod tests {
     }
 
     /// A cloud person row carries `auth_status` under the `sync-person` bucket and the
-    /// name `person`. Applied onto the local person it lands as `plugin:auth_status`, the
+    /// name `person`. Applied onto the local person it lands as `auth_status`, the
     /// node stays a `person`, and an unusable status is dropped instead of refusing the row.
     #[tokio::test]
     async fn a_pulled_person_row_lands_its_auth_status_on_the_local_person() {
@@ -933,7 +935,7 @@ mod tests {
 
     /// Another user's person arrives as a plain `person` row that carries their
     /// `sync-person` bucket. A device holds it as a `person` with the status under
-    /// `plugin:auth_status`: no bucket of the workspace's is left on the node.
+    /// `auth_status`: no bucket of the workspace's is left on the node.
     #[tokio::test]
     async fn a_pulled_person_row_with_a_sync_person_bucket_is_held_as_a_plain_person() {
         let dir = tempfile::tempdir().unwrap();
@@ -999,7 +1001,7 @@ mod tests {
 
     /// A cloud collection row with a valid owner and an unknown key in the workspace's
     /// bucket, applied onto a local `collection`, lands the owner as
-    /// `plugin:owner_person_id` and drops the key (the push puts the workspace's own
+    /// `owner_person_id` and drops the key (the push puts the workspace's own
     /// keys back before a write).
     #[tokio::test]
     async fn a_collection_row_with_an_owner_and_an_unknown_key_keeps_only_the_owner() {
