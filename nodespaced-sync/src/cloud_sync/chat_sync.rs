@@ -301,7 +301,7 @@ impl ChatPolicyTask {
         // Until the workspace reports the type family the collection is not created
         // (it could be open to every member there). That is a wait, not a failure: the
         // probe runs once per session, so there is nothing to retry before then.
-        if !self.typed_wire.is_typed() {
+        if !self.typed_wire.is_upgraded() {
             return Ok(());
         }
         // Nothing is written to the workspace before the person agreed to sync: the
@@ -349,7 +349,7 @@ impl ChatPolicyTask {
     /// check or it was not the time (no collection recorded, the workspace not typed,
     /// sync not agreed to, or no usable session token).
     pub async fn verify_collection(&self) -> anyhow::Result<bool> {
-        if self.gate.private_collection().is_none() || !self.typed_wire.is_typed() {
+        if self.gate.private_collection().is_none() || !self.typed_wire.is_upgraded() {
             return Ok(false);
         }
         if !crate::sync_settings::get_sync_enabled(&self.local)
@@ -416,7 +416,7 @@ impl ChatPolicyTask {
             // workspace has reported the type family (the writer holds chats back until
             // it has, and the recorded id is trusted until `verify_collection` runs).
             collection_ready: self.gate.private_collection().is_some()
-                && self.typed_wire.is_typed(),
+                && self.typed_wire.is_upgraded(),
             workspace_name: self
                 .sync_state
                 .lock()
@@ -505,9 +505,9 @@ impl ChatPolicyTask {
                     permission: false,
                     message: format!("{e:#}"),
                 })?;
-            if self.gate.private_collection().is_none() || !self.typed_wire.is_typed() {
+            if self.gate.private_collection().is_none() || !self.typed_wire.is_upgraded() {
                 return Err(ChatSyncError::Local(
-                    if self.typed_wire.is_typed() {
+                    if self.typed_wire.is_upgraded() {
                         "this database has not bound a person to the workspace yet"
                     } else {
                         "the workspace has not reported that it restricts private collections yet"
@@ -599,7 +599,7 @@ impl ChatPolicyTask {
                 warn!(error = %e, "chat policy: the private collection is not ready");
                 retry = true;
             }
-            if !self.typed_wire.is_typed() {
+            if !self.typed_wire.is_upgraded() {
                 if !untyped_noted {
                     untyped_noted = true;
                     info!("chat policy: the workspace has not reported the type family; the private collection waits for it");
@@ -669,12 +669,12 @@ impl ChatPolicyTask {
                 // recorded by an earlier session is trusted until `verify_collection`
                 // has run in this one (the writer's own typed check is what protects the
                 // first seconds).
-                if sweep_owed && !switch_on_owed && self.typed_wire.is_typed() {
+                if sweep_owed && !switch_on_owed && self.typed_wire.is_upgraded() {
                     // Upload what is owed.
                     self.sweep_kick.send_modify(|g| *g = g.wrapping_add(1));
                     sweep_owed = false;
                 }
-                if self.typed_wire.is_typed() {
+                if self.typed_wire.is_upgraded() {
                     untyped_passes = 0;
                 } else {
                     // Check again soon instead of waiting out the poll interval, and
@@ -686,7 +686,7 @@ impl ChatPolicyTask {
                         info!("chat policy: chats wait for the workspace to report the type family; checking again with a growing pause");
                     }
                 }
-            } else if retry_for_missing_collection(state, self.typed_wire.is_typed()) {
+            } else if retry_for_missing_collection(state, self.typed_wire.is_upgraded()) {
                 retry = true;
             }
 
@@ -985,7 +985,9 @@ mod tests {
             hub: ChatPolicyHub::default(),
             sweep_kick,
             cancel: CancellationToken::new(),
-            typed_wire: nodespace_sync::typed_wire::TypedWire::with_level(1),
+            typed_wire: nodespace_sync::typed_wire::TypedWire::with_level(
+                nodespace_sync::typed_wire::REQUIRED_LEVEL,
+            ),
         };
         // Keep the token sender alive for the test by leaking nothing: the receiver
         // holds the last value after the sender drops.
@@ -1117,7 +1119,7 @@ mod tests {
     /// accepts.
     #[tokio::test]
     async fn the_private_collection_is_owned_by_the_bound_person_and_waits_for_a_typed_workspace() {
-        for level in [0, 1] {
+        for level in [0, nodespace_sync::typed_wire::REQUIRED_LEVEL] {
             let f = fixture(cloud_with_pref("[]")).await;
             f.task.typed_wire.set_level(level);
             // Another person in the same database, created after the bind.
@@ -1146,11 +1148,8 @@ mod tests {
                 .collect();
             assert_eq!(inserts.len(), 1);
             let body: serde_json::Value = serde_json::from_str(&inserts[0].2).unwrap();
-            assert_eq!(
-                body["properties"]["sync-collection"]["owner_person_id"],
-                PERSON
-            );
-            assert_eq!(body["node_type"], "sync-collection");
+            assert_eq!(body["properties"]["collection"]["owner_person_id"], PERSON);
+            assert_eq!(body["node_type"], "collection");
         }
     }
 
@@ -1159,7 +1158,7 @@ mod tests {
     #[tokio::test]
     async fn a_recorded_private_collection_of_the_wrong_type_is_repaired() {
         let row = format!(
-            r#"[{{"node_type":"text","version":3,"created_by":"{UID}","is_deleted":false,"properties":{{"sync-collection":{{"owner_person_id":"{PERSON}"}}}}}}]"#
+            r#"[{{"node_type":"text","version":3,"created_by":"{UID}","is_deleted":false,"properties":{{"collection":{{"owner_person_id":"{PERSON}"}}}}}}]"#
         );
         let f = fixture(Arc::new(move |method, path| {
             if method == "GET" && path.contains("id=eq.") {
@@ -1185,7 +1184,9 @@ mod tests {
         crate::sync_settings::set_sync_enabled(&f.task.local, false)
             .await
             .unwrap();
-        f.task.typed_wire.set_level(1);
+        f.task
+            .typed_wire
+            .set_level(nodespace_sync::typed_wire::REQUIRED_LEVEL);
         assert!(!f.task.verify_collection().await.unwrap());
         assert!(f.seen.lock().unwrap().is_empty());
         crate::sync_settings::set_sync_enabled(&f.task.local, true)
@@ -1197,7 +1198,11 @@ mod tests {
             .filter(|r| r.0 == "PATCH")
             .collect();
         assert_eq!(patches.len(), 1);
-        assert!(patches[0].2.contains("sync-collection"), "{}", patches[0].2);
+        assert!(
+            patches[0].2.contains(r#""node_type":"collection""#),
+            "{}",
+            patches[0].2
+        );
     }
 
     /// While the workspace is not typed the task waits at its normal cadence: no 15 second
@@ -1644,7 +1649,9 @@ mod tests {
             "no chat was lifted"
         );
 
-        f.task.typed_wire.set_level(1);
+        f.task
+            .typed_wire
+            .set_level(nodespace_sync::typed_wire::REQUIRED_LEVEL);
         assert!(f.task.snapshot().await.collection_ready);
     }
 
@@ -1672,7 +1679,7 @@ mod tests {
             !f.sweep_rx.has_changed().unwrap(),
             "no kick while the workspace is untyped"
         );
-        typed.set_level(1);
+        typed.set_level(nodespace_sync::typed_wire::REQUIRED_LEVEL);
         hub.get().await.unwrap();
         hub.get().await.unwrap();
         tokio::time::timeout(Duration::from_secs(20), f.sweep_rx.changed())
@@ -1743,8 +1750,7 @@ mod tests {
     }
 
     /// The private collection comes back down from the cloud to the member's devices, but
-    /// the local store cannot hold its owner field group (core registers no
-    /// sync-collection type), and a half-applied copy would drop the restriction if it
+    /// the local store must not hold it, and a half-applied copy would drop the restriction if it
     /// were ever pushed back. So the row, and every edge on it, is settled without
     /// effect: on the per-row path, in a batched page and in the cold edge sweep, with
     /// chat sync off or on. Whatever else is in the same page is applied.
@@ -1785,8 +1791,7 @@ mod tests {
                 }
             };
             let private_props = serde_json::json!({
-                "collection": {"restrictedToMembers": true},
-                "sync-collection": {"owner_person_id": PERSON}
+                "collection": {"restrictedToMembers": true, "owner_person_id": PERSON}
             });
             let pending = Arc::new(Mutex::new(Default::default()));
             let cache: OrderCache = Arc::new(Mutex::new(

@@ -18,7 +18,7 @@
 //! property of every Person and Collection, which ADR-105 open point 3 rules out. The
 //! vocabulary is therefore checked in Sync's own code: `node_kinds::with_auth_status`
 //! and `with_owner_person_id` refuse a value outside it, and a row pulled from the
-//! workspace keeps only a usable value (`node_kinds::properties_from_wire`).
+//! workspace keeps only a usable value (`node_kinds::properties_from_legacy_buckets`).
 //!
 //! - `member_of` edges gain `properties.sync.permission`, the member's tier.
 //!
@@ -39,8 +39,8 @@ use nodespace_core::models::{Node, NodeUpdate};
 use nodespace_core::services::{NodeService, NodeServiceError};
 use nodespace_daemon::DaemonExtensions;
 use nodespace_sync::node_kinds::{
-    properties_from_wire, retire_wire_buckets, AUTH_STATUS, COLLECTION, OWNER_PERSON_ID, PERSON,
-    WIRE_SYNC_COLLECTION, WIRE_SYNC_PERSON,
+    properties_from_legacy_buckets, retire_legacy_buckets, AUTH_STATUS, COLLECTION,
+    LEGACY_SYNC_COLLECTION, LEGACY_SYNC_PERSON, OWNER_PERSON_ID, PERSON,
 };
 use nodespace_sync::state::SyncStateManager;
 use tokio::sync::Mutex;
@@ -247,7 +247,7 @@ pub(crate) async fn drop_subtype_state_field(
     ns: &Arc<NodeService>,
     legacy: &str,
 ) -> Result<(), NodeServiceError> {
-    let field = if legacy == WIRE_SYNC_PERSON {
+    let field = if legacy == LEGACY_SYNC_PERSON {
         AUTH_STATUS
     } else {
         OWNER_PERSON_ID
@@ -293,7 +293,7 @@ pub async fn prepare_database(
     }
     crate::sync_settings::ensure_schema(ns).await?;
     check_state_fields(ns).await?;
-    for subtype in [WIRE_SYNC_COLLECTION, WIRE_SYNC_PERSON] {
+    for subtype in [LEGACY_SYNC_COLLECTION, LEGACY_SYNC_PERSON] {
         drop_subtype_state_field(ns, subtype).await?;
     }
     declare_state_fields(ns).await?;
@@ -393,8 +393,8 @@ async fn convert_node(
                     )]))
                     .is_empty()
         };
-        let mut properties = properties_from_wire(&node.properties).into_owned();
-        retire_wire_buckets(&node.properties, &mut properties);
+        let mut properties = properties_from_legacy_buckets(&node.properties).into_owned();
+        retire_legacy_buckets(&node.properties, &mut properties);
         let update = NodeUpdate {
             properties: Some(properties),
             ..NodeUpdate::new().with_node_type(to.to_string())
@@ -485,8 +485,8 @@ pub async fn migrate_legacy_subtypes(
     let mut report = Migrated::default();
     let mut declared = false;
     for (legacy, core) in [
-        (WIRE_SYNC_COLLECTION, COLLECTION),
-        (WIRE_SYNC_PERSON, PERSON),
+        (LEGACY_SYNC_COLLECTION, COLLECTION),
+        (LEGACY_SYNC_PERSON, PERSON),
     ] {
         if !has_schema(ns, legacy).await? {
             continue;
@@ -500,7 +500,7 @@ pub async fn migrate_legacy_subtypes(
             // Check first, then drop, then declare: a clash on the core types must not cost
             // the subtypes their copy of the field.
             check_state_fields(ns).await?;
-            for subtype in [WIRE_SYNC_COLLECTION, WIRE_SYNC_PERSON] {
+            for subtype in [LEGACY_SYNC_COLLECTION, LEGACY_SYNC_PERSON] {
                 drop_subtype_state_field(ns, subtype).await?;
             }
             declare_state_fields(ns).await?;
@@ -512,7 +512,7 @@ pub async fn migrate_legacy_subtypes(
                 continue;
             }
             match convert_node(ns, sync_state, &node.id, legacy, core).await {
-                Ok(Some(_)) if legacy == WIRE_SYNC_COLLECTION => report.collections += 1,
+                Ok(Some(_)) if legacy == LEGACY_SYNC_COLLECTION => report.collections += 1,
                 Ok(Some(_)) => report.persons += 1,
                 Ok(None) => {}
                 Err(e) => {

@@ -153,6 +153,12 @@ impl LocalResolver for DaemonLocalResolver {
             if node.is_deleted {
                 return Ok(false);
             }
+            // A row in a retired shape is never written here; the pull path sets it aside.
+            if nodespace_sync::node_kinds::retired_shape(&node.node_type, &node.properties)
+                .is_some()
+            {
+                return Ok(false);
+            }
             let core = node.to_core_node();
             // From the floor check to the sync mark this is ONE step against the pull
             // apply (live row or reconnect page): a pull landing cloud v+1 between the
@@ -547,6 +553,25 @@ mod tests {
             r.sync_state.lock().await.get_node_state(ID).is_some(),
             "the replacement is recorded as synced"
         );
+    }
+
+    /// A cloud row in a retired wire shape is never written over the local node by a
+    /// conflict replace: the local node is left as it is.
+    #[tokio::test]
+    async fn replace_with_cloud_never_writes_a_row_in_a_retired_shape() {
+        let retired = nodespace_sync::node_kinds::LEGACY_SYNC_COLLECTION;
+        let body = format!(
+            r#"[{{"id":"{ID}","node_type":"{retired}","content":"cloud text","properties":{{}},"version":2,"modified_at":"2099-01-01T00:00:00Z","sync_seq":9,"is_deleted":false}}]"#
+        );
+        let body: &'static str = Box::leak(body.into_boxed_str());
+        let (r, ns, _dir) = resolver(serve_always(200, body).await, true).await;
+        local(&ns, ID, "mine").await;
+
+        assert!(!r.replace_with_cloud(ID, None).await.unwrap());
+
+        let kept = ns.get_node(ID).await.unwrap().unwrap();
+        assert_eq!(kept.content, "mine");
+        assert_eq!(kept.node_type, "text");
     }
 
     /// A node deleted locally (a refused DELETE) comes back from the cloud.

@@ -49,9 +49,8 @@ pub fn node_row(node: &Node) -> Value {
     // — so no path can leak them (e.g. a PTY capture's raw transcript / session id).
     let mut properties = node.properties.clone();
     crate::local_only::strip_for_push(&node.node_type, &mut properties);
-    // Sync's state fields on a person or collection go in the bucket the workspace
-    // reads them from (sync#992): the one place a local node becomes a cloud row.
-    let properties = crate::node_kinds::properties_to_wire(&properties).into_owned();
+    // The marks a database converted from the subtypes keeps are inert and never sent.
+    let properties = crate::node_kinds::without_retired_marks(&properties).into_owned();
     json!({
         "id": node.id,
         "node_type": node.node_type,
@@ -755,6 +754,41 @@ mod tests {
         assert!(row.get("title").is_none());
     }
 
+    /// A row is built in the one wire shape: Sync's state stays under its bare key, and
+    /// the marks a database converted from the subtypes keeps in place of a bucket (core
+    /// cannot remove a stored key) are never sent.
+    #[test]
+    fn node_row_carries_the_bare_state_and_never_a_retired_mark() {
+        for mark in [Value::Null, Value::Bool(false)] {
+            let node = Node::new_with_id(
+                "c1".into(),
+                "collection".into(),
+                "Team".into(),
+                json!({
+                    "collection": { "owner_person_id": "p-1" },
+                    crate::node_kinds::LEGACY_SYNC_COLLECTION: mark,
+                }),
+            );
+            let row = node_row(&node);
+            assert_eq!(row["node_type"], "collection");
+            assert_eq!(
+                row["properties"],
+                json!({ "collection": { "owner_person_id": "p-1" } })
+            );
+            assert!(crate::node_kinds::retired_shape("collection", &row["properties"]).is_none());
+        }
+        let person = Node::new_with_id(
+            "p1".into(),
+            "person".into(),
+            String::new(),
+            json!({ "person": { "auth_status": "bound" }, crate::node_kinds::LEGACY_SYNC_PERSON: null }),
+        );
+        assert_eq!(
+            node_row(&person)["properties"],
+            json!({ "person": { "auth_status": "bound" } })
+        );
+    }
+
     /// A refused node is reported the first time this process sees it and never
     /// again; another id is reported on its own.
     #[test]
@@ -930,7 +964,9 @@ mod tests {
         const DELAY: std::time::Duration = Duration::from_millis(100);
         let base_url = spawn_delayed_cloud(DELAY).await;
         let writer = PostgrestWriter::new(
-            PostgrestConfig::new(base_url, "anon", "tenant_test"),
+            PostgrestConfig::new(base_url, "anon", "tenant_test").with_typed_wire(
+                crate::typed_wire::TypedWire::with_level(crate::typed_wire::REQUIRED_LEVEL),
+            ),
             Arc::new(crate::echo::EchoGuard::new()),
         );
 
@@ -1015,7 +1051,9 @@ mod tests {
         let in_flight = Arc::new(InFlight::default());
         let base_url = spawn_tracked_cloud(Duration::from_millis(50), in_flight.clone()).await;
         let writer = PostgrestWriter::new(
-            PostgrestConfig::new(base_url, "anon", "tenant_test"),
+            PostgrestConfig::new(base_url, "anon", "tenant_test").with_typed_wire(
+                crate::typed_wire::TypedWire::with_level(crate::typed_wire::REQUIRED_LEVEL),
+            ),
             Arc::new(crate::echo::EchoGuard::new()),
         );
 
@@ -1090,7 +1128,9 @@ mod tests {
         });
         let (base, _seen, requests) = test_server::spawn_recording(script).await;
         let writer = PostgrestWriter::new(
-            PostgrestConfig::new(base, "anon", "tenant_test"),
+            PostgrestConfig::new(base, "anon", "tenant_test").with_typed_wire(
+                crate::typed_wire::TypedWire::with_level(crate::typed_wire::REQUIRED_LEVEL),
+            ),
             Arc::new(crate::echo::EchoGuard::new()),
         );
 
@@ -1199,7 +1239,9 @@ mod tests {
             .await
             .record_edge_endpoints(&stale_edge, "old-parent", &child);
         let writer = PostgrestWriter::new(
-            PostgrestConfig::new(base, "anon", "tenant_test"),
+            PostgrestConfig::new(base, "anon", "tenant_test").with_typed_wire(
+                crate::typed_wire::TypedWire::with_level(crate::typed_wire::REQUIRED_LEVEL),
+            ),
             Arc::new(crate::echo::EchoGuard::new()),
         )
         .with_known_edges(state.clone());
@@ -1288,7 +1330,9 @@ mod tests {
             }
         }
         let writer = PostgrestWriter::new(
-            PostgrestConfig::new(base, "anon", "tenant_test"),
+            PostgrestConfig::new(base, "anon", "tenant_test").with_typed_wire(
+                crate::typed_wire::TypedWire::with_level(crate::typed_wire::REQUIRED_LEVEL),
+            ),
             Arc::new(crate::echo::EchoGuard::new()),
         )
         .with_known_edges(state.clone());
@@ -1381,7 +1425,9 @@ mod tests {
 
         let (base, requests) = recording_cloud().await;
         let writer = PostgrestWriter::new(
-            PostgrestConfig::new(base, "anon", "tenant_test"),
+            PostgrestConfig::new(base, "anon", "tenant_test").with_typed_wire(
+                crate::typed_wire::TypedWire::with_level(crate::typed_wire::REQUIRED_LEVEL),
+            ),
             Arc::new(crate::echo::EchoGuard::new()),
         )
         .with_chat_gate(ChatGate::new(ChatSyncSetting::unknown(), ns.clone()));
@@ -1488,7 +1534,9 @@ mod tests {
 
         let (base, requests) = recording_cloud().await;
         let writer = PostgrestWriter::new(
-            PostgrestConfig::new(base, "anon", "tenant_test"),
+            PostgrestConfig::new(base, "anon", "tenant_test").with_typed_wire(
+                crate::typed_wire::TypedWire::with_level(crate::typed_wire::REQUIRED_LEVEL),
+            ),
             Arc::new(crate::echo::EchoGuard::new()),
         )
         .with_built_in_gate(BuiltInGate::new(ns.clone()));
@@ -1539,7 +1587,9 @@ mod tests {
         let nested = put(&ns, "text", "nested root", Some(&root), seed()).await;
         let (base, requests) = recording_cloud().await;
         let writer = PostgrestWriter::new(
-            PostgrestConfig::new(base, "anon", "tenant_test"),
+            PostgrestConfig::new(base, "anon", "tenant_test").with_typed_wire(
+                crate::typed_wire::TypedWire::with_level(crate::typed_wire::REQUIRED_LEVEL),
+            ),
             Arc::new(crate::echo::EchoGuard::new()),
         )
         .with_built_in_gate(BuiltInGate::new(ns.clone()));
@@ -1579,7 +1629,9 @@ mod tests {
 
         let (base, requests) = recording_cloud().await;
         let writer = PostgrestWriter::new(
-            PostgrestConfig::new(base, "anon", "tenant_test"),
+            PostgrestConfig::new(base, "anon", "tenant_test").with_typed_wire(
+                crate::typed_wire::TypedWire::with_level(crate::typed_wire::REQUIRED_LEVEL),
+            ),
             Arc::new(crate::echo::EchoGuard::new()),
         )
         .with_built_in_gate(BuiltInGate::new(ns.clone()));

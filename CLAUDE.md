@@ -147,10 +147,22 @@ under the bare names in the core type's own bucket: `auth_status` (enum `local`/
   both or neither. When it cannot (a name clash) the session does NOT carry on: it logs an error, shows the error
   pill with the reason and parks. `db_stamp`/`db_generation` stay `user` fields: the extension path for `system`
   declarations exists for core types only, and `update_schema` refuses a `system` field.
-- **Wire level.** The bare-key shape is `typed_wire_level() >= 3` (`typed_wire::PLUGIN_LEVEL`). Level 2 is the cloud
-  of migration 33, which reads the prefixed owner: against it this build speaks the legacy shape (which that cloud
-  refuses) and never sends a bare owner. A pulled row in the level 1, 2 or 3 spelling is read as private and lands
-  on the device under the bare key.
+- **Wire level.** The wire has one shape, the bare one: types `person` and `collection`, Sync's state under its bare
+  declared key in the type's own bucket, a `member_of` edge's tier at `sync.permission` only. A workspace speaks it
+  from `typed_wire_level() >= 3` (`typed_wire::REQUIRED_LEVEL`). Below that, or with no such function, or when it
+  cannot be asked and the last answer is older than `typed_wire::ANSWER_TTL` (60 s), the workspace is NOT written to
+  in any other shape (there is no other shape): a session start parks with the pill message "This workspace has not
+  been upgraded for this version of Sync" (or "could not check ... will try again" when it cannot be asked), and every
+  writer that sends a row or an edge (`PostgrestWriter::require_upgraded`) refuses with `WorkspaceNotUpgraded`, which
+  the caller retries later like any failed write. The probe is re-made at most once per `REPROBE_GAP` while the
+  workspace cannot be asked. A row about to be pushed that is in a retired shape (a `sync-*` type or bucket, a
+  `plugin:` state key) is refused by the writer (`RetiredRowShape`); a pulled one is set aside like a row core
+  refused (parked, held back from every push, cursor goes on) and is not applied.
+- **Old local databases.** The retired names live on only in `node_kinds` (the `LEGACY_SYNC_*` constants and the
+  conversions that move an old local database to the declared fields at a session start), `device_local` (the old schema ids)
+  and `sync_types` (`migrate_legacy_subtypes`, `migrate_prefixed_state`). The content digest is still taken over the form
+  earlier builds recorded their digests in (`node_kinds::digest_properties`), so an upgrade makes no node look edited.
+  `tests/wire_shape_source_guard.rs` fails when a retired name appears in `src` outside an explicit allow-list.
 - **A pulled row core refuses for an undeclared key** (a peer's custom field; schemas are device-only) is parked,
   not fatal: `apply_change` stores the whole row in its own table of the node-state database (`parked_rows`: one
   insert or delete per row, never a rewrite of the state file; version, whether the node was on this device, the
@@ -164,8 +176,9 @@ under the bare names in the core type's own bucket: `auth_status` (enum `local`/
     the process dies before the retry succeeds the row reloads held, and only a later apply or tombstone releases
     it. A stored row that cannot be read is kept, held and shown as `(unreadable)`, never dropped. Rows an earlier
     build kept in the state file are moved into the table and the file is rewritten without them at once.
-  - The entry and the status name the CORE type (`collection`, not the workspace's `sync-collection`), and a type
-    with no schema node is "cannot tell", so the retry tries the row instead of skipping it.
+  - The entry and the status name the row's type, and a type with no schema node is "cannot tell", so the retry
+    tries the row instead of skipping it. A row in a retired wire shape is parked with no field named; the retry
+    parks it again until the workspace sends a row in the bare shape.
   - A single row larger than the byte limit can never be parked: the pull stops at it, loudly (the log names the
     node and its size) until the row is made smaller in the workspace; dropping it would lose it.
   - Limits: 2000 rows (`MAX_PARKED_ROWS`) and 32 MiB of stored rows (`MAX_PARKED_BYTES`). A row that cannot be stored,
@@ -208,19 +221,13 @@ under the bare names in the core type's own bucket: `auth_status` (enum `local`/
   conditional on its token not being cancelled (`set_connected_unless_cancelled`), and an unbind or a sign-out
   cancels the session BEFORE it writes `local`, so a session still starting never leaves `connected` behind.
 
-- The workspace's tenant schema still reads the owner as `properties.sync-collection.owner_person_id` (its access
-  rules key on it) and names the kinds `sync-person`/`sync-collection`. `node_kinds::properties_to_wire` /
-  `properties_from_wire` convert at the device boundary and are the only code that names those: `node_row`
-  (every push row), `TypedWire::conform_row`/`conform_patch`, `SupabaseNode::to_core_node` (every pull) and the
-  content fingerprint. Delete them when the workspace reads the bare keys (the wire flip, #1009).
 - `sync_types::migrate_legacy_subtypes` (session start, any database) moves a database that ran the subtype
   version: each `sync-collection`/`sync-person` node becomes `collection`/`person` with the declared field, a node
   the cloud holds with nothing to push is recorded as converged, and the two legacy schemas are deleted once no
   node of their type is left. Until then the legacy schema ids stay device-local
   (`device_local::LEGACY_EXTENSION_SCHEMA_IDS`).
-- On the wire a person is `person`; a collection is `collection` (the daemon's own rows) and `sync-collection`
-  only where a path builds the cloud row itself (the private chat collection) and the workspace is at
-  `typed_wire_level() >= 1` (`src/typed_wire.rs`).
+- On the wire a person is `person` and a collection is `collection`, the private chat collection included, with
+  its owner at `properties.collection.owner_person_id` (`src/typed_wire.rs`, `src/node_kinds.rs`).
 
 ## Getting Started as an Agent
 

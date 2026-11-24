@@ -675,6 +675,31 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
             continue;
         }
         settle_typed_wire(&config, &token.access_token, &typed_wire).await;
+        // The wire has one shape. A workspace that has not been upgraded for it (a lower
+        // level, no such function) or that cannot be asked is not written to in any other
+        // shape: the session parks with a message on the pill and asks again at the next
+        // recheck.
+        if let Some(detail) = workspace_pause_detail(typed_wire.standing()) {
+            warn!(schema = %config.schema, level = typed_wire.level(), "the workspace is not at the level this version of Sync requires: parking the session");
+            let user_email = jwt_email(&token.access_token).unwrap_or_default();
+            publish_session_status(
+                &status_tx,
+                &cancel,
+                SyncStatusEvent {
+                    state: PbState::Error as i32,
+                    detail: detail.to_string(),
+                    user_email,
+                    ..Default::default()
+                },
+            );
+            park_until_recheck(
+                &cancel,
+                handles.token_store.wait_for_change(),
+                poll_interval(Gate::Suspended),
+            )
+            .await;
+            continue;
+        }
 
         // --- Step 2 — start the live service, then run the heavy startup catch-up
         //     (reconnect replay + relationship reconciliation + membership
@@ -2132,10 +2157,8 @@ enum ReconcileOutcome {
 }
 
 /// Does the probed cloud row hold exactly the content `node` would write: text,
-/// properties (as pushed, without the machine-bound ones), type and lifecycle? A type
-/// and its Sync subtype are the same type here: the name alone is never a reason to
-/// write, and neither is the shape the workspace holds Sync's keys in (both rows are
-/// compared in one shape). `false` when the probe carried no content columns.
+/// properties (as pushed, without the machine-bound ones), type and lifecycle? `false`
+/// when the probe carried no content columns.
 fn cloud_row_matches(
     cloud: &nodespace_sync::push::postgrest::CloudNodeProbe,
     node: &nodespace_core::Node,
@@ -2145,9 +2168,8 @@ fn cloud_row_matches(
     };
     let row = nodespace_sync::migration::push::node_row(node);
     row["content"].as_str() == Some(body.content.as_str())
-        && nodespace_sync::node_kinds::canonical_properties(&row["properties"])
-            == nodespace_sync::node_kinds::canonical_properties(&body.properties)
-        && nodespace_sync::node_kinds::same_kind(&node.node_type, &body.node_type)
+        && row["properties"] == body.properties
+        && node.node_type == body.node_type
         && node.lifecycle_status == body.lifecycle_status
 }
 
@@ -5309,9 +5331,24 @@ async fn run_in_session_token_refresh(
     }
 }
 
-/// Ask the workspace whether it accepts the type family and record the answer: it gates
-/// the writers that name a `sync-collection` on the wire (the private chat collection).
-/// A workspace that does not report the capability, or cannot be asked, reads as level 0.
+/// The pill text for a session that must not start against a workspace in this standing, or
+/// `None` when it may.
+fn workspace_pause_detail(standing: nodespace_sync::typed_wire::Standing) -> Option<&'static str> {
+    use nodespace_sync::typed_wire::Standing;
+    match standing {
+        Standing::Upgraded => None,
+        Standing::Behind(_) => Some(
+            "This workspace has not been upgraded for this version of Sync. Sync is paused for it until it is.",
+        ),
+        Standing::Unknown => Some(
+            "Sync could not check this workspace's version and is paused for it. It will try again.",
+        ),
+    }
+}
+
+/// Ask the workspace for its `typed_wire_level()` and record the answer. A workspace that
+/// does not report the capability reads as level 0; one that cannot be asked leaves the
+/// handle without a fresh answer (see [`nodespace_sync::typed_wire::Standing`]).
 async fn settle_typed_wire(
     config: &SyncConfig,
     jwt: &str,
@@ -5926,7 +5963,11 @@ mod tests {
         );
 
         let writer = PostgrestWriter::new(
-            PostgrestConfig::new(format!("http://{addr}"), "anon", "tenant_test"),
+            PostgrestConfig::new(format!("http://{addr}"), "anon", "tenant_test").with_typed_wire(
+                nodespace_sync::typed_wire::TypedWire::with_level(
+                    nodespace_sync::typed_wire::REQUIRED_LEVEL,
+                ),
+            ),
             Arc::new(EchoGuard::new()),
         );
         let ctx = PushSweepContext {
@@ -6982,7 +7023,8 @@ mod tests {
         gate.note_chat("chat-1");
         gate.note_chat("msg-1");
         ctx.writer = ctx.writer.clone().with_chat_gate(gate);
-        assert!(!ctx.writer.typed_wire().is_typed());
+        ctx.writer.typed_wire().set_level(0);
+        assert!(!ctx.writer.typed_wire().is_upgraded());
         let id = nodespace_sync::push::supabase::edge_id("chat-1", "msg-1", "mentions");
         sync_state
             .lock()
@@ -7474,7 +7516,11 @@ mod tests {
         let echo = Arc::new(EchoGuard::new());
         let ctx = PushSweepContext {
             writer: PostgrestWriter::new(
-                PostgrestConfig::new(base_url, "anon", "tenant_test"),
+                PostgrestConfig::new(base_url, "anon", "tenant_test").with_typed_wire(
+                    nodespace_sync::typed_wire::TypedWire::with_level(
+                        nodespace_sync::typed_wire::REQUIRED_LEVEL,
+                    ),
+                ),
                 echo.clone(),
             )
             .with_known_edges(sync_state.clone()),
@@ -8135,22 +8181,11 @@ mod tests {
         ns
     }
 
-    /// The probe row of `node` as a workspace that still holds it under its subtype name
-    /// (ADR-083): the same content under `sync-collection`.
-    fn subtype_collection_probe(node: &nodespace_core::Node, version: u64) -> String {
-        let mut probe: serde_json::Value =
-            serde_json::from_str(&probe_body_of(node, version)).unwrap();
-        probe[0]["node_type"] = serde_json::json!("sync-collection");
-        probe.to_string()
-    }
-
-    /// A cloud row the workspace holds under its subtype name (and with the owner in its
-    /// `sync-collection` bucket) is the same content as the local `collection` with the
-    /// `owner_person_id` key: the sweep writes nothing, so a database moved off the
-    /// subtypes does not send every collection again.
+    /// A cloud row that holds the same content as the local `collection` (the owner under
+    /// `owner_person_id`) is not written again by the sweep.
     #[tokio::test]
-    async fn a_cloud_row_under_the_subtype_name_is_not_rewritten() {
-        for level in [1, 0] {
+    async fn a_cloud_row_with_the_same_content_is_not_rewritten() {
+        for level in [nodespace_sync::typed_wire::REQUIRED_LEVEL] {
             let dir = tempfile::tempdir().unwrap();
             let ns = typed_local(dir.path()).await;
             let id = ns
@@ -8179,11 +8214,11 @@ mod tests {
             .unwrap();
             let node = ns.get_node(&id).await.unwrap().unwrap();
             assert!(node.version > created.version);
-            let cloud_probe = subtype_collection_probe(&node, 1);
+            let cloud_probe = probe_body_of(&node, 1);
             let probe: serde_json::Value = serde_json::from_str(&cloud_probe).unwrap();
             assert_eq!(
-                probe[0]["properties"]["sync-collection"]["owner_person_id"], "p-1",
-                "the row is built in the workspace's bucket"
+                probe[0]["properties"]["collection"]["owner_person_id"], "p-1",
+                "the row holds the owner under its bare key"
             );
             let script: Arc<CloudScript> = Arc::new(move |method, path| match method {
                 "GET" if path.starts_with("/rest/v1/nodes") => (200, cloud_probe.clone()),
@@ -8217,7 +8252,7 @@ mod tests {
             );
             assert!(
                 requests.iter().all(|(m, _, _)| m == "GET"),
-                "level {level}: a name alone writes nothing: {requests:?}"
+                "level {level}: equal content writes nothing: {requests:?}"
             );
             assert_eq!(
                 ns.get_node(&id).await.unwrap().unwrap().version,
@@ -8226,16 +8261,26 @@ mod tests {
         }
     }
 
-    /// The session start asks the workspace for its type family and records the answer
-    /// (level one, zero, the function absent, unreachable), with one probe and nothing
-    /// else, and the database is not touched.
+    /// The session start asks the workspace for its level and records the answer (the
+    /// required level, a lower one, the function absent, unreachable), with one probe and
+    /// nothing else, and the database is not touched. Only the required level lets the
+    /// session start; the others park it with a message on the pill.
     #[tokio::test]
     async fn the_probe_records_the_level_at_the_session_start() {
-        for (label, status, body, typed) in [
-            ("level one", 200u16, "1", true),
-            ("level zero", 200, "0", false),
-            ("function absent", 404, r#"{"code":"PGRST202"}"#, false),
-            ("unreachable", 503, "", false),
+        use nodespace_sync::typed_wire::Standing;
+        for (label, status, body, standing, pauses) in [
+            ("level three", 200u16, "3", Standing::Upgraded, false),
+            ("level two", 200, "2", Standing::Behind(2), true),
+            ("level one", 200, "1", Standing::Behind(1), true),
+            ("level zero", 200, "0", Standing::Behind(0), true),
+            (
+                "function absent",
+                404,
+                r#"{"code":"PGRST202"}"#,
+                Standing::Behind(0),
+                true,
+            ),
+            ("unreachable", 503, "", Standing::Unknown, true),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let ns = typed_local(dir.path()).await;
@@ -8271,7 +8316,12 @@ mod tests {
             settle_typed_wire(&config, "jwt", &wire).await;
 
             let node = ns.get_node(&id).await.unwrap().unwrap();
-            assert_eq!(wire.is_typed(), typed, "{label}");
+            assert_eq!(wire.standing(), standing, "{label}");
+            assert_eq!(
+                workspace_pause_detail(wire.standing()).is_some(),
+                pauses,
+                "{label}"
+            );
             assert_eq!(node.node_type, "collection", "{label}");
             assert_eq!(node.version, before.version, "{label}: untouched");
             let requests = seen.lock().unwrap().clone();
@@ -8281,13 +8331,12 @@ mod tests {
         }
     }
 
-    /// A collection made here, never pushed, goes out as `sync-collection` to a typed
-    /// workspace and as `collection` to any other, with its owner in the bucket the workspace reads (`sync-collection.owner_person_id`)
-    /// and no state field; locally it stays a `collection` and no schema is created.
+    /// A collection made here, never pushed, goes out as a `collection` with its owner under
+    /// `owner_person_id` of its own bucket; locally it stays a `collection` and no schema is
+    /// created.
     #[tokio::test]
-    async fn a_collection_goes_out_by_the_workspaces_type_name_with_its_owner_in_the_workspaces_bucket(
-    ) {
-        for level in [1, 0] {
+    async fn a_collection_goes_out_as_a_collection_with_its_owner_in_its_own_bucket() {
+        for level in [nodespace_sync::typed_wire::REQUIRED_LEVEL] {
             let dir = tempfile::tempdir().unwrap();
             let ns = typed_local(dir.path()).await;
             let id = ns
@@ -8332,28 +8381,27 @@ mod tests {
                 .unwrap_or_else(|| panic!("the collection is pushed: {requests:?}"));
             let body: serde_json::Value = serde_json::from_str(&insert.2).unwrap();
             assert_eq!(local.node_type, "collection", "level {level}");
+            assert_eq!(body["p_node"]["node_type"], "collection", "level {level}");
             assert_eq!(
-                body["p_node"]["node_type"],
-                if level == 1 {
-                    "sync-collection"
-                } else {
-                    "collection"
-                },
-                "level {level}"
-            );
-            assert_eq!(
-                body["p_node"]["properties"]["sync-collection"]["owner_person_id"], "p-1",
+                body["p_node"]["properties"]["collection"]["owner_person_id"], "p-1",
                 "level {level}"
             );
             assert!(
-                body["p_node"]["properties"]["collection"]["owner_person_id"].is_null(),
-                "level {level}: the owner never rides in the core bucket on this path"
+                !insert
+                    .2
+                    .contains(nodespace_sync::node_kinds::LEGACY_SYNC_COLLECTION)
+                    && !insert.2.contains("plugin:"),
+                "level {level}: {}",
+                insert.2
             );
             assert_eq!(
                 local.properties["collection"]["owner_person_id"], "p-1",
                 "the device keeps the state field"
             );
-            for schema in ["sync-collection", "sync-person"] {
+            for schema in [
+                nodespace_sync::node_kinds::LEGACY_SYNC_COLLECTION,
+                nodespace_sync::node_kinds::LEGACY_SYNC_PERSON,
+            ] {
                 assert!(
                     ns.get_node(schema).await.unwrap().is_none(),
                     "no {schema} schema"
@@ -8362,9 +8410,8 @@ mod tests {
         }
     }
 
-    /// The live-push resolver builds a collection's row under its device name (the
-    /// wire name is applied when the row is written) with the owner in the workspace's
-    /// bucket, whether or not this device pushed it before.
+    /// The live-push resolver builds a collection's row under its device name with the
+    /// owner under `owner_person_id`, whether or not this device pushed it before.
     #[tokio::test]
     async fn the_push_resolver_builds_the_row_under_the_device_name() {
         let dir = tempfile::tempdir().unwrap();
@@ -8399,7 +8446,7 @@ mod tests {
             let push = fetch(id.clone()).await.unwrap().unwrap();
             assert_eq!(push.row["node_type"], "collection");
             assert_eq!(
-                push.row["properties"]["sync-collection"]["owner_person_id"],
+                push.row["properties"]["collection"]["owner_person_id"],
                 "p-1"
             );
             assert_eq!(
@@ -8481,7 +8528,7 @@ mod tests {
             .unwrap_or_else(|| panic!("a plain row is sent: {requests:?}"));
         let body: serde_json::Value = serde_json::from_str(&plain.2).unwrap();
         assert_eq!(body["node_type"], "person");
-        assert_eq!(body["properties"]["sync-person"]["auth_status"], "bound");
+        assert_eq!(body["properties"]["person"]["auth_status"], "bound");
     }
 
     /// The match is on the content, not on the id: a cloud row whose text, properties or
@@ -8920,7 +8967,11 @@ mod tests {
         let (base, seen) = spawn_scripted_cloud(script).await;
         let ctx = PushSweepContext {
             writer: PostgrestWriter::new(
-                PostgrestConfig::new(&base, "anon", "tenant_test"),
+                PostgrestConfig::new(&base, "anon", "tenant_test").with_typed_wire(
+                    nodespace_sync::typed_wire::TypedWire::with_level(
+                        nodespace_sync::typed_wire::REQUIRED_LEVEL,
+                    ),
+                ),
                 Arc::new(EchoGuard::new()),
             ),
             node_service: ns.clone(),
@@ -9070,7 +9121,11 @@ mod tests {
         let (base, seen) = spawn_scripted_cloud(script).await;
         let ctx = PushSweepContext {
             writer: PostgrestWriter::new(
-                PostgrestConfig::new(&base, "anon", "tenant_test"),
+                PostgrestConfig::new(&base, "anon", "tenant_test").with_typed_wire(
+                    nodespace_sync::typed_wire::TypedWire::with_level(
+                        nodespace_sync::typed_wire::REQUIRED_LEVEL,
+                    ),
+                ),
                 Arc::new(EchoGuard::new()),
             ),
             node_service: ns.clone(),
@@ -12167,7 +12222,11 @@ mod tests {
             .unwrap();
 
         let writer = PostgrestWriter::new(
-            PostgrestConfig::new(format!("http://{addr}"), "anon", "tenant_test"),
+            PostgrestConfig::new(format!("http://{addr}"), "anon", "tenant_test").with_typed_wire(
+                nodespace_sync::typed_wire::TypedWire::with_level(
+                    nodespace_sync::typed_wire::REQUIRED_LEVEL,
+                ),
+            ),
             Arc::new(EchoGuard::new()),
         );
         let ctx = PushSweepContext {
@@ -12922,7 +12981,11 @@ mod tests {
         );
 
         let writer = PostgrestWriter::new(
-            PostgrestConfig::new(format!("http://{addr}"), "anon", "tenant_test"),
+            PostgrestConfig::new(format!("http://{addr}"), "anon", "tenant_test").with_typed_wire(
+                nodespace_sync::typed_wire::TypedWire::with_level(
+                    nodespace_sync::typed_wire::REQUIRED_LEVEL,
+                ),
+            ),
             Arc::new(EchoGuard::new()),
         );
         let ctx = PushSweepContext {
@@ -16678,26 +16741,21 @@ mod wire_shape_tests {
     }
 
     /// The sweep writes a node only when the cloud row differs from what the node would
-    /// write. A row the workspace holds in the shape a device holds is the same row as one
-    /// in the legacy shape, so a workspace that moved on is not re-written on every pass.
+    /// write: the same content is not written again, and a row in a retired shape is not
+    /// the same content.
     #[test]
-    fn a_cloud_row_matches_in_either_shape_and_only_when_it_is_the_same_content() {
+    fn a_cloud_row_matches_only_when_it_is_the_same_content() {
         let node = nodespace_core::Node::new_with_id(
             "c1".into(),
             "collection".into(),
             "Mine".into(),
             json!({ "collection": { "description": "d", "owner_person_id": "p-1" } }),
         );
-        let legacy = probe(
-            "sync-collection",
-            json!({ "collection": { "description": "d" }, "sync-collection": { "owner_person_id": "p-1" } }),
-        );
-        let plugin = probe(
+        let same = probe(
             "collection",
             json!({ "collection": { "description": "d", "owner_person_id": "p-1" } }),
         );
-        assert!(cloud_row_matches(&legacy, &node));
-        assert!(cloud_row_matches(&plugin, &node));
+        assert!(cloud_row_matches(&same, &node));
         let other_owner = probe(
             "collection",
             json!({ "collection": { "description": "d", "owner_person_id": "p-2" } }),
@@ -16708,5 +16766,10 @@ mod wire_shape_tests {
             json!({ "collection": { "description": "x", "owner_person_id": "p-1" } }),
         );
         assert!(!cloud_row_matches(&other_text, &node));
+        let retired_name = probe(
+            nodespace_sync::node_kinds::LEGACY_SYNC_COLLECTION,
+            json!({ "collection": { "description": "d", "owner_person_id": "p-1" } }),
+        );
+        assert!(!cloud_row_matches(&retired_name, &node));
     }
 }

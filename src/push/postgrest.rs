@@ -623,6 +623,50 @@ impl std::fmt::Display for ChatAwaitingTypedWorkspace {
 
 impl std::error::Error for ChatAwaitingTypedWorkspace {}
 
+/// A row or an edge was not sent because the workspace is not known to read the shape this
+/// build writes: it answered a `typed_wire_level()` below the one required (or has no such
+/// function), or it cannot be asked and the last answer is older than the time it is
+/// trusted. Nothing is sent in another shape. Not final: the workspace may be upgraded, or
+/// reachable again, so the caller keeps the write owed and retries it later.
+#[derive(Debug)]
+pub struct WorkspaceNotUpgraded {
+    /// The level the workspace last answered; `None` when it could not be asked.
+    pub level: Option<i64>,
+}
+
+impl std::fmt::Display for WorkspaceNotUpgraded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.level {
+            Some(_) => write!(
+                f,
+                "This workspace has not been upgraded for this version of Sync"
+            ),
+            None => write!(
+                f,
+                "This workspace's version could not be checked, so nothing is written to it for now"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for WorkspaceNotUpgraded {}
+
+/// A row about to be sent is in a shape Sync no longer writes (a retired `sync-*` type or
+/// bucket, or a `plugin:`-prefixed state key). It is refused rather than sent.
+#[derive(Debug)]
+pub struct RetiredRowShape {
+    pub id: String,
+    pub why: &'static str,
+}
+
+impl std::fmt::Display for RetiredRowShape {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "row {} is not sent: it holds {}", self.id, self.why)
+    }
+}
+
+impl std::error::Error for RetiredRowShape {}
+
 /// A request was not sent because the local store could not say whether it names an AI
 /// chat (or something under one) while chat sync is off. Withheld like a chat, but not
 /// final: the question can be answered later, so a caller that owes the request a retry
@@ -754,7 +798,7 @@ impl PostgrestWriter {
             // session while the probe starts again at level 0, so an admitted chat waits
             // for the probe here instead of relying on the collection having been made
             // at a typed level in an earlier session.
-            (Judgement::Permitted, true) if !self.config.typed_wire.is_typed() => {
+            (Judgement::Permitted, true) if !self.config.typed_wire.is_upgraded() => {
                 Err(anyhow::Error::new(ChatAwaitingTypedWorkspace {
                     id: what.to_string(),
                 }))
@@ -822,82 +866,33 @@ impl PostgrestWriter {
             .header("Authorization", format!("Bearer {jwt}"))
     }
 
-    /// Does `row` name a private collection's owner, in either shape? Only a write that
-    /// does is held to a fresh answer of the workspace's level ([`Self::shape_for`]).
-    fn carries_owner(row: &Value) -> bool {
-        row.get("properties")
-            .is_some_and(crate::node_kinds::names_an_owner_on_wire)
-    }
-
-    /// The wire shape to send one write in, settled once and used for everything the
-    /// write sends (a row and the cloud keys a PATCH puts back must agree).
-    ///
-    /// The shape follows the level the workspace last answered. A write that names a
-    /// private collection's owner is held to more when the answer was [`PLUGIN_LEVEL`]
-    /// or more: if the answer is older than [`crate::typed_wire::ANSWER_TTL`] the
-    /// workspace is asked again first, and when it cannot be asked the write goes in the
-    /// legacy shape. A workspace taken back to level 1 reads a collection with an owner in the core
-    /// bucket and no legacy one as open to every member, so a stale level never sends it.
-    async fn shape_for(&self, jwt: &str, row: Option<&Value>) -> crate::typed_wire::WireShape {
-        use crate::typed_wire::WireShape;
+    /// Refuse to send a row or an edge unless the workspace is known to read the one shape
+    /// this build writes (`typed_wire_level() >= REQUIRED_LEVEL`). A fresh answer decides; when
+    /// there is none (or it is older than [`crate::typed_wire::ANSWER_TTL`]) the workspace is
+    /// asked again first. A level below the requirement, an absent function and a workspace that
+    /// cannot be asked all refuse with [`WorkspaceNotUpgraded`]: nothing is sent in another
+    /// shape, and the caller retries later like any other failed write.
+    async fn require_upgraded(&self, jwt: &str) -> Result<()> {
+        use crate::typed_wire::Standing;
         let wire = &self.config.typed_wire;
-        let shape = wire.shape();
-        if shape != WireShape::Plugin
-            || !row.is_some_and(Self::carries_owner)
-            || !wire.answer_is_stale()
-        {
-            return shape;
+        let decide = |standing: Standing| match standing {
+            Standing::Upgraded => Some(Ok(())),
+            Standing::Behind(level) => Some(Err(anyhow::Error::new(WorkspaceNotUpgraded {
+                level: Some(level),
+            }))),
+            Standing::Unknown => None,
+        };
+        if let Some(decided) = decide(wire.standing()) {
+            return decided;
         }
-        let probe = crate::typed_wire::probe(
-            &self.config.base_url,
-            &self.config.anon_key,
-            &self.config.schema,
-            jwt,
-        )
-        .await;
-        wire.record(&probe, &self.config.schema);
-        if wire.answer_is_stale() {
-            WireShape::Legacy
-        } else {
-            wire.shape()
-        }
-    }
-
-    /// A write sent in the legacy shape was answered by `(status, body)`. Was it refused as a
-    /// refusal of this person's standing, and has the workspace moved on to the shape a
-    /// device holds since the last answer? A workspace migrated while this session ran
-    /// refuses legacy-shaped writes that way, and the push would drop the node and journal it
-    /// once the refusal repeats. So the workspace is asked its level again (at most once per
-    /// [`crate::typed_wire::REPROBE_GAP`]); true when it now answers [`PLUGIN_LEVEL`] or
-    /// more (or already did, adopted by another write of the session), and the caller sends
-    /// the write again in that shape. A refusal the level does not explain (a forged owner, a removed member) leaves the level as it was and is returned
-    /// as it came.
-    async fn level_moved_on(
-        &self,
-        jwt: &str,
-        sent: crate::typed_wire::WireShape,
-        status: u16,
-        body: &str,
-    ) -> bool {
-        use crate::typed_wire::WireShape;
-        let wire = &self.config.typed_wire;
-        if sent != WireShape::Legacy || !is_rls_rejection(status, body) || !is_policy_refusal(body)
-        {
-            return false;
-        }
-        // The handle is shared by every writer of the session: another write's probe may
-        // have adopted the new shape while this one was in flight in the old one. Its
-        // refusal is then not about this person's standing, and returning it would make an
-        // update replace the local edit with the cloud's at the first refusal. The
-        // adoption is trusted only while it is fresh: that is what makes the write sent
-        // again take the new shape without asking (a stale answer would send an owner in
-        // the legacy shape again, and loop). The retry is bounded: it goes out in the new
-        // shape, and a refusal of a write in that shape is final.
-        if wire.shape() == WireShape::Plugin && !wire.answer_is_stale() {
-            return true;
+        // Writers that find the answer stale together take turns: the one in front asks, the
+        // others find its answer.
+        let _turn = wire.probe_turn().await;
+        if let Some(decided) = decide(wire.standing()) {
+            return decided;
         }
         if !wire.claim_reprobe() {
-            return false;
+            return Err(anyhow::Error::new(WorkspaceNotUpgraded { level: None }));
         }
         let probe = crate::typed_wire::probe(
             &self.config.base_url,
@@ -907,7 +902,30 @@ impl PostgrestWriter {
         )
         .await;
         wire.record(&probe, &self.config.schema);
-        wire.shape() == WireShape::Plugin
+        decide(wire.standing())
+            .unwrap_or_else(|| Err(anyhow::Error::new(WorkspaceNotUpgraded { level: None })))
+    }
+
+    /// Refuse a row in a shape this build no longer sends (a retired subtype name or bucket,
+    /// a prefixed state key): the writer is the last place a legacy row could leave the device.
+    fn refuse_retired_row(row: &Value) -> Result<()> {
+        let props = row.get("properties").unwrap_or(&Value::Null);
+        match crate::node_kinds::retired_shape(
+            row.get("node_type")
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
+            props,
+        ) {
+            Some(why) => Err(anyhow::Error::new(RetiredRowShape {
+                id: row
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                why,
+            })),
+            None => Ok(()),
+        }
     }
 
     /// INSERT a node row. Uses `Prefer: return=minimal` (no read-after-insert).
@@ -918,11 +936,10 @@ impl PostgrestWriter {
     /// write whose own change can't be echo-filtered would loop back through the
     /// pull stream as a foreign change, so we refuse it rather than risk that.
     pub async fn insert_node(&self, jwt: &str, node: &Value, version: i64) -> Result<WriteOutcome> {
-        let local = node;
-        let shape = self.shape_for(jwt, Some(local)).await;
-        let node = &*self.config.typed_wire.conform_row_as(shape, local);
+        Self::refuse_retired_row(node)?;
         let id = require_id(node)?;
         self.permit_node_row(node).await?;
+        self.require_upgraded(jwt).await?;
         let resp = self
             .auth(
                 self.http.post(table_url(&self.config.base_url, "nodes")),
@@ -936,9 +953,6 @@ impl PostgrestWriter {
             .context("INSERT nodes request")?;
         let status = resp.status().as_u16();
         let body = resp.text().await.unwrap_or_default();
-        if self.level_moved_on(jwt, shape, status, &body).await {
-            return Box::pin(self.insert_node(jwt, local, version)).await;
-        }
         let outcome = classify_insert(status, &body, version)?;
         if matches!(outcome, WriteOutcome::Applied { .. }) {
             self.echo
@@ -961,14 +975,11 @@ impl PostgrestWriter {
         expected_version: i64,
         new_version: i64,
     ) -> Result<WriteOutcome> {
-        let local = patch;
+        Self::refuse_retired_row(patch)?;
         let local_type = patch.get("node_type").and_then(Value::as_str);
         let carries_bucket = local_type.is_some_and(|t| {
             crate::node_kinds::is_collection(t) || crate::node_kinds::is_person(t)
         }) && patch.get("properties").is_some_and(Value::is_object);
-        // The shape is settled once: the patch and the cloud keys put back into it must agree.
-        let shape = self.shape_for(jwt, Some(local)).await;
-        let patch = &*self.config.typed_wire.conform_patch_as(shape, patch);
         self.permit(
             Subject::Node {
                 id,
@@ -977,29 +988,16 @@ impl PostgrestWriter {
             id,
         )
         .await?;
+        self.require_upgraded(jwt).await?;
         let mut body_obj = patch.clone();
         if carries_bucket {
-            let is_person = local_type.is_some_and(crate::node_kinds::is_person);
-            match shape {
-                crate::typed_wire::WireShape::Legacy => {
-                    let bucket = if is_person {
-                        crate::node_kinds::WIRE_SYNC_PERSON
-                    } else {
-                        crate::node_kinds::WIRE_SYNC_COLLECTION
-                    };
-                    self.keep_cloud_bucket(jwt, id, expected_version, &mut body_obj, bucket)
-                        .await?;
-                }
-                crate::typed_wire::WireShape::Plugin => {
-                    let bucket = if is_person {
-                        crate::node_kinds::PERSON
-                    } else {
-                        crate::node_kinds::COLLECTION
-                    };
-                    self.keep_cloud_state_keys(jwt, id, expected_version, &mut body_obj, bucket)
-                        .await?;
-                }
-            }
+            let bucket = if local_type.is_some_and(crate::node_kinds::is_person) {
+                crate::node_kinds::PERSON
+            } else {
+                crate::node_kinds::COLLECTION
+            };
+            self.keep_cloud_state_keys(jwt, id, expected_version, &mut body_obj, bucket)
+                .await?;
         }
         if let Some(map) = body_obj.as_object_mut() {
             map.insert("version".to_string(), serde_json::json!(new_version));
@@ -1019,9 +1017,6 @@ impl PostgrestWriter {
             .context("UPDATE nodes request")?;
         let status = resp.status().as_u16();
         let body = resp.text().await.unwrap_or_default();
-        if self.level_moved_on(jwt, shape, status, &body).await {
-            return Box::pin(self.update_node(jwt, id, local, expected_version, new_version)).await;
-        }
         let outcome = classify_mutation(status, &body, new_version)?;
         if let WriteOutcome::Applied { cloud_version } = &outcome {
             self.echo
@@ -1030,80 +1025,16 @@ impl PostgrestWriter {
         Ok(outcome)
     }
 
-    /// A PATCH replaces `properties` wholesale, and a collection or person held here may
-    /// be missing keys of its subtype `bucket` that the cloud row has (written by a newer
-    /// client, or invalid here, and cut off when the row was applied). Before such a patch is sent the cloud row's
-    /// bucket is read and its keys are put back, the local values winning, so the write
-    /// can never remove a key the cloud holds. The patch only applies at `expected_version`
-    /// (the OCC filter), so a row that has moved on is not merged and the write misses as
-    /// usual. A cloud that cannot be read fails the write: it is tried again later.
-    async fn keep_cloud_bucket(
-        &self,
-        jwt: &str,
-        id: &str,
-        expected_version: i64,
-        patch: &mut Value,
-        bucket: &str,
-    ) -> Result<()> {
-        let is_person_bucket = bucket == crate::node_kinds::WIRE_SYNC_PERSON;
-        let Some(cloud) = self
-            .probe_node_selecting(jwt, id, "content,properties,node_type,lifecycle_status,")
-            .await?
-        else {
-            return Ok(());
-        };
-        if cloud.version != expected_version || cloud.is_deleted {
-            return Ok(());
-        }
-        let Some(Value::Object(theirs)) = cloud
-            .body
-            .as_ref()
-            .and_then(|b| b.properties.get(bucket).cloned())
-        else {
-            return Ok(());
-        };
-        let Some(props) = patch.get_mut("properties").and_then(Value::as_object_mut) else {
-            return Ok(());
-        };
-        // The one field whose absent, null or unusable value of ours never replaces a
-        // usable one of the cloud's: a collection's owner, a person's `auth_status`.
-        let (field, field_usable): (&str, fn(Option<&Value>) -> bool) = if is_person_bucket {
-            ("auth_status", |v| {
-                matches!(v.and_then(Value::as_str), Some("local" | "bound"))
-            })
-        } else {
-            ("owner_person_id", |v| {
-                v.and_then(Value::as_str)
-                    .is_some_and(|o| !o.trim().is_empty())
-            })
-        };
-        let their_value = theirs.get(field).cloned();
-        let mut merged = theirs;
-        let mut our_value_usable = false;
-        if let Some(Value::Object(ours)) = props.get(bucket) {
-            our_value_usable = field_usable(ours.get(field));
-            merged.extend(ours.clone());
-        }
-        // A usable value of the cloud's is never replaced by an absent, null or unusable
-        // one; a different usable value of ours wins (the cloud refuses an owner change
-        // it does not allow).
-        if !our_value_usable && field_usable(their_value.as_ref()) {
-            if let Some(value) = their_value {
-                merged.insert(field.to_string(), value);
-            }
-        }
-        props.insert(bucket.to_string(), Value::Object(merged));
-        Ok(())
-    }
-
-    /// [`Self::keep_cloud_bucket`] for a workspace that reads the shape a device holds
-    /// ([`crate::typed_wire::WireShape::Plugin`]). Sync's state is a declared `system`
+    /// A PATCH replaces `properties` wholesale, and a collection or person held here may be
+    /// missing Sync's state field that the cloud row has. Sync's state is a declared `system`
     /// custom field of the type's own `bucket`, next to the core fields, so only the cloud
-    /// row's value of that field (`auth_status`, `owner_person_id`) is put back (a core field this device removed stays removed, as before the
-    /// flip). Our value wins, except that a usable owner of the cloud's is never
-    /// replaced by an absent, null or unusable one of ours: a PATCH replaces `properties`
-    /// wholesale and the cloud refuses to clear or change the owner of a private
-    /// collection.
+    /// row's value of that field (`auth_status`, `owner_person_id`) is put back (a core field
+    /// this device removed stays removed). Our value wins, except that a usable owner of the
+    /// cloud's is never replaced by an absent, null or unusable one of ours: the cloud refuses
+    /// to clear or change the owner of a private collection. The patch only applies at
+    /// `expected_version` (the OCC filter), so a row that has moved on is not merged and the
+    /// write misses as usual. A cloud that cannot be read fails the write: it is tried again
+    /// later.
     async fn keep_cloud_state_keys(
         &self,
         jwt: &str,
@@ -1251,24 +1182,19 @@ impl PostgrestWriter {
         collection_id: &str,
         version: i64,
     ) -> Result<InsertNodeOutcome> {
-        let local = node;
-        let shape = self.shape_for(jwt, Some(local)).await;
-        let node = &*self.config.typed_wire.conform_row_as(shape, local);
+        Self::refuse_retired_row(node)?;
         let id = require_id(node)?;
         // An admitted AI chat (or something under one) is filed into its creator's
         // private collection whatever collection the caller named (ADR-085 §2): no other
         // collection may hold its first copy.
         let private = self.permit_node_row(node).await?;
+        self.require_upgraded(jwt).await?;
         let collection: Option<&str> = match private.as_deref() {
             Some(private) => Some(private),
             None => super::named_collection(Some(collection_id)),
         };
         let args = serde_json::json!({ "p_node": node, "p_collection_id": collection });
         let (status, body) = self.call_insert_node_with_member_of(jwt, &args).await?;
-        if self.level_moved_on(jwt, shape, status, &body).await {
-            return Box::pin(self.insert_node_with_member_of(jwt, local, collection_id, version))
-                .await;
-        }
         // Only the edge column of the old RPC means "cloud too old"; a NOT NULL on a node column
         // is a different fault and stays an ordinary error.
         if collection.is_none()
@@ -1432,9 +1358,8 @@ impl PostgrestWriter {
         node: &Value,
         version: i64,
     ) -> Result<InsertNodeOutcome> {
-        let local = node;
-        let shape = self.shape_for(jwt, Some(local)).await;
-        let node = &*self.config.typed_wire.conform_row_as(shape, local);
+        self.require_upgraded(jwt).await?;
+        Self::refuse_retired_row(node)?;
         let id = require_id(node)?;
         let resp = self
             .auth(
@@ -1449,9 +1374,6 @@ impl PostgrestWriter {
             .context("INSERT nodes request (plain row)")?;
         let status = resp.status().as_u16();
         let body = resp.text().await.unwrap_or_default();
-        if self.level_moved_on(jwt, shape, status, &body).await {
-            return Box::pin(self.insert_plain_node(jwt, local, version)).await;
-        }
         if is_unique_violation(status, &body) {
             return Ok(InsertNodeOutcome::AlreadyPresent);
         }
@@ -1548,13 +1470,9 @@ impl PostgrestWriter {
                 .post_relationship(jwt, &edge, "return=minimal, resolution=ignore-duplicates")
                 .await;
         };
-        // The tier at both paths, as the cloud's `edge_with_permission` writes it: the Sync
-        // path is what the cloud reads first, and the top-level key stays for a cloud (or
-        // an installed client) that reads only that one. A workspace that reads the shape a
-        // device holds is sent the Sync path only: `post_relationship` adapts every edge
-        // to the workspace's shape ([`crate::typed_wire::TypedWire::conform_edge`]).
+        // The tier at the Sync path only: the workspace refuses a top-level `permission`
+        // (`post_relationship` also removes one an edge built elsewhere carries).
         edge["properties"] = serde_json::json!({
-            "permission": permission.as_str(),
             "sync": { "permission": permission.as_str() },
         });
         self.post_relationship(jwt, &edge, "return=minimal, resolution=ignore-duplicates")
@@ -1631,9 +1549,8 @@ impl PostgrestWriter {
         edge: &Value,
         prefer: &str,
     ) -> Result<WriteOutcome> {
-        let local = edge;
-        let shape = self.config.typed_wire.shape();
-        let edge = &*self.config.typed_wire.conform_edge_as(shape, local);
+        self.require_upgraded(jwt).await?;
+        let edge = &*crate::typed_wire::TypedWire::conform_edge(edge);
         let resp = self
             .auth(
                 self.http
@@ -1648,9 +1565,6 @@ impl PostgrestWriter {
             .context("POST relationships request")?;
         let status = resp.status().as_u16();
         let body = resp.text().await.unwrap_or_default();
-        if self.level_moved_on(jwt, shape, status, &body).await {
-            return Box::pin(self.post_relationship(jwt, local, prefer)).await;
-        }
         // A stray 23505 is still idempotent under either resolution.
         classify_edge_insert(status, &body)
     }
@@ -3159,7 +3073,9 @@ mod tests {
             });
             let (base, _seen) = test_server::spawn(script).await;
             let writer = PostgrestWriter::new(
-                PostgrestConfig::new(base, "anon", "tenant_test"),
+                PostgrestConfig::new(base, "anon", "tenant_test").with_typed_wire(
+                    crate::typed_wire::TypedWire::with_level(crate::typed_wire::REQUIRED_LEVEL),
+                ),
                 Arc::new(EchoGuard::new()),
             );
             let out = writer
@@ -3328,7 +3244,9 @@ mod tests {
         // Our own last content push of n1 — the entry a tombstone collides with.
         echo.record_cloud_write("n1", 5);
         let writer = PostgrestWriter::new(
-            PostgrestConfig::new(base, "anon", "tenant_test"),
+            PostgrestConfig::new(base, "anon", "tenant_test").with_typed_wire(
+                crate::typed_wire::TypedWire::with_level(crate::typed_wire::REQUIRED_LEVEL),
+            ),
             echo.clone(),
         );
 
@@ -3367,7 +3285,9 @@ mod tests {
         let (base, _seen) = test_server::spawn(script).await;
         let echo = Arc::new(EchoGuard::new());
         let writer = PostgrestWriter::new(
-            PostgrestConfig::new(base, "anon", "tenant_test"),
+            PostgrestConfig::new(base, "anon", "tenant_test").with_typed_wire(
+                crate::typed_wire::TypedWire::with_level(crate::typed_wire::REQUIRED_LEVEL),
+            ),
             echo.clone(),
         );
 
@@ -3390,7 +3310,9 @@ mod tests {
         });
         let (base, seen) = test_server::spawn(script).await;
         let writer = PostgrestWriter::new(
-            PostgrestConfig::new(base, "anon", "tenant_test"),
+            PostgrestConfig::new(base, "anon", "tenant_test").with_typed_wire(
+                crate::typed_wire::TypedWire::with_level(crate::typed_wire::REQUIRED_LEVEL),
+            ),
             Arc::new(EchoGuard::new()),
         );
         let node = json!({ "id": "n1", "node_type": "text", "content": "x", "version": 1 });
@@ -3424,7 +3346,9 @@ mod tests {
         let (base, seen) = test_server::spawn(script).await;
         let echo = Arc::new(EchoGuard::new());
         let writer = PostgrestWriter::new(
-            PostgrestConfig::new(base, "anon", "tenant_test"),
+            PostgrestConfig::new(base, "anon", "tenant_test").with_typed_wire(
+                crate::typed_wire::TypedWire::with_level(crate::typed_wire::REQUIRED_LEVEL),
+            ),
             echo.clone(),
         );
         let node = json!({ "id": "n1", "node_type": "text", "content": "x", "version": 1 });
@@ -3460,161 +3384,36 @@ mod tests {
         )
     }
 
-    /// A bound person typed `sync-person` here is a plain row of type `person` on the
-    /// wire, never sent through the collection RPC (the cloud refuses every person
-    /// there), whatever the workspace reports.
+    /// A bound person is a plain row of type `person` on the wire, never sent through the
+    /// collection RPC (the cloud refuses every person there).
     #[tokio::test]
-    async fn sync_person_goes_through_plain_insert_as_person_not_rpc() {
+    async fn a_person_goes_through_plain_insert_as_person_not_rpc() {
         use crate::push::supabase::LocalParent;
         use crate::push::test_server;
 
-        for level in [0, 1] {
-            let script: Arc<test_server::Script> = Arc::new(|_, path| match path {
-                "/rest/v1/nodes" => (201, String::new()),
-                _ => (500, format!("unexpected request: {path}")),
-            });
-            let (base, _seen, requests) = test_server::spawn_recording(script).await;
-            let writer = writer_with_level(base, level);
-            let node =
-                json!({ "id": "p1", "node_type": "sync-person", "content": "", "version": 1 });
-            let out = writer
-                .insert_new_node("jwt", &node, "c-own", 1, &LocalParent::Root)
-                .await
-                .unwrap();
-            assert!(matches!(out, InsertNodeOutcome::Inserted { .. }), "{out:?}");
-            let seen = requests.lock().unwrap();
-            assert_eq!(seen.len(), 1);
-            assert!(
-                seen[0].head.starts_with("POST /rest/v1/nodes"),
-                "{}",
-                seen[0].head
-            );
-            let body: Value = serde_json::from_str(&seen[0].body).unwrap();
-            assert_eq!(body["node_type"], "person", "level {level}");
-        }
-    }
-
-    /// A collection, under either name, is sent as `sync-collection` only to a workspace
-    /// that reports the type family; to any other it is sent as `collection`, on every
-    /// write path of the writer. The PATCH names no type below level one.
-    #[tokio::test]
-    async fn a_collection_is_sent_as_sync_collection_only_to_a_workspace_that_reports_the_type_family(
-    ) {
-        use crate::push::test_server;
-
-        for (level, expect) in [(0, "collection"), (1, "sync-collection")] {
-            let script: Arc<test_server::Script> = Arc::new(|_, path| match path {
-                "/rest/v1/rpc/insert_node_with_member_of" => (201, String::new()),
-                "/rest/v1/nodes" => (201, String::new()),
-                p if p.starts_with("/rest/v1/nodes") => (200, r#"[{"version":2}]"#.to_string()),
-                _ => (500, format!("unexpected request: {path}")),
-            });
-            let (base, _seen, requests) = test_server::spawn_recording(script).await;
-            let writer = writer_with_level(base, level);
-            let row =
-                json!({ "id": "c1", "node_type": "sync-collection", "content": "T", "version": 1 });
-            writer
-                .insert_node_with_member_of("jwt", &row, "", 1)
-                .await
-                .unwrap();
-            writer.insert_node("jwt", &row, 1).await.unwrap();
-            writer
-                .update_node(
-                    "jwt",
-                    "c1",
-                    &json!({ "node_type": "sync-collection", "content": "T2" }),
-                    1,
-                    2,
-                )
-                .await
-                .unwrap();
-            let plain =
-                json!({ "id": "c2", "node_type": "collection", "content": "P", "version": 1 });
-            writer.insert_node("jwt", &plain, 1).await.unwrap();
-
-            let seen = requests.lock().unwrap();
-            assert_eq!(seen.len(), 4, "{seen:?}");
-            let types: Vec<Option<String>> = seen
-                .iter()
-                .map(|r| {
-                    let b: Value = serde_json::from_str(&r.body).unwrap();
-                    b.pointer("/p_node/node_type")
-                        .or_else(|| b.get("node_type"))
-                        .and_then(Value::as_str)
-                        .map(str::to_string)
-                })
-                .collect();
-            // The PATCH (third request) leaves the type out below level one: a content
-            // edit must not rename a row the cloud holds as a `sync-collection`.
-            let patch_type = if level == 0 {
-                None
-            } else {
-                Some(expect.to_string())
-            };
-            assert_eq!(
-                types,
-                vec![
-                    Some(expect.to_string()),
-                    Some(expect.to_string()),
-                    patch_type,
-                    Some(expect.to_string())
-                ],
-                "level {level}"
-            );
-        }
-    }
-
-    /// A rename of a `sync-collection` whose local bucket lacks a key of a newer client
-    /// puts the cloud's key back before the (wholesale) properties are sent: no request
-    /// removes a key the cloud row has.
-    #[tokio::test]
-    async fn a_patch_of_a_sync_collection_keeps_the_keys_of_the_cloud_bucket() {
-        use crate::push::test_server;
-        for (cloud_version, merged) in [(2, true), (9, false)] {
-            let cloud = json!([{
-                "content": "T", "node_type": "sync-collection", "lifecycle_status": "active",
-                "version": cloud_version, "is_deleted": false,
-                "properties": { "sync-collection": { "owner_person_id": "p-1", "newer_key": 7 } },
-            }])
-            .to_string();
-            let script: Arc<test_server::Script> = Arc::new(move |_, path| {
-                if path.contains("select=") {
-                    (200, cloud.clone())
-                } else {
-                    (200, r#"[{"version":3}]"#.to_string())
-                }
-            });
-            let (base, _seen, requests) = test_server::spawn_recording(script).await;
-            let writer = writer_with_level(base, 1);
-            writer
-                .update_node(
-                    "jwt",
-                    "c1",
-                    &json!({
-                        "node_type": "sync-collection", "content": "T2",
-                        "properties": { "sync-collection": { "owner_person_id": "p-1" } },
-                    }),
-                    2,
-                    3,
-                )
-                .await
-                .unwrap();
-            let seen = requests.lock().unwrap();
-            let patch = seen.iter().find(|r| r.head.starts_with("PATCH")).unwrap();
-            let body: Value = serde_json::from_str(&patch.body).unwrap();
-            assert_eq!(body["content"], "T2");
-            assert_eq!(
-                body["properties"]["sync-collection"]["owner_person_id"],
-                "p-1"
-            );
-            // Merged only when the row is at the version the patch is filtered on.
-            assert_eq!(
-                body["properties"]["sync-collection"]
-                    .get("newer_key")
-                    .is_some(),
-                merged
-            );
-        }
+        let script: Arc<test_server::Script> = Arc::new(|_, path| match path {
+            "/rest/v1/nodes" => (201, String::new()),
+            _ => (500, format!("unexpected request: {path}")),
+        });
+        let (base, _seen, requests) = test_server::spawn_recording(script).await;
+        let writer = writer_with_level(base, crate::typed_wire::REQUIRED_LEVEL);
+        let node = json!({ "id": "p1", "node_type": "person", "content": "", "version": 1,
+            "properties": { "person": { "auth_status": "bound" } } });
+        let out = writer
+            .insert_new_node("jwt", &node, "c-own", 1, &LocalParent::Root)
+            .await
+            .unwrap();
+        assert!(matches!(out, InsertNodeOutcome::Inserted { .. }), "{out:?}");
+        let seen = requests.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert!(
+            seen[0].head.starts_with("POST /rest/v1/nodes"),
+            "{}",
+            seen[0].head
+        );
+        let body: Value = serde_json::from_str(&seen[0].body).unwrap();
+        assert_eq!(body["node_type"], "person");
+        assert_eq!(body["properties"]["person"]["auth_status"], "bound");
     }
 
     /// Run one `update_node` of a collection against a cloud row and return the PATCH
@@ -3627,9 +3426,9 @@ mod tests {
         use crate::push::test_server;
         let cloud_body = match cloud {
             Some((version, deleted)) => json!([{
-                "content": "T", "node_type": "sync-collection", "lifecycle_status": "active",
+                "content": "T", "node_type": "collection", "lifecycle_status": "active",
                 "version": version, "is_deleted": deleted,
-                "properties": { "sync-collection": { "owner_person_id": "p-1", "newer_key": 7 } },
+                "properties": { "collection": { "owner_person_id": "p-1", "newer_key": 7 } },
             }])
             .to_string(),
             None => String::new(),
@@ -3647,7 +3446,7 @@ mod tests {
             }
         });
         let (base, _seen, requests) = test_server::spawn_recording(script).await;
-        let writer = writer_with_level(base, 1);
+        let writer = writer_with_level(base, crate::typed_wire::REQUIRED_LEVEL);
         let out = writer
             .update_node(
                 "jwt",
@@ -3665,116 +3464,19 @@ mod tests {
         (out, body)
     }
 
-    /// The cloud's owner is never replaced by an absent, null or blank one; a different
-    /// usable owner of ours wins.
-    #[tokio::test]
-    async fn a_patch_never_clears_the_cloud_owner() {
-        for (local, expect) in [
-            (json!({}), "p-1"),
-            (json!({ "sync-collection": {} }), "p-1"),
-            (
-                json!({ "sync-collection": { "owner_person_id": null } }),
-                "p-1",
-            ),
-            (
-                json!({ "sync-collection": { "owner_person_id": "  " } }),
-                "p-1",
-            ),
-            (
-                json!({ "sync-collection": { "owner_person_id": "p-2" } }),
-                "p-2",
-            ),
-        ] {
-            let (out, body) =
-                patch_against_cloud("sync-collection", Some((2, false)), local.clone()).await;
-            out.unwrap();
-            let body = body.unwrap();
-            assert_eq!(
-                body["properties"]["sync-collection"]["owner_person_id"], expect,
-                "{local}"
-            );
-            assert_eq!(body["properties"]["sync-collection"]["newer_key"], 7);
-        }
-    }
-
-    /// A person's bucket is put back the same way: the cloud's unknown key and an
-    /// `auth_status` the apply cut off survive a patch of the person, a valid local
-    /// `auth_status` wins, and an absent one does not clear the cloud's.
-    #[tokio::test]
-    async fn a_person_patch_keeps_the_cloud_sync_person_bucket() {
-        use crate::push::test_server;
-        for (local, expect_status) in [
-            (json!({}), "bound"),
-            (json!({ "sync-person": {} }), "bound"),
-            (json!({ "sync-person": { "auth_status": null } }), "bound"),
-            (
-                json!({ "sync-person": { "auth_status": "local" } }),
-                "local",
-            ),
-        ] {
-            for local_type in ["sync-person", "person"] {
-                let cloud = json!([{
-                    "content": "", "node_type": "person", "lifecycle_status": "active",
-                    "version": 2, "is_deleted": false,
-                    "properties": { "sync-person": { "auth_status": "bound", "newer_key": 7 } },
-                }])
-                .to_string();
-                let script: Arc<test_server::Script> = Arc::new(move |_, path| {
-                    if path.contains("select=") {
-                        (200, cloud.clone())
-                    } else {
-                        (200, r#"[{"version":3}]"#.to_string())
-                    }
-                });
-                let (base, _seen, requests) = test_server::spawn_recording(script).await;
-                let writer = writer_with_level(base, 1);
-                writer
-                    .update_node(
-                        "jwt",
-                        "p1",
-                        &json!({ "node_type": local_type, "content": "", "properties": local }),
-                        2,
-                        3,
-                    )
-                    .await
-                    .unwrap();
-                let seen = requests.lock().unwrap();
-                let patch = seen.iter().find(|r| r.head.starts_with("PATCH")).unwrap();
-                let body: Value = serde_json::from_str(&patch.body).unwrap();
-                assert_eq!(body["node_type"], "person");
-                let bucket = &body["properties"]["sync-person"];
-                assert_eq!(bucket["newer_key"], 7, "{local} {local_type}");
-                assert_eq!(bucket["auth_status"], expect_status, "{local} {local_type}");
-                assert!(body["properties"].get("sync-collection").is_none());
-            }
-        }
-    }
-
-    /// A row held under the base type (after the apply fallback) keeps the cloud's bucket
-    /// on a later local edit too.
-    #[tokio::test]
-    async fn a_base_type_collection_patch_keeps_the_cloud_bucket() {
-        let (out, body) = patch_against_cloud("collection", Some((2, false)), json!({})).await;
-        out.unwrap();
-        let body = body.unwrap();
-        assert_eq!(
-            body["properties"]["sync-collection"],
-            json!({ "owner_person_id": "p-1", "newer_key": 7 })
-        );
-    }
-
     /// A cloud that cannot be read fails the write and nothing is sent; a deleted row or
     /// one at another version is not merged.
     #[tokio::test]
     async fn a_patch_is_not_sent_when_the_cloud_row_cannot_be_read_and_not_merged_when_it_moved() {
-        let (out, body) = patch_against_cloud("sync-collection", None, json!({})).await;
+        let local = json!({ "collection": { "description": "d" } });
+        let (out, body) = patch_against_cloud("collection", None, local.clone()).await;
         assert!(out.is_err());
         assert!(body.is_none(), "{body:?}");
         for cloud in [(2, true), (9, false)] {
-            let (out, body) = patch_against_cloud("sync-collection", Some(cloud), json!({})).await;
+            let (out, body) = patch_against_cloud("collection", Some(cloud), local.clone()).await;
             out.unwrap();
             let body = body.unwrap();
-            assert_eq!(body["properties"], json!({}), "{cloud:?}");
+            assert_eq!(body["properties"], local, "{cloud:?}");
         }
     }
 
@@ -3792,7 +3494,9 @@ mod tests {
             });
             let (base, _seen, requests) = test_server::spawn_recording(script).await;
             let writer = PostgrestWriter::new(
-                PostgrestConfig::new(base, "anon", "tenant_test"),
+                PostgrestConfig::new(base, "anon", "tenant_test").with_typed_wire(
+                    crate::typed_wire::TypedWire::with_level(crate::typed_wire::REQUIRED_LEVEL),
+                ),
                 Arc::new(EchoGuard::new()),
             );
             let node = json!({ "id": "n1", "node_type": "text", "content": "x", "version": 3,
@@ -3832,7 +3536,9 @@ mod tests {
         });
         let (base, _seen) = test_server::spawn(script).await;
         let writer = PostgrestWriter::new(
-            PostgrestConfig::new(base, "anon", "tenant_test"),
+            PostgrestConfig::new(base, "anon", "tenant_test").with_typed_wire(
+                crate::typed_wire::TypedWire::with_level(crate::typed_wire::REQUIRED_LEVEL),
+            ),
             Arc::new(EchoGuard::new()),
         );
         let node = json!({ "id": "n1", "node_type": "text", "content": "x", "version": 3,
@@ -3861,7 +3567,9 @@ mod tests {
             });
             let (base, _seen, requests) = test_server::spawn_recording(script).await;
             let writer = PostgrestWriter::new(
-                PostgrestConfig::new(base, "anon", "tenant_test"),
+                PostgrestConfig::new(base, "anon", "tenant_test").with_typed_wire(
+                    crate::typed_wire::TypedWire::with_level(crate::typed_wire::REQUIRED_LEVEL),
+                ),
                 Arc::new(EchoGuard::new()),
             );
             let node = json!({ "id": "n1", "node_type": "text", "content": "x", "version": 1 });
@@ -3907,7 +3615,9 @@ mod tests {
         ] {
             let (base, seen) = test_server::spawn(script.clone()).await;
             let writer = PostgrestWriter::new(
-                PostgrestConfig::new(base, "anon", "tenant_test"),
+                PostgrestConfig::new(base, "anon", "tenant_test").with_typed_wire(
+                    crate::typed_wire::TypedWire::with_level(crate::typed_wire::REQUIRED_LEVEL),
+                ),
                 Arc::new(EchoGuard::new()),
             );
             let out = writer
@@ -3927,7 +3637,9 @@ mod tests {
 
         let (base, seen) = test_server::spawn(script).await;
         let writer = PostgrestWriter::new(
-            PostgrestConfig::new(base, "anon", "tenant_test"),
+            PostgrestConfig::new(base, "anon", "tenant_test").with_typed_wire(
+                crate::typed_wire::TypedWire::with_level(crate::typed_wire::REQUIRED_LEVEL),
+            ),
             Arc::new(EchoGuard::new()),
         );
         let err = writer
@@ -3955,7 +3667,9 @@ mod tests {
         for parent in [LocalParent::Root, LocalParent::Under("p".into())] {
             let (base, seen) = test_server::spawn(script.clone()).await;
             let writer = PostgrestWriter::new(
-                PostgrestConfig::new(base, "anon", "tenant_test"),
+                PostgrestConfig::new(base, "anon", "tenant_test").with_typed_wire(
+                    crate::typed_wire::TypedWire::with_level(crate::typed_wire::REQUIRED_LEVEL),
+                ),
                 Arc::new(EchoGuard::new()),
             );
             let out = writer
@@ -3979,7 +3693,9 @@ mod tests {
         });
         let (base, seen) = test_server::spawn(dup).await;
         let writer = PostgrestWriter::new(
-            PostgrestConfig::new(base, "anon", "tenant_test"),
+            PostgrestConfig::new(base, "anon", "tenant_test").with_typed_wire(
+                crate::typed_wire::TypedWire::with_level(crate::typed_wire::REQUIRED_LEVEL),
+            ),
             Arc::new(EchoGuard::new()),
         );
         let out = writer
@@ -4000,7 +3716,9 @@ mod tests {
         });
         let (base, _seen) = test_server::spawn(refused).await;
         let writer = PostgrestWriter::new(
-            PostgrestConfig::new(base, "anon", "tenant_test"),
+            PostgrestConfig::new(base, "anon", "tenant_test").with_typed_wire(
+                crate::typed_wire::TypedWire::with_level(crate::typed_wire::REQUIRED_LEVEL),
+            ),
             Arc::new(EchoGuard::new()),
         );
         let out = writer
@@ -4028,7 +3746,12 @@ mod tests {
         });
         let (base, seen) = test_server::spawn(script).await;
         let echo = Arc::new(EchoGuard::new());
-        let writer = PostgrestWriter::new(PostgrestConfig::new(base, "anon", "tenant_test"), echo);
+        let writer = PostgrestWriter::new(
+            PostgrestConfig::new(base, "anon", "tenant_test").with_typed_wire(
+                crate::typed_wire::TypedWire::with_level(crate::typed_wire::REQUIRED_LEVEL),
+            ),
+            echo,
+        );
         let node = json!({ "id": "n1", "node_type": "text", "content": "x", "version": 1 });
 
         let out = writer
@@ -4063,7 +3786,9 @@ mod tests {
         });
         let (base, seen) = test_server::spawn(script).await;
         let writer = PostgrestWriter::new(
-            PostgrestConfig::new(base, "anon", "tenant_test"),
+            PostgrestConfig::new(base, "anon", "tenant_test").with_typed_wire(
+                crate::typed_wire::TypedWire::with_level(crate::typed_wire::REQUIRED_LEVEL),
+            ),
             Arc::new(EchoGuard::new()),
         );
         let node = json!({ "id": "n1", "node_type": "text", "content": "x", "version": 1 });
@@ -4098,7 +3823,9 @@ mod tests {
         });
         let (base, seen) = test_server::spawn(script).await;
         let writer = PostgrestWriter::new(
-            PostgrestConfig::new(base, "anon", "tenant_test"),
+            PostgrestConfig::new(base, "anon", "tenant_test").with_typed_wire(
+                crate::typed_wire::TypedWire::with_level(crate::typed_wire::REQUIRED_LEVEL),
+            ),
             Arc::new(EchoGuard::new()),
         );
         let node = json!({ "id": "n1", "node_type": "text", "content": "x", "version": 1 });
@@ -4130,7 +3857,9 @@ mod tests {
         });
         let (base, seen) = test_server::spawn(script).await;
         let writer = PostgrestWriter::new(
-            PostgrestConfig::new(base, "anon", "tenant_test"),
+            PostgrestConfig::new(base, "anon", "tenant_test").with_typed_wire(
+                crate::typed_wire::TypedWire::with_level(crate::typed_wire::REQUIRED_LEVEL),
+            ),
             Arc::new(EchoGuard::new()),
         );
         let node =
@@ -4164,7 +3893,9 @@ mod tests {
         });
         let (base, _seen, requests) = test_server::spawn_recording(script).await;
         let writer = PostgrestWriter::new(
-            PostgrestConfig::new(base, "anon", "tenant_test"),
+            PostgrestConfig::new(base, "anon", "tenant_test").with_typed_wire(
+                crate::typed_wire::TypedWire::with_level(crate::typed_wire::REQUIRED_LEVEL),
+            ),
             Arc::new(EchoGuard::new()),
         );
         let node = json!({ "id": "n1", "node_type": "text", "content": "x", "version": 1 });
@@ -4270,7 +4001,9 @@ mod tests {
         let stranger = std::env::var("SUPABASE_STRANGER_JWT").expect("SUPABASE_STRANGER_JWT");
 
         let writer = PostgrestWriter::new(
-            PostgrestConfig::new(url, anon, schema),
+            PostgrestConfig::new(url, anon, schema).with_typed_wire(
+                crate::typed_wire::TypedWire::with_level(crate::typed_wire::REQUIRED_LEVEL),
+            ),
             Arc::new(EchoGuard::new()),
         );
         let id = uuid::Uuid::new_v4().to_string();
@@ -4325,7 +4058,9 @@ mod tests {
         let script: Arc<test_server::Script> = Arc::new(|_, _| (200, "[]".to_string()));
         let (base, _seen, requests) = test_server::spawn_recording(script).await;
         let writer = PostgrestWriter::new(
-            PostgrestConfig::new(base, "anon", "tenant_test"),
+            PostgrestConfig::new(base, "anon", "tenant_test").with_typed_wire(
+                crate::typed_wire::TypedWire::with_level(crate::typed_wire::REQUIRED_LEVEL),
+            ),
             Arc::new(EchoGuard::new()),
         )
         .with_chat_gate(gate);
@@ -4460,7 +4195,9 @@ mod tests {
         });
         let (base, _seen) = test_server::spawn(script).await;
         let writer = PostgrestWriter::new(
-            PostgrestConfig::new(base, "anon", "tenant_test"),
+            PostgrestConfig::new(base, "anon", "tenant_test").with_typed_wire(
+                crate::typed_wire::TypedWire::with_level(crate::typed_wire::REQUIRED_LEVEL),
+            ),
             Arc::new(EchoGuard::new()),
         );
 
@@ -4504,7 +4241,9 @@ mod tests {
         });
         let (base, _seen, requests) = test_server::spawn_recording(script).await;
         let writer = PostgrestWriter::new(
-            PostgrestConfig::new(base, "anon", "tenant_test"),
+            PostgrestConfig::new(base, "anon", "tenant_test").with_typed_wire(
+                crate::typed_wire::TypedWire::with_level(crate::typed_wire::REQUIRED_LEVEL),
+            ),
             Arc::new(EchoGuard::new()),
         );
         let ids: Vec<String> = (0..160).map(|i| format!("c-{i}")).collect();
@@ -4533,7 +4272,9 @@ mod tests {
         let script: Arc<test_server::Script> = Arc::new(|_, _| (503, "down".to_string()));
         let (base, _seen, _requests) = test_server::spawn_recording(script).await;
         let writer = PostgrestWriter::new(
-            PostgrestConfig::new(base, "anon", "tenant_test"),
+            PostgrestConfig::new(base, "anon", "tenant_test").with_typed_wire(
+                crate::typed_wire::TypedWire::with_level(crate::typed_wire::REQUIRED_LEVEL),
+            ),
             Arc::new(EchoGuard::new()),
         );
         assert!(writer
@@ -4556,7 +4297,9 @@ mod tests {
         });
         let (base, _seen, requests) = test_server::spawn_recording(script).await;
         let writer = PostgrestWriter::new(
-            PostgrestConfig::new(base, "anon", "tenant_test"),
+            PostgrestConfig::new(base, "anon", "tenant_test").with_typed_wire(
+                crate::typed_wire::TypedWire::with_level(crate::typed_wire::REQUIRED_LEVEL),
+            ),
             Arc::new(EchoGuard::new()),
         );
         let first = writer
@@ -4599,7 +4342,9 @@ mod tests {
             let script: Arc<test_server::Script> = Arc::new(move |_, _| (status, body.to_string()));
             let (base, _seen, _requests) = test_server::spawn_recording(script).await;
             let writer = PostgrestWriter::new(
-                PostgrestConfig::new(base, "anon", "tenant_test"),
+                PostgrestConfig::new(base, "anon", "tenant_test").with_typed_wire(
+                    crate::typed_wire::TypedWire::with_level(crate::typed_wire::REQUIRED_LEVEL),
+                ),
                 Arc::new(EchoGuard::new()),
             );
             let out = writer.delete_member_of("jwt", "note-1", "coll-a").await;
@@ -4616,7 +4361,9 @@ mod tests {
 
     fn presence_writer(base: String) -> PostgrestWriter {
         PostgrestWriter::new(
-            PostgrestConfig::new(base, "anon", "tenant_test"),
+            PostgrestConfig::new(base, "anon", "tenant_test").with_typed_wire(
+                crate::typed_wire::TypedWire::with_level(crate::typed_wire::REQUIRED_LEVEL),
+            ),
             Arc::new(EchoGuard::new()),
         )
     }
@@ -4771,7 +4518,9 @@ mod tests {
         let gate = on_gate(&["chat-1"]);
         gate.note_chat("chat-1");
         let (writer, requests) = recording_writer(gate).await;
-        writer.typed_wire().set_level(1);
+        writer
+            .typed_wire()
+            .set_level(crate::typed_wire::REQUIRED_LEVEL);
         let _ = writer
             .insert_node_with_member_of("jwt", &chat_row(), "c-1", 1)
             .await;
@@ -4793,7 +4542,8 @@ mod tests {
         let gate = on_gate(&["chat-1"]);
         gate.note_chat("chat-1");
         let (writer, requests) = recording_writer(gate).await;
-        assert!(!writer.typed_wire().is_typed());
+        writer.typed_wire().set_level(0);
+        assert!(!writer.typed_wire().is_upgraded());
         let e = writer
             .insert_node_with_member_of("jwt", &chat_row(), "c-1", 1)
             .await
@@ -4841,7 +4591,9 @@ mod tests {
         gate.note_chat("chat-1");
         gate.note_chat("msg-1");
         let (writer, requests) = recording_writer(gate).await;
-        writer.typed_wire().set_level(1);
+        writer
+            .typed_wire()
+            .set_level(crate::typed_wire::REQUIRED_LEVEL);
         let edge = |kind: &str, i: &str, o: &str| json!({ "id": "e", "in_node": i, "out_node": o, "relationship_type": kind, "properties": {} });
         // Refused: no request may leave.
         let e = writer
@@ -4993,7 +4745,9 @@ mod tests {
         });
         let (base, _seen, requests) = crate::push::test_server::spawn_recording(script).await;
         let writer = PostgrestWriter::new(
-            PostgrestConfig::new(base, "anon", "tenant_test"),
+            PostgrestConfig::new(base, "anon", "tenant_test").with_typed_wire(
+                crate::typed_wire::TypedWire::with_level(crate::typed_wire::REQUIRED_LEVEL),
+            ),
             Arc::new(EchoGuard::new()),
         );
         let ids: Vec<String> = (0..250).map(|i| format!("n{i:03}")).collect();
@@ -5028,7 +4782,8 @@ mod tests {
         gate.note_chat("chat-1");
         gate.note_chat("msg-1");
         let (writer, requests) = recording_writer(gate).await;
-        assert!(!writer.typed_wire().is_typed());
+        writer.typed_wire().set_level(0);
+        assert!(!writer.typed_wire().is_upgraded());
         let edges = vec![
             (
                 "e-held".to_string(),
@@ -5332,137 +5087,390 @@ mod tests {
         );
     }
 
-    // ---- the two wire shapes, by level (sync #1017, stage 1) ------------------------
+    // ---- one wire shape, and nothing written to a workspace that does not read it ----
 
-    /// What each write path of the writer sends, by the workspace's level: a device's
-    /// private collection (the owner in the core bucket) must not reach a workspace that reads the
-    /// legacy shape, and one that reads the shape a device holds is sent that shape only.
-    #[tokio::test]
-    async fn every_write_path_sends_the_shape_the_workspace_reads() {
-        use crate::push::test_server;
-        let device = json!({
+    /// The first line of each request the server saw, with its body.
+    fn sent(
+        requests: &std::sync::Mutex<Vec<crate::push::test_server::Recorded>>,
+    ) -> Vec<(String, String)> {
+        requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                let line = r.head.lines().next().unwrap_or_default();
+                let mut parts = line.split(' ');
+                let (method, path) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+                (format!("{method} {path}"), r.body.clone())
+            })
+            .collect()
+    }
+
+    fn owner_row() -> Value {
+        json!({
             "id": "c1", "node_type": "collection", "content": "Mine", "version": 1,
             "properties": { "collection": { "owner_person_id": "p-1" } }
-        });
-        for level in [0, 1, 2, 3] {
-            let script: Arc<test_server::Script> = Arc::new(|_, path| match path {
-                "/rest/v1/rpc/insert_node_with_member_of" | "/rest/v1/nodes" => {
-                    (201, String::new())
-                }
-                p if p.starts_with("/rest/v1/nodes") => (200, r#"[{"version":2}]"#.to_string()),
-                _ => (500, format!("unexpected request: {path}")),
-            });
-            let (base, _seen, requests) = test_server::spawn_recording(script).await;
-            let writer = writer_with_level(base, level);
-            writer.insert_node("jwt", &device, 1).await.unwrap();
-            writer
-                .insert_node_with_member_of("jwt", &device, "", 1)
-                .await
-                .unwrap();
-            writer
-                .update_node(
-                    "jwt",
-                    "c1",
-                    &json!({ "node_type": "collection", "content": "T2",
-                        "properties": { "collection": { "owner_person_id": "p-1" } } }),
-                    1,
-                    2,
-                )
-                .await
-                .unwrap();
-            let seen = requests.lock().unwrap();
-            let bodies: Vec<&str> = seen
-                .iter()
-                .filter(|r| !r.head.starts_with("GET"))
-                .map(|r| r.body.as_str())
-                .collect();
-            assert_eq!(bodies.len(), 3, "level {level}: {seen:?}");
-            for body in bodies {
-                if level >= crate::typed_wire::PLUGIN_LEVEL {
-                    assert!(
-                        crate::node_kinds::state_in_core_bucket(body),
-                        "level {level}: {body}"
-                    );
-                    assert!(
-                        !body.contains("sync-collection") && !body.contains("sync-person"),
-                        "level {level} sends the shape a device holds only: {body}"
-                    );
-                } else {
-                    assert!(
-                        !crate::node_kinds::state_in_core_bucket(body),
-                        "level {level} must never be sent a plugin owner: {body}"
-                    );
-                    assert!(body.contains("owner_person_id"), "level {level}: {body}");
-                }
-            }
-        }
+        })
     }
 
+    fn member_edge() -> Value {
+        json!({
+            "id": "e1", "in_node": "c1", "out_node": "n1", "relationship_type": "member_of",
+            "properties": { "permission": "modify", "sync": { "permission": "modify" } }
+        })
+    }
+
+    /// What each write path of the writer sends to a workspace at the required level: a
+    /// collection as `collection` with the owner under its bare key, and no top-level tier
+    /// on a `member_of` edge. No request names a retired subtype or a prefixed key.
     #[tokio::test]
-    async fn a_member_edge_is_written_with_both_tiers_below_the_plugin_level_and_the_sync_tier_above(
-    ) {
+    async fn every_write_path_sends_the_one_shape() {
         use crate::push::test_server;
-        for level in [0, 1, 2, 3] {
-            let script: Arc<test_server::Script> = Arc::new(|_, path| match path {
-                "/rest/v1/relationships" => (201, String::new()),
-                _ => (500, format!("unexpected request: {path}")),
+        let script: Arc<test_server::Script> = Arc::new(|_, path| match path {
+            "/rest/v1/rpc/insert_node_with_member_of"
+            | "/rest/v1/nodes"
+            | "/rest/v1/relationships" => (201, String::new()),
+            p if p.starts_with("/rest/v1/nodes") => (200, r#"[{"version":2}]"#.to_string()),
+            _ => (500, format!("unexpected request: {path}")),
+        });
+        let (base, _seen, requests) = test_server::spawn_recording(script).await;
+        let writer = writer_with_level(base, crate::typed_wire::REQUIRED_LEVEL);
+        let device = owner_row();
+        writer.insert_node("jwt", &device, 1).await.unwrap();
+        writer
+            .insert_node_with_member_of("jwt", &device, "", 1)
+            .await
+            .unwrap();
+        writer
+            .update_node(
+                "jwt",
+                "c1",
+                &json!({ "node_type": "collection", "content": "T2",
+                    "properties": { "collection": { "owner_person_id": "p-1" } } }),
+                1,
+                2,
+            )
+            .await
+            .unwrap();
+        writer
+            .insert_relationship("jwt", &member_edge())
+            .await
+            .unwrap();
+        let writes: Vec<(String, String)> = sent(&requests)
+            .into_iter()
+            .filter(|(l, _)| !l.starts_with("GET"))
+            .collect();
+        assert_eq!(writes.len(), 4, "{writes:?}");
+        for (line, body) in &writes {
+            assert!(
+                !body.contains("sync-collection")
+                    && !body.contains("sync-person")
+                    && !body.contains("plugin:"),
+                "{line}: {body}"
+            );
+        }
+        for (line, body) in &writes[..3] {
+            let body: Value = serde_json::from_str(body).unwrap();
+            let body = body.get("p_node").unwrap_or(&body);
+            assert_eq!(body["node_type"], "collection", "{line}");
+            assert_eq!(
+                body["properties"]["collection"]["owner_person_id"], "p-1",
+                "{line}"
+            );
+        }
+        let edge: Value = serde_json::from_str(&writes[3].1).unwrap();
+        assert!(edge["properties"].get("permission").is_none(), "{edge}");
+        assert_eq!(edge["properties"]["sync"]["permission"], "modify");
+    }
+
+    /// Below the required level, with no answer, with an absent function, or with an answer
+    /// that is no longer trusted and cannot be refreshed, no write path sends anything: not
+    /// the bare shape, not a legacy one. The probe is the only request made.
+    #[tokio::test]
+    async fn no_write_path_sends_anything_to_a_workspace_that_is_not_upgraded() {
+        use crate::push::supabase::LocalParent;
+        use crate::push::test_server;
+        // (label, level answered now, trusted age of that answer)
+        enum Setup {
+            Level(i64),
+            NoAnswerCloudDown,
+            StaleCloudDown,
+            AbsentFunction,
+        }
+        for (label, setup) in [
+            ("level 0", Setup::Level(0)),
+            ("level 1", Setup::Level(1)),
+            ("level 2", Setup::Level(2)),
+            ("no answer, cloud down", Setup::NoAnswerCloudDown),
+            ("stale answer, cloud down", Setup::StaleCloudDown),
+            ("function absent", Setup::AbsentFunction),
+        ] {
+            let script: Arc<test_server::Script> = Arc::new(|_, path| {
+                if path == "/rest/v1/rpc/typed_wire_level" {
+                    (404, r#"{"code":"PGRST202"}"#.to_string())
+                } else {
+                    (500, format!("a write was sent: {path}"))
+                }
             });
             let (base, _seen, requests) = test_server::spawn_recording(script).await;
-            let writer = writer_with_level(base, level);
-            writer
-                .ensure_member_of("jwt", "n1", "c1", Some(MemberPermission::ReadOnly))
-                .await
-                .unwrap();
-            // A pulled edge that still carries the top-level tier, pushed again.
-            writer
-                .insert_relationship(
-                    "jwt",
-                    &json!({ "id": "e2", "in_node": "c1", "out_node": "n2",
-                        "relationship_type": "member_of",
-                        "properties": { "permission": "modify" } }),
-                )
-                .await
-                .unwrap();
-            let seen = requests.lock().unwrap();
-            assert_eq!(seen.len(), 2, "level {level}");
-            let first: Value = serde_json::from_str(&seen[0].body).unwrap();
-            let second: Value = serde_json::from_str(&seen[1].body).unwrap();
-            assert_eq!(
-                first["properties"]["sync"]["permission"], "readOnly",
-                "level {level}"
-            );
-            if level >= crate::typed_wire::PLUGIN_LEVEL {
+            let writer = match setup {
+                Setup::Level(l) => writer_with_level(base, l),
+                Setup::NoAnswerCloudDown => {
+                    // Nothing listens on this port: the workspace cannot be asked.
+                    writer_unanswered("http://127.0.0.1:1".to_string())
+                }
+                Setup::StaleCloudDown => {
+                    let w = writer_with_level(
+                        "http://127.0.0.1:1".to_string(),
+                        crate::typed_wire::REQUIRED_LEVEL,
+                    );
+                    w.typed_wire().backdate_answer(
+                        crate::typed_wire::ANSWER_TTL + std::time::Duration::from_secs(1),
+                    );
+                    w
+                }
+                Setup::AbsentFunction => writer_unanswered(base),
+            };
+            let row = owner_row();
+            let person = json!({ "id": "p1", "node_type": "person", "content": "", "version": 1 });
+            let results: Vec<(&str, anyhow::Result<()>)> = vec![
+                (
+                    "insert_node",
+                    writer.insert_node("jwt", &row, 1).await.map(|_| ()),
+                ),
+                (
+                    "update_node",
+                    writer
+                        .update_node("jwt", "c1", &json!({ "content": "x" }), 1, 2)
+                        .await
+                        .map(|_| ()),
+                ),
+                (
+                    "insert_node_with_member_of",
+                    writer
+                        .insert_node_with_member_of("jwt", &row, "c", 1)
+                        .await
+                        .map(|_| ()),
+                ),
+                (
+                    "insert_new_node",
+                    writer
+                        .insert_new_node("jwt", &row, "c", 1, &LocalParent::Root)
+                        .await
+                        .map(|_| ()),
+                ),
+                (
+                    "insert_new_node (person)",
+                    writer
+                        .insert_new_node("jwt", &person, "c", 1, &LocalParent::Root)
+                        .await
+                        .map(|_| ()),
+                ),
+                (
+                    "insert_relationship",
+                    writer
+                        .insert_relationship("jwt", &member_edge())
+                        .await
+                        .map(|_| ()),
+                ),
+                (
+                    "ensure_member_of",
+                    writer
+                        .ensure_member_of("jwt", "n1", "c1", None)
+                        .await
+                        .map(|_| ()),
+                ),
+            ];
+            for (name, res) in results {
+                let err = res.expect_err(&format!("{label}: {name} must refuse"));
+                let refusal = err
+                    .downcast_ref::<WorkspaceNotUpgraded>()
+                    .unwrap_or_else(|| panic!("{label}: {name}: {err:#}"));
+                let text = refusal.to_string();
                 assert!(
-                    first["properties"].get("permission").is_none(),
-                    "level {level}"
-                );
-                assert!(
-                    second["properties"].get("permission").is_none(),
-                    "level {level}"
-                );
-                assert_eq!(
-                    second["properties"]["sync"]["permission"], "modify",
-                    "level {level}"
-                );
-            } else {
-                assert_eq!(
-                    first["properties"]["permission"], "readOnly",
-                    "level {level}"
-                );
-                assert_eq!(
-                    second["properties"],
-                    json!({ "permission": "modify" }),
-                    "level {level}"
+                    text.contains("has not been upgraded for this version of Sync")
+                        || text.contains("could not be checked"),
+                    "{label}: {name}: {text}"
                 );
             }
+            let not_probes: Vec<_> = sent(&requests)
+                .into_iter()
+                .filter(|(l, _)| !l.contains("typed_wire_level"))
+                .collect();
+            assert!(
+                not_probes.is_empty(),
+                "{label}: something other than the probe was sent: {not_probes:?}"
+            );
         }
     }
 
-    /// A PATCH replaces `properties` wholesale. At the plugin level the cloud row's
+    fn writer_unanswered(base: String) -> PostgrestWriter {
+        PostgrestWriter::new(
+            PostgrestConfig::new(base, "anon", "tenant_test"),
+            Arc::new(EchoGuard::new()),
+        )
+    }
+
+    /// A workspace that answers a low level is not asked again within the time an answer is
+    /// trusted, and one that was behind and is upgraded later is written to as soon as the
+    /// answer is renewed (the probe answers the required level).
+    #[tokio::test]
+    async fn a_behind_answer_holds_for_the_ttl_and_an_upgrade_is_noticed_after_it() {
+        use crate::push::test_server;
+        let level = Arc::new(std::sync::atomic::AtomicI64::new(2));
+        let served = level.clone();
+        let script: Arc<test_server::Script> = Arc::new(move |_, path| match path {
+            "/rest/v1/rpc/typed_wire_level" => (
+                200,
+                served.load(std::sync::atomic::Ordering::SeqCst).to_string(),
+            ),
+            "/rest/v1/nodes" => (201, String::new()),
+            _ => (500, format!("unexpected request: {path}")),
+        });
+        let (base, _seen, requests) = test_server::spawn_recording(script).await;
+        let writer = writer_with_level(base, 2);
+        assert!(writer.insert_node("jwt", &owner_row(), 1).await.is_err());
+        level.store(3, std::sync::atomic::Ordering::SeqCst);
+        // Within the TTL the old answer stands: still refused, and no probe is made.
+        assert!(writer.insert_node("jwt", &owner_row(), 1).await.is_err());
+        assert!(sent(&requests).is_empty());
+        // After it the workspace is asked again and the write goes.
+        writer
+            .typed_wire()
+            .backdate_answer(crate::typed_wire::ANSWER_TTL + std::time::Duration::from_secs(1));
+        writer.insert_node("jwt", &owner_row(), 1).await.unwrap();
+        let seen = sent(&requests);
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        assert!(seen[0].0.contains("typed_wire_level"));
+        assert_eq!(seen[1].0, "POST /rest/v1/nodes");
+    }
+
+    /// A write that finds the answer stale asks the workspace; when it cannot be asked it
+    /// refuses, and does not ask again for every write of a burst (one probe per gap).
+    #[tokio::test]
+    async fn a_burst_of_writes_with_the_workspace_unreachable_probes_once() {
+        use crate::push::test_server;
+        let script: Arc<test_server::Script> = Arc::new(|_, _| (503, "down".to_string()));
+        let (base, _seen, requests) = test_server::spawn_recording(script).await;
+        let writer = writer_unanswered(base);
+        for _ in 0..5 {
+            let err = writer
+                .insert_node("jwt", &owner_row(), 1)
+                .await
+                .unwrap_err();
+            assert!(err.downcast_ref::<WorkspaceNotUpgraded>().is_some());
+        }
+        assert_eq!(sent(&requests).len(), 1);
+    }
+
+    /// Writers that find the answer stale at the same moment share one probe: the others
+    /// wait for it and find its answer, instead of failing or asking again.
+    #[tokio::test]
+    async fn concurrent_writers_that_find_the_answer_stale_share_one_probe() {
+        use crate::push::test_server;
+        let script: Arc<test_server::Script> = Arc::new(|_, path| match path {
+            "/rest/v1/rpc/typed_wire_level" => (200, "3".to_string()),
+            "/rest/v1/nodes" => (201, String::new()),
+            _ => (500, format!("unexpected request: {path}")),
+        });
+        let (base, _seen, requests) = test_server::spawn_recording(script).await;
+        let writer = writer_unanswered(base);
+        let row = owner_row();
+        let results =
+            futures::future::join_all((0..6).map(|_| writer.insert_node("jwt", &row, 1))).await;
+        for result in results {
+            assert!(matches!(result.unwrap(), WriteOutcome::Applied { .. }));
+        }
+        let probes = sent(&requests)
+            .iter()
+            .filter(|(l, _)| l.contains("typed_wire_level"))
+            .count();
+        assert_eq!(probes, 1);
+    }
+
+    /// A row in a shape this build no longer sends is refused by the writer even at the
+    /// required level: a retired type name, a retired bucket, or a prefixed state key.
+    #[tokio::test]
+    async fn a_row_in_a_retired_shape_is_never_sent() {
+        use crate::push::test_server;
+        let script: Arc<test_server::Script> =
+            Arc::new(|_, path| (500, format!("a write was sent: {path}")));
+        let (base, _seen, requests) = test_server::spawn_recording(script).await;
+        let writer = writer_with_level(base, crate::typed_wire::REQUIRED_LEVEL);
+        let rows = [
+            json!({ "id": "c1", "node_type": "sync-collection", "content": "", "version": 1, "properties": {} }),
+            json!({ "id": "p1", "node_type": "sync-person", "content": "", "version": 1, "properties": {} }),
+            json!({ "id": "c1", "node_type": "collection", "content": "", "version": 1,
+                "properties": { "sync-collection": { "owner_person_id": "p-1" } } }),
+            json!({ "id": "p1", "node_type": "person", "content": "", "version": 1,
+                "properties": { "sync-person": { "auth_status": "bound" } } }),
+            json!({ "id": "c1", "node_type": "collection", "content": "", "version": 1,
+                "properties": { "collection": { "plugin:owner_person_id": "p-1" } } }),
+            json!({ "id": "p1", "node_type": "person", "content": "", "version": 1,
+                "properties": { "person": { "plugin:auth_status": "bound" } } }),
+        ];
+        for row in &rows {
+            let err = writer.insert_node("jwt", row, 1).await.unwrap_err();
+            assert!(
+                err.downcast_ref::<RetiredRowShape>().is_some(),
+                "{row}: {err:#}"
+            );
+            let err = writer
+                .insert_node_with_member_of("jwt", row, "c", 1)
+                .await
+                .unwrap_err();
+            assert!(
+                err.downcast_ref::<RetiredRowShape>().is_some(),
+                "{row}: {err:#}"
+            );
+            let err = writer
+                .update_node("jwt", "c1", row, 1, 2)
+                .await
+                .unwrap_err();
+            assert!(
+                err.downcast_ref::<RetiredRowShape>().is_some(),
+                "{row}: {err:#}"
+            );
+        }
+        assert!(sent(&requests).is_empty(), "{:?}", sent(&requests));
+    }
+
+    /// Every public writer method that sends a row or an edge asks first whether the
+    /// workspace is upgraded: a path added later without the check is caught here.
+    #[test]
+    fn every_row_and_edge_write_requires_an_upgraded_workspace() {
+        let src = include_str!("postgrest.rs");
+        let impl_start = src
+            .find("impl PostgrestWriter {")
+            .expect("the writer impl block");
+        let impl_src = &src[impl_start..];
+        let impl_src = &impl_src[..impl_src.find("\n}\n").expect("end of the impl block")];
+        for name in [
+            "insert_node",
+            "update_node",
+            "insert_node_with_member_of",
+            "insert_plain_node",
+            "post_relationship",
+        ] {
+            let marker = format!("fn {name}(");
+            let from = impl_src
+                .find(&marker)
+                .unwrap_or_else(|| panic!("{name} not found"));
+            let body = &impl_src[from..];
+            let body = body.split("\n    pub async fn ").next().unwrap_or(body);
+            let body = body.split("\n    async fn ").next().unwrap_or(body);
+            assert!(
+                body.contains("self.require_upgraded(jwt)"),
+                "PostgrestWriter::{name} sends a row or an edge without asking whether the workspace is upgraded"
+            );
+        }
+    }
+
+    /// A PATCH replaces `properties` wholesale. The cloud row's
     /// Sync state (the owner above all) is put back, any other key this device removed
     /// stays removed, and a row that moved on (another version) is not merged.
     #[tokio::test]
-    async fn a_plugin_level_patch_keeps_the_sync_state_of_the_cloud_bucket_and_nothing_else() {
+    async fn a_patch_keeps_the_sync_state_of_the_cloud_bucket_and_nothing_else() {
         use crate::push::test_server;
         for (cloud_version, merged) in [(2, true), (9, false)] {
             let cloud = json!([{
@@ -5480,7 +5488,7 @@ mod tests {
                 }
             });
             let (base, _seen, requests) = test_server::spawn_recording(script).await;
-            let writer = writer_with_level(base, crate::typed_wire::PLUGIN_LEVEL);
+            let writer = writer_with_level(base, crate::typed_wire::REQUIRED_LEVEL);
             // Ours lacks the owner and the newer key, and has dropped the description.
             writer
                 .update_node(
@@ -5514,7 +5522,7 @@ mod tests {
     /// Our usable owner wins over the cloud's; an absent, null, blank or unusable owner of
     /// ours never replaces a usable one the cloud holds.
     #[tokio::test]
-    async fn a_plugin_level_patch_never_replaces_a_usable_cloud_owner_with_an_unusable_one() {
+    async fn a_patch_never_replaces_a_usable_cloud_owner_with_an_unusable_one() {
         use crate::push::test_server;
         for (ours, expect) in [
             (json!({}), "p-1"),
@@ -5537,7 +5545,7 @@ mod tests {
                 }
             });
             let (base, _seen, requests) = test_server::spawn_recording(script).await;
-            let writer = writer_with_level(base, crate::typed_wire::PLUGIN_LEVEL);
+            let writer = writer_with_level(base, crate::typed_wire::REQUIRED_LEVEL);
             writer
                 .update_node(
                     "jwt",
@@ -5559,381 +5567,10 @@ mod tests {
         }
     }
 
-    // ---- a workspace that changes level while a session runs (sync #1017) -------------
-
-    const STANDING_REFUSAL: &str =
-        r#"{"code":"42501","message":"refused","details":null,"hint":"access_refused"}"#;
-
-    fn owner_row() -> Value {
-        json!({
-            "id": "c1", "node_type": "collection", "content": "Mine", "version": 1,
-            "properties": { "collection": { "owner_person_id": "p-1" } }
-        })
-    }
-
-    /// The first line of each request the server saw, with its body.
-    fn sent(
-        requests: &std::sync::Mutex<Vec<crate::push::test_server::Recorded>>,
-    ) -> Vec<(String, String)> {
-        requests
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|r| {
-                let line = r.head.lines().next().unwrap_or_default();
-                let mut parts = line.split(' ');
-                let (method, path) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
-                (format!("{method} {path}"), r.body.clone())
-            })
-            .collect()
-    }
-
-    /// A session that cached level 1 keeps sending the legacy shape after the workspace
-    /// has been migrated. The workspace refuses those writes as a refusal of standing, and
-    /// the push would drop the node and journal it once the refusal repeats. Every node and
-    /// edge write asks the workspace its level again on that refusal and sends the write
-    /// again in the new shape: nothing is refused to the caller, nothing is dropped.
-    #[tokio::test]
-    async fn a_session_that_cached_level_1_retries_in_the_new_shape_when_the_workspace_has_moved_on(
-    ) {
-        use crate::push::supabase::LocalParent;
-        use crate::push::test_server;
-        for case in ["insert", "atomic", "plain", "patch", "edge"] {
-            let script: Arc<test_server::Script> =
-                Arc::new(move |nth, path| {
-                    if path == "/rest/v1/rpc/typed_wire_level" {
-                        return (200, "3".to_string());
-                    }
-                    if path.contains("select=") {
-                        return (200, json!([{
-                        "content": "T", "node_type": "collection", "lifecycle_status": "active",
-                        "version": 2, "is_deleted": false,
-                        "properties": { "collection": { "owner_person_id": "p-1" } },
-                    }]).to_string());
-                    }
-                    // The first write of every kind is the legacy one the workspace now refuses.
-                    match (nth, path.starts_with("/rest/v1/nodes?")) {
-                        (1, _) => (403, STANDING_REFUSAL.to_string()),
-                        (_, true) => (200, r#"[{"version":3}]"#.to_string()),
-                        _ => (201, String::new()),
-                    }
-                });
-            let (base, _seen, requests) = test_server::spawn_recording(script).await;
-            let writer = writer_with_level(base, 1);
-            match case {
-                "insert" => {
-                    let out = writer.insert_node("jwt", &owner_row(), 1).await.unwrap();
-                    assert!(
-                        matches!(out, WriteOutcome::Applied { .. }),
-                        "{case}: {out:?}"
-                    );
-                }
-                "atomic" => {
-                    let out = writer
-                        .insert_node_with_member_of("jwt", &owner_row(), "", 1)
-                        .await
-                        .unwrap();
-                    assert!(
-                        matches!(out, InsertNodeOutcome::Inserted { .. }),
-                        "{case}: {out:?}"
-                    );
-                }
-                "plain" => {
-                    let out = writer
-                        .insert_new_node("jwt", &owner_row(), "c-own", 1, &LocalParent::Root)
-                        .await
-                        .unwrap();
-                    assert!(
-                        matches!(out, InsertNodeOutcome::Inserted { .. }),
-                        "{case}: never RlsRejected, which the push answers with a drop: {out:?}"
-                    );
-                }
-                "patch" => {
-                    let patch = json!({ "node_type": "collection", "content": "T2",
-                        "properties": { "collection": { "owner_person_id": "p-1" } } });
-                    let out = writer.update_node("jwt", "c1", &patch, 2, 3).await.unwrap();
-                    assert!(
-                        matches!(out, WriteOutcome::Applied { .. }),
-                        "{case}: {out:?}"
-                    );
-                }
-                _ => {
-                    let out = writer
-                        .ensure_member_of("jwt", "n1", "c1", Some(MemberPermission::ReadOnly))
-                        .await
-                        .unwrap();
-                    assert!(
-                        matches!(out, WriteOutcome::Applied { .. }),
-                        "{case}: {out:?}"
-                    );
-                }
-            }
-            assert_eq!(
-                writer.typed_wire().level(),
-                crate::typed_wire::PLUGIN_LEVEL,
-                "{case}: the new level is adopted"
-            );
-            let seen = sent(&requests);
-            let probes: Vec<_> = seen
-                .iter()
-                .filter(|(l, _)| l.contains("typed_wire_level"))
-                .collect();
-            assert_eq!(probes.len(), 1, "{case}: {seen:?}");
-            let writes: Vec<&(String, String)> = seen
-                .iter()
-                .filter(|(l, _)| !l.starts_with("GET") && !l.contains("typed_wire_level"))
-                .collect();
-            assert_eq!(
-                writes.len(),
-                2,
-                "{case}: the refused write, then the same write again: {seen:?}"
-            );
-            // The refused write was the legacy shape; the one sent again is the new one.
-            if case == "edge" {
-                assert!(
-                    writes[0].1.contains(r#""permission":"readOnly""#),
-                    "{case}: {}",
-                    writes[0].1
-                );
-                assert!(
-                    !writes[1].1.contains(r#""permission":"readOnly","sync""#),
-                    "{case}: {}",
-                    writes[1].1
-                );
-                assert!(
-                    !writes[1].1.contains(r#""permission":"readOnly""#)
-                        || writes[1].1.contains(r#""sync":{"permission":"readOnly"}"#)
-                );
-                let second: Value = serde_json::from_str(&writes[1].1).unwrap();
-                assert!(
-                    second["properties"].get("permission").is_none(),
-                    "{case}: {second}"
-                );
-            } else {
-                assert!(
-                    writes[0].1.contains("sync-collection"),
-                    "{case}: {}",
-                    writes[0].1
-                );
-                assert!(
-                    !crate::node_kinds::state_in_core_bucket(&writes[0].1),
-                    "{case}: {}",
-                    writes[0].1
-                );
-                assert!(
-                    crate::node_kinds::state_in_core_bucket(&writes[1].1),
-                    "{case}: {}",
-                    writes[1].1
-                );
-                assert!(
-                    !writes[1].1.contains("sync-collection"),
-                    "{case}: {}",
-                    writes[1].1
-                );
-            }
-        }
-    }
-
-    /// A refusal the level does not explain is returned as it came, after one probe that
-    /// leaves the level as it was; a second refusal inside the gap does not probe again.
-    #[tokio::test]
-    async fn a_refusal_the_level_does_not_explain_is_returned_after_one_probe() {
-        use crate::push::test_server;
-        let script: Arc<test_server::Script> = Arc::new(|_, path| {
-            if path == "/rest/v1/rpc/typed_wire_level" {
-                (200, "1".to_string())
-            } else {
-                (403, STANDING_REFUSAL.to_string())
-            }
-        });
-        let (base, _seen, requests) = test_server::spawn_recording(script).await;
-        let writer = writer_with_level(base, 1);
-        for _ in 0..2 {
-            let out = writer.insert_node("jwt", &owner_row(), 1).await.unwrap();
-            assert!(matches!(out, WriteOutcome::NotApplied), "{out:?}");
-        }
-        assert_eq!(writer.typed_wire().level(), 1);
-        let seen = sent(&requests);
-        assert_eq!(
-            seen.iter()
-                .filter(|(l, _)| l.contains("typed_wire_level"))
-                .count(),
-            1,
-            "one probe inside the gap: {seen:?}"
-        );
-        assert_eq!(
-            seen.iter()
-                .filter(|(l, _)| l == "POST /rest/v1/nodes")
-                .count(),
-            2
-        );
-    }
-
-    /// Only a refusal of this person's standing is read as the workspace having moved on:
-    /// a missed grant or a check violation says nothing about its level.
-    #[tokio::test]
-    async fn only_a_refusal_of_standing_asks_the_workspace_its_level() {
-        use crate::push::test_server;
-        for body in [
-            r#"{"code":"42501","message":"permission denied for table nodes","hint":null}"#,
-            r#"{"code":"23514","message":"check violated","hint":"last_member"}"#,
-        ] {
-            let status = if body.contains("42501") { 403 } else { 400 };
-            let script: Arc<test_server::Script> = Arc::new(move |_, path| {
-                if path == "/rest/v1/rpc/typed_wire_level" {
-                    (200, "3".to_string())
-                } else {
-                    (status, body.to_string())
-                }
-            });
-            let (base, _seen, requests) = test_server::spawn_recording(script).await;
-            let writer = writer_with_level(base, 1);
-            let _ = writer.insert_node("jwt", &owner_row(), 1).await;
-            assert!(
-                sent(&requests)
-                    .iter()
-                    .all(|(l, _)| !l.contains("typed_wire_level")),
-                "{body}"
-            );
-            assert_eq!(writer.typed_wire().level(), 1, "{body}");
-        }
-    }
-
-    /// A write that names a private collection's owner in the place only a level-3
-    /// workspace reads is held to a fresh answer. A stale one is asked for again first; a
-    /// workspace that was taken back to level 1 is sent the legacy shape; one that cannot be
-    /// asked is sent the legacy shape too and the cached level is left alone; a fresh answer
-    /// is not asked for at all.
-    #[tokio::test]
-    async fn an_owner_is_never_sent_in_the_plugin_place_on_a_stale_level() {
-        use crate::push::test_server;
-        // (probe answer, answer is stale, expected shape, expected level after, probes expected)
-        let cases: [(Option<&str>, bool, &str, i64, usize); 5] = [
-            (Some("1"), true, "legacy", 1, 1), // taken back to level 1 (migration 33 rolled back)
-            (Some("2"), true, "legacy", 2, 1), // the cloud of migration 33: reads the prefixed owner
-            (None, true, "legacy", 3, 1),      // cannot be asked
-            (Some("3"), true, "plugin", 3, 1), // asked, still 3
-            (Some("1"), false, "plugin", 3, 0), // fresh: not asked
-        ];
-        for (answer, stale, shape, level, probes) in cases {
-            let script: Arc<test_server::Script> = Arc::new(move |_, path| {
-                if path == "/rest/v1/rpc/typed_wire_level" {
-                    match answer {
-                        Some(a) => (200, a.to_string()),
-                        None => (500, "down".to_string()),
-                    }
-                } else {
-                    (201, String::new())
-                }
-            });
-            let (base, _seen, requests) = test_server::spawn_recording(script).await;
-            let writer = writer_with_level(base, crate::typed_wire::PLUGIN_LEVEL);
-            if stale {
-                writer
-                    .typed_wire()
-                    .backdate_answer(crate::typed_wire::ANSWER_TTL);
-            }
-            writer.insert_node("jwt", &owner_row(), 1).await.unwrap();
-            let seen = sent(&requests);
-            let body = &seen
-                .iter()
-                .find(|(l, _)| l == "POST /rest/v1/nodes")
-                .unwrap()
-                .1;
-            match shape {
-                "legacy" => {
-                    assert!(
-                        !crate::node_kinds::state_in_core_bucket(body),
-                        "{answer:?}: {body}"
-                    );
-                    assert!(body.contains("owner_person_id"), "{answer:?}: {body}");
-                }
-                _ => {
-                    assert!(
-                        crate::node_kinds::state_in_core_bucket(body),
-                        "{answer:?}: {body}"
-                    );
-                    assert!(!body.contains("sync-collection"), "{answer:?}: {body}");
-                }
-            }
-            assert_eq!(writer.typed_wire().level(), level, "{answer:?}");
-            assert_eq!(
-                seen.iter()
-                    .filter(|(l, _)| l.contains("typed_wire_level"))
-                    .count(),
-                probes,
-                "{answer:?}: {seen:?}"
-            );
-        }
-    }
-
-    /// A write that names no owner never waits for the answer to be fresh.
-    #[tokio::test]
-    async fn a_write_without_an_owner_does_not_ask_for_a_fresh_answer() {
-        use crate::push::test_server;
-        let script: Arc<test_server::Script> = Arc::new(|_, _| (201, String::new()));
-        let (base, _seen, requests) = test_server::spawn_recording(script).await;
-        let writer = writer_with_level(base, crate::typed_wire::PLUGIN_LEVEL);
-        writer
-            .typed_wire()
-            .backdate_answer(crate::typed_wire::ANSWER_TTL);
-        let plain = json!({ "id": "t1", "node_type": "text", "content": "x", "version": 1 });
-        writer.insert_node("jwt", &plain, 1).await.unwrap();
-        writer
-            .ensure_member_of("jwt", "t1", "c1", Some(MemberPermission::Modify))
-            .await
-            .unwrap();
-        assert!(sent(&requests)
-            .iter()
-            .all(|(l, _)| !l.contains("typed_wire_level")));
-    }
-
-    /// The shape of a PATCH is settled once: the patch and the cloud keys put back into it
-    /// agree even when the answer is stale and the workspace cannot be asked.
-    #[tokio::test]
-    async fn a_patch_uses_one_shape_for_the_row_and_the_keys_it_puts_back() {
-        use crate::push::test_server;
-        let script: Arc<test_server::Script> = Arc::new(|_, path| {
-            if path == "/rest/v1/rpc/typed_wire_level" {
-                (500, "down".to_string())
-            } else if path.contains("select=") {
-                (200, json!([{
-                    "content": "T", "node_type": "sync-collection", "lifecycle_status": "active",
-                    "version": 2, "is_deleted": false,
-                    "properties": { "sync-collection": { "owner_person_id": "p-1", "newer_key": 7 } },
-                }]).to_string())
-            } else {
-                (200, r#"[{"version":3}]"#.to_string())
-            }
-        });
-        let (base, _seen, requests) = test_server::spawn_recording(script).await;
-        let writer = writer_with_level(base, crate::typed_wire::PLUGIN_LEVEL);
-        writer
-            .typed_wire()
-            .backdate_answer(crate::typed_wire::ANSWER_TTL);
-        let patch = json!({ "node_type": "collection", "content": "T2",
-            "properties": { "collection": { "owner_person_id": "p-1" } } });
-        writer.update_node("jwt", "c1", &patch, 2, 3).await.unwrap();
-        let seen = sent(&requests);
-        let body: Value =
-            serde_json::from_str(&seen.iter().find(|(l, _)| l.starts_with("PATCH")).unwrap().1)
-                .unwrap();
-        assert_eq!(body["node_type"], "sync-collection");
-        assert_eq!(
-            body["properties"]["sync-collection"]["owner_person_id"],
-            "p-1"
-        );
-        assert_eq!(
-            body["properties"]["sync-collection"]["newer_key"], 7,
-            "the legacy cloud key"
-        );
-        assert!(body["properties"]["collection"].is_null(), "{body}");
-    }
-
-    /// At the plugin level a PATCH of a person puts the cloud's `auth_status` of the
+    /// A PATCH of a person puts the cloud's `auth_status` of the
     /// `person` bucket back too; any other key a device removed stays removed.
     #[tokio::test]
-    async fn a_plugin_level_patch_of_a_person_keeps_the_sync_state_of_the_person_bucket() {
+    async fn a_patch_of_a_person_keeps_the_sync_state_of_the_person_bucket() {
         use crate::push::test_server;
         let script: Arc<test_server::Script> = Arc::new(|_, path| {
             if path.contains("select=") {
@@ -5952,7 +5589,7 @@ mod tests {
             }
         });
         let (base, _seen, requests) = test_server::spawn_recording(script).await;
-        let writer = writer_with_level(base, crate::typed_wire::PLUGIN_LEVEL);
+        let writer = writer_with_level(base, crate::typed_wire::REQUIRED_LEVEL);
         let patch = json!({ "node_type": "person", "content": "Ann B",
             "properties": { "person": { "email": "a@x" } } });
         writer.update_node("jwt", "p1", &patch, 2, 3).await.unwrap();
@@ -5972,189 +5609,5 @@ mod tests {
             "a removed core field stays removed"
         );
         assert!(body["properties"].get("sync-person").is_none());
-    }
-
-    /// A refusal of a write already sent in the shape a device holds is final: the level is
-    /// not asked again and the write is not sent again.
-    #[tokio::test]
-    async fn a_refusal_at_the_plugin_level_does_not_probe_or_retry() {
-        use crate::push::test_server;
-        let script: Arc<test_server::Script> = Arc::new(|_, path| {
-            if path == "/rest/v1/rpc/typed_wire_level" {
-                (200, "3".to_string())
-            } else {
-                (403, STANDING_REFUSAL.to_string())
-            }
-        });
-        let (base, _seen, requests) = test_server::spawn_recording(script).await;
-        let writer = writer_with_level(base, crate::typed_wire::PLUGIN_LEVEL);
-        let out = writer.insert_node("jwt", &owner_row(), 1).await.unwrap();
-        assert!(matches!(out, WriteOutcome::NotApplied), "{out:?}");
-        let seen = sent(&requests);
-        assert_eq!(seen.len(), 1, "one write, no probe: {seen:?}");
-    }
-
-    /// The handle is shared by every writer of the session. A write in flight in the
-    /// legacy shape can be refused just after another write's probe adopted the new level:
-    /// it is sent again in the new shape without asking, and the refusal never reaches the
-    /// caller. An update that saw it would replace the local edit with the cloud's at the
-    /// first refusal and journal it (the push's `replace_refused_update`); here the writer
-    /// answers `Applied`, so that path is not reached.
-    #[tokio::test]
-    async fn a_legacy_write_refused_after_the_new_level_was_adopted_is_sent_again_without_asking() {
-        use crate::push::supabase::LocalParent;
-        use crate::push::test_server;
-        for case in ["insert", "atomic", "plain", "patch", "edge"] {
-            let wire = crate::typed_wire::TypedWire::with_level(1);
-            let adopt = wire.clone();
-            let script: Arc<test_server::Script> = Arc::new(move |nth, path| {
-                if path == "/rest/v1/rpc/typed_wire_level" {
-                    return (500, "the level must not be asked again".to_string());
-                }
-                if path.contains("select=") {
-                    return (
-                        200,
-                        json!([{
-                            "content": "T", "node_type": "collection", "lifecycle_status": "active",
-                            "version": 2, "is_deleted": false,
-                            "properties": { "collection": { "owner_person_id": "p-1" } },
-                        }])
-                        .to_string(),
-                    );
-                }
-                match (nth, path.starts_with("/rest/v1/nodes?")) {
-                    // Another write's probe adopts the plugin level while this one is in flight.
-                    (1, _) => {
-                        adopt.set_level(crate::typed_wire::PLUGIN_LEVEL);
-                        (403, STANDING_REFUSAL.to_string())
-                    }
-                    (_, true) => (200, r#"[{"version":3}]"#.to_string()),
-                    _ => (201, String::new()),
-                }
-            });
-            let (base, _seen, requests) = test_server::spawn_recording(script).await;
-            let writer = PostgrestWriter::new(
-                PostgrestConfig::new(base, "anon", "tenant_test").with_typed_wire(wire.clone()),
-                Arc::new(EchoGuard::new()),
-            );
-            match case {
-                "insert" => {
-                    let out = writer.insert_node("jwt", &owner_row(), 1).await.unwrap();
-                    assert!(
-                        matches!(out, WriteOutcome::Applied { .. }),
-                        "{case}: {out:?}"
-                    );
-                }
-                "atomic" => {
-                    let out = writer
-                        .insert_node_with_member_of("jwt", &owner_row(), "", 1)
-                        .await
-                        .unwrap();
-                    assert!(
-                        matches!(out, InsertNodeOutcome::Inserted { .. }),
-                        "{case}: {out:?}"
-                    );
-                }
-                "plain" => {
-                    let out = writer
-                        .insert_new_node("jwt", &owner_row(), "c-own", 1, &LocalParent::Root)
-                        .await
-                        .unwrap();
-                    assert!(
-                        matches!(out, InsertNodeOutcome::Inserted { .. }),
-                        "{case}: {out:?}"
-                    );
-                }
-                "patch" => {
-                    let patch = json!({ "node_type": "collection", "content": "T2",
-                        "properties": { "collection": { "owner_person_id": "p-1" } } });
-                    let out = writer.update_node("jwt", "c1", &patch, 2, 3).await.unwrap();
-                    assert!(
-                        matches!(out, WriteOutcome::Applied { .. }),
-                        "{case}: the update is not answered with a refusal, so the push never replaces the edit: {out:?}"
-                    );
-                }
-                _ => {
-                    let out = writer
-                        .ensure_member_of("jwt", "n1", "c1", Some(MemberPermission::ReadOnly))
-                        .await
-                        .unwrap();
-                    assert!(
-                        matches!(out, WriteOutcome::Applied { .. }),
-                        "{case}: {out:?}"
-                    );
-                }
-            }
-            let seen = sent(&requests);
-            assert!(
-                seen.iter().all(|(l, _)| !l.contains("typed_wire_level")),
-                "{case}: no probe: {seen:?}"
-            );
-            let writes: Vec<&(String, String)> =
-                seen.iter().filter(|(l, _)| !l.starts_with("GET")).collect();
-            assert_eq!(
-                writes.len(),
-                2,
-                "{case}: the refused write, then the same write again: {seen:?}"
-            );
-            if case == "edge" {
-                let second: Value = serde_json::from_str(&writes[1].1).unwrap();
-                assert!(
-                    second["properties"].get("permission").is_none(),
-                    "{case}: {second}"
-                );
-                assert_eq!(second["properties"]["sync"]["permission"], "readOnly");
-            } else {
-                assert!(
-                    writes[0].1.contains("sync-collection"),
-                    "{case}: {}",
-                    writes[0].1
-                );
-                assert!(
-                    crate::node_kinds::state_in_core_bucket(&writes[1].1),
-                    "{case}: {}",
-                    writes[1].1
-                );
-                assert!(
-                    !writes[1].1.contains("sync-collection"),
-                    "{case}: {}",
-                    writes[1].1
-                );
-            }
-        }
-    }
-
-    /// The adoption is trusted only while it is fresh. A stale level 2 whose probe cannot be
-    /// answered sends an owner in the legacy shape; if the workspace refuses that, the
-    /// writer must end (the throttle bounds the probes) and not send the write again for
-    /// ever.
-    #[tokio::test]
-    async fn a_refusal_on_a_stale_level_that_cannot_be_refreshed_ends() {
-        use crate::push::test_server;
-        let script: Arc<test_server::Script> = Arc::new(|_, path| {
-            if path == "/rest/v1/rpc/typed_wire_level" {
-                (500, "down".to_string())
-            } else {
-                (403, STANDING_REFUSAL.to_string())
-            }
-        });
-        let (base, _seen, requests) = test_server::spawn_recording(script).await;
-        let writer = writer_with_level(base, crate::typed_wire::PLUGIN_LEVEL);
-        writer
-            .typed_wire()
-            .backdate_answer(crate::typed_wire::ANSWER_TTL);
-        let out = tokio::time::timeout(
-            std::time::Duration::from_secs(20),
-            writer.insert_node("jwt", &owner_row(), 1),
-        )
-        .await
-        .expect("the writer ends: it does not send the write again for ever")
-        .unwrap();
-        assert!(matches!(out, WriteOutcome::NotApplied), "{out:?}");
-        let writes = sent(&requests)
-            .iter()
-            .filter(|(l, _)| l == "POST /rest/v1/nodes")
-            .count();
-        assert!(writes <= 3, "bounded: {writes} writes");
     }
 }

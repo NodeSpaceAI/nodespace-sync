@@ -61,11 +61,9 @@ fn write_canonical(value: &Value, out: &mut String) {
 
 /// A stable digest of everything a pushed node row replicates as content: its type,
 /// text, properties (as pushed: the machine-bound ones already stripped) and
-/// lifecycle. The same inputs always give the same digest on every device. The
-/// workspace's subtype counts as its base type, an empty subtype bucket as absent, and
-/// Sync's state fields count as the bucket field the workspace holds them in, so a
-/// node digests the same on a device and as a cloud row, and as it did before the
-/// subtypes were removed (sync#992).
+/// lifecycle. The same inputs always give the same digest on every device, and a node
+/// digests as it did under the builds that held Sync's state fields in the subtype
+/// buckets (a digest recorded as "last synced" before an upgrade still matches).
 pub fn content_fingerprint(
     node_type: &str,
     content: &str,
@@ -74,12 +72,11 @@ pub fn content_fingerprint(
 ) -> String {
     let mut canonical = String::new();
     canonical.push('[');
-    // A node and the workspace's subtype are the same content: a row the cloud holds
-    // under the plain name has the digest of the same row typed `sync-collection`.
-    let properties = crate::node_kinds::without_empty_subtype_buckets(properties);
-    let properties = crate::node_kinds::properties_to_wire(&properties);
+    // The digest is taken over the form earlier builds recorded their digests in (see
+    // `node_kinds::digest_properties`), so an unchanged node keeps its digest.
+    let properties = crate::node_kinds::digest_properties(properties);
     for part in [
-        Value::String(crate::node_kinds::base_kind(node_type).to_owned()),
+        Value::String(crate::node_kinds::digest_node_type(node_type).to_owned()),
         Value::String(content.to_owned()),
         properties.into_owned(),
         Value::String(lifecycle_status.to_owned()),
@@ -503,34 +500,79 @@ mod tests {
         assert!(!moved_without_edit(Some(&old), &other, 5, 3));
     }
 
-    /// The retype of a collection to its subtype (a new name and an empty bucket of the
-    /// subtype) is not a change of its content: the digest recorded before it still
-    /// matches, so no peer's newer edit is held back as a local edit.
+    /// A node digests as it did when Sync's state fields were held in the subtype buckets:
+    /// the digest recorded as "last synced" by an earlier build still matches the same node
+    /// held with the declared fields, so an upgrade makes no node look edited.
     #[test]
-    fn a_retype_to_the_subtype_does_not_change_the_fingerprint() {
+    fn a_digest_recorded_by_an_earlier_build_still_matches_the_same_node() {
+        let now = content_fingerprint(
+            "collection",
+            "Team",
+            &json!({ "collection": { "description": "d", "owner_person_id": "p" } }),
+            "active",
+        );
+        let recorded = content_fingerprint(
+            "collection",
+            "Team",
+            &json!({ "collection": { "description": "d" }, "sync-collection": { "owner_person_id": "p" } }),
+            "active",
+        );
+        assert!(same_content(&now, &recorded));
+        let bound = content_fingerprint(
+            "person",
+            "",
+            &json!({ "person": { "auth_status": "bound" } }),
+            "active",
+        );
+        let bound_recorded = content_fingerprint(
+            "person",
+            "",
+            &json!({ "sync-person": { "auth_status": "bound" } }),
+            "active",
+        );
+        assert!(same_content(&bound, &bound_recorded));
+        // An empty or retired subtype bucket is not content.
         let plain = content_fingerprint(
             "collection",
             "Team",
             &json!({ "collection": { "description": "d" } }),
             "active",
         );
-        let typed = content_fingerprint(
-            "sync-collection",
+        let marked = content_fingerprint(
+            "collection",
             "Team",
-            &json!({ "collection": { "description": "d" }, "sync-collection": {} }),
+            &json!({ "collection": { "description": "d" }, "sync-collection": null }),
             "active",
         );
-        assert!(same_content(&plain, &typed));
-        assert!(same_text(&plain, &typed));
-        let owned = content_fingerprint(
-            "sync-collection",
+        assert!(same_content(&plain, &marked));
+    }
+
+    /// The owner and the status are content, and a different kind is a different node.
+    #[test]
+    fn the_state_fields_and_the_kind_are_content() {
+        let plain = content_fingerprint(
+            "collection",
             "Team",
-            &json!({ "collection": { "description": "d" }, "sync-collection": { "owner_person_id": "p" } }),
+            &json!({ "collection": { "description": "d" } }),
+            "active",
+        );
+        let owned = content_fingerprint(
+            "collection",
+            "Team",
+            &json!({ "collection": { "description": "d", "owner_person_id": "p" } }),
+            "active",
+        );
+        let other_owner = content_fingerprint(
+            "collection",
+            "Team",
+            &json!({ "collection": { "description": "d", "owner_person_id": "q" } }),
             "active",
         );
         assert!(!same_content(&plain, &owned), "an owner is content");
+        assert!(!same_content(&owned, &other_owner), "the owner is content");
+        assert!(same_text(&plain, &owned), "the text did not change");
         let other_kind = content_fingerprint(
-            "sync-person",
+            "person",
             "Team",
             &json!({ "collection": { "description": "d" } }),
             "active",
@@ -539,55 +581,10 @@ mod tests {
             !same_content(&plain, &other_kind),
             "a different kind is a different node"
         );
-    }
-
-    /// A collection digests the same under both wire names, so a row pushed as
-    /// `sync-collection` and pulled back as `collection` is not a content change.
-    #[test]
-    fn the_digest_is_the_same_under_both_collection_wire_names() {
-        let props = json!({ "collection": { "description": "d" }, "sync-collection": { "owner_person_id": "p" } });
-        assert_eq!(
-            content_fingerprint("sync-collection", "T", &props, "active"),
-            content_fingerprint("collection", "T", &props, "active")
-        );
-    }
-
-    /// A collection's owner as `owner_person_id` (how a device holds it) digests the
-    /// same as the owner in the workspace's `sync-collection` bucket (how the cloud and an
-    /// earlier version hold it), and so does a person's status: moving a database between
-    /// the two shapes is not an edit (sync#992).
-    #[test]
-    fn plugin_keys_digest_as_the_workspaces_bucket() {
-        let device = content_fingerprint(
-            "collection",
-            "Team",
-            &json!({ "collection": { "description": "d", "owner_person_id": "p" } }),
-            "active",
-        );
-        let cloud = content_fingerprint(
-            "sync-collection",
-            "Team",
-            &json!({ "collection": { "description": "d" }, "sync-collection": { "owner_person_id": "p" } }),
-            "active",
-        );
-        assert!(same_content(&device, &cloud));
-        let other_owner = content_fingerprint(
-            "collection",
-            "Team",
-            &json!({ "collection": { "description": "d", "owner_person_id": "q" } }),
-            "active",
-        );
-        assert!(!same_content(&device, &other_owner), "the owner is content");
         let bound = content_fingerprint(
             "person",
             "",
             &json!({ "person": { "auth_status": "bound" } }),
-            "active",
-        );
-        let bound_cloud = content_fingerprint(
-            "person",
-            "",
-            &json!({ "sync-person": { "auth_status": "bound" } }),
             "active",
         );
         let local_status = content_fingerprint(
@@ -596,7 +593,6 @@ mod tests {
             &json!({ "person": { "auth_status": "local" } }),
             "active",
         );
-        assert!(same_content(&bound, &bound_cloud));
         assert!(!same_content(&bound, &local_status));
     }
 }

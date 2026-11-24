@@ -891,9 +891,8 @@ mod tests {
         .to_core_node()
     }
 
-    /// A cloud person row carries `auth_status` under the `sync-person` bucket and the
-    /// name `person`. Applied onto the local person it lands as `auth_status`, the
-    /// node stays a `person`, and an unusable status is dropped instead of refusing the row.
+    /// A cloud person row carries `auth_status` in its `person` bucket. Applied onto the
+    /// local person it lands as `auth_status` and the node stays a `person`.
     #[tokio::test]
     async fn a_pulled_person_row_lands_its_auth_status_on_the_local_person() {
         let dir = tempfile::tempdir().unwrap();
@@ -909,15 +908,14 @@ mod tests {
         );
         ns.create_node(local).await.unwrap();
 
-        for (status, expected) in [("bound", Some("bound")), ("weird", None)] {
+        for (status, expected) in [("bound", Some("bound"))] {
             let current = ns.get_node(CLOUD_ID).await.unwrap().unwrap();
             let cloud = pulled(
                 CLOUD_ID,
                 "person",
                 "",
                 serde_json::json!({
-                    "person": { "first_name": "Ada" },
-                    "sync-person": { "auth_status": status }
+                    "person": { "first_name": "Ada", "auth_status": status }
                 }),
             );
             apply_node_upsert(&ns, CLOUD_ID, &cloud, current.version + 10, None)
@@ -926,37 +924,10 @@ mod tests {
             let after = ns.get_node(CLOUD_ID).await.unwrap().unwrap();
             assert_eq!(after.node_type, "person", "{status}");
             assert_eq!(after.properties["person"]["first_name"], "Ada", "{status}");
-            assert!(after.properties.get("sync-person").is_none(), "{status}");
             if let Some(expected) = expected {
                 assert_eq!(auth_status_of(&after), Some(expected), "{status}");
             }
         }
-    }
-
-    /// Another user's person arrives as a plain `person` row that carries their
-    /// `sync-person` bucket. A device holds it as a `person` with the status under
-    /// `auth_status`: no bucket of the workspace's is left on the node.
-    #[tokio::test]
-    async fn a_pulled_person_row_with_a_sync_person_bucket_is_held_as_a_plain_person() {
-        let dir = tempfile::tempdir().unwrap();
-        let ns = typed_service(dir.path()).await;
-        let cloud = pulled(
-            CLOUD_ID,
-            "person",
-            "",
-            serde_json::json!({
-                "person": { "first_name": "Grace" },
-                "sync-person": { "auth_status": "bound" }
-            }),
-        );
-        apply_node_upsert(&ns, CLOUD_ID, &cloud, 3, None)
-            .await
-            .unwrap();
-        let held = ns.get_node(CLOUD_ID).await.unwrap().unwrap();
-        assert_eq!(held.node_type, "person");
-        assert_eq!(held.properties["person"]["first_name"], "Grace");
-        assert_eq!(auth_status_of(&held), Some("bound"));
-        assert!(held.properties.get("sync-person").is_none());
     }
 
     /// The profile never overwrites a name the user set, fills the empty ones, and
@@ -997,72 +968,5 @@ mod tests {
             apply(serde_json::json!({ "first_name": " " }), "Ada"),
             serde_json::json!({ "first_name": "Ada", "email": "e@x.dev" })
         );
-    }
-
-    /// A cloud collection row with a valid owner and an unknown key in the workspace's
-    /// bucket, applied onto a local `collection`, lands the owner as
-    /// `owner_person_id` and drops the key (the push puts the workspace's own
-    /// keys back before a write).
-    #[tokio::test]
-    async fn a_collection_row_with_an_owner_and_an_unknown_key_keeps_only_the_owner() {
-        let dir = tempfile::tempdir().unwrap();
-        let ns = typed_service(dir.path()).await;
-        let local = Node::new_with_id(
-            CLOUD_ID.to_string(),
-            "collection".to_string(),
-            "Old".to_string(),
-            serde_json::json!({}),
-        );
-        ns.create_node(local).await.unwrap();
-        for cloud_type in ["collection", "sync-collection"] {
-            let cloud = pulled(
-                CLOUD_ID,
-                cloud_type,
-                "New",
-                serde_json::json!({ "sync-collection": { "owner_person_id": "p-1", "unknown": 1 } }),
-            );
-            apply_node_upsert(&ns, CLOUD_ID, &cloud, 10, None)
-                .await
-                .unwrap();
-            let after = ns.get_node(CLOUD_ID).await.unwrap().unwrap();
-            assert_eq!(after.node_type, "collection", "{cloud_type}");
-            assert_eq!(after.content, "New");
-            assert_eq!(
-                nodespace_sync::node_kinds::owner_person_id_of(&after.properties),
-                Some("p-1")
-            );
-            assert!(after.properties.get("sync-collection").is_none());
-        }
-    }
-
-    /// The same for a person row: a valid `auth_status` and an extra key land as the
-    /// valid status only, and the local node stays a `person`.
-    #[tokio::test]
-    async fn a_person_row_with_a_valid_status_and_an_extra_key_keeps_status_and_type() {
-        let dir = tempfile::tempdir().unwrap();
-        let ns = typed_service(dir.path()).await;
-        let local = Node::new_with_id(
-            CLOUD_ID.to_string(),
-            "person".to_string(),
-            String::new(),
-            local_status(AUTH_LOCAL),
-        );
-        ns.create_node(local).await.unwrap();
-        let cloud = pulled(
-            CLOUD_ID,
-            "person",
-            "",
-            serde_json::json!({
-                "person": { "first_name": "Ada" },
-                "sync-person": { "auth_status": "bound", "extra": 1 }
-            }),
-        );
-        apply_node_upsert(&ns, CLOUD_ID, &cloud, 10, None)
-            .await
-            .unwrap();
-        let after = ns.get_node(CLOUD_ID).await.unwrap().unwrap();
-        assert_eq!(after.node_type, "person");
-        assert_eq!(auth_status_of(&after), Some("bound"));
-        assert!(after.properties.get("sync-person").is_none());
     }
 }

@@ -63,6 +63,9 @@ struct Inner {
     /// While set, a refresh grant is recorded on arrival and answered only once this is
     /// cancelled ([`FakeWorker::release_refresh`]), with the answer configured by then.
     refresh_hold: Option<tokio_util::sync::CancellationToken>,
+    /// What `POST /rest/v1/rpc/typed_wire_level` answers: the level this version of Sync
+    /// requires, unless a test sets another.
+    typed_wire_level: (&'static str, String),
     next_code: u32,
 }
 
@@ -91,6 +94,10 @@ impl FakeWorker {
             refresh_body: r#"{"access_token":"refreshed-jwt","refresh_token":"refreshed-rt","expires_in":3600}"#
                 .to_string(),
             refresh_hold: None,
+            typed_wire_level: (
+                "200 OK",
+                nodespace_sync::typed_wire::REQUIRED_LEVEL.to_string(),
+            ),
             next_code: 0,
         }));
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -110,6 +117,11 @@ impl FakeWorker {
             inner,
             handle,
         }
+    }
+
+    /// Answer the workspace's `typed_wire_level()` probe with `status` and `body`.
+    pub fn set_typed_wire_level(&self, status: &'static str, body: &str) {
+        self.inner.lock().unwrap().typed_wire_level = (status, body.to_string());
     }
 
     /// Mint a single-use code bound to `challenge` and `workspace` (what the
@@ -211,6 +223,9 @@ async fn serve(mut sock: tokio::net::TcpStream, shared: Arc<Mutex<Inner>>) {
         let req: serde_json::Value =
             serde_json::from_slice(&buf[header_end..]).unwrap_or(serde_json::Value::Null);
         handle_token(&shared, req)
+    } else if first.starts_with("POST /rest/v1/rpc/typed_wire_level ") {
+        let g = shared.lock().unwrap();
+        (g.typed_wire_level.0, g.typed_wire_level.1.clone())
     } else {
         ("404 Not Found", String::from("{}"))
     };

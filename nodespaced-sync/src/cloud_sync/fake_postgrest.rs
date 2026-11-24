@@ -56,7 +56,14 @@ impl Drop for FakePostgrest {
 impl FakePostgrest {
     pub async fn start() -> Self {
         let inner = Arc::new(Mutex::new(Inner {
-            rpcs: HashMap::new(),
+            // A workspace at the level this version of Sync requires, unless a test says otherwise.
+            rpcs: HashMap::from([(
+                "typed_wire_level".to_string(),
+                (
+                    "200 OK".to_string(),
+                    nodespace_sync::typed_wire::REQUIRED_LEVEL.to_string(),
+                ),
+            )]),
             routes: HashMap::new(),
             requests: Vec::new(),
         }));
@@ -120,7 +127,8 @@ impl FakePostgrest {
             .into_iter()
             .filter(|r| {
                 !(r.path == "/rest/v1/rpc/bind_identity"
-                    || r.path == "/rest/v1/rpc/my_tenant_memberships")
+                    || r.path == "/rest/v1/rpc/my_tenant_memberships"
+                    || r.path == "/rest/v1/rpc/typed_wire_level")
             })
             .collect()
     }

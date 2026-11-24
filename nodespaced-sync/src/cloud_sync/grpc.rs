@@ -12448,6 +12448,55 @@ mod tests {
             .any(|s| *s as i32 == ev.state)
     }
 
+    /// A session against a workspace that has not been upgraded for this version of Sync
+    /// (a lower level, or no such function) does not start: the pill says so, and nothing
+    /// is synced until the next recheck finds the workspace upgraded.
+    #[tokio::test]
+    async fn a_session_against_a_workspace_that_is_not_upgraded_parks_with_a_message() {
+        for (status, body) in [
+            ("200 OK", "2"),
+            ("200 OK", "1"),
+            ("200 OK", "0"),
+            ("404 Not Found", r#"{"code":"PGRST202"}"#),
+        ] {
+            let auth = crate::auth::fake_worker::FakeWorker::start().await;
+            let jwt = crate::auth::fake_worker::jwt("uid-alice", "alice@example.test");
+            auth.set_typed_wire_level(status, body);
+            let (svc, _dir) = svc_for_auth_at(&auth, "http://127.0.0.1:1", "tenant_demo").await;
+            crate::sync_settings::set_sync_enabled(&svc.node_service, true)
+                .await
+                .unwrap();
+            svc.token_store
+                .set(TokenEntry {
+                    access_token: jwt,
+                    refresh_token: Some("rt-live".into()),
+                    expires_at: Utc::now() + ChronoDuration::seconds(600),
+                })
+                .await;
+            let mut status_rx = svc.status_rx.clone();
+            status_rx.borrow_and_update();
+
+            start_session(&svc, svc.handles()).await;
+            let parked = wait_for_status(&mut status_rx, "the session parks", 15, |ev| {
+                ev.state == PbState::Error as i32
+                    && ev
+                        .detail
+                        .contains("has not been upgraded for this version of Sync")
+            })
+            .await;
+            assert_eq!(
+                parked.user_email, "alice@example.test",
+                "{body}: {parked:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert!(
+                !is_live_session_status(&status_rx.borrow()),
+                "{body}: the session did not go live: {:?}",
+                *status_rx.borrow()
+            );
+        }
+    }
+
     /// The daemon resumes a saved session at login before the network is up, so the
     /// first refresh fails transiently. The session waits for a token instead of
     /// starting on the seeded entry, which has no access token and so no email: once

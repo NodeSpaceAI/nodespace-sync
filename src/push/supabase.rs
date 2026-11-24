@@ -4053,7 +4053,10 @@ mod tests {
                 format!("http://{addr}"),
                 "anon",
                 "tenant_test",
-            ),
+            )
+            .with_typed_wire(crate::typed_wire::TypedWire::with_level(
+                crate::typed_wire::REQUIRED_LEVEL,
+            )),
             Arc::new(EchoGuard::new()),
         );
         let consumer = SupabasePushConsumer::new(SupabasePushConsumerParams {
@@ -4295,7 +4298,10 @@ mod tests {
                 format!("http://{addr}"),
                 "anon",
                 "tenant_test",
-            ),
+            )
+            .with_typed_wire(crate::typed_wire::TypedWire::with_level(
+                crate::typed_wire::REQUIRED_LEVEL,
+            )),
             Arc::new(EchoGuard::new()),
         );
         let consumer = SupabasePushConsumer::new(SupabasePushConsumerParams {
@@ -4408,7 +4414,10 @@ mod tests {
         let (_token_tx, token_rx) = watch::channel("jwt".to_string());
         let (_gate_tx, gate_rx) = watch::channel(true);
         let writer = PostgrestWriter::new(
-            crate::push::postgrest::PostgrestConfig::new(base_url, "anon", "tenant_test"),
+            crate::push::postgrest::PostgrestConfig::new(base_url, "anon", "tenant_test")
+                .with_typed_wire(crate::typed_wire::TypedWire::with_level(
+                    crate::typed_wire::REQUIRED_LEVEL,
+                )),
             Arc::new(EchoGuard::new()),
         );
         SupabasePushConsumer::new(SupabasePushConsumerParams {
@@ -5376,7 +5385,10 @@ mod tests {
     /// A writer pointed at a recording server, as the free drain functions take it.
     fn writer_at(base: &str) -> PostgrestWriter {
         PostgrestWriter::new(
-            crate::push::postgrest::PostgrestConfig::new(base, "anon", "tenant_test"),
+            crate::push::postgrest::PostgrestConfig::new(base, "anon", "tenant_test")
+                .with_typed_wire(crate::typed_wire::TypedWire::with_level(
+                    crate::typed_wire::REQUIRED_LEVEL,
+                )),
             Arc::new(EchoGuard::new()),
         )
     }
@@ -5514,7 +5526,8 @@ mod tests {
         gate.note_chat("chat-1");
         gate.note_chat("msg-1");
         let writer = writer_at(&base).with_chat_gate(gate);
-        assert!(!writer.typed_wire().is_typed());
+        writer.typed_wire().set_level(0);
+        assert!(!writer.typed_wire().is_upgraded());
         let dir = tempfile::tempdir().unwrap();
         let state = state_in(dir.path()).await;
         let id = edge_id("chat-1", "msg-1", "mentions");
@@ -6480,8 +6493,8 @@ mod tests {
             assert_eq!(body["out_node"], "person-bob");
             assert_eq!(
                 body["properties"],
-                json!({ "permission": tier, "sync": { "permission": tier } }),
-                "the tier is carried at both paths, and only the tier"
+                json!({ "sync": { "permission": tier } }),
+                "the tier is carried at the Sync path only, and only the tier"
             );
             let prefer = requests[0].header("Prefer").unwrap_or_default();
             assert!(
@@ -6491,11 +6504,10 @@ mod tests {
         }
     }
 
-    /// A local edge that carries its tier at the Sync path only (the shape the local
-    /// rebuild will write) is pushed with the tier at BOTH paths, so a cloud that reads
-    /// either path, and an installed client that reads only the top-level key, agree.
+    /// A local edge that carries its tier at the Sync path only is pushed with the tier at
+    /// the Sync path only: the workspace refuses a top-level `permission`.
     #[tokio::test]
-    async fn person_member_of_event_with_a_sync_path_tier_is_pushed_at_both_paths() {
+    async fn person_member_of_event_with_a_sync_path_tier_is_pushed_at_the_sync_path() {
         use crate::push::test_server;
 
         let script: Arc<test_server::Script> = Arc::new(|_, path| match path {
@@ -6515,7 +6527,7 @@ mod tests {
         let body: Value = serde_json::from_str(&requests[0].body).expect("JSON body");
         assert_eq!(
             body["properties"],
-            json!({ "permission": "readOnly", "sync": { "permission": "readOnly" } })
+            json!({ "sync": { "permission": "readOnly" } })
         );
     }
 
@@ -6724,7 +6736,10 @@ mod tests {
         let (_token_tx, token_rx) = watch::channel("jwt".to_string());
         let (_gate_tx, gate_rx) = watch::channel(true);
         let writer = PostgrestWriter::new(
-            crate::push::postgrest::PostgrestConfig::new(base, "anon", "tenant_test"),
+            crate::push::postgrest::PostgrestConfig::new(base, "anon", "tenant_test")
+                .with_typed_wire(crate::typed_wire::TypedWire::with_level(
+                    crate::typed_wire::REQUIRED_LEVEL,
+                )),
             Arc::new(EchoGuard::new()),
         );
         let consumer = SupabasePushConsumer::new(SupabasePushConsumerParams {
@@ -7013,7 +7028,8 @@ mod tests {
         let gate = crate::chat_policy::ChatGate::by_type_only().with_setting(setting);
         gate.note_chat("chat-del");
         consumer.writer = consumer.writer.clone().with_chat_gate(gate);
-        assert!(!consumer.writer.typed_wire().is_typed());
+        consumer.writer.typed_wire().set_level(0);
+        assert!(!consumer.writer.typed_wire().is_upgraded());
 
         consumer
             .handle_node_delete("chat-del".to_string(), None)
@@ -7272,7 +7288,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (base, seen, state, _path) = delete_harness(script, dir.path()).await;
         let writer = PostgrestWriter::new(
-            crate::push::postgrest::PostgrestConfig::new(&base, "anon", "tenant_test"),
+            crate::push::postgrest::PostgrestConfig::new(&base, "anon", "tenant_test")
+                .with_typed_wire(crate::typed_wire::TypedWire::with_level(
+                    crate::typed_wire::REQUIRED_LEVEL,
+                )),
             Arc::new(EchoGuard::new()),
         );
         {
@@ -8069,7 +8088,10 @@ mod tests {
     /// `repush_parent_move` directly without a whole consumer/event round-trip.
     fn direct_writer(base_url: &str) -> PostgrestWriter {
         PostgrestWriter::new(
-            crate::push::postgrest::PostgrestConfig::new(base_url, "anon", "tenant_test"),
+            crate::push::postgrest::PostgrestConfig::new(base_url, "anon", "tenant_test")
+                .with_typed_wire(crate::typed_wire::TypedWire::with_level(
+                    crate::typed_wire::REQUIRED_LEVEL,
+                )),
             Arc::new(EchoGuard::new()),
         )
     }
@@ -10246,7 +10268,10 @@ mod tests {
             echo: Arc::new(EchoGuard::new()),
             cloud_time: Arc::new(CloudTimeCache::new()),
             writer: PostgrestWriter::new(
-                crate::push::postgrest::PostgrestConfig::new(&base, "anon", "tenant_test"),
+                crate::push::postgrest::PostgrestConfig::new(&base, "anon", "tenant_test")
+                    .with_typed_wire(crate::typed_wire::TypedWire::with_level(
+                        crate::typed_wire::REQUIRED_LEVEL,
+                    )),
                 Arc::new(EchoGuard::new()),
             ),
             token_rx,
@@ -11497,7 +11522,10 @@ mod tests {
         let (_gate_tx, gate_rx) = watch::channel(true);
         let cancel = CancellationToken::new();
         let writer = PostgrestWriter::new(
-            crate::push::postgrest::PostgrestConfig::new(&base, "anon", "tenant_test"),
+            crate::push::postgrest::PostgrestConfig::new(&base, "anon", "tenant_test")
+                .with_typed_wire(crate::typed_wire::TypedWire::with_level(
+                    crate::typed_wire::REQUIRED_LEVEL,
+                )),
             Arc::new(EchoGuard::new()),
         );
         let consumer = SupabasePushConsumer::new(SupabasePushConsumerParams {
