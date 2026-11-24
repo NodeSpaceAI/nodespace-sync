@@ -56,12 +56,9 @@ pub async fn fetch_my_collections(
 }
 
 /// The RLS-visible subset of `ids` among the tenant's collection nodes, via
-/// `GET /rest/v1/nodes?id=in.(...)&node_type=in.(collection,sync-collection)&is_deleted=eq.false`.
+/// `GET /rest/v1/nodes?id=in.(...)&node_type=in.(collection)&is_deleted=eq.false`.
 ///
-/// A collection's cloud row carries either name of the collection kind (ADR-083): a
-/// row written before the workspace accepted the Sync subtypes is `collection`, one
-/// written or edited by a device of a typed workspace (and every private collection)
-/// is `sync-collection`. The probe asks for both, so neither reads as inaccessible.
+/// A collection's cloud row is typed `collection` (ADR-105).
 ///
 /// `my_collection_ids()` returns raw MEMBERSHIPS, which a transitive access change
 /// doesn't touch: a `has_child` re-parent that puts a sub-collection under a
@@ -764,21 +761,16 @@ mod tests {
         assert_eq!(id, params[3].1);
     }
 
-    /// A collection's cloud row is typed `collection` or, once a device of a typed
-    /// workspace wrote it, `sync-collection` (ADR-083). The probe asks for both names,
-    /// or every `sync-collection` row reads as inaccessible.
+    /// A collection's cloud row is typed `collection` and nothing else.
     #[test]
-    fn accessible_query_asks_for_every_collection_type_name() {
+    fn accessible_query_asks_for_the_collection_type_only() {
         let params = accessible_collections_query(&v(&["c"]));
         let node_type: Vec<&String> = params
             .iter()
             .filter(|(k, _)| *k == "node_type")
             .map(|(_, v)| v)
             .collect();
-        assert_eq!(
-            node_type,
-            vec![&r#"in.("collection","sync-collection")"#.to_string()]
-        );
+        assert_eq!(node_type, vec![&r#"in.("collection")"#.to_string()]);
     }
 
     /// A one-route HTTP mock for `collection_restriction`: answers `(status, body)` and

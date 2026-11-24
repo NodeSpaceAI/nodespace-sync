@@ -1,19 +1,17 @@
 //! The node kinds Sync treats as a family, and where Sync keeps its per-node state
-//! (sync#992, ADR-105).
+//! (ADR-105, ADR-112 section 12).
 //!
-//! On a device a person is a `person` and a collection is a `collection`, before and
-//! after a database is bound. Sync's state on them is two declared `system` custom fields
-//! (ADR-112 section 12), stored under their bare names:
-//! `auth_status` in a person's `person` bucket and `owner_person_id` in a
-//! collection's `collection` bucket ([`AUTH_STATUS`], [`OWNER_PERSON_ID`]).
+//! A person is a `person` and a collection is a `collection`, on a device and on the
+//! wire. Sync's state on them is two declared `system` custom fields, stored under
+//! their bare names: `auth_status` in a person's `person` bucket and `owner_person_id` in
+//! a collection's `collection` bucket ([`AUTH_STATUS`], [`OWNER_PERSON_ID`]).
 //!
-//! The workspace's tenant schema still reads that state, and names the two kinds, in
-//! the shape of ADR-083: a type `sync-person` / `sync-collection` and a bucket of the
-//! same name (`properties.sync-collection.owner_person_id`), which its access rules key
-//! on. Until the workspace accepts the state fields, this module is the one place
-//! that knows both shapes: [`properties_to_wire`] and [`properties_from_wire`] convert
-//! a node's properties at the device boundary, and nothing else in Sync names the
-//! workspace's subtypes. Delete the conversion with the workspace's change.
+//! Earlier Sync builds held the same state as the subtypes `sync-person` /
+//! `sync-collection` (a type and a bucket of that name) and, for a while, under a
+//! `plugin:` prefix. Those shapes are neither sent nor accepted any more:
+//! [`retired_shape`] names a row that is in one of them (a pulled row is set aside, a row
+//! about to be pushed is refused). The functions marked as local-database conversions only
+//! move a database an older build wrote to the declared fields at a session start.
 
 use serde_json::{Map, Value};
 use std::borrow::Cow;
@@ -21,14 +19,16 @@ use std::borrow::Cow;
 /// The core person type.
 pub const PERSON: &str = "person";
 
-/// The workspace's name for a bound person (the wire only; never a type on a device).
-pub const WIRE_SYNC_PERSON: &str = "sync-person";
-
 /// The core collection type.
 pub const COLLECTION: &str = "collection";
 
-/// The workspace's name for a Sync collection (the wire only; never a type on a device).
-pub const WIRE_SYNC_COLLECTION: &str = "sync-collection";
+/// The name an older Sync build gave a bound person's type and bucket. Never a type on
+/// the wire or on a device now; held only to read an old local database and to refuse a row.
+pub const LEGACY_SYNC_PERSON: &str = "sync-person";
+
+/// The name an older Sync build gave a collection's type and bucket (see
+/// [`LEGACY_SYNC_PERSON`]).
+pub const LEGACY_SYNC_COLLECTION: &str = "sync-collection";
 
 /// The key of a person's Sync state: `local` or `bound`.
 pub const AUTH_STATUS: &str = "auth_status";
@@ -36,37 +36,20 @@ pub const AUTH_STATUS: &str = "auth_status";
 /// The key of a collection's owner: the person a private collection belongs to.
 pub const OWNER_PERSON_ID: &str = "owner_person_id";
 
-/// Every type name of the person kind, as a row of the workspace can carry it.
-pub const PERSON_KINDS: [&str; 2] = [PERSON, WIRE_SYNC_PERSON];
+/// Every type name of the person kind.
+pub const PERSON_KINDS: [&str; 1] = [PERSON];
 
-/// Every type name of the collection kind, as a row of the workspace can carry it.
-pub const COLLECTION_KINDS: [&str; 2] = [COLLECTION, WIRE_SYNC_COLLECTION];
+/// Every type name of the collection kind.
+pub const COLLECTION_KINDS: [&str; 1] = [COLLECTION];
 
-/// Whether `node_type` is a person: `person`, or the workspace's name for one.
+/// Whether `node_type` is a person.
 pub fn is_person(node_type: &str) -> bool {
     PERSON_KINDS.contains(&node_type)
 }
 
-/// Whether `node_type` is a collection: `collection`, or the workspace's name for one.
+/// Whether `node_type` is a collection.
 pub fn is_collection(node_type: &str) -> bool {
     COLLECTION_KINDS.contains(&node_type)
-}
-
-/// Whether two type names are the same kind: equal, or both persons, or both
-/// collections. A row typed `collection` in the cloud and `sync-collection` in another
-/// row of the same workspace holds the same kind; only the name differs.
-pub fn same_kind(a: &str, b: &str) -> bool {
-    a == b || (is_person(a) && is_person(b)) || (is_collection(a) && is_collection(b))
-}
-
-/// The core type `node_type` stands for: the workspace's subtype is its base, anything
-/// else is itself.
-pub fn base_kind(node_type: &str) -> &str {
-    match node_type {
-        WIRE_SYNC_PERSON => PERSON,
-        WIRE_SYNC_COLLECTION => COLLECTION,
-        other => other,
-    }
 }
 
 /// Is `value` one of the two `auth_status` values?
@@ -140,32 +123,11 @@ pub fn is_sync_state_key(bucket: &str, key: &str) -> bool {
         .any(|f| f.core_bucket == bucket && f.state_key == key)
 }
 
-/// Test helper: does any object in the JSON `text` (a row, a patch, a request body) hold Sync's
-/// state in the place a device holds it: `owner_person_id` in a `collection` bucket or
-/// `auth_status` in a `person` bucket? The legacy wire shape holds the same values in the
-/// `sync-collection` / `sync-person` buckets, which this does not count.
-#[cfg(test)]
-pub(crate) fn state_in_core_bucket(text: &str) -> bool {
-    fn walk(v: &Value) -> bool {
-        match v {
-            Value::Object(m) => {
-                STATE_FIELDS.iter().any(|f| {
-                    m.get(f.core_bucket)
-                        .and_then(Value::as_object)
-                        .is_some_and(|b| b.contains_key(f.state_key))
-                }) || m.values().any(walk)
-            }
-            Value::Array(a) => a.iter().any(walk),
-            _ => false,
-        }
-    }
-    walk(&serde_json::from_str::<Value>(text).expect("a JSON body"))
-}
-
 /// The prefixed spellings of Sync's two state fields, as the build before ADR-112 stored them
-/// on a device and as the cloud of migration 33 (`typed_wire_level()` 2) still holds them:
-/// `(core bucket, prefixed key, bare key)`. They are only ever READ, to carry a value to its
-/// bare key and to keep a row that names a prefixed owner private; nothing writes them.
+/// on a device (and the first form of the cloud's migration 33 held them):
+/// `(core bucket, prefixed key, bare key)`. They are only ever READ, to carry a value of an old
+/// local database to its bare key and to name a row that still holds one ([`retired_shape`]);
+/// nothing writes them.
 const PREFIXED_STATE: [(&str, &str, &str); 2] = [
     (PERSON, "plugin:auth_status", AUTH_STATUS),
     (COLLECTION, "plugin:owner_person_id", OWNER_PERSON_ID),
@@ -223,43 +185,79 @@ pub fn owner_person_id_of(properties: &Value) -> Option<&str> {
         .map(str::trim)
 }
 
-/// Does a cloud row's `properties` name an owner at all, in either shape the workspace can
-/// hold, whatever its value (JSON null aside)? That is what makes a collection private in
-/// the cloud's own test (`->> IS NOT NULL`, a blank string included).
-pub fn names_an_owner_on_wire(properties: &Value) -> bool {
-    let present = |bucket: &str, key: &str| {
+/// Does a cloud row's `properties` name an owner in the `collection` bucket, whatever its
+/// value (JSON null aside)? That is what makes a collection private in the cloud's own
+/// test (`->> IS NOT NULL`, a blank string included).
+pub fn names_an_owner(properties: &Value) -> bool {
+    properties
+        .get(COLLECTION)
+        .and_then(|b| b.get(OWNER_PERSON_ID))
+        .is_some_and(|o| !o.is_null())
+}
+
+/// Why a row is in a shape Sync no longer sends or accepts, or `None` when it is not: its
+/// type is one of the retired subtype names, it carries a bucket of one, or it holds Sync's
+/// state under the `plugin:` prefix. A workspace at `typed_wire_level() >= 3` refuses such a
+/// row and never sends one.
+pub fn retired_shape(node_type: &str, properties: &Value) -> Option<&'static str> {
+    if node_type == LEGACY_SYNC_PERSON || node_type == LEGACY_SYNC_COLLECTION {
+        return Some("a retired Sync subtype name");
+    }
+    if STATE_FIELDS.iter().any(|f| {
         properties
-            .get(bucket)
-            .and_then(|b| b.get(key))
-            .is_some_and(|o| !o.is_null())
-    };
-    present(WIRE_SYNC_COLLECTION, "owner_person_id")
-        || present(COLLECTION, OWNER_PERSON_ID)
-        || present(COLLECTION, "plugin:owner_person_id")
+            .get(f.legacy_bucket)
+            .is_some_and(|b| !is_retired(b))
+    }) {
+        return Some("a retired Sync subtype bucket");
+    }
+    if holds_prefixed_key(properties) {
+        return Some("a plugin-prefixed Sync state key");
+    }
+    None
 }
 
-/// `properties` in the one shape two rows are compared in, whichever shape each came in
-/// (a device's row as it is built, a cloud row as the workspace holds it): the legacy
-/// buckets, with an empty or retired bucket left out. Idempotent.
-pub fn canonical_properties(properties: &Value) -> Value {
-    properties_to_wire(&without_empty_subtype_buckets(properties)).into_owned()
+/// `properties` without the retired marks (`null` or `false`) a database converted by an
+/// older build keeps in place of a `sync-person` / `sync-collection` bucket (core cannot
+/// remove a stored key). They are inert on the device and never sent. Borrowed when there is
+/// none.
+pub fn without_retired_marks(properties: &Value) -> Cow<'_, Value> {
+    let is_mark = |f: &StateField| properties.get(f.legacy_bucket).is_some_and(is_retired);
+    if !STATE_FIELDS.iter().any(is_mark) {
+        return Cow::Borrowed(properties);
+    }
+    let mut owned = properties.clone();
+    if let Some(map) = owned.as_object_mut() {
+        for f in STATE_FIELDS.iter().filter(|f| is_mark(f)) {
+            map.remove(f.legacy_bucket);
+        }
+    }
+    Cow::Owned(owned)
 }
 
-/// Is `value` the mark of a retired bucket of the workspace's? `null`: the node held a core
-/// bucket already. `false`: the move had to add the empty core bucket (see
-/// [`retire_wire_buckets`]), which the digest must not count.
+/// Does `properties` hold a prefixed state key in its core bucket (whatever else is there)?
+fn holds_prefixed_key(properties: &Value) -> bool {
+    PREFIXED_STATE.iter().any(|(bucket, old, _)| {
+        properties
+            .get(*bucket)
+            .and_then(Value::as_object)
+            .is_some_and(|b| b.contains_key(*old))
+    })
+}
+
+/// Is `value` the mark of a retired bucket? `null`: the node held a core bucket already.
+/// `false`: the move had to add the empty core bucket (see [`retire_legacy_buckets`]).
 fn is_retired(value: &Value) -> bool {
     value.is_null() || *value == Value::Bool(false)
 }
 
-/// One field of Sync's per-node state and where the workspace keeps it.
+/// One field of Sync's per-node state and where an older build kept it.
 struct StateField {
-    /// The core bucket the state field lives in, on a device.
+    /// The core bucket the state field lives in.
     core_bucket: &'static str,
     state_key: &'static str,
-    /// The workspace's bucket and field for the same value.
-    wire_bucket: &'static str,
-    wire_field: &'static str,
+    /// The older build's bucket and field for the same value.
+    legacy_bucket: &'static str,
+    legacy_field: &'static str,
     usable: fn(&Value) -> bool,
 }
 
@@ -267,41 +265,142 @@ const STATE_FIELDS: [StateField; 2] = [
     StateField {
         core_bucket: PERSON,
         state_key: AUTH_STATUS,
-        wire_bucket: WIRE_SYNC_PERSON,
-        wire_field: "auth_status",
+        legacy_bucket: LEGACY_SYNC_PERSON,
+        legacy_field: "auth_status",
         usable: is_auth_status,
     },
     StateField {
         core_bucket: COLLECTION,
         state_key: OWNER_PERSON_ID,
-        wire_bucket: WIRE_SYNC_COLLECTION,
-        wire_field: "owner_person_id",
+        legacy_bucket: LEGACY_SYNC_COLLECTION,
+        legacy_field: "owner_person_id",
         usable: is_owner_person_id,
     },
 ];
+
+/// Local-database conversion (session start only): mark in `new` every bucket of the workspace's that `existing` holds and `new` does not
+/// as retired (`null`). Core merges a property write into the stored properties and has
+/// no way to remove a key, so a node moved from a subtype's bucket to the state field
+/// would otherwise keep the old bucket beside the new key, and a later change of the key
+/// would leave the two disagreeing. The write also carries the core bucket
+/// (empty when need be), which core requires to read the properties as stored ones.
+pub fn retire_legacy_buckets(existing: &Value, new: &mut Value) {
+    let Some(map) = new.as_object_mut() else {
+        return;
+    };
+    for f in STATE_FIELDS.iter() {
+        if existing
+            .get(f.legacy_bucket)
+            .is_some_and(|b| !is_retired(b))
+            && !map.contains_key(f.legacy_bucket)
+        {
+            // Core reads a property write with no object under the type's own name as a
+            // flat write of fields, and would refuse the retired key as one: the core
+            // bucket is there, empty when nothing else is (an empty bucket merges nothing).
+            // When the move adds it, the mark is `false` instead of `null`, so the digest
+            // can leave that bucket out and the node digests as it did before the move.
+            let added = !map.contains_key(f.core_bucket);
+            if added {
+                map.insert(f.core_bucket.to_string(), Value::Object(Map::new()));
+            }
+            map.insert(
+                f.legacy_bucket.to_string(),
+                if added {
+                    Value::Bool(false)
+                } else {
+                    Value::Null
+                },
+            );
+        }
+    }
+}
+
+/// Local-database conversion (session start only): `properties` of a node an older build
+/// stored, where the usable field of a `sync-person` / `sync-collection` bucket becomes the
+/// state field of the core bucket and the bucket is removed. Borrowed when there is no
+/// such bucket.
+pub fn properties_from_legacy_buckets(properties: &Value) -> Cow<'_, Value> {
+    match without_prefixed_state(properties) {
+        Cow::Borrowed(plain) => from_legacy_inner(plain),
+        Cow::Owned(renamed) => Cow::Owned(from_legacy_inner(&renamed).into_owned()),
+    }
+}
+
+fn from_legacy_inner(properties: &Value) -> Cow<'_, Value> {
+    let has_bucket = |f: &StateField| properties.get(f.legacy_bucket).is_some();
+    if !STATE_FIELDS.iter().any(has_bucket) {
+        return Cow::Borrowed(properties);
+    }
+    let mut owned = properties.clone();
+    let Some(map) = owned.as_object_mut() else {
+        return Cow::Borrowed(properties);
+    };
+    for f in STATE_FIELDS.iter().filter(|f| has_bucket(f)) {
+        let theirs = map.remove(f.legacy_bucket);
+        let value = theirs
+            .as_ref()
+            .and_then(|b| b.get(f.legacy_field))
+            .filter(|v| (f.usable)(v))
+            .cloned();
+        if let Some(value) = value {
+            let bucket = map
+                .entry(f.core_bucket)
+                .or_insert_with(|| Value::Object(Map::new()));
+            if let Some(bucket) = bucket.as_object_mut() {
+                bucket.insert(f.state_key.to_string(), value);
+            }
+        }
+    }
+    Cow::Owned(owned)
+}
+
+/// The type a content digest is taken over: the core type, whichever of the retired subtype
+/// names a node of an old local database still carries (earlier builds digested a subtype as its
+/// base type, and a digest recorded then must still match).
+pub fn digest_node_type(node_type: &str) -> &str {
+    match node_type {
+        LEGACY_SYNC_PERSON => PERSON,
+        LEGACY_SYNC_COLLECTION => COLLECTION,
+        other => other,
+    }
+}
+
+/// The form of a node's properties that a content digest is computed over (the one place
+/// the old subtype buckets still exist as a SHAPE, never on the wire): Sync's state
+/// fields are held under the `sync-person` / `sync-collection` bucket, a retired or empty
+/// bucket is left out. Digests recorded as "what was last synced" by earlier builds were
+/// computed over this form, so it stays the form the digest is taken over: a node that
+/// has not changed keeps its digest across the upgrade, and a peer's edit arriving after
+/// it is not mistaken for a local edit. Borrowed when nothing changes.
+pub fn digest_properties(properties: &Value) -> Cow<'_, Value> {
+    match without_empty_subtype_buckets(properties) {
+        Cow::Borrowed(plain) => legacy_shape(plain),
+        Cow::Owned(trimmed) => Cow::Owned(legacy_shape(&trimmed).into_owned()),
+    }
+}
 
 /// `properties` with Sync's state fields written the way the workspace reads them: a
 /// usable `auth_status` / `owner_person_id` becomes the field of the
 /// `sync-person` / `sync-collection` bucket, and the state field is removed from its
 /// core bucket (the bucket too, when nothing else is in it). An unusable value is not
-/// sent. A bucket of the workspace's that holds `null` is the mark [`retire_wire_buckets`]
+/// sent. A bucket of the workspace's that holds `null` is the mark [`retire_legacy_buckets`]
 /// leaves on a node that once held one: it is dropped. Borrowed when there is nothing to
 /// convert, and idempotent.
-pub fn properties_to_wire(properties: &Value) -> Cow<'_, Value> {
+fn legacy_shape(properties: &Value) -> Cow<'_, Value> {
     match without_prefixed_state(properties) {
-        Cow::Borrowed(plain) => to_wire_inner(plain),
-        Cow::Owned(renamed) => Cow::Owned(to_wire_inner(&renamed).into_owned()),
+        Cow::Borrowed(plain) => legacy_shape_inner(plain),
+        Cow::Owned(renamed) => Cow::Owned(legacy_shape_inner(&renamed).into_owned()),
     }
 }
 
-fn to_wire_inner(properties: &Value) -> Cow<'_, Value> {
+fn legacy_shape_inner(properties: &Value) -> Cow<'_, Value> {
     let has_key = |f: &StateField| {
         properties
             .get(f.core_bucket)
             .and_then(Value::as_object)
             .is_some_and(|b| b.contains_key(f.state_key))
     };
-    let retired = |f: &StateField| properties.get(f.wire_bucket).is_some_and(is_retired);
+    let retired = |f: &StateField| properties.get(f.legacy_bucket).is_some_and(is_retired);
     if !STATE_FIELDS.iter().any(|f| has_key(f) || retired(f)) {
         return Cow::Borrowed(properties);
     }
@@ -310,8 +409,8 @@ fn to_wire_inner(properties: &Value) -> Cow<'_, Value> {
         return Cow::Borrowed(properties);
     };
     for f in STATE_FIELDS.iter() {
-        if map.get(f.wire_bucket).is_some_and(is_retired) {
-            map.remove(f.wire_bucket);
+        if map.get(f.legacy_bucket).is_some_and(is_retired) {
+            map.remove(f.legacy_bucket);
         }
         if !has_key(f) {
             continue;
@@ -329,89 +428,13 @@ fn to_wire_inner(properties: &Value) -> Cow<'_, Value> {
         }
         if let Some(value) = taken.filter(f.usable) {
             let bucket = map
-                .entry(f.wire_bucket)
+                .entry(f.legacy_bucket)
                 .or_insert_with(|| Value::Object(Map::new()));
             if !bucket.is_object() {
                 *bucket = Value::Object(Map::new());
             }
             if let Some(bucket) = bucket.as_object_mut() {
-                bucket.insert(f.wire_field.to_string(), value);
-            }
-        }
-    }
-    Cow::Owned(owned)
-}
-
-/// Mark in `new` every bucket of the workspace's that `existing` holds and `new` does not
-/// as retired (`null`). Core merges a property write into the stored properties and has
-/// no way to remove a key, so a node moved from a subtype's bucket to the state field
-/// would otherwise keep the old bucket beside the new key, and a later change of the key
-/// would leave the two disagreeing. A retired bucket is inert: [`properties_to_wire`]
-/// drops it and the content digest ignores it. The write also carries the core bucket
-/// (empty when need be), which core requires to read the properties as stored ones.
-pub fn retire_wire_buckets(existing: &Value, new: &mut Value) {
-    let Some(map) = new.as_object_mut() else {
-        return;
-    };
-    for f in STATE_FIELDS.iter() {
-        if existing.get(f.wire_bucket).is_some_and(|b| !is_retired(b))
-            && !map.contains_key(f.wire_bucket)
-        {
-            // Core reads a property write with no object under the type's own name as a
-            // flat write of fields, and would refuse the retired key as one: the core
-            // bucket is there, empty when nothing else is (an empty bucket merges nothing).
-            // When the move adds it, the mark is `false` instead of `null`, so the digest
-            // can leave that bucket out and the node digests as it did before the move.
-            let added = !map.contains_key(f.core_bucket);
-            if added {
-                map.insert(f.core_bucket.to_string(), Value::Object(Map::new()));
-            }
-            map.insert(
-                f.wire_bucket.to_string(),
-                if added {
-                    Value::Bool(false)
-                } else {
-                    Value::Null
-                },
-            );
-        }
-    }
-}
-
-/// `properties` of a row of the workspace as a device holds them: the usable field of a
-/// `sync-person` / `sync-collection` bucket becomes the state field of the core
-/// bucket, and the bucket is removed (its other keys are the workspace's, kept by the
-/// push, which puts the workspace's own keys back before a write). Borrowed when there
-/// is no such bucket.
-pub fn properties_from_wire(properties: &Value) -> Cow<'_, Value> {
-    match without_prefixed_state(properties) {
-        Cow::Borrowed(plain) => from_wire_inner(plain),
-        Cow::Owned(renamed) => Cow::Owned(from_wire_inner(&renamed).into_owned()),
-    }
-}
-
-fn from_wire_inner(properties: &Value) -> Cow<'_, Value> {
-    let has_bucket = |f: &StateField| properties.get(f.wire_bucket).is_some();
-    if !STATE_FIELDS.iter().any(has_bucket) {
-        return Cow::Borrowed(properties);
-    }
-    let mut owned = properties.clone();
-    let Some(map) = owned.as_object_mut() else {
-        return Cow::Borrowed(properties);
-    };
-    for f in STATE_FIELDS.iter().filter(|f| has_bucket(f)) {
-        let theirs = map.remove(f.wire_bucket);
-        let value = theirs
-            .as_ref()
-            .and_then(|b| b.get(f.wire_field))
-            .filter(|v| (f.usable)(v))
-            .cloned();
-        if let Some(value) = value {
-            let bucket = map
-                .entry(f.core_bucket)
-                .or_insert_with(|| Value::Object(Map::new()));
-            if let Some(bucket) = bucket.as_object_mut() {
-                bucket.insert(f.state_key.to_string(), value);
+                bucket.insert(f.legacy_field.to_string(), value);
             }
         }
     }
@@ -421,9 +444,9 @@ fn from_wire_inner(properties: &Value) -> Cow<'_, Value> {
 /// `properties` without the empty (or retired, `null`) buckets of the workspace's
 /// subtypes: a row of the workspace may carry an empty one, which is not content. A bucket with a field in it
 /// is content and stays. Borrowed when there is nothing to remove.
-pub fn without_empty_subtype_buckets(properties: &Value) -> Cow<'_, Value> {
+fn without_empty_subtype_buckets(properties: &Value) -> Cow<'_, Value> {
     let is_empty_bucket = |key: &str, value: &Value| {
-        (key == WIRE_SYNC_PERSON || key == WIRE_SYNC_COLLECTION)
+        (key == LEGACY_SYNC_PERSON || key == LEGACY_SYNC_COLLECTION)
             && (is_retired(value) || value.as_object().is_some_and(|o| o.is_empty()))
     };
     // The core bucket a move added beside a `false` mark is not content, when empty.
@@ -431,7 +454,7 @@ pub fn without_empty_subtype_buckets(properties: &Value) -> Cow<'_, Value> {
         STATE_FIELDS.iter().any(|f| {
             f.core_bucket == key
                 && value.as_object().is_some_and(Map::is_empty)
-                && properties.get(f.wire_bucket) == Some(&Value::Bool(false))
+                && properties.get(f.legacy_bucket) == Some(&Value::Bool(false))
         })
     };
     match properties.as_object() {
@@ -454,138 +477,37 @@ pub fn without_empty_subtype_buckets(properties: &Value) -> Cow<'_, Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
-    fn person_kind_covers_both_names_and_nothing_else() {
+    fn the_kinds_are_the_core_types_and_nothing_else() {
         assert!(is_person("person"));
-        assert!(is_person("sync-person"));
-        for other in [
-            "",
-            "collection",
-            "sync-collection",
-            "deleted_person",
-            "sync-persons",
-            "Person",
-        ] {
+        assert!(is_collection("collection"));
+        for other in ["", "sync-person", "sync-collection", "Person", "persons"] {
             assert!(!is_person(other), "{other:?}");
         }
-    }
-
-    #[test]
-    fn collection_kind_covers_both_names_and_nothing_else() {
-        assert!(is_collection("collection"));
-        assert!(is_collection("sync-collection"));
-        for other in [
-            "",
-            "person",
-            "sync-person",
-            "task",
-            "sync-collections",
-            "Collection",
-        ] {
+        for other in ["", "sync-collection", "sync-person", "Collection", "task"] {
             assert!(!is_collection(other), "{other:?}");
         }
     }
 
     #[test]
-    fn same_kind_equates_a_name_with_its_subtype_and_nothing_across_kinds() {
-        assert!(same_kind("text", "text"));
-        assert!(same_kind("collection", "sync-collection"));
-        assert!(same_kind("sync-person", "person"));
-        for (a, b) in [
-            ("collection", "person"),
-            ("sync-collection", "sync-person"),
-            ("text", "collection"),
-            ("task", "sync-collection"),
-        ] {
-            assert!(!same_kind(a, b), "{a} {b}");
-        }
-    }
-
-    #[test]
-    fn a_subtype_is_its_base_for_comparison_and_an_empty_bucket_is_not_content() {
-        use serde_json::json;
-        assert_eq!(base_kind("sync-collection"), "collection");
-        assert_eq!(base_kind("sync-person"), "person");
-        assert_eq!(base_kind("collection"), "collection");
-        assert_eq!(base_kind("text"), "text");
-
-        let retyped = json!({ "collection": { "description": "d" }, "sync-collection": {} });
-        assert_eq!(
-            *without_empty_subtype_buckets(&retyped),
-            json!({ "collection": { "description": "d" } })
-        );
-        let owned = json!({ "sync-collection": { "owner_person_id": "p" } });
-        assert_eq!(*without_empty_subtype_buckets(&owned), owned);
-        let other = json!({ "text": {}, "task": {} });
-        assert!(matches!(
-            without_empty_subtype_buckets(&other),
-            std::borrow::Cow::Borrowed(_)
-        ));
-        assert_eq!(*without_empty_subtype_buckets(&json!(null)), json!(null));
-    }
-
-    #[test]
-    fn state_keys_become_the_workspaces_bucket_on_the_way_out() {
-        use serde_json::json;
-        let local = json!({
-            "collection": { "description": "d", OWNER_PERSON_ID: "p-1" },
-            "person": { AUTH_STATUS: "bound", "first_name": "Ada" },
-        });
-        assert_eq!(
-            *properties_to_wire(&local),
-            json!({
-                "collection": { "description": "d" },
-                "person": { "first_name": "Ada" },
-                "sync-collection": { "owner_person_id": "p-1" },
-                "sync-person": { "auth_status": "bound" },
-            })
-        );
-        // A core bucket left empty goes with its key; idempotent; borrowed when nothing to do.
-        let only = json!({ "collection": { OWNER_PERSON_ID: "p-1" } });
-        let wire = properties_to_wire(&only).into_owned();
-        assert_eq!(
-            wire,
-            json!({ "sync-collection": { "owner_person_id": "p-1" } })
-        );
-        assert!(matches!(properties_to_wire(&wire), Cow::Borrowed(_)));
-        // An unusable value is not sent, and its key never reaches the workspace.
-        for bad in [json!(null), json!("  "), json!(3)] {
-            let local = json!({ "collection": { OWNER_PERSON_ID: bad, "description": "d" } });
-            assert_eq!(
-                *properties_to_wire(&local),
-                json!({ "collection": { "description": "d" } })
-            );
-        }
-        assert_eq!(
-            *properties_to_wire(&json!({ "person": { AUTH_STATUS: "connected" } })),
-            json!({})
-        );
-        assert_eq!(*properties_to_wire(&json!(null)), json!(null));
-    }
-
-    #[test]
-    fn a_prefixed_state_key_is_carried_to_its_bare_name_in_both_directions() {
-        let old = serde_json::json!({
+    fn a_prefixed_state_key_is_carried_to_its_bare_name() {
+        let old = json!({
             "collection": { "description": "d", "plugin:owner_person_id": "p-1" },
             "person": { "plugin:auth_status": "bound" }
         });
         assert!(holds_prefixed_state(&old));
-        let bare = serde_json::json!({
+        let bare = json!({
             "collection": { "description": "d", "owner_person_id": "p-1" },
             "person": { "auth_status": "bound" }
         });
         assert_eq!(*without_prefixed_state(&old), bare);
-        assert_eq!(*properties_from_wire(&old), bare);
+        assert_eq!(*properties_from_legacy_buckets(&old), bare);
         assert!(!holds_prefixed_state(&bare));
-        // A legacy-shape push never carries the prefixed key either.
-        assert_eq!(
-            properties_to_wire(&old)["sync-collection"]["owner_person_id"],
-            "p-1"
-        );
-        assert!(names_an_owner_on_wire(&old));
         // The bare key wins over a stale prefixed one.
-        let both = serde_json::json!({ "collection": { "owner_person_id": "new", "plugin:owner_person_id": "old" } });
+        let both =
+            json!({ "collection": { "owner_person_id": "new", "plugin:owner_person_id": "old" } });
         assert_eq!(
             without_prefixed_state(&both)["collection"]["owner_person_id"],
             "new"
@@ -593,21 +515,19 @@ mod tests {
     }
 
     #[test]
-    fn the_workspaces_bucket_becomes_state_keys_on_the_way_in() {
-        use serde_json::json;
-        let wire = json!({
+    fn an_older_builds_bucket_becomes_state_keys_in_a_local_database_only() {
+        let old = json!({
             "collection": { "description": "d" },
             "sync-collection": { "owner_person_id": "p-1", "newer_key": 7 },
             "sync-person": { "auth_status": "bound" },
         });
         assert_eq!(
-            *properties_from_wire(&wire),
+            *properties_from_legacy_buckets(&old),
             json!({
                 "collection": { "description": "d", OWNER_PERSON_ID: "p-1" },
                 "person": { AUTH_STATUS: "bound" },
             })
         );
-        // An unusable field and an empty bucket leave no key and no bucket.
         for bucket in [
             json!({ "owner_person_id": "  " }),
             json!({ "owner_person_id": null }),
@@ -615,21 +535,86 @@ mod tests {
             json!({}),
         ] {
             assert_eq!(
-                *properties_from_wire(&json!({ "sync-collection": bucket })),
+                *properties_from_legacy_buckets(&json!({ "sync-collection": bucket })),
                 json!({})
             );
         }
-        // No bucket of the workspace's: nothing to convert, nothing allocated.
         let plain = json!({ "collection": { "description": "d" } });
-        assert!(matches!(properties_from_wire(&plain), Cow::Borrowed(_)));
-        // Round trip.
-        let local = json!({ "collection": { "description": "d", OWNER_PERSON_ID: "p-1" } });
-        assert_eq!(*properties_from_wire(&properties_to_wire(&local)), local);
+        assert!(matches!(
+            properties_from_legacy_buckets(&plain),
+            Cow::Borrowed(_)
+        ));
+    }
+
+    /// A row in an older shape is named, whatever else it holds; a row in the bare shape is
+    /// not. This is what the push refuses and the pull sets aside.
+    #[test]
+    fn a_row_in_a_retired_shape_is_named_and_a_bare_row_is_not() {
+        let bare = json!({ "collection": { "description": "d", "owner_person_id": "p" } });
+        assert_eq!(retired_shape("collection", &bare), None);
+        assert_eq!(
+            retired_shape("person", &json!({ "person": { "auth_status": "bound" } })),
+            None
+        );
+        assert_eq!(retired_shape("text", &json!({})), None);
+        assert_eq!(retired_shape("text", &json!(null)), None);
+        assert!(retired_shape("sync-collection", &json!({})).is_some());
+        assert!(retired_shape("sync-person", &json!({})).is_some());
+        assert!(retired_shape(
+            "collection",
+            &json!({ "sync-collection": { "owner_person_id": "p" } })
+        )
+        .is_some());
+        assert!(retired_shape(
+            "person",
+            &json!({ "sync-person": { "auth_status": "bound" } })
+        )
+        .is_some());
+        assert!(retired_shape(
+            "collection",
+            &json!({ "collection": { "plugin:owner_person_id": "p" } })
+        )
+        .is_some());
+        assert!(retired_shape(
+            "person",
+            &json!({ "person": { "plugin:auth_status": "bound" } })
+        )
+        .is_some());
+        // A retired-bucket mark a converted local database keeps is inert, not a shape, and
+        // is never sent.
+        for mark in [json!(null), json!(false)] {
+            let marked = json!({ "collection": { "description": "d" }, "sync-collection": mark });
+            assert_eq!(retired_shape("collection", &marked), None);
+            assert_eq!(
+                *without_retired_marks(&marked),
+                json!({ "collection": { "description": "d" } })
+            );
+        }
+        assert!(matches!(without_retired_marks(&bare), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn only_the_collection_bucket_names_an_owner() {
+        assert!(names_an_owner(
+            &json!({ "collection": { "owner_person_id": "p" } })
+        ));
+        assert!(names_an_owner(
+            &json!({ "collection": { "owner_person_id": "" } })
+        ));
+        assert!(!names_an_owner(
+            &json!({ "collection": { "owner_person_id": null } })
+        ));
+        assert!(!names_an_owner(&json!({ "collection": {} })));
+        assert!(!names_an_owner(
+            &json!({ "person": { "owner_person_id": "p" } })
+        ));
+        assert!(!names_an_owner(
+            &json!({ "sync-collection": { "owner_person_id": "p" } })
+        ));
     }
 
     #[test]
     fn the_writers_hold_the_vocabulary_and_the_readers_ignore_unusable_values() {
-        use serde_json::json;
         let base = json!({ "person": { "first_name": "Ada" } });
         for ok in ["local", "bound"] {
             let p = with_auth_status(&base, ok).unwrap();
@@ -653,63 +638,15 @@ mod tests {
         );
     }
 
-    /// The move off the subtypes digests as it did before: a node stored with only an
-    /// empty subtype bucket (digest of `{}` under the old rule) and one that also held an
-    /// empty core bucket (digest of `{"collection":{}}`) keep their digests when the
-    /// bucket is retired, though the write has to add the empty core bucket to the first.
+    /// A move off the subtype bucket retires it, and the digest of the node is unchanged by
+    /// the empty core bucket the write has to add.
     #[test]
-    fn retiring_a_bucket_keeps_the_digest_of_the_node() {
-        use serde_json::json;
-        // What the old code made of each stored shape.
-        let old_only_sub =
-            without_empty_subtype_buckets(&json!({ "sync-collection": {} })).into_owned();
-        assert_eq!(old_only_sub, json!({}));
-        let old_with_core =
-            without_empty_subtype_buckets(&json!({ "collection": {}, "sync-collection": {} }))
-                .into_owned();
-        assert_eq!(old_with_core, json!({ "collection": {} }));
-        // What the move writes for each.
+    fn retiring_a_bucket_marks_it_and_adds_the_core_bucket_when_missing() {
         let mut a = json!({});
-        retire_wire_buckets(&json!({ "sync-collection": {} }), &mut a);
+        retire_legacy_buckets(&json!({ "sync-collection": {} }), &mut a);
         assert_eq!(a, json!({ "collection": {}, "sync-collection": false }));
         let mut b = json!({ "collection": {} });
-        retire_wire_buckets(&json!({ "collection": {}, "sync-collection": {} }), &mut b);
+        retire_legacy_buckets(&json!({ "collection": {}, "sync-collection": {} }), &mut b);
         assert_eq!(b, json!({ "collection": {}, "sync-collection": null }));
-        assert_eq!(*without_empty_subtype_buckets(&a), old_only_sub);
-        assert_eq!(*without_empty_subtype_buckets(&b), old_with_core);
-        // Never sent to the workspace.
-        assert_eq!(*properties_to_wire(&a), json!({ "collection": {} }));
-    }
-
-    #[test]
-    fn a_row_in_either_shape_has_one_canonical_form_and_names_its_owner() {
-        let legacy = serde_json::json!({
-            "collection": { "description": "d" },
-            "sync-collection": { "owner_person_id": "p-1" }
-        });
-        let plugin =
-            serde_json::json!({ "collection": { "description": "d", "owner_person_id": "p-1" } });
-        assert_eq!(canonical_properties(&legacy), canonical_properties(&plugin));
-        assert_eq!(
-            canonical_properties(&canonical_properties(&plugin)),
-            canonical_properties(&plugin),
-            "idempotent"
-        );
-        // A retired mark and an empty bucket are not content in either shape.
-        let retired =
-            serde_json::json!({ "collection": { "description": "d" }, "sync-collection": null });
-        assert_eq!(
-            canonical_properties(&retired),
-            canonical_properties(&serde_json::json!({ "collection": { "description": "d" } }))
-        );
-        assert!(names_an_owner_on_wire(&legacy));
-        assert!(names_an_owner_on_wire(&plugin));
-        assert!(!names_an_owner_on_wire(&retired));
-        assert!(!names_an_owner_on_wire(
-            &serde_json::json!({ "collection": { "owner_person_id": null } })
-        ));
-        assert!(!names_an_owner_on_wire(
-            &serde_json::json!({ "person": { "owner_person_id": "p" } })
-        ));
     }
 }

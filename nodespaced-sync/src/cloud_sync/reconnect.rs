@@ -4605,8 +4605,7 @@ mod tests {
         format!("http://{addr}")
     }
 
-    /// A database with the Sync types registered (a `sync-collection` row can apply)
-    /// and its Sync state, both in `dir`.
+    /// A database with Sync's state fields declared and its Sync state, both in `dir`.
     async fn membership_fixture(
         dir: &std::path::Path,
         known: &[&str],
@@ -4635,20 +4634,18 @@ mod tests {
     const TYPED_COLLECTION: &str = "00000000-0000-4000-8000-0000000000e2";
     const FILED_NOTE: &str = "00000000-0000-4000-8000-0000000000e3";
 
-    /// Both cloud rows of the workspace's collections: one under the core name, one
-    /// under the Sync subtype name a typed device writes (ADR-083).
+    /// The cloud rows of two of the workspace's collections.
     fn mixed_collection_rows() -> Vec<(String, String)> {
         vec![
             (PLAIN_COLLECTION.into(), "collection".into()),
-            (TYPED_COLLECTION.into(), "sync-collection".into()),
+            (TYPED_COLLECTION.into(), "collection".into()),
         ]
     }
 
-    /// A known collection whose cloud row is typed `sync-collection` (renamed on a
-    /// typed device, or made on one) is still accessible, so the reconcile keeps it
-    /// and the notes under it on this device.
+    /// A known collection whose cloud row is typed `collection` is still accessible, so
+    /// the reconcile keeps it and the notes under it on this device.
     #[tokio::test]
-    async fn a_known_collection_typed_sync_collection_in_the_cloud_is_kept() {
+    async fn a_known_collection_that_is_still_accessible_is_kept() {
         let cloud = spawn_membership_cloud(
             mixed_collection_rows(),
             vec![PLAIN_COLLECTION.into(), TYPED_COLLECTION.into()],
@@ -4691,13 +4688,12 @@ mod tests {
         );
     }
 
-    /// A collection gained while offline whose cloud row is typed `sync-collection` is
-    /// caught up: the notes filed into it before the gain (below the cursor) arrive.
+    /// A collection gained while offline is caught up: the notes filed into it before the gain (below the cursor) arrive.
     #[tokio::test]
-    async fn a_gained_collection_typed_sync_collection_in_the_cloud_is_caught_up() {
+    async fn a_gained_collection_is_caught_up() {
         let rows = vec![
             serde_json::json!({
-                "id": TYPED_COLLECTION, "node_type": "sync-collection", "content": "Team",
+                "id": TYPED_COLLECTION, "node_type": "collection", "content": "Team",
                 "properties": {}, "version": 1, "modified_at": "2026-01-01T00:00:00Z",
                 "sync_seq": 3, "is_deleted": false
             }),
@@ -5688,7 +5684,7 @@ mod tests {
         private_row(&ns, OTHERS_PRIVATE, OTHER).await;
         let rows = vec![
             (coll(1), "collection".to_string()),
-            (OTHERS_PRIVATE.to_string(), "sync-collection".to_string()),
+            (OTHERS_PRIVATE.to_string(), "collection".to_string()),
         ];
         let cloud = spawn_membership_cloud(rows, colls(&[1]), vec![], vec![]).await;
 

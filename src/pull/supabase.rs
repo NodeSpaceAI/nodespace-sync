@@ -76,17 +76,17 @@ impl SupabaseNode {
     /// computed by `NodeService` from the relationship table, not the node row,
     /// so they're left empty (same as the SurrealDB path).
     ///
-    /// The node is the way a device holds the row (sync#992): the workspace's
-    /// `sync-person` / `sync-collection` is the core type, and the field of its bucket
-    /// is the state field of the core type's bucket.
+    /// The wire and a device hold a row the same way, so nothing is converted. A row in a
+    /// retired shape ([`crate::node_kinds::retired_shape`]) is never turned into a node:
+    /// the apply path sets it aside first.
     pub fn to_core_node(&self) -> Node {
         // TEXT id columns: `nodes.id` IS the local id (date page `2026-06-08`,
         // core-schema slug, or UUID) — no `__sym_id` restore (ADR-037).
-        let properties = crate::node_kinds::properties_from_wire(&self.properties).into_owned();
+        let properties = self.properties.clone();
         let id = self.id.clone();
         Node {
             id,
-            node_type: crate::node_kinds::base_kind(&self.node_type).to_string(),
+            node_type: self.node_type.clone(),
             content: self.content.clone(),
             version: self.version,
             created_at: self.created_at,
@@ -180,24 +180,19 @@ impl RemoteApply {
     /// Does this change concern the member's private collection (`own`, when known): the
     /// row itself, or an edge with it at either end? A node row that names an owner counts
     /// too, whatever its id: that owner marker is what makes a collection private. The
-    /// owner is read in either shape the workspace can hold: the `owner_person_id` of the
-    /// `sync-collection` field group, or the `owner_person_id` key of the
-    /// `collection` bucket (present and not JSON null). A typed collection with an empty or ownerless group is an ordinary shared
-    /// collection and is applied. A local store that does not register the
-    /// sync-collection type cannot hold it, so such a row is never applied (the owner's
-    /// chats are filed into the collection in the cloud only). An id-only edge delete
-    /// names no endpoint and never matches here.
+    /// owner is the `owner_person_id` key of the `collection` bucket (present and not JSON
+    /// null). A collection with no owner key is an ordinary shared collection and is
+    /// applied. An id-only edge delete names no endpoint and never matches here.
     ///
-    /// The owner test mirrors the cloud exactly: tenant-schema.sql calls a collection
-    /// private when `properties->'sync-collection'->>'owner_person_id' IS NOT NULL`
-    /// (lines 348, 393, 483, 1356, 2550 and 2599). `->>` is NULL for a missing key and for
-    /// JSON null and non-NULL for anything else, a blank string included. A looser test
-    /// here would apply a row the cloud already treats as private.
+    /// The owner test mirrors the cloud exactly: the tenant schema calls a collection
+    /// private when `properties->'collection'->>'owner_person_id' IS NOT NULL`. `->>` is
+    /// NULL for a missing key and for JSON null and non-NULL for anything else, a blank
+    /// string included. A looser test here would apply a row the cloud already treats as
+    /// private.
     pub fn concerns_private_collection(&self, own: Option<&str>) -> bool {
         match self {
             RemoteApply::NodeUpsert { node } => {
-                own == Some(node.id.as_str())
-                    || crate::node_kinds::names_an_owner_on_wire(&node.properties)
+                own == Some(node.id.as_str()) || crate::node_kinds::names_an_owner(&node.properties)
             }
             RemoteApply::NodeDelete { id } => own == Some(id.as_str()),
             RemoteApply::RelUpsert { rel } | RemoteApply::RelDelete { rel } => {
@@ -734,53 +729,57 @@ mod tests {
         map_change(&c).unwrap().unwrap()
     }
 
-    /// A pulled collection row becomes a device `collection` whichever of the two wire
-    /// names it carries.
-    #[test]
-    fn both_collection_wire_names_are_pulled_as_a_device_collection() {
-        for wire_name in ["sync-collection", "collection"] {
-            let c = change(
-                "nodes",
-                "INSERT",
-                json!({ "id": "n1", "node_type": wire_name, "content": "", "version": 1,
-                        "properties": { "sync-collection": { "owner_person_id": "p-1" } } }),
-                Value::Null,
-            );
-            let RemoteApply::NodeUpsert { node } = c else {
-                panic!("not an upsert");
-            };
-            let core = node.to_core_node();
-            assert_eq!(core.node_type, "collection", "{wire_name}");
-            assert_eq!(
-                core.properties["collection"]["owner_person_id"], "p-1",
-                "{wire_name}"
-            );
-        }
+    fn owner_row(ty: &str, props: Value) -> RemoteApply {
+        change(
+            "nodes",
+            "INSERT",
+            json!({ "id": "n1", "node_type": ty, "content": "", "version": 1, "properties": props }),
+            Value::Null,
+        )
     }
 
-    /// Only a `sync-collection` group with a non-null `owner_person_id` makes a row a
-    /// private collection, as in the cloud: the empty group every typed collection
-    /// carries does not, nor does a missing or null owner; the member's own collection
-    /// matches by id.
+    /// A pulled collection row is a device `collection` as it came, owner included.
+    #[test]
+    fn a_pulled_collection_row_is_a_device_collection_as_it_came() {
+        let RemoteApply::NodeUpsert { node } = owner_row(
+            "collection",
+            json!({ "collection": { "description": "d", "owner_person_id": "p-1" } }),
+        ) else {
+            panic!("not an upsert");
+        };
+        let core = node.to_core_node();
+        assert_eq!(core.node_type, "collection");
+        assert_eq!(
+            core.properties,
+            json!({ "collection": { "description": "d", "owner_person_id": "p-1" } })
+        );
+        let person = SupabaseNode {
+            node_type: "person".into(),
+            properties: json!({ "person": { "auth_status": "bound" } }),
+            ..(*node).clone()
+        }
+        .to_core_node();
+        assert_eq!(person.properties["person"]["auth_status"], "bound");
+    }
+
+    /// Only an `owner_person_id` in the `collection` bucket that is not JSON null makes a
+    /// row a private collection, as in the cloud; the member's own collection matches by id.
     #[test]
     fn only_an_owner_marker_makes_a_row_private() {
-        let node = |props: Value| {
-            change(
-                "nodes",
-                "INSERT",
-                json!({ "id": "n1", "node_type": "sync-collection", "content": "", "version": 1, "properties": props }),
-                Value::Null,
-            )
-        };
-        let private = |props: Value| node(props).concerns_private_collection(Some("mine"));
-        assert!(!private(json!({ "collection": {}, "sync-collection": {} })));
-        assert!(!private(json!({ "sync-collection": {} })));
+        let private =
+            |props: Value| owner_row("collection", props).concerns_private_collection(Some("mine"));
+        assert!(!private(json!({ "collection": {} })));
         assert!(!private(
-            json!({ "sync-collection": { "owner_person_id": null } })
+            json!({ "collection": { "owner_person_id": null } })
         ));
+        assert!(!private(json!({ "collection": { "description": "d" } })));
+        assert!(!private(json!({ "collection": "x" })));
+        assert!(!private(json!({ "person": { "owner_person_id": "x" } })));
+        assert!(!private(json!({})));
         // The cloud's `->>` is non-NULL for a blank string, a number, a bool or an object:
         // private there, so private here.
         for owner in [
+            json!("someone"),
             json!(""),
             json!("  "),
             json!(7),
@@ -788,157 +787,18 @@ mod tests {
             json!({"a": 1}),
         ] {
             assert!(
-                private(json!({ "sync-collection": { "owner_person_id": owner } })),
+                private(json!({ "collection": { "owner_person_id": owner } })),
                 "{owner}"
             );
         }
-        assert!(!private(json!({ "sync-collection": "x" })));
-        assert!(!private(json!({})));
-        assert!(private(
-            json!({ "sync-collection": { "owner_person_id": "someone" } })
-        ));
-        assert!(
-            node(json!({ "sync-collection": { "owner_person_id": "p" } }))
-                .concerns_private_collection(None)
-        );
-        let own = change(
-            "nodes",
-            "INSERT",
-            json!({ "id": "mine", "node_type": "sync-collection", "content": "", "version": 1, "properties": {} }),
-            Value::Null,
-        );
-        assert!(own.concerns_private_collection(Some("mine")));
-        assert!(!own.concerns_private_collection(Some("other")));
-    }
-
-    /// A workspace that reads the shape a device holds names a private collection's owner
-    /// as a state field of the `collection` bucket. The row is as private as one that
-    /// names it in the legacy bucket: an admin can read another member's private row, and
-    /// applying it here would show it on this device.
-    #[test]
-    fn an_owner_in_either_shape_makes_a_row_private() {
-        let node = |ty: &str, props: Value| {
-            change(
-                "nodes",
-                "INSERT",
-                json!({ "id": "n1", "node_type": ty, "content": "", "version": 1, "properties": props }),
-                Value::Null,
-            )
-        };
-        for ty in ["collection", "sync-collection"] {
-            let private = |props: Value| node(ty, props).concerns_private_collection(Some("mine"));
-            assert!(private(
-                json!({ "collection": { "owner_person_id": "someone" } })
-            ));
-            // The same test as the cloud's: any value but JSON null names an owner.
-            for owner in [json!(""), json!("  "), json!(7), json!(true)] {
-                assert!(
-                    private(json!({ "collection": { "owner_person_id": owner } })),
-                    "{ty} {owner}"
-                );
-            }
-            assert!(!private(
-                json!({ "collection": { "owner_person_id": null } })
-            ));
-            assert!(!private(json!({ "collection": { "description": "d" } })));
-            assert!(!private(json!({ "collection": "x" })));
-            assert!(!private(json!({ "person": { "owner_person_id": "x" } })));
-            assert!(private(
-                json!({ "sync-collection": { "owner_person_id": "someone" } })
-            ));
-        }
-    }
-
-    /// A private collection pulled from a workspace at wire level 1 (the `sync-collection`
-    /// bucket), 2 (the prefixed key of migration 33) or 3 (the bare key) is private in every
-    /// one of them and lands on the device with the owner under the bare key, so a cloud
-    /// that still holds the previous spelling never makes a private collection read as open.
-    #[test]
-    fn a_private_collection_is_private_and_lands_bare_at_wire_levels_1_2_and_3() {
-        let shapes = [
-            (
-                1,
-                "sync-collection",
-                json!({ "sync-collection": { "owner_person_id": "p-1" } }),
-            ),
-            (
-                2,
-                "collection",
-                json!({ "collection": { "plugin:owner_person_id": "p-1" } }),
-            ),
-            (
-                3,
-                "collection",
-                json!({ "collection": { "owner_person_id": "p-1" } }),
-            ),
-        ];
-        for (level, ty, props) in shapes {
-            let change = change(
-                "nodes",
-                "INSERT",
-                json!({ "id": "c1", "node_type": ty, "content": "Mine", "version": 1, "properties": props }),
-                Value::Null,
-            );
-            assert!(
-                change.concerns_private_collection(Some("mine")),
-                "level {level}"
-            );
-            let RemoteApply::NodeUpsert { node } = &change else {
-                panic!("a node upsert")
-            };
-            let core = node.to_core_node();
-            assert_eq!(core.node_type, "collection", "level {level}");
-            assert_eq!(
-                crate::node_kinds::owner_person_id_of(&core.properties),
-                Some("p-1"),
-                "level {level}"
-            );
-            assert!(
-                !core.properties["collection"]
-                    .as_object()
-                    .unwrap()
-                    .contains_key("plugin:owner_person_id"),
-                "level {level}: the prefixed key is not kept"
-            );
-        }
-    }
-
-    /// A cloud row converts to the same device node whichever shape the workspace holds
-    /// it in.
-    #[test]
-    fn a_cloud_row_in_either_shape_is_the_same_device_node() {
-        let row = |ty: &str, props: Value| SupabaseNode {
-            id: "c1".into(),
-            node_type: ty.into(),
-            content: "Mine".into(),
-            version: 3,
-            created_at: chrono::Utc::now(),
-            modified_at: chrono::Utc::now(),
-            properties: props,
-            title: None,
-            lifecycle_status: "active".into(),
-            sync_seq: 1,
-            is_deleted: false,
-        };
-        let legacy = row(
-            "sync-collection",
-            json!({ "collection": { "description": "d" }, "sync-collection": { "owner_person_id": "p-1" } }),
-        )
-        .to_core_node();
-        let plugin = row(
+        assert!(owner_row(
             "collection",
-            json!({ "collection": { "description": "d", "owner_person_id": "p-1" } }),
+            json!({ "collection": { "owner_person_id": "p" } })
         )
-        .to_core_node();
-        assert_eq!(legacy.node_type, "collection");
-        assert_eq!(plugin.node_type, "collection");
-        assert_eq!(legacy.properties, plugin.properties);
-        assert_eq!(
-            plugin.properties,
-            json!({ "collection": { "description": "d", "owner_person_id": "p-1" } })
-        );
-        let person = row("person", json!({ "person": { "auth_status": "bound" } })).to_core_node();
-        assert_eq!(person.properties["person"]["auth_status"], "bound");
+        .concerns_private_collection(None));
+        let own = owner_row("collection", json!({}));
+        assert!(own.concerns_private_collection(Some("n1")));
+        assert!(!own.concerns_private_collection(Some("other")));
     }
 
     /// A change on the settings node, or on a `has_role` edge or an edge with the
@@ -995,11 +855,10 @@ mod tests {
         assert!(!RemoteApply::RelDeleteById { id: "e1".into() }.touches_device_local_state());
     }
 
-    /// A row of the workspace is read into the node a device holds (sync#992): its
-    /// subtype name is the core type, and the field of its subtype bucket is the
-    /// state field of the core bucket.
+    /// A row of the workspace is read into the node a device holds, unchanged: the wire and
+    /// a device hold a person and a collection the same way.
     #[test]
-    fn a_workspace_row_is_read_as_the_core_type_with_plugin_keys() {
+    fn a_workspace_row_is_read_as_it_came() {
         let node = |node_type: &str, props: Value| {
             serde_json::from_value::<SupabaseNode>(json!({
                 "id": "n1", "node_type": node_type, "content": "c", "version": 1, "properties": props
@@ -1008,18 +867,15 @@ mod tests {
             .to_core_node()
         };
         let coll = node(
-            "sync-collection",
-            json!({ "collection": { "description": "d" }, "sync-collection": { "owner_person_id": "p-1", "k": 1 } }),
+            "collection",
+            json!({ "collection": { "description": "d", "owner_person_id": "p-1" } }),
         );
         assert_eq!(coll.node_type, "collection");
         assert_eq!(
             coll.properties,
             json!({ "collection": { "description": "d", "owner_person_id": "p-1" } })
         );
-        let person = node(
-            "person",
-            json!({ "sync-person": { "auth_status": "bound" } }),
-        );
+        let person = node("person", json!({ "person": { "auth_status": "bound" } }));
         assert_eq!(person.node_type, "person");
         assert_eq!(
             person.properties,
