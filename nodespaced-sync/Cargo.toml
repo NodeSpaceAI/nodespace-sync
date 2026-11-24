@@ -1,6 +1,6 @@
 [package]
 name = "nodespaced-sync"
-version = "0.1.7"
+version = "0.1.8"
 edition = "2021"
 description = "NodeSpace Sync daemon: composes nodespace-daemon (community) with CloudSyncService"
 publish = false
