@@ -5114,6 +5114,21 @@ mod tests {
         })
     }
 
+    /// The answer to the conflict probe (`GET /nodes?id=eq.…`): the row as the cloud holds it,
+    /// at `version`, with the content columns the probe selects.
+    fn probe_body(version: i64, node_type: &str, properties: Value) -> String {
+        json!([{
+            "version": version,
+            "modified_at": "2020-01-01T00:00:00Z",
+            "is_deleted": false,
+            "content": "x",
+            "properties": properties,
+            "node_type": node_type,
+            "lifecycle_status": "active",
+        }])
+        .to_string()
+    }
+
     fn member_edge() -> Value {
         json!({
             "id": "e1", "in_node": "c1", "out_node": "n1", "relationship_type": "member_of",
@@ -5131,6 +5146,11 @@ mod tests {
             "/rest/v1/rpc/insert_node_with_member_of"
             | "/rest/v1/nodes"
             | "/rest/v1/relationships" => (201, String::new()),
+            // The conflict probe selects columns; the PATCH carries the OCC filter instead.
+            p if p.starts_with("/rest/v1/nodes") && p.contains("select=") => (
+                200,
+                probe_body(1, "collection", owner_row()["properties"].clone()),
+            ),
             p if p.starts_with("/rest/v1/nodes") => (200, r#"[{"version":2}]"#.to_string()),
             _ => (500, format!("unexpected request: {path}")),
         });
@@ -5461,8 +5481,12 @@ mod tests {
             ),
         ];
         for (ty, props) in held {
-            let script: Arc<test_server::Script> = Arc::new(|_, path| match path {
+            let script: Arc<test_server::Script> = Arc::new(move |_, path| match path {
                 "/rest/v1/nodes" => (201, String::new()),
+                // The conflict probe selects columns; the PATCH carries the OCC filter instead.
+                p if p.starts_with("/rest/v1/nodes") && p.contains("select=") => {
+                    (200, probe_body(1, ty, json!({})))
+                }
                 p if p.starts_with("/rest/v1/nodes") => (200, r#"[{"version":2}]"#.to_string()),
                 _ => (500, format!("unexpected request: {path}")),
             });
