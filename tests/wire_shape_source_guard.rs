@@ -522,7 +522,7 @@ fn the_scan_goes_past_the_first_test_module_and_knows_every_test_module() {
 /// test module.
 #[test]
 fn braces_in_strings_and_comments_do_not_move_the_test_module_boundary() {
-    let src = concat!(
+    let src = [
         "#[cfg(test)]\n",
         "mod tests {\n",
         "    const A: &str = \"}\";\n",
@@ -533,9 +533,10 @@ fn braces_in_strings_and_comments_do_not_move_the_test_module_boundary() {
         "    const D: &str = \"sync-person\";\n",
         "}\n",
         "const E: &str = \"sync-person\";\n",
-    );
+    ]
+    .concat();
     assert_eq!(
-        name_lines(src)
+        name_lines(&src)
             .into_iter()
             .map(|(n, _, t)| (n, t))
             .collect::<Vec<_>>(),
