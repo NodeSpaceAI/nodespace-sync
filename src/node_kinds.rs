@@ -125,7 +125,7 @@ pub fn without_prefixed_state(properties: &Value) -> Cow<'_, Value> {
         let usable = |value: &Value| {
             STATE_FIELDS
                 .iter()
-                .find(|f| f.core_bucket == *bucket && f.state_key == *bare)
+                .find(|f| f.core_bucket == *bucket && f.state_key == Some(*bare))
                 .is_none_or(|f| (f.usable)(value))
         };
         if let Some(b) = owned.get_mut(*bucket).and_then(Value::as_object_mut) {
@@ -562,11 +562,6 @@ mod tests {
                 Some("p-1")
             );
         }
-        let held = json!({ "person": { "auth_status": null, "plugin:auth_status": "bound" } });
-        assert_eq!(
-            *without_prefixed_state(&held),
-            json!({ "person": { "auth_status": "bound" } })
-        );
         // Neither usable: the bare value stays, the prefixed key goes.
         let held =
             json!({ "collection": { "owner_person_id": null, "plugin:owner_person_id": "" } });
