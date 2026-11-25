@@ -46,7 +46,7 @@ skill installer come from the release named by `CORE_RELEASE` while the pin is n
 
 `bun run test:ui-browser` renders the real Sync Svelte components (`app/frontend`) in headless Chromium and
 walks the user journeys with screenshots: signed out, sign-in, bound workspace and role, the first-sync
-confirmation, People (add, remove, role change, refusals), conflict toast, suspended, removed, uninstall.
+confirmation (shown while a bound database has not confirmed; a database created by the sign-in skips it), People (add, remove, role change, refusals), conflict toast, suspended, removed, uninstall.
 It asserts visible text, disabled states and that a destructive action does nothing before its
 confirmation.
 
