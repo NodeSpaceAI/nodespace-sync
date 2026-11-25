@@ -108,7 +108,8 @@ const PREFIXED_STATE: [(&str, &str, &str); 1] =
     [(COLLECTION, "plugin:owner_person_id", OWNER_PERSON_ID)];
 
 /// `properties` with a prefixed state key moved to its bare name in the same bucket (the
-/// bare key wins when both are present). Borrowed when there is none.
+/// bare key wins when both are present, unless only the prefixed one is usable). Borrowed when
+/// there is none.
 pub fn without_prefixed_state(properties: &Value) -> Cow<'_, Value> {
     let has = |(bucket, old, _): &(&str, &str, &str)| {
         properties
@@ -121,9 +122,22 @@ pub fn without_prefixed_state(properties: &Value) -> Cow<'_, Value> {
     }
     let mut owned = properties.clone();
     for (bucket, old, bare) in PREFIXED_STATE.iter().filter(|e| has(e)) {
+        let usable = |value: &Value| {
+            STATE_FIELDS
+                .iter()
+                .find(|f| f.core_bucket == *bucket && f.state_key == *bare)
+                .is_none_or(|f| (f.usable)(value))
+        };
         if let Some(b) = owned.get_mut(*bucket).and_then(Value::as_object_mut) {
             if let Some(value) = b.remove(*old) {
-                b.entry(bare.to_string()).or_insert(value);
+                // The bare key wins, unless it is unusable (null, empty) and the prefixed one
+                // is not: a usable value is never replaced by an unusable one.
+                let keep_bare = b
+                    .get(*bare)
+                    .is_some_and(|bare_value| usable(bare_value) || !usable(&value));
+                if !keep_bare {
+                    b.insert(bare.to_string(), value);
+                }
             }
         }
     }
@@ -526,6 +540,52 @@ mod tests {
         assert_eq!(
             without_prefixed_state(&both)["collection"]["owner_person_id"],
             "new"
+        );
+    }
+
+    /// A bare key that cannot be used (null, empty, a blank string, a status outside the
+    /// vocabulary) does not hide a usable prefixed one; two unusable values keep the bare
+    /// one, and a usable bare value is never replaced.
+    #[test]
+    fn a_usable_prefixed_value_wins_over_an_unusable_bare_one() {
+        for unusable in [json!(null), json!(""), json!("  "), json!(3)] {
+            let held = json!({
+                "collection": { "owner_person_id": unusable, "plugin:owner_person_id": "p-1" }
+            });
+            assert_eq!(
+                *without_prefixed_state(&held),
+                json!({ "collection": { "owner_person_id": "p-1" } }),
+                "{unusable}"
+            );
+            assert_eq!(
+                owner_person_id_of(&without_prefixed_state(&held)),
+                Some("p-1")
+            );
+        }
+        let held = json!({ "person": { "auth_status": null, "plugin:auth_status": "bound" } });
+        assert_eq!(
+            *without_prefixed_state(&held),
+            json!({ "person": { "auth_status": "bound" } })
+        );
+        // Neither usable: the bare value stays, the prefixed key goes.
+        let held =
+            json!({ "collection": { "owner_person_id": null, "plugin:owner_person_id": "" } });
+        assert_eq!(
+            *without_prefixed_state(&held),
+            json!({ "collection": { "owner_person_id": null } })
+        );
+        // A usable bare value stays whatever the prefixed one holds.
+        let held =
+            json!({ "collection": { "owner_person_id": "new", "plugin:owner_person_id": "old" } });
+        assert_eq!(
+            *without_prefixed_state(&held),
+            json!({ "collection": { "owner_person_id": "new" } })
+        );
+        // No bare key: the prefixed value moves, usable or not.
+        let held = json!({ "collection": { "plugin:owner_person_id": "p-2" } });
+        assert_eq!(
+            *without_prefixed_state(&held),
+            json!({ "collection": { "owner_person_id": "p-2" } })
         );
     }
 
