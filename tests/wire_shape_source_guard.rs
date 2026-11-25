@@ -526,7 +526,7 @@ fn braces_in_strings_and_comments_do_not_move_the_test_module_boundary() {
         "#[cfg(test)]\n",
         "mod tests {\n",
         "    const A: &str = \"}\";\n",
-        "    const B: &str = r#\"} }\"#;\n",
+        "    const B: &str = r#\"x\"} y\"#;\n",
         "    const C: char = '}';\n",
         "    // }\n",
         "    /* } */\n",
