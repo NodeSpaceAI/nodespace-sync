@@ -126,25 +126,26 @@ The daemon composes core through `DaemonExtensions` (`nodespaced-sync/src/sync_s
 - The settings node and its `has_role` edge never leave the device: `nodespace_sync::device_local`
   defines the rule, and every push and pull path asks it.
 
-### Person and collection state is two declared `system` custom fields on core's types (ADR-112 section 12)
+### Collection state is one declared `system` custom field on core's `collection` (ADR-112 section 12)
 
 A person is a `person` and a collection is a `collection`, bound or not; binding retypes nothing. Sync's
-per-node state is declared on core's own schemas, in `custom_fields` with `protection: system`, and stored
-under the bare names in the core type's own bucket: `auth_status` (enum `local`/`bound`) in
-`properties.person` and `owner_person_id` in `properties.collection`. No prefixed key exists anywhere.
+per-node state is declared on core's own schema, in `custom_fields` with `protection: system`, and stored
+under the bare name in the core type's own bucket: `owner_person_id` in `properties.collection`. No prefixed key
+exists anywhere. A person carries no Sync state (the bound person is recorded in Sync's own state file); the
+`auth_status` an earlier build kept on a person is dead and is neither pushed nor applied from a peer's row
+(`node_kinds::without_dead_person_state`).
 
 - **Declared at bind.** The first Sync write (`sync_settings::write_fields_once`, the one that adds `sync` to
   `required_extensions`) calls `sync_types::declare_state_fields` BEFORE it retypes the settings node, through core's
-  `schema::declare_system_custom_fields`. A name the database already declares on either type is refused by core;
+  `schema::declare_system_custom_fields`. A name the database already declares on `collection` is refused by core;
   the error names it, the write fails, and the database stays unbound. Declaring again is a no-op. Nothing removes
   the declarations (binding is one-way).
 - **A database an earlier build already bound** never goes through that first write, so the session start
   (`sync_types::prepare_database`, called by the orchestrator and by the daemon for its default database) does the
   same work for any database whose settings node is already `sync-database-settings`: it adds the settings fields
-  the older schema lacks (`db_stamp`, `db_generation`), declares the two state fields (idempotent), and moves the
+  the older schema lacks (`db_stamp`, `db_generation`), declares the state field (idempotent), and moves the
   values the build before ADR-112 stored under the prefixed keys to the bare keys (the old key is only ever read,
-  in `node_kinds::without_prefixed_state`). Both type declarations are checked first (`check_state_fields`):
-  both or neither. When it cannot (a name clash) the session does NOT carry on: it logs an error, shows the error
+  in `node_kinds::without_prefixed_state`). The declaration is checked first (`check_state_fields`). When it cannot (a name clash) the session does NOT carry on: it logs an error, shows the error
   pill with the reason and parks. `db_stamp`/`db_generation` stay `user` fields: the extension path for `system`
   declarations exists for core types only, and `update_schema` refuses a `system` field.
 - **Wire level.** The wire has one shape, the bare one: types `person` and `collection`, Sync's state under its bare

@@ -806,10 +806,10 @@ mod tests {
         );
     }
 
-    /// The first Sync write declares Sync's two `system` fields on person and collection, in the
-    /// same step that adds `sync` to `required_extensions`.
+    /// The first Sync write declares Sync's `system` field on collection (and nothing on
+    /// person), in the same step that adds `sync` to `required_extensions`.
     #[tokio::test]
-    async fn the_first_write_declares_the_person_and_collection_fields() {
+    async fn the_first_write_declares_the_collection_field_only() {
         let dir = tempfile::tempdir().unwrap();
         let ns = node_service(dir.path().join("db")).await;
         for schema in ["person", "collection"] {
@@ -819,14 +819,7 @@ mod tests {
         set_sync_enabled(&ns, true).await.unwrap();
         let person = ns.get_schema_node("person").await.unwrap().unwrap();
         let collection = ns.get_schema_node("collection").await.unwrap().unwrap();
-        assert_eq!(
-            person
-                .custom_fields
-                .iter()
-                .map(|f| f.name.as_str())
-                .collect::<Vec<_>>(),
-            ["auth_status"]
-        );
+        assert!(person.custom_fields.is_empty(), "a person declares nothing");
         assert_eq!(
             collection
                 .custom_fields
@@ -836,17 +829,16 @@ mod tests {
             ["owner_person_id"]
         );
         assert!(
-            person
+            collection
                 .custom_fields
                 .iter()
-                .chain(&collection.custom_fields)
                 .all(|f| f.protection
                     == nodespace_core::models::schema::SchemaProtectionLevel::System)
         );
         // A second write declares nothing again.
         set_sync_enabled(&ns, false).await.unwrap();
         assert_eq!(
-            ns.get_schema_node("person")
+            ns.get_schema_node("collection")
                 .await
                 .unwrap()
                 .unwrap()
@@ -856,12 +848,12 @@ mod tests {
         );
     }
 
-    /// A database that already declares either name is not taken over: the write fails with the
+    /// A database that already declares the name is not taken over: the write fails with the
     /// clash reported, and the settings node is untouched (still a plain `database-settings`
     /// node that requires no extension), so the database stays unbound.
     #[tokio::test]
     async fn a_name_clash_refuses_the_bind_and_leaves_the_database_unbound() {
-        for (schema, name) in [("person", "auth_status"), ("collection", "owner_person_id")] {
+        for (schema, name) in [("collection", "owner_person_id")] {
             let dir = tempfile::tempdir().unwrap();
             let ns = node_service(dir.path().join("db")).await;
             nodespace_core::schema::handle_update_schema(
