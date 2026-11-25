@@ -5407,6 +5407,8 @@ mod tests {
                 "properties": { "sync-person": { "auth_status": "bound" } } }),
             json!({ "id": "c1", "node_type": "collection", "content": "", "version": 1,
                 "properties": { "collection": { "plugin:owner_person_id": "p-1" } } }),
+            json!({ "id": "p1", "node_type": "person", "content": "", "version": 1,
+                "properties": { "person": { "plugin:auth_status": "bound" } } }),
         ];
         for row in &rows {
             let err = writer.insert_node("jwt", row, 1).await.unwrap_err();

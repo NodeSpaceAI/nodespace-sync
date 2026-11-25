@@ -725,6 +725,20 @@ mod tests {
         );
     }
 
+    /// A user's own `auth_status` field on a person comes through a pull as it is.
+    #[test]
+    fn a_pulled_person_row_keeps_a_users_own_auth_status() {
+        let row = serde_json::from_value::<SupabaseNode>(json!({
+            "id": "p1", "node_type": "person", "content": "", "version": 1,
+            "properties": { "person": { "first_name": "Ada", "auth_status": "on leave" } }
+        }))
+        .unwrap();
+        assert_eq!(
+            row.to_core_node().properties,
+            json!({ "person": { "first_name": "Ada", "auth_status": "on leave" } })
+        );
+    }
+
     fn node_change(kind: &str, record: Value, old: Value) -> PostgresChange {
         PostgresChange {
             schema: "tenant_demo".into(),

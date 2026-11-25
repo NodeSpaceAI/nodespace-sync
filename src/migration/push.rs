@@ -825,6 +825,26 @@ mod tests {
         }
     }
 
+    /// A user may declare a field named `auth_status` on `person`: its value is theirs and is
+    /// sent as it is, whatever the value (only the retired `local` / `bound` and the prefixed
+    /// key are dropped).
+    #[test]
+    fn node_row_sends_a_users_own_auth_status_field() {
+        for mine in [json!("on leave"), json!(""), json!(3), json!(null)] {
+            let node = Node::new_with_id(
+                "p1".into(),
+                "person".into(),
+                String::new(),
+                json!({ "person": { "first_name": "Ada", "auth_status": mine } }),
+            );
+            let row = node_row(&node);
+            assert_eq!(
+                row["properties"],
+                json!({ "person": { "first_name": "Ada", "auth_status": mine } })
+            );
+        }
+    }
+
     /// Core cannot remove a stored key, so a node whose state was moved to its bare key
     /// still holds the prefixed one beside it, and a node of a database not yet moved holds
     /// only the prefixed one. Either way the row built for the wire carries the bare key

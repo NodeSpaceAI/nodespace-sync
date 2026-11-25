@@ -16211,6 +16211,56 @@ mod tests {
         }
     }
 
+    /// A person type with a field of the user's named `auth_status`: a pulled row carries its
+    /// value in, and a later pulled row that does not mention the key leaves the local value
+    /// alone (core merges a property write into the stored properties).
+    #[tokio::test]
+    async fn a_users_own_auth_status_field_on_a_person_survives_pulls() {
+        let (ns, _dir) = bound_ns().await;
+        nodespace_core::schema::handle_update_schema(
+            &ns,
+            serde_json::json!({
+                "schema_id": "person",
+                "add_fields": [{ "name": "auth_status", "type": "text" }]
+            }),
+        )
+        .await
+        .expect("a user may add a field of that name");
+        let id = ns
+            .create_node(Node::new(
+                "person".into(),
+                String::new(),
+                serde_json::json!({ "person": { "first_name": "Ada", "auth_status": "mine" } }),
+            ))
+            .await
+            .unwrap();
+        // A peer's row with its own value, as the pull builds the node.
+        let theirs: nodespace_sync::pull::supabase::SupabaseNode =
+            serde_json::from_value(serde_json::json!({
+                "id": id, "node_type": "person", "content": "", "version": 9,
+                "properties": { "person": { "first_name": "Ada", "auth_status": "theirs" } }
+            }))
+            .unwrap();
+        apply_node_upsert(&ns, &id, &theirs.to_core_node(), 9, None)
+            .await
+            .unwrap();
+        let n = ns.get_node(&id).await.unwrap().unwrap();
+        assert_eq!(n.properties["person"]["auth_status"], "theirs");
+        // A later row that does not mention the key does not erase it.
+        let without: nodespace_sync::pull::supabase::SupabaseNode =
+            serde_json::from_value(serde_json::json!({
+                "id": id, "node_type": "person", "content": "", "version": 10,
+                "properties": { "person": { "first_name": "Renamed" } }
+            }))
+            .unwrap();
+        apply_node_upsert(&ns, &id, &without.to_core_node(), 10, None)
+            .await
+            .unwrap();
+        let n = ns.get_node(&id).await.unwrap().unwrap();
+        assert_eq!(n.properties["person"]["first_name"], "Renamed");
+        assert_eq!(n.properties["person"]["auth_status"], "theirs");
+    }
+
     /// The database as a bound one is: Sync's `system` field is declared.
     async fn bound_ns() -> (Arc<NodeService>, tempfile::TempDir) {
         let (ns, dir) = unbound_ns().await;
@@ -17511,6 +17561,11 @@ mod tests {
                 "plugin owner key",
                 "collection",
                 serde_json::json!({ "collection": { "plugin:owner_person_id": "p-1" } }),
+            ),
+            (
+                "plugin status key",
+                "person",
+                serde_json::json!({ "person": { "plugin:auth_status": "bound" } }),
             ),
         ];
         let (apply, _dir) = parked_apply().await;

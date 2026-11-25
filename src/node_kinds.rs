@@ -140,24 +140,34 @@ pub fn holds_prefixed_state(properties: &Value) -> bool {
     })
 }
 
-/// `properties` without the `auth_status` an earlier build kept in a person's `person`
-/// bucket (bare or `plugin:` prefixed). Nothing reads it any more and no person type declares
-/// it, so it is neither pushed nor applied from a peer's row. Borrowed when there is none.
+/// The `plugin:`-prefixed spelling of a person's retired status key.
+const PREFIXED_PERSON_STATUS: &str = "plugin:auth_status";
+
+/// `properties` without the status an earlier build kept in a person's `person` bucket, which
+/// nothing reads any more, so it is neither pushed nor applied from a peer's row. Borrowed when
+/// there is none.
+///
+/// What counts as that status: the `plugin:`-prefixed key whatever it holds (no user field can
+/// carry a prefix), and the bare `auth_status` only while it holds one of the two values the
+/// retired state took (`local`, `bound`). A user may declare a field of that name on `person`;
+/// its value is theirs and travels like any field, so a bare `auth_status` holding anything else
+/// is left alone. The one collision this rule accepts: a user's own field holding exactly
+/// `local` or `bound` is not carried.
 pub fn without_dead_person_state(properties: &Value) -> Cow<'_, Value> {
-    const DEAD: [&str; 2] = ["auth_status", "plugin:auth_status"];
-    let has = |p: &Value| {
-        p.get(PERSON)
-            .and_then(Value::as_object)
-            .is_some_and(|b| DEAD.iter().any(|k| b.contains_key(*k)))
+    let is_dead = |key: &str, value: &Value| {
+        key == PREFIXED_PERSON_STATUS
+            || (key == "auth_status" && matches!(value.as_str(), Some("local" | "bound")))
     };
-    if !has(properties) {
+    let has = properties
+        .get(PERSON)
+        .and_then(Value::as_object)
+        .is_some_and(|b| b.iter().any(|(k, v)| is_dead(k, v)));
+    if !has {
         return Cow::Borrowed(properties);
     }
     let mut owned = properties.clone();
     if let Some(b) = owned.get_mut(PERSON).and_then(Value::as_object_mut) {
-        for k in DEAD {
-            b.remove(k);
-        }
+        b.retain(|k, v| !is_dead(k, v));
     }
     Cow::Owned(owned)
 }
@@ -197,7 +207,7 @@ pub fn retired_shape(node_type: &str, properties: &Value) -> Option<&'static str
     }) {
         return Some("a retired Sync subtype bucket");
     }
-    if holds_prefixed_key(properties) {
+    if holds_prefixed_key(properties) || holds_prefixed_person_status(properties) {
         return Some("a plugin-prefixed Sync state key");
     }
     None
@@ -229,6 +239,15 @@ fn holds_prefixed_key(properties: &Value) -> bool {
             .and_then(Value::as_object)
             .is_some_and(|b| b.contains_key(*old))
     })
+}
+
+/// Does a person's `person` bucket hold the retired `plugin:auth_status` key? The cloud refuses
+/// it, so a writer must never send it (see [`without_dead_person_state`] for the row builder).
+fn holds_prefixed_person_status(properties: &Value) -> bool {
+    properties
+        .get(PERSON)
+        .and_then(Value::as_object)
+        .is_some_and(|b| b.contains_key(PREFIXED_PERSON_STATUS))
 }
 
 /// Is `value` the mark of a retired bucket? `null`: the node held a core bucket already.
@@ -571,6 +590,19 @@ mod tests {
             &json!({ "collection": { "plugin:owner_person_id": "p" } })
         )
         .is_some());
+        assert!(retired_shape(
+            "person",
+            &json!({ "person": { "plugin:auth_status": "bound" } })
+        )
+        .is_some());
+        // A user's own bare `auth_status` is no retired shape.
+        assert_eq!(
+            retired_shape(
+                "person",
+                &json!({ "person": { "auth_status": "on leave" } })
+            ),
+            None
+        );
         // A retired-bucket mark a converted local database keeps is inert, not a shape, and
         // is never sent.
         for mark in [json!(null), json!(false)] {
@@ -624,6 +656,29 @@ mod tests {
             "person": { "first_name": "Ada", "auth_status": "bound", "plugin:auth_status": "x" },
             "collection": { "auth_status": "kept: not a person bucket" }
         });
+        // The prefixed key goes whatever it holds; the bare one only with a retired value.
+        assert_eq!(
+            *without_dead_person_state(&json!({ "person": { "plugin:auth_status": "anything" } })),
+            json!({ "person": {} })
+        );
+        assert_eq!(
+            *without_dead_person_state(&json!({ "person": { "auth_status": "local" } })),
+            json!({ "person": {} })
+        );
+        // A user's own field of that name keeps its value.
+        for mine in [
+            json!("on leave"),
+            json!(""),
+            json!(3),
+            json!(null),
+            json!("Bound"),
+        ] {
+            let user = json!({ "person": { "auth_status": mine } });
+            assert!(
+                matches!(without_dead_person_state(&user), Cow::Borrowed(_)),
+                "{user}"
+            );
+        }
         assert_eq!(
             *without_dead_person_state(&held),
             json!({
