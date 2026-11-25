@@ -22,7 +22,7 @@ cargo test
 ## The desktop app
 
 `app/` is the NodeSpace Sync desktop app, assembled from core's extension points
-("ADR-082: Core Extension Points for the Pro App" and the "Extension Points" guide, both in the
+("Core exposes generic extension points for the Sync app" and the "Extension points" guide, both in the
 NodeSpace workspace). The Rust app crate
 (`app/`) and the Sync Tauri plugin (`app/plugin/`, crate `tauri-plugin-nodespace-sync`) depend on
 core's `nodespace-app-lib` and `nodespace-app-build` at the pinned core revision. Core's frontend is
@@ -141,7 +141,7 @@ This repo carries only this `README.md` and `CLAUDE.md`. All architecture, decis
 runbooks live in the NodeSpace workspace; find a document by title with `nodespace search "<title>"`:
 
 - Agent guide: [`CLAUDE.md`](CLAUDE.md)
-- Cloud-sync design: "Cloud Sync Architecture"
-- Auth / identity model: "Sync auto-sign-in identity model"
-- Demo runbooks (two-device, two-window, membership UI): "NodeSpace Sync runbooks"
+- Cloud-sync design: "Cloud sync"
+- Auth / identity model: "Sync identity model"
+- Demo runbooks (two-device, two-window, membership UI): "Testing Sync on Two Devices and in Two Windows"
 </content>

@@ -76,7 +76,7 @@ This is a **private** Rust crate that implements the NodeSpace cloud sync servic
 - [ ] Verifiable — Measurable acceptance criteria (tests, behavior, output)
 - [ ] Valuable — Implements a concrete piece of the sync architecture
 - [ ] Scoped — Focused on a single concern within the sync service
-- [ ] Architecture-aligned — Consistent with ADR-025, ADR-026, ADR-027, and cloud-sync.md
+- [ ] Architecture-aligned — Consistent with the "Cloud sync" document and its decisions in the NodeSpace workspace
 
 ## Project Board Integration
 
@@ -139,8 +139,8 @@ gh issue create \
 - [ ] Integration test with [specific setup]
 
 ## Architecture References
-- Design document "Cloud Sync Architecture" (NodeSpace workspace)
-- Decision record "ADR-027: Local-First Sync Service" (NodeSpace workspace)
+- Design document "Cloud sync" (NodeSpace workspace)
+- Decision record "The app writes only locally; a sync service bridges the cloud" (NodeSpace workspace)
 
 ## Related Issues
 - #[number] (relationship)

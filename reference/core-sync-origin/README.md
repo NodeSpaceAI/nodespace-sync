@@ -48,11 +48,11 @@ or diff that holds it.
 
 ## Decisions
 
-- "ADR-081: Pro Is a Separate App Built From nodespace-sync; Core Ships No Pro Code" (NodeSpace workspace): section 4 is the inventory this copy covers; section 7 step 1 is this copy.
-- "ADR-082: Core Extension Points for the Pro App" (NodeSpace workspace)
-- "ADR-083: Sync-Owned State Stays Out of the Core Data Model" (NodeSpace workspace)
-- "ADR-084: Core-to-Sync Upgrade and Install Flow" (NodeSpace workspace)
-- "ADR-085: AI-Chat Sync Policy in the Sync App" (NodeSpace workspace)
+- "Core is complete and ships no Sync code" (NodeSpace workspace): section 4 is the inventory this copy covers; section 7 step 1 is this copy.
+- "Core exposes generic extension points for the Sync app" (NodeSpace workspace)
+- "Core declares no Sync state and refuses Sync databases" (NodeSpace workspace)
+- "Sync installer and hosting" (NodeSpace workspace)
+- "AI chats do not sync unless the user opts in" (NodeSpace workspace)
 
 ADR-083 and ADR-085 change what Pro rebuilds: Pro data moves to `extends` subtypes and Pro edge
 fields instead of fields on core types, and AI chats stop syncing by default. Read this copy as

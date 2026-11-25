@@ -269,16 +269,16 @@ All architecture decisions, specifications and design documents live in the Node
 
 | Document (title) | When to Read |
 |----------|-------------|
-| "Cloud Sync Architecture" | Before any sync implementation work |
-| "Cloud Sync Error Handling" | When implementing error handling |
-| "Sync auto-sign-in identity model" | Auto-sign-in identity, keychain token, bind invariants |
+| "Cloud sync" | Before any sync implementation work |
+| "Sync error handling" | When implementing error handling |
+| "Sync identity model" | Auto-sign-in identity, keychain token, bind invariants |
 | "Tenant database schema" | Per-tenant Postgres schema, RLS, access functions |
-| "Daemon Architecture Overview" | Daemon process model and lifecycle |
-| "Daemon Protocol (gRPC)" | gRPC protocol design |
-| "Cloud operations" | Cloudflare + Supabase account/credential/secret runbook |
-| "NodeSpace Sync runbooks" | Two-device / two-window / membership-UI demo runbooks |
+| "The daemon owns the data; the app and CLI are gRPC clients" | Daemon process model and lifecycle |
+| "The daemon protocol" | gRPC protocol design |
+| "The Supabase Project and Its Credentials" (and "Setting Up a Supabase Project and Deploying the Worker") | Cloudflare + Supabase account/credential/secret runbook |
+| "Testing Sync on Two Devices and in Two Windows" (and "Onboarding a Workspace and Its People") | Two-device / two-window / membership-UI demo runbooks |
 
-Key ADRs: 025 (cloud-sync architecture), 026 (write-flow conflict resolution), 027 (local-first sync service), 031 (daemon-client architecture), 036 (Supabase Postgres cloud-sync backend), 037 (collection access model), 039 (open-core repo separation), 050 (provisioning-credential scoping).
+Key decisions (NodeSpace workspace, by title): "The app writes only locally; a sync service bridges the cloud", "The daemon alone decides version conflicts", "Between devices, the later write wins", "The daemon owns the data; the app and CLI are gRPC clients", "Sync's cloud backend is Supabase Postgres", "A collection is open until it has an authorized member", "Core is complete and ships no Sync code", "Only provisioning uses the account-wide credential".
 
 **Do not infer architecture from code comments — they may be stale. Always check the docs.**
 
@@ -314,8 +314,8 @@ required prerequisite** for working in this repo (install: `curl -fsSL https://b
 
 ### The desktop app (`app/`)
 
-The app follows "ADR-082: Core Extension Points for the Pro App"
-and the "Extension Points" guide (both in the NodeSpace workspace). The assembly,
+The app follows "Core exposes generic extension points for the Sync app"
+and the "Extension points" guide (both in the NodeSpace workspace). The assembly,
 in short:
 
 - **Crates.** `app/` (`nodespace-sync-app`) calls core's `nodespace_app_lib::run` with the Sync
