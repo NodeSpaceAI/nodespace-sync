@@ -132,17 +132,24 @@ A workspace starts from one local database, chosen once by its owner; everyone e
 `cloud_sync/bind_choice.rs` (`decide`) picks the database for a sign-in after discovery names the workspace:
 
 - A database already bound to the workspace on this machine is kept (one local database per workspace per
-  machine); the sign-in goes there without a question.
+  machine): the sign-in goes there without a question, whatever the discovery source.
 - Otherwise the sign-in parks (`AWAITING_BIND_CHOICE`, nothing created, bound or sent) until `ConfirmBind`
   (plugin command `confirm_bind`); declining is `cancel_sign_in`. A parked sign-in is dropped, with its token, after
   ten minutes or by a cancel, sign-out, database switch or newer attempt.
-- The owner's first bind (discovery `source=owner`) chooses between `use_current` (bind the unbound database the
-  owner has; the first-sync confirmation with the node count follows) and `start_fresh`. Every other bind (a
-  member, the owner on another device or after unbinding; `entry` and `bound` rows; an unknown source fails
-  closed) creates a new empty database, binds and activates it. A member's `use_current` is refused by the daemon.
-- The earlier database is set aside: still registered, unbound, never read, pushed, merged, written to or deleted,
-  and it can be switched to like any local database. A database this sign-in created has nothing to confirm
-  (consent is recorded at bind). A failed bind removes only the database it created.
+- The owner's first bind (discovery `source=owner`) chooses between "Use my current database" (`use_current`; only
+  for an unbound database, which then becomes the workspace and goes through the first-sync confirmation with its
+  node count) and "Create a new database" (`start_fresh`). Any other bind that finds no database already bound to
+  the workspace (a member, the owner on another device or after unbinding; `entry` and `bound` rows; an unknown
+  source fails closed) creates a new empty database, binds and activates it. A member's `use_current` is refused
+  by the daemon.
+- The earlier database is set aside: it stays registered, is never read, pushed, merged or deleted, and can be
+  switched to like any local database. If it was unbound, nothing is written to it. If it was bound to another
+  workspace, it stays bound to that workspace and the sign-in writes `auth_status=local` to it (its session
+  ends). The tests' `assert_set_aside` snapshot covers the unbound case.
+- The first-sync confirmation appears whenever the bound database has not confirmed (an unbound database the owner
+  binds as it is, or a database not bound to this workspace by this account); "Not now" asks again at the next
+  daemon start. A database this sign-in created has nothing to confirm (consent is recorded at bind). A failed
+  bind removes only the database it created.
 - `BindTenant` does not bind a workspace any more (it only unbinds); there is no fallback that binds an existing
   unbound database for a member and no read of a first-sync marker from an earlier build.
 
@@ -353,7 +360,7 @@ in short:
   It contributes the account card (sign-in, signed-in workspace, "Sign in again", bind failures,
   sign-out) to the Sync settings section and to core's `collaboration.entry` slot, and a
   first-launch prompt as an `app-shell-modal` chrome contribution. The workspace states are two more
-  chrome contributions: `bind-choice-dialog.svelte` (`app-shell-modal`; names the workspace and says the current database is kept and set aside; the owner's first bind offers "use my current database" or "start fresh"), `first-sync-dialog.svelte` (`app-shell-modal`; the owner's first bind with the current database only; the workspace name and node count the
+  chrome contributions: `bind-choice-dialog.svelte` (`app-shell-modal`; names the workspace and says the current database is kept and set aside; the owner's first bind offers "Use my current database" or "Create a new database"), `first-sync-dialog.svelte` (`app-shell-modal`; shown while the bound database has not confirmed; the workspace name and node count the
   daemon reports, Confirm calls `confirm_first_sync`, Not now keeps the database bound and shares nothing, and
   the account card's "Review and confirm" reopens it) and `state-notices.svelte` (`app-shell-overlay`; the
   removed notice with "Sign out and unbind", the suspended notice, and the conflict toast, which merges a burst
