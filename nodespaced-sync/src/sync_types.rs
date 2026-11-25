@@ -1,24 +1,16 @@
 //! Where Sync keeps its per-node state (ADR-105, sync#992), and the Sync field on
 //! `member_of` edges (ADR-083 §2).
 //!
-//! A person is a `person` and a collection is a `collection`, before and after a
-//! database is bound; binding retypes nothing. Sync's state on them is two `system`
-//! custom fields (ADR-112 section 12), declared when the database is taken over
-//! ([`declare_state_fields`]) and stored under their bare names in the core type's own
-//! bucket:
+//! A collection is a `collection`, before and after a database is bound; binding retypes
+//! nothing. Sync's state on a collection is one `system` custom field (ADR-112 section 12),
+//! declared when the database is taken over ([`declare_state_fields`]) and stored under its
+//! bare name in the core type's own bucket:
 //!
-//! - `auth_status` on a person: whether the person is still `local` or is
-//!   `bound` to the workspace's account;
 //! - `owner_person_id` on a collection: the person a private collection belongs
-//!   to (`nodespace_sync::node_kinds::AUTH_STATUS` and `OWNER_PERSON_ID`).
+//!   to (`nodespace_sync::node_kinds::OWNER_PERSON_ID`). The cloud reads it.
 //!
-//! The keys are written undeclared. Core's schema update does accept a prefixed field
-//! on a core type from an extension (pinned by a test below), but a declared field is
-//! listed with the type's fields and so would be offered to the user as an editable
-//! property of every Person and Collection, which ADR-105 open point 3 rules out. The
-//! vocabulary is therefore checked in Sync's own code: `node_kinds::with_auth_status`
-//! and `with_owner_person_id` refuse a value outside it, and a row pulled from the
-//! workspace keeps only a usable value (`node_kinds::properties_from_legacy_buckets`).
+//! A person carries no Sync state. Which person the database is bound to is held in Sync's
+//! own state file, and the cloud reads no per-person marker.
 //!
 //! - `member_of` edges gain `properties.sync.permission`, the member's tier.
 //!
@@ -39,8 +31,8 @@ use nodespace_core::models::{Node, NodeUpdate};
 use nodespace_core::services::{NodeService, NodeServiceError};
 use nodespace_daemon::DaemonExtensions;
 use nodespace_sync::node_kinds::{
-    properties_from_legacy_buckets, retire_legacy_buckets, AUTH_STATUS, COLLECTION,
-    LEGACY_SYNC_COLLECTION, LEGACY_SYNC_PERSON, OWNER_PERSON_ID, PERSON,
+    properties_from_legacy_buckets, retire_legacy_buckets, COLLECTION, LEGACY_SYNC_COLLECTION,
+    LEGACY_SYNC_PERSON, OWNER_PERSON_ID, PERSON,
 };
 use nodespace_sync::state::SyncStateManager;
 use tokio::sync::Mutex;
@@ -80,27 +72,10 @@ pub fn register(extensions: DaemonExtensions) -> DaemonExtensions {
     extensions.edge_fields(permission_declaration())
 }
 
-/// The two fields Sync declares at bind, and the core type each lives on: `auth_status`
-/// (enum `local`, `bound`) on `person` and `owner_person_id` on `collection`, both
-/// `system` custom fields (ADR-112 section 12), so the agent, the UI and the CLI cannot
-/// declare, change, remove or write them.
-fn state_field_declarations() -> [(&'static str, SchemaField); 2] {
-    let auth_status = SchemaField {
-        name: AUTH_STATUS.to_string(),
-        friendly_name: "Auth status".to_string(),
-        field_type: SchemaFieldType::Enum,
-        protection: SchemaProtectionLevel::System,
-        core_values: Some(vec![
-            EnumValue::new("local", "Local"),
-            EnumValue::new("bound", "Bound"),
-        ]),
-        description: Some(
-            "Whether the person is still local to this database or is bound to the \
-             workspace's account. Maintained by Sync."
-                .to_string(),
-        ),
-        ..SchemaField::default()
-    };
+/// The field Sync declares at bind, and the core type it lives on: `owner_person_id` on
+/// `collection`, a `system` custom field (ADR-112 section 12), so the agent, the UI and the CLI
+/// cannot declare, change, remove or write it.
+fn state_field_declarations() -> [(&'static str, SchemaField); 1] {
     let owner_person_id = SchemaField {
         name: OWNER_PERSON_ID.to_string(),
         friendly_name: "Owner".to_string(),
@@ -113,27 +88,26 @@ fn state_field_declarations() -> [(&'static str, SchemaField); 2] {
         ),
         ..SchemaField::default()
     };
-    [(PERSON, auth_status), (COLLECTION, owner_person_id)]
+    [(COLLECTION, owner_person_id)]
 }
 
 /// Serialises declarations: two concurrent first writes would each find the field
 /// undeclared and the second would then be refused as a name clash with the first.
 pub(crate) static DECLARE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// Declare Sync's two state fields on core's `person` and `collection` schemas, through
+/// Declare Sync's state field on core's `collection` schema, through
 /// core's path for an extension's `system` declarations. Run when Sync takes a database
 /// over, before `sync` is added to `required_extensions`: a name the database already
-/// declares on either type (a core field, a user's field, a relationship) is refused by
+/// declares on the type (a core field, a user's field, a relationship) is refused by
 /// core, and the error names it, so the caller reports it and leaves the database
 /// unbound. Declaring a field Sync declared before, with the same type, changes nothing.
 pub async fn declare_state_fields(ns: &Arc<NodeService>) -> Result<(), NodeServiceError> {
-    // Steady state (every session start of a bound database): two reads, no lock, no write.
+    // Steady state (every session start of a bound database): one read, no lock, no write.
     if state_fields_declared(ns).await? {
         return Ok(());
     }
     let _one_at_a_time = DECLARE_LOCK.lock().await;
-    // Both or neither: read both schemas first, so a clash on the collection never leaves
-    // the person's field declared behind a refused bind.
+    // Read the schema first, so a clash is reported before anything is declared.
     check_state_fields(ns).await?;
     for (schema, field) in state_field_declarations() {
         let name = field.name.clone();
@@ -149,7 +123,7 @@ pub async fn declare_state_fields(ns: &Arc<NodeService>) -> Result<(), NodeServi
     Ok(())
 }
 
-/// Are both of Sync's state fields declared as Sync's own `system` fields already?
+/// Is Sync's state field declared as Sync's own `system` field already?
 async fn state_fields_declared(ns: &Arc<NodeService>) -> Result<bool, NodeServiceError> {
     for (schema_id, field) in state_field_declarations() {
         let Some(schema) = ns.get_schema_node(schema_id).await? else {
@@ -167,8 +141,8 @@ async fn state_fields_declared(ns: &Arc<NodeService>) -> Result<bool, NodeServic
     Ok(true)
 }
 
-/// Does either core schema already declare one of Sync's names as something other than Sync's
-/// own `system` field? Reads both schemas and changes nothing; the error names every clash.
+/// Does the core schema already declare Sync's name as something other than Sync's own
+/// `system` field? Reads the schema and changes nothing; the error names the clash.
 pub async fn check_state_fields(ns: &Arc<NodeService>) -> Result<(), NodeServiceError> {
     let mut clashes = Vec::new();
     for (schema_id, field) in state_field_declarations() {
@@ -223,12 +197,12 @@ pub(crate) async fn declare_test_fields(ns: &Arc<NodeService>) {
     }
 }
 
-/// Test databases for code that is not about the `system` guard: the two Sync fields declared
-/// as ordinary (`user`) fields, so a fixture node can carry them. The tests of the guard and
-/// of the bind use `declare_state_fields`, which declares them `system`.
+/// Test databases for code that is not about the `system` guard: the Sync field declared
+/// as an ordinary (`user`) field, so a fixture node can carry it. The tests of the guard and
+/// of the bind use `declare_state_fields`, which declares it `system`.
 #[cfg(test)]
 pub(crate) async fn declare_state_fixture(ns: &Arc<NodeService>) {
-    for (schema, name) in [("person", AUTH_STATUS), ("collection", OWNER_PERSON_ID)] {
+    for (schema, name) in [("collection", OWNER_PERSON_ID)] {
         nodespace_core::schema::handle_update_schema(
             ns,
             serde_json::json!({
@@ -247,11 +221,12 @@ pub(crate) async fn drop_subtype_state_field(
     ns: &Arc<NodeService>,
     legacy: &str,
 ) -> Result<(), NodeServiceError> {
-    let field = if legacy == LEGACY_SYNC_PERSON {
-        AUTH_STATUS
-    } else {
-        OWNER_PERSON_ID
-    };
+    // Only the collection's field is declared by a core type now; a `sync-person` schema keeps
+    // its own copy until the schema is removed.
+    if legacy == LEGACY_SYNC_PERSON {
+        return Ok(());
+    }
+    let field = OWNER_PERSON_ID;
     let declared = ns
         .get_schema_node(legacy)
         .await?
@@ -274,8 +249,8 @@ pub(crate) async fn drop_subtype_state_field(
 
 /// Make a database that Sync already owns ready for this build, at the start of a session:
 /// the settings subtype's schema gains the fields it lacks, Sync's two state fields are
-/// declared on `person` and `collection` (a database bound by an earlier build never had
-/// them, and the first-write path only declares for a database it takes over), the values
+/// declared on `collection` (a database bound by an earlier build never had
+/// it, and the first-write path only declares for a database it takes over), the values
 /// the build before ADR-112 stored under the prefixed keys move to the bare ones, and a
 /// database from the subtype version is moved to core's types. A database Sync has not taken
 /// over is left alone: its first Sync write does all of it. An `Err` means the database
@@ -312,7 +287,7 @@ async fn migrate_prefixed_state(
     sync_state: &Arc<Mutex<SyncStateManager>>,
 ) -> Result<(usize, usize), NodeServiceError> {
     let (mut moved, mut failed) = (0, 0);
-    for ty in [PERSON, COLLECTION] {
+    for ty in [COLLECTION] {
         for node in ns.query_nodes_by_type(ty, true).await? {
             if !nodespace_sync::node_kinds::holds_prefixed_state(&node.properties) {
                 continue;
@@ -559,10 +534,7 @@ mod tests {
     use super::*;
     use crate::sync_settings::daemon_extensions;
     use nodespace_core::SqliteStore;
-    use nodespace_sync::node_kinds::{
-        auth_status_of, owner_person_id_of, with_auth_status, with_owner_person_id, AUTH_STATUS,
-        OWNER_PERSON_ID,
-    };
+    use nodespace_sync::node_kinds::{owner_person_id_of, with_owner_person_id, OWNER_PERSON_ID};
     use serde_json::{json, Value};
 
     async fn node_service(dir: &std::path::Path) -> Arc<NodeService> {
@@ -614,9 +586,8 @@ mod tests {
         }
     }
 
-    /// Core keeps `auth_status` on a `person` node and `owner_person_id` on
-    /// a `collection` node in the core type's bucket, undeclared, and lists both nodes
-    /// under their core type. Open point 1 (the keys are accepted without a declaration).
+    /// Core keeps `owner_person_id` on a `collection` node in the core type's bucket and lists
+    /// the person and the collection under their core type.
     #[tokio::test]
     async fn core_stores_the_declared_state_fields_on_its_own_types() {
         let dir = tempfile::tempdir().unwrap();
@@ -626,7 +597,7 @@ mod tests {
             &ns,
             "person",
             "",
-            json!({ "person": { "first_name": "Ada", AUTH_STATUS: "bound" } }),
+            json!({ "person": { "first_name": "Ada" } }),
         )
         .await;
         let coll = create(
@@ -638,7 +609,6 @@ mod tests {
         .await;
         assert_eq!(person.node_type, "person");
         assert_eq!(coll.node_type, "collection");
-        assert_eq!(auth_status_of(&person.properties), Some("bound"));
         assert_eq!(
             owner_person_id_of(&coll.properties),
             Some(person.id.as_str())
@@ -669,33 +639,22 @@ mod tests {
         }
     }
 
-    /// The vocabulary is held by Sync's own writers (the keys are undeclared): a status
-    /// outside `local`/`bound` and an empty owner are refused, and what they write core
-    /// stores as given.
+    /// The vocabulary is held by Sync's own writer: an empty owner is refused, and what it
+    /// writes core stores as given.
     #[tokio::test]
     async fn sync_writers_refuse_a_value_outside_the_vocabulary() {
         let dir = tempfile::tempdir().unwrap();
         let ns = node_service(dir.path()).await;
         declare_state_fields(&ns).await.unwrap();
-        let person = create(
-            &ns,
-            "person",
-            "",
-            json!({ "person": { "first_name": "Ada" } }),
-        )
-        .await;
-        for bad in ["connected", "", "Bound", "LOCAL"] {
-            let r = with_auth_status(&person.properties, bad);
-            assert!(r.is_err_and(|e| e.contains("auth_status")), "{bad:?}");
-        }
+        let coll = create(&ns, "collection", "Mine", json!({})).await;
         for bad in ["", "  "] {
             assert!(with_owner_person_id(&json!({}), bad).is_err(), "{bad:?}");
         }
-        let props = with_auth_status(&person.properties, "bound").unwrap();
+        let props = with_owner_person_id(&coll.properties, "p-1").unwrap();
         let updated = ns
             .maintaining_system_fields(ns.update_node(
-                &person.id,
-                person.version,
+                &coll.id,
+                coll.version,
                 NodeUpdate {
                     properties: Some(props),
                     ..Default::default()
@@ -703,14 +662,8 @@ mod tests {
             ))
             .await
             .unwrap();
-        assert_eq!(auth_status_of(&updated.properties), Some("bound"));
-        assert_eq!(updated.properties["person"]["first_name"], "Ada");
-        assert_eq!(updated.node_type, "person");
-        // The value an unusable key holds reads as absent.
-        assert_eq!(
-            auth_status_of(&json!({ "person": { AUTH_STATUS: "connected" } })),
-            None
-        );
+        assert_eq!(owner_person_id_of(&updated.properties), Some("p-1"));
+        assert_eq!(updated.node_type, "collection");
     }
 
     /// A database as it is at a fresh start: neither schema declares a Sync field.
@@ -724,39 +677,29 @@ mod tests {
                 node.fields
                     .iter()
                     .chain(node.custom_fields.iter())
-                    .all(|f| f.name != AUTH_STATUS && f.name != OWNER_PERSON_ID),
+                    .all(|f| f.name != "auth_status" && f.name != OWNER_PERSON_ID),
                 "{schema} declares no Sync field before a bind"
             );
         }
     }
 
-    /// Declaring puts `auth_status` (enum `local`, `bound`) on person and `owner_person_id` on
-    /// collection in `custom_fields`, both `system`, and nowhere else; declaring again is a
-    /// no-op. The declared field's value is written only through core's path for `system`
-    /// fields: a user-facing write of either is refused, the maintaining path lands it.
+    /// Declaring puts `owner_person_id` on collection in `custom_fields` as a `system` field,
+    /// and nothing at all on person; declaring again is a no-op. The declared field's value is
+    /// written only through core's path for `system` fields: a user-facing write of it is
+    /// refused, the maintaining path lands it.
     #[tokio::test]
-    async fn declaring_the_state_fields_makes_two_system_custom_fields_only_sync_writes() {
+    async fn declaring_the_state_field_makes_one_system_custom_field_only_sync_writes() {
         let dir = tempfile::tempdir().unwrap();
         let ns = node_service(dir.path()).await;
         declare_state_fields(&ns).await.unwrap();
         declare_state_fields(&ns).await.unwrap();
 
         let person = ns.get_schema_node("person").await.unwrap().unwrap();
-        let status: Vec<_> = person
-            .custom_fields
-            .iter()
-            .filter(|f| f.name == AUTH_STATUS)
-            .collect();
-        assert_eq!(status.len(), 1, "declared once: {:?}", person.custom_fields);
-        assert_eq!(status[0].protection, SchemaProtectionLevel::System);
-        assert_eq!(status[0].field_type, SchemaFieldType::Enum);
-        let values: Vec<_> = status[0]
-            .core_values
-            .iter()
-            .flatten()
-            .map(|v| v.value.clone())
-            .collect();
-        assert_eq!(values, ["local", "bound"]);
+        assert!(
+            person.custom_fields.is_empty(),
+            "a person declares nothing of Sync's: {:?}",
+            person.custom_fields
+        );
         let coll = ns.get_schema_node("collection").await.unwrap().unwrap();
         let owner: Vec<_> = coll
             .custom_fields
@@ -766,24 +709,11 @@ mod tests {
         assert_eq!(owner.len(), 1);
         assert_eq!(owner[0].protection, SchemaProtectionLevel::System);
         assert!(
-            person
-                .fields
-                .iter()
-                .chain(coll.fields.iter())
-                .all(|f| f.name != AUTH_STATUS && f.name != OWNER_PERSON_ID),
-            "not in the core field lists"
+            coll.fields.iter().all(|f| f.name != OWNER_PERSON_ID),
+            "not in the core field list"
         );
 
-        // A user-facing write of either value is refused.
-        let refused = ns
-            .create_node(Node::new(
-                "person".into(),
-                String::new(),
-                json!({ "person": { AUTH_STATUS: "bound" } }),
-            ))
-            .await
-            .expect_err("a user-facing write of a system field is refused");
-        assert!(refused.to_string().contains(AUTH_STATUS), "{refused}");
+        // A user-facing write of the value is refused.
         let plain = create(&ns, "collection", "Mine", json!({})).await;
         let refused = ns
             .update_node(
@@ -810,22 +740,22 @@ mod tests {
             .unwrap();
         assert_eq!(updated.properties["collection"][OWNER_PERSON_ID], "p-1");
         assert_eq!(owner_person_id_of(&updated.properties), Some("p-1"));
-        // The declared enum holds the vocabulary too.
+        // A person's `auth_status` is no field of any type: even Sync's own path refuses it.
         let bad = ns
             .maintaining_system_fields(ns.create_node(Node::new(
                 "person".into(),
                 String::new(),
-                json!({ "person": { AUTH_STATUS: "connected" } }),
+                json!({ "person": { "auth_status": "bound" } }),
             )))
             .await;
-        assert!(bad.is_err(), "the enum declaration enforces auth_status");
+        assert!(bad.is_err(), "no person field named auth_status exists");
     }
 
     /// A database an earlier build already bound: the settings schema lacks `db_stamp` and
-    /// `db_generation`, the person and collection declare nothing, and a person and a
-    /// collection hold their state under the prefixed keys. The session start makes it ready:
-    /// the missing fields are added (so the stamp and generation write instead of failing),
-    /// the state fields are declared, and the prefixed values move to the bare keys.
+    /// `db_generation`, the collection declares nothing, and a collection holds its state under
+    /// the prefixed key. The session start makes it ready: the missing fields are added (so the
+    /// stamp and generation write instead of failing), the state field is declared, and the
+    /// prefixed value moves to the bare key. The person gets no declaration.
     #[tokio::test]
     async fn a_database_bound_by_an_earlier_build_is_made_ready_at_the_session_start() {
         use crate::sync_settings::{
@@ -871,10 +801,7 @@ mod tests {
         )
         .await;
         let coll = create(&ns, "collection", "Mine", json!({})).await;
-        for (node, bucket, key, value) in [
-            (&person, "person", "plugin:auth_status", "bound"),
-            (&coll, "collection", "plugin:owner_person_id", "p-1"),
-        ] {
+        for (node, bucket, key, value) in [(&coll, "collection", "plugin:owner_person_id", "p-1")] {
             let mut props = node.properties.clone();
             props[bucket] = props
                 .get(bucket)
@@ -898,23 +825,25 @@ mod tests {
         assert!(set_db_generation(&ns, 1).await.is_err());
 
         let report = prepare_database(&ns, &state).await.unwrap();
-        assert_eq!(report.prefixed_moved, 2);
+        assert_eq!(report.prefixed_moved, 1);
         assert_eq!(report.failed, 0);
 
         set_db_stamp(&ns, "stamp").await.unwrap();
         set_db_generation(&ns, 7).await.unwrap();
         assert_eq!(get_db_stamp(&ns).await.unwrap().as_deref(), Some("stamp"));
         assert_eq!(get_db_generation(&ns).await.unwrap(), Some(7));
-        for (schema, name) in [("person", AUTH_STATUS), ("collection", OWNER_PERSON_ID)] {
-            let node = ns.get_schema_node(schema).await.unwrap().unwrap();
-            assert!(node
-                .custom_fields
-                .iter()
-                .any(|f| f.name == name && f.protection == SchemaProtectionLevel::System));
-        }
+        let node = ns.get_schema_node("collection").await.unwrap().unwrap();
+        assert!(node
+            .custom_fields
+            .iter()
+            .any(|f| f.name == OWNER_PERSON_ID && f.protection == SchemaProtectionLevel::System));
+        let person_schema = ns.get_schema_node("person").await.unwrap().unwrap();
+        assert!(
+            person_schema.custom_fields.is_empty(),
+            "a person declares nothing"
+        );
         let person = ns.get_node(&person.id).await.unwrap().unwrap();
         let coll = ns.get_node(&coll.id).await.unwrap().unwrap();
-        assert_eq!(auth_status_of(&person.properties), Some("bound"));
         assert_eq!(owner_person_id_of(&coll.properties), Some("p-1"));
         assert!(!nodespace_sync::node_kinds::holds_prefixed_state(
             &person.properties
@@ -944,49 +873,54 @@ mod tests {
         assert_eq!(again.prefixed_moved, 0);
     }
 
-    /// A clash on the collection (the second type) declares nothing on the person either, and
-    /// the check changes nothing.
+    /// A name the database already declares on the collection is refused by core and
+    /// reported, naming the field and the type; the check changes nothing.
     #[tokio::test]
-    async fn a_clash_on_the_collection_declares_nothing_on_the_person() {
+    async fn a_name_clash_on_the_collection_is_reported() {
         let dir = tempfile::tempdir().unwrap();
         let ns = node_service(dir.path()).await;
         nodespace_core::schema::handle_update_schema(
             &ns,
-            json!({ "schema_id": "collection", "add_fields": [{ "name": OWNER_PERSON_ID, "type": "text" }] }),
+            json!({
+                "schema_id": "collection",
+                "add_fields": [{ "name": OWNER_PERSON_ID, "type": "text" }]
+            }),
         )
         .await
-        .unwrap();
-        assert!(declare_state_fields(&ns).await.is_err());
-        let person = ns.get_schema_node("person").await.unwrap().unwrap();
-        assert!(person.custom_fields.is_empty(), "both or neither");
+        .expect("a user may add a custom field of that name");
+        let error = declare_state_fields(&ns)
+            .await
+            .expect_err("the clash refuses the declaration")
+            .to_string();
+        assert!(
+            error.contains(OWNER_PERSON_ID) && error.contains("collection"),
+            "the report names the field and the type: {error}"
+        );
         assert!(check_state_fields(&ns).await.is_err());
     }
 
-    /// A name the database already declares on either type is refused by core and reported,
-    /// naming the field and the type.
+    /// A user's own `auth_status` field on a person is no clash: Sync declares nothing there,
+    /// so the database is taken over.
     #[tokio::test]
-    async fn a_name_clash_on_either_type_is_reported() {
-        for (schema, name) in [("person", AUTH_STATUS), ("collection", OWNER_PERSON_ID)] {
-            let dir = tempfile::tempdir().unwrap();
-            let ns = node_service(dir.path()).await;
-            nodespace_core::schema::handle_update_schema(
-                &ns,
-                json!({
-                    "schema_id": schema,
-                    "add_fields": [{ "name": name, "type": "text" }]
-                }),
-            )
-            .await
-            .expect("a user may add a custom field of that name");
-            let error = declare_state_fields(&ns)
-                .await
-                .expect_err("the clash refuses the declaration")
-                .to_string();
-            assert!(
-                error.contains(name) && error.contains(schema),
-                "the report names the field and the type: {error}"
-            );
-        }
+    async fn a_users_auth_status_field_on_a_person_does_not_block_the_takeover() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = node_service(dir.path()).await;
+        nodespace_core::schema::handle_update_schema(
+            &ns,
+            json!({
+                "schema_id": "person",
+                "add_fields": [{ "name": "auth_status", "type": "text" }]
+            }),
+        )
+        .await
+        .expect("a user may add a custom field of that name");
+        check_state_fields(&ns).await.unwrap();
+        declare_state_fields(&ns).await.unwrap();
+        let person = ns.get_schema_node("person").await.unwrap().unwrap();
+        assert!(person
+            .custom_fields
+            .iter()
+            .any(|f| f.name == "auth_status" && f.protection != SchemaProtectionLevel::System));
     }
 
     #[tokio::test]
@@ -1124,7 +1058,7 @@ mod tests {
             json!({
                 "name": "sync-person",
                 "extends": "person",
-                "fields": own_fields(declared("person", AUTH_STATUS).await, AUTH_STATUS)
+                "fields": own_fields(false, "auth_status")
             }),
             json!({
                 "name": "sync-collection",
@@ -1210,7 +1144,10 @@ mod tests {
         assert_eq!(type_of(&ns, &team.id).await, "collection");
         assert_eq!(type_of(&ns, &mine.id).await, "collection");
         let me_after = ns.get_node(&me.id).await.unwrap().unwrap();
-        assert_eq!(auth_status_of(&me_after.properties), Some("bound"));
+        assert!(
+            me_after.properties["person"].get("auth_status").is_none(),
+            "a person carries no Sync state: the old bucket's status is dropped"
+        );
         assert_eq!(me_after.properties["person"]["first_name"], "Ada");
         assert_eq!(me_after.properties["person"]["email"], "ada@example.com");
         assert!(

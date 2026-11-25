@@ -2,9 +2,11 @@
 //! (ADR-105, ADR-112 section 12).
 //!
 //! A person is a `person` and a collection is a `collection`, on a device and on the
-//! wire. Sync's state on them is two declared `system` custom fields, stored under
-//! their bare names: `auth_status` in a person's `person` bucket and `owner_person_id` in
-//! a collection's `collection` bucket ([`AUTH_STATUS`], [`OWNER_PERSON_ID`]).
+//! wire. Sync's state is one declared `system` custom field, stored under its bare name:
+//! `owner_person_id` in a collection's `collection` bucket ([`OWNER_PERSON_ID`]). A person
+//! carries no Sync state: which person the database is bound to is held in Sync's own
+//! state file, and an `auth_status` an earlier build left on a person is dead
+//! ([`without_dead_person_state`]).
 //!
 //! Earlier Sync builds held the same state as the subtypes `sync-person` /
 //! `sync-collection` (a type and a bucket of that name) and, for a while, under a
@@ -30,9 +32,6 @@ pub const LEGACY_SYNC_PERSON: &str = "sync-person";
 /// [`LEGACY_SYNC_PERSON`]).
 pub const LEGACY_SYNC_COLLECTION: &str = "sync-collection";
 
-/// The key of a person's Sync state: `local` or `bound`.
-pub const AUTH_STATUS: &str = "auth_status";
-
 /// The key of a collection's owner: the person a private collection belongs to.
 pub const OWNER_PERSON_ID: &str = "owner_person_id";
 
@@ -52,31 +51,9 @@ pub fn is_collection(node_type: &str) -> bool {
     COLLECTION_KINDS.contains(&node_type)
 }
 
-/// Is `value` one of the two `auth_status` values?
-pub fn is_auth_status(value: &Value) -> bool {
-    matches!(value.as_str(), Some("local" | "bound"))
-}
-
 /// Is `value` a usable owner: a non-empty string?
 pub fn is_owner_person_id(value: &Value) -> bool {
     value.as_str().is_some_and(|s| !s.trim().is_empty())
-}
-
-/// `properties` with the person's `auth_status` set to `status` in the `person`
-/// bucket, other keys kept. A status outside `local`/`bound` is refused: the key is
-/// stored undeclared, so this is where its vocabulary is held.
-pub fn with_auth_status(properties: &Value, status: &str) -> Result<Value, String> {
-    if !is_auth_status(&Value::String(status.to_string())) {
-        return Err(format!(
-            "Invalid {AUTH_STATUS} {status:?}: must be one of local, bound"
-        ));
-    }
-    with_state_key(
-        properties,
-        PERSON,
-        AUTH_STATUS,
-        Value::String(status.to_string()),
-    )
 }
 
 /// `properties` with the collection's `owner_person_id` set to `owner` in the
@@ -115,23 +92,20 @@ fn with_state_key(
     Ok(owned)
 }
 
-/// Is `key` the field Sync declares in `bucket` (`auth_status` in `person`,
-/// `owner_person_id` in `collection`)?
+/// Is `key` the field Sync declares in `bucket` (`owner_person_id` in `collection`)?
 pub fn is_sync_state_key(bucket: &str, key: &str) -> bool {
     STATE_FIELDS
         .iter()
-        .any(|f| f.core_bucket == bucket && f.state_key == key)
+        .any(|f| f.core_bucket == bucket && f.state_key == Some(key))
 }
 
-/// The prefixed spellings of Sync's two state fields, as the build before ADR-112 stored them
+/// The prefixed spelling of Sync's state field, as the build before ADR-112 stored them
 /// on a device (and the first form of the cloud's migration 33 held them):
 /// `(core bucket, prefixed key, bare key)`. They are only ever READ, to carry a value of an old
 /// local database to its bare key and to name a row that still holds one ([`retired_shape`]);
 /// nothing writes them.
-const PREFIXED_STATE: [(&str, &str, &str); 2] = [
-    (PERSON, "plugin:auth_status", AUTH_STATUS),
-    (COLLECTION, "plugin:owner_person_id", OWNER_PERSON_ID),
-];
+const PREFIXED_STATE: [(&str, &str, &str); 1] =
+    [(COLLECTION, "plugin:owner_person_id", OWNER_PERSON_ID)];
 
 /// `properties` with a prefixed state key moved to its bare name in the same bucket (the
 /// bare key wins when both are present). Borrowed when there is none.
@@ -166,13 +140,26 @@ pub fn holds_prefixed_state(properties: &Value) -> bool {
     })
 }
 
-/// The person's `auth_status` (`local` or `bound`), when it carries a usable one.
-pub fn auth_status_of(properties: &Value) -> Option<&str> {
-    properties
-        .get(PERSON)?
-        .get(AUTH_STATUS)
-        .filter(|v| is_auth_status(v))?
-        .as_str()
+/// `properties` without the `auth_status` an earlier build kept in a person's `person`
+/// bucket (bare or `plugin:` prefixed). Nothing reads it any more and no person type declares
+/// it, so it is neither pushed nor applied from a peer's row. Borrowed when there is none.
+pub fn without_dead_person_state(properties: &Value) -> Cow<'_, Value> {
+    const DEAD: [&str; 2] = ["auth_status", "plugin:auth_status"];
+    let has = |p: &Value| {
+        p.get(PERSON)
+            .and_then(Value::as_object)
+            .is_some_and(|b| DEAD.iter().any(|k| b.contains_key(*k)))
+    };
+    if !has(properties) {
+        return Cow::Borrowed(properties);
+    }
+    let mut owned = properties.clone();
+    if let Some(b) = owned.get_mut(PERSON).and_then(Value::as_object_mut) {
+        for k in DEAD {
+            b.remove(k);
+        }
+    }
+    Cow::Owned(owned)
 }
 
 /// The person a private collection belongs to, when it names a usable one.
@@ -254,24 +241,29 @@ fn is_retired(value: &Value) -> bool {
 struct StateField {
     /// The core bucket the state field lives in.
     core_bucket: &'static str,
-    state_key: &'static str,
+    /// The declared state field; `None` for a kind whose older bucket only has to be retired.
+    state_key: Option<&'static str>,
     /// The older build's bucket and field for the same value.
     legacy_bucket: &'static str,
     legacy_field: &'static str,
     usable: fn(&Value) -> bool,
 }
 
+fn never_usable(_: &Value) -> bool {
+    false
+}
+
 const STATE_FIELDS: [StateField; 2] = [
     StateField {
         core_bucket: PERSON,
-        state_key: AUTH_STATUS,
+        state_key: None,
         legacy_bucket: LEGACY_SYNC_PERSON,
-        legacy_field: "auth_status",
-        usable: is_auth_status,
+        legacy_field: "",
+        usable: never_usable,
     },
     StateField {
         core_bucket: COLLECTION,
-        state_key: OWNER_PERSON_ID,
+        state_key: Some(OWNER_PERSON_ID),
         legacy_bucket: LEGACY_SYNC_COLLECTION,
         legacy_field: "owner_person_id",
         usable: is_owner_person_id,
@@ -342,12 +334,12 @@ fn from_legacy_inner(properties: &Value) -> Cow<'_, Value> {
             .and_then(|b| b.get(f.legacy_field))
             .filter(|v| (f.usable)(v))
             .cloned();
-        if let Some(value) = value {
+        if let (Some(value), Some(state_key)) = (value, f.state_key) {
             let bucket = map
                 .entry(f.core_bucket)
                 .or_insert_with(|| Value::Object(Map::new()));
             if let Some(bucket) = bucket.as_object_mut() {
-                bucket.insert(f.state_key.to_string(), value);
+                bucket.insert(state_key.to_string(), value);
             }
         }
     }
@@ -380,8 +372,8 @@ pub fn digest_properties(properties: &Value) -> Cow<'_, Value> {
 }
 
 /// `properties` with Sync's state fields written the way the workspace reads them: a
-/// usable `auth_status` / `owner_person_id` becomes the field of the
-/// `sync-person` / `sync-collection` bucket, and the state field is removed from its
+/// usable `owner_person_id` becomes the field of the
+/// `sync-collection` bucket, and the state field is removed from its
 /// core bucket (the bucket too, when nothing else is in it). An unusable value is not
 /// sent. A bucket of the workspace's that holds `null` is the mark [`retire_legacy_buckets`]
 /// leaves on a node that once held one: it is dropped. Borrowed when there is nothing to
@@ -398,7 +390,7 @@ fn legacy_shape_inner(properties: &Value) -> Cow<'_, Value> {
         properties
             .get(f.core_bucket)
             .and_then(Value::as_object)
-            .is_some_and(|b| b.contains_key(f.state_key))
+            .is_some_and(|b| f.state_key.is_some_and(|key| b.contains_key(key)))
     };
     let retired = |f: &StateField| properties.get(f.legacy_bucket).is_some_and(is_retired);
     if !STATE_FIELDS.iter().any(|f| has_key(f) || retired(f)) {
@@ -415,10 +407,13 @@ fn legacy_shape_inner(properties: &Value) -> Cow<'_, Value> {
         if !has_key(f) {
             continue;
         }
+        let Some(state_key) = f.state_key else {
+            continue;
+        };
         let taken = map
             .get_mut(f.core_bucket)
             .and_then(Value::as_object_mut)
-            .and_then(|b| b.remove(f.state_key));
+            .and_then(|b| b.remove(state_key));
         if map
             .get(f.core_bucket)
             .and_then(Value::as_object)
@@ -446,8 +441,11 @@ fn legacy_shape_inner(properties: &Value) -> Cow<'_, Value> {
 /// is content and stays. Borrowed when there is nothing to remove.
 fn without_empty_subtype_buckets(properties: &Value) -> Cow<'_, Value> {
     let is_empty_bucket = |key: &str, value: &Value| {
-        (key == LEGACY_SYNC_PERSON || key == LEGACY_SYNC_COLLECTION)
-            && (is_retired(value) || value.as_object().is_some_and(|o| o.is_empty()))
+        // A person carries no Sync state, so whatever an older build kept in its bucket is not
+        // content; a collection's bucket is content once a field is in it.
+        key == LEGACY_SYNC_PERSON
+            || (key == LEGACY_SYNC_COLLECTION
+                && (is_retired(value) || value.as_object().is_some_and(|o| o.is_empty())))
     };
     // The core bucket a move added beside a `false` mark is not content, when empty.
     let added_core_bucket = |key: &str, value: &Value| {
@@ -494,13 +492,11 @@ mod tests {
     #[test]
     fn a_prefixed_state_key_is_carried_to_its_bare_name() {
         let old = json!({
-            "collection": { "description": "d", "plugin:owner_person_id": "p-1" },
-            "person": { "plugin:auth_status": "bound" }
+            "collection": { "description": "d", "plugin:owner_person_id": "p-1" }
         });
         assert!(holds_prefixed_state(&old));
         let bare = json!({
-            "collection": { "description": "d", "owner_person_id": "p-1" },
-            "person": { "auth_status": "bound" }
+            "collection": { "description": "d", "owner_person_id": "p-1" }
         });
         assert_eq!(*without_prefixed_state(&old), bare);
         assert_eq!(*properties_from_legacy_buckets(&old), bare);
@@ -521,11 +517,11 @@ mod tests {
             "sync-collection": { "owner_person_id": "p-1", "newer_key": 7 },
             "sync-person": { "auth_status": "bound" },
         });
+        // A person carries no Sync state: its older bucket is dropped, nothing replaces it.
         assert_eq!(
             *properties_from_legacy_buckets(&old),
             json!({
                 "collection": { "description": "d", OWNER_PERSON_ID: "p-1" },
-                "person": { AUTH_STATUS: "bound" },
             })
         );
         for bucket in [
@@ -553,7 +549,7 @@ mod tests {
         let bare = json!({ "collection": { "description": "d", "owner_person_id": "p" } });
         assert_eq!(retired_shape("collection", &bare), None);
         assert_eq!(
-            retired_shape("person", &json!({ "person": { "auth_status": "bound" } })),
+            retired_shape("person", &json!({ "person": { "first_name": "Ada" } })),
             None
         );
         assert_eq!(retired_shape("text", &json!({})), None);
@@ -573,11 +569,6 @@ mod tests {
         assert!(retired_shape(
             "collection",
             &json!({ "collection": { "plugin:owner_person_id": "p" } })
-        )
-        .is_some());
-        assert!(retired_shape(
-            "person",
-            &json!({ "person": { "plugin:auth_status": "bound" } })
         )
         .is_some());
         // A retired-bucket mark a converted local database keeps is inert, not a shape, and
@@ -614,28 +605,41 @@ mod tests {
     }
 
     #[test]
-    fn the_writers_hold_the_vocabulary_and_the_readers_ignore_unusable_values() {
-        let base = json!({ "person": { "first_name": "Ada" } });
-        for ok in ["local", "bound"] {
-            let p = with_auth_status(&base, ok).unwrap();
-            assert_eq!(auth_status_of(&p), Some(ok));
-            assert_eq!(p["person"]["first_name"], "Ada");
-        }
-        for bad in ["", "connected", "Bound"] {
-            assert!(with_auth_status(&base, bad).is_err(), "{bad:?}");
-        }
+    fn the_owner_writer_holds_the_vocabulary_and_the_reader_ignores_unusable_values() {
         assert!(with_owner_person_id(&json!({}), " ").is_err());
         let c = with_owner_person_id(&json!(null), "p-1").unwrap();
         assert_eq!(owner_person_id_of(&c), Some("p-1"));
-        assert!(with_auth_status(&json!(3), "bound").is_err());
-        assert_eq!(
-            auth_status_of(&json!({ "person": { AUTH_STATUS: "x" } })),
-            None
-        );
+        assert!(with_owner_person_id(&json!(3), "p-1").is_err());
         assert_eq!(
             owner_person_id_of(&json!({ "collection": { OWNER_PERSON_ID: "" } })),
             None
         );
+    }
+
+    /// A person's `auth_status` (bare or prefixed) is dead state: removed, the rest of the
+    /// bucket and the other buckets kept, nothing copied when there is none.
+    #[test]
+    fn a_persons_dead_auth_status_is_removed_and_nothing_else() {
+        let held = json!({
+            "person": { "first_name": "Ada", "auth_status": "bound", "plugin:auth_status": "x" },
+            "collection": { "auth_status": "kept: not a person bucket" }
+        });
+        assert_eq!(
+            *without_dead_person_state(&held),
+            json!({
+                "person": { "first_name": "Ada" },
+                "collection": { "auth_status": "kept: not a person bucket" }
+            })
+        );
+        let clean = json!({ "person": { "first_name": "Ada" } });
+        assert!(matches!(
+            without_dead_person_state(&clean),
+            Cow::Borrowed(_)
+        ));
+        assert!(matches!(
+            without_dead_person_state(&json!(null)),
+            Cow::Borrowed(_)
+        ));
     }
 
     /// A move off the subtype bucket retires it, and the digest of the node is unchanged by

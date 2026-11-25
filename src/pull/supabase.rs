@@ -82,7 +82,10 @@ impl SupabaseNode {
     pub fn to_core_node(&self) -> Node {
         // TEXT id columns: `nodes.id` IS the local id (date page `2026-06-08`,
         // core-schema slug, or UUID) — no `__sym_id` restore (ADR-037).
-        let properties = self.properties.clone();
+        // A peer's row from an earlier build may carry a person's dead `auth_status`; no
+        // person type declares it, so core would refuse the row for it.
+        let properties =
+            crate::node_kinds::without_dead_person_state(&self.properties).into_owned();
         let id = self.id.clone();
         Node {
             id,
@@ -707,6 +710,21 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// A peer's person row from an earlier build carries `auth_status`; no person type
+    /// declares it, so the node a pull builds drops it and keeps the rest.
+    #[test]
+    fn a_pulled_person_row_drops_the_dead_auth_status() {
+        let row = serde_json::from_value::<SupabaseNode>(json!({
+            "id": "p1", "node_type": "person", "content": "", "version": 1,
+            "properties": { "person": { "first_name": "Ada", "auth_status": "bound" } }
+        }))
+        .unwrap();
+        assert_eq!(
+            row.to_core_node().properties,
+            json!({ "person": { "first_name": "Ada" } })
+        );
+    }
+
     fn node_change(kind: &str, record: Value, old: Value) -> PostgresChange {
         PostgresChange {
             schema: "tenant_demo".into(),
@@ -755,11 +773,11 @@ mod tests {
         );
         let person = SupabaseNode {
             node_type: "person".into(),
-            properties: json!({ "person": { "auth_status": "bound" } }),
+            properties: json!({ "person": { "first_name": "Ada" } }),
             ..(*node).clone()
         }
         .to_core_node();
-        assert_eq!(person.properties["person"]["auth_status"], "bound");
+        assert_eq!(person.properties["person"]["first_name"], "Ada");
     }
 
     /// Only an `owner_person_id` in the `collection` bucket that is not JSON null makes a
@@ -875,11 +893,11 @@ mod tests {
             coll.properties,
             json!({ "collection": { "description": "d", "owner_person_id": "p-1" } })
         );
-        let person = node("person", json!({ "person": { "auth_status": "bound" } }));
+        let person = node("person", json!({ "person": { "first_name": "Ada" } }));
         assert_eq!(person.node_type, "person");
         assert_eq!(
             person.properties,
-            json!({ "person": { "auth_status": "bound" } })
+            json!({ "person": { "first_name": "Ada" } })
         );
         let text = node("text", json!({ "text": { "x": 1 } }));
         assert_eq!(text.node_type, "text");

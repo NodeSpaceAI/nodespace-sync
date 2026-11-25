@@ -518,19 +518,21 @@ mod tests {
             "active",
         );
         assert!(same_content(&now, &recorded));
-        let bound = content_fingerprint(
+        // A person carries no Sync state now: the status an earlier build kept in its
+        // `sync-person` bucket is not content.
+        let person = content_fingerprint(
             "person",
             "",
-            &json!({ "person": { "auth_status": "bound" } }),
+            &json!({ "person": { "first_name": "Ada" } }),
             "active",
         );
-        let bound_recorded = content_fingerprint(
+        let person_recorded = content_fingerprint(
             "person",
             "",
-            &json!({ "sync-person": { "auth_status": "bound" } }),
+            &json!({ "person": { "first_name": "Ada" }, "sync-person": { "auth_status": "bound" } }),
             "active",
         );
-        assert!(same_content(&bound, &bound_recorded));
+        assert!(same_content(&person, &person_recorded));
         // An empty or retired subtype bucket is not content.
         let plain = content_fingerprint(
             "collection",

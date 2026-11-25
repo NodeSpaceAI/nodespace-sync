@@ -977,9 +977,9 @@ impl PostgrestWriter {
     ) -> Result<WriteOutcome> {
         Self::refuse_retired_row(patch)?;
         let local_type = patch.get("node_type").and_then(Value::as_str);
-        let carries_bucket = local_type.is_some_and(|t| {
-            crate::node_kinds::is_collection(t) || crate::node_kinds::is_person(t)
-        }) && patch.get("properties").is_some_and(Value::is_object);
+        // Only a collection carries Sync state (its owner); a person's patch is sent as it is.
+        let carries_bucket = local_type.is_some_and(crate::node_kinds::is_collection)
+            && patch.get("properties").is_some_and(Value::is_object);
         self.permit(
             Subject::Node {
                 id,
@@ -991,13 +991,14 @@ impl PostgrestWriter {
         self.require_upgraded(jwt).await?;
         let mut body_obj = patch.clone();
         if carries_bucket {
-            let bucket = if local_type.is_some_and(crate::node_kinds::is_person) {
-                crate::node_kinds::PERSON
-            } else {
-                crate::node_kinds::COLLECTION
-            };
-            self.keep_cloud_state_keys(jwt, id, expected_version, &mut body_obj, bucket)
-                .await?;
+            self.keep_cloud_state_keys(
+                jwt,
+                id,
+                expected_version,
+                &mut body_obj,
+                crate::node_kinds::COLLECTION,
+            )
+            .await?;
         }
         if let Some(map) = body_obj.as_object_mut() {
             map.insert("version".to_string(), serde_json::json!(new_version));
@@ -5406,8 +5407,6 @@ mod tests {
                 "properties": { "sync-person": { "auth_status": "bound" } } }),
             json!({ "id": "c1", "node_type": "collection", "content": "", "version": 1,
                 "properties": { "collection": { "plugin:owner_person_id": "p-1" } } }),
-            json!({ "id": "p1", "node_type": "person", "content": "", "version": 1,
-                "properties": { "person": { "plugin:auth_status": "bound" } } }),
         ];
         for row in &rows {
             let err = writer.insert_node("jwt", row, 1).await.unwrap_err();
@@ -5620,23 +5619,14 @@ mod tests {
         }
     }
 
-    /// A PATCH of a person puts the cloud's `auth_status` of the
-    /// `person` bucket back too; any other key a device removed stays removed.
+    /// A person carries no Sync state: a PATCH of one is sent as built, with no read of the
+    /// cloud row first and nothing put back from it.
     #[tokio::test]
-    async fn a_patch_of_a_person_keeps_the_sync_state_of_the_person_bucket() {
+    async fn a_patch_of_a_person_is_sent_without_reading_the_cloud_row() {
         use crate::push::test_server;
         let script: Arc<test_server::Script> = Arc::new(|_, path| {
             if path.contains("select=") {
-                (
-                    200,
-                    json!([{
-                        "content": "Ann", "node_type": "person", "lifecycle_status": "active",
-                        "version": 2, "is_deleted": false,
-                        "properties": { "person": {
-                            "auth_status": "bound", "other": 1, "nickname": "A" } },
-                    }])
-                    .to_string(),
-                )
+                (500, format!("the cloud row was read: {path}"))
             } else {
                 (200, r#"[{"version":3}]"#.to_string())
             }
@@ -5650,17 +5640,6 @@ mod tests {
         let body: Value =
             serde_json::from_str(&seen.iter().find(|(l, _)| l.starts_with("PATCH")).unwrap().1)
                 .unwrap();
-        let bucket = &body["properties"]["person"];
-        assert_eq!(bucket["email"], "a@x");
-        assert_eq!(bucket["auth_status"], "bound");
-        assert!(
-            bucket.get("other").is_none(),
-            "only Sync's state is put back"
-        );
-        assert!(
-            bucket.get("nickname").is_none(),
-            "a removed core field stays removed"
-        );
-        assert!(body["properties"].get("sync-person").is_none());
+        assert_eq!(body["properties"], json!({ "person": { "email": "a@x" } }));
     }
 }

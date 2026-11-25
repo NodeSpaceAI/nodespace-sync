@@ -16173,8 +16173,7 @@ mod tests {
     }
 
     /// The bound person is a `person` here and `person` in the cloud: a pulled person row
-    /// leaves it a `person` and carries the status as `auth_status`, and any other
-    /// person is a `person` too.
+    /// leaves it a `person`, and any other person is a `person` too.
     #[tokio::test]
     async fn apply_keeps_the_bound_person_a_person_on_a_person_row() {
         let (ns, _dir) = typed_ns().await;
@@ -16182,11 +16181,7 @@ mod tests {
             .create_node(Node::new(
                 "person".into(),
                 String::new(),
-                nodespace_sync::node_kinds::with_auth_status(
-                    &serde_json::json!({ "person": { "first_name": "Ada" } }),
-                    "bound",
-                )
-                .unwrap(),
+                serde_json::json!({ "person": { "first_name": "Ada" } }),
             ))
             .await
             .unwrap();
@@ -16204,9 +16199,7 @@ mod tests {
                 "person",
                 9,
                 "",
-                serde_json::json!({
-                    "person": { "first_name": "Renamed", "auth_status": "bound" }
-                }),
+                serde_json::json!({ "person": { "first_name": "Renamed" } }),
             );
             let applied = apply_node_upsert(&ns, id, &core, 9, None).await.unwrap();
             assert!(matches!(applied, UpsertApplied::Written(_)), "{applied:?}");
@@ -16215,14 +16208,10 @@ mod tests {
             let n = ns.get_node(id).await.unwrap().unwrap();
             assert_eq!(n.node_type, "person");
             assert_eq!(n.properties["person"]["first_name"], "Renamed");
-            assert_eq!(
-                nodespace_sync::node_kinds::auth_status_of(&n.properties),
-                Some("bound")
-            );
         }
     }
 
-    /// The database as a bound one is: Sync's two `system` fields are declared.
+    /// The database as a bound one is: Sync's `system` field is declared.
     async fn bound_ns() -> (Arc<NodeService>, tempfile::TempDir) {
         let (ns, dir) = unbound_ns().await;
         crate::sync_types::declare_state_fields(&ns).await.unwrap();
@@ -16232,11 +16221,23 @@ mod tests {
     const PEER_PERSON: &str = "00000000-0000-4000-8000-0000000000d1";
     const PEER_CHAT: &str = "00000000-0000-4000-8000-0000000000d2";
 
-    /// A page of peers' rows, each carrying a `system` field's value: a person's
-    /// `auth_status` and an AI chat's summary. Core refuses such a
+    /// A page of peers' rows, one carrying a `system` field's value (an AI chat's summary). Core refuses such a
     /// value from any write outside `maintaining_system_fields`, so a pull that did not
     /// write inside it would refuse the row and the cursor would stop in front of it.
     fn peer_page(version: i64, summary: &str) -> Vec<RemoteApply> {
+        peer_page_with_person(
+            version,
+            summary,
+            serde_json::json!({ "person": { "first_name": "Peer" } }),
+        )
+    }
+
+    /// [`peer_page`] with the person row's properties given.
+    fn peer_page_with_person(
+        version: i64,
+        summary: &str,
+        person: serde_json::Value,
+    ) -> Vec<RemoteApply> {
         let row = |id: &str, node_type: &str, seq: i64, props: serde_json::Value| {
             RemoteApply::NodeUpsert {
                 node: Box::new(
@@ -16252,12 +16253,7 @@ mod tests {
             }
         };
         vec![
-            row(
-                PEER_PERSON,
-                "person",
-                10,
-                serde_json::json!({ "person": { "auth_status": "bound" } }),
-            ),
+            row(PEER_PERSON, "person", 10, person),
             row(
                 PEER_CHAT,
                 "ai-chat-native",
@@ -16267,8 +16263,8 @@ mod tests {
         ]
     }
 
-    /// After the core pin carries the `system` field guard, a pulled peer card (a person
-    /// with `auth_status`) and a chat summary still land: a
+    /// After the core pin carries the `system` field guard, a pulled peer card (a person)
+    /// and a chat summary still land: a
     /// first pull (the batched creates), a changed pull (the batched updates) and the
     /// per-row fallback that `apply_change` serves.
     #[tokio::test]
@@ -16291,10 +16287,7 @@ mod tests {
         let chat = ns.get_node(PEER_CHAT).await.unwrap().unwrap();
         assert_eq!(chat.properties["ai-chat"]["summary"], "first");
         let person = ns.get_node(PEER_PERSON).await.unwrap().unwrap();
-        assert_eq!(
-            nodespace_sync::node_kinds::auth_status_of(&person.properties),
-            Some("bound")
-        );
+        assert_eq!(person.properties["person"]["first_name"], "Peer");
 
         // The peer changed the summary: the update path.
         let second = apply_node_upserts_batched(&ns, &pe, &oc, &peer_page(2, "second")).await;
@@ -17381,19 +17374,19 @@ mod tests {
         let id = ns
             .create_node(Node::new_with_id(
                 PEER_PERSON.into(),
-                "person".into(),
-                String::new(),
+                "collection".into(),
+                "Seeded".into(),
                 serde_json::json!({ "_seed": { "key": "k", "config_version": "v" } }),
             ))
             .await
             .unwrap();
         let core = cloud_row(
             &id,
-            "person",
+            "collection",
             5,
-            "",
+            "Seeded",
             serde_json::json!({
-                "person": { "auth_status": "bound" },
+                "collection": { "owner_person_id": "p-1" },
                 "_seed": { "key": "k", "config_version": "v" }
             }),
         );
@@ -17401,8 +17394,8 @@ mod tests {
         assert!(matches!(applied, UpsertApplied::Written(_)), "{applied:?}");
         let n = ns.get_node(&id).await.unwrap().unwrap();
         assert_eq!(
-            nodespace_sync::node_kinds::auth_status_of(&n.properties),
-            Some("bound")
+            nodespace_sync::node_kinds::owner_person_id_of(&n.properties),
+            Some("p-1")
         );
     }
 
@@ -17433,16 +17426,6 @@ mod tests {
             .expect_err("a user-facing write of a chat summary is refused");
         assert!(refused.to_string().contains("summary"), "{refused}");
         let person = ns.get_node(PEER_PERSON).await.unwrap().unwrap();
-        let refused = ns
-            .update_node(
-                PEER_PERSON,
-                person.version,
-                NodeUpdate::new()
-                    .with_properties(serde_json::json!({ "person": { "auth_status": "local" } })),
-            )
-            .await
-            .expect_err("a user-facing write of auth_status is refused");
-        assert!(refused.to_string().contains("auth_status"), "{refused}");
         let unchanged = ns.get_node(PEER_CHAT).await.unwrap().unwrap();
         assert_eq!(unchanged.properties["ai-chat"]["summary"], "first");
 
@@ -17460,13 +17443,18 @@ mod tests {
     /// Finding for the wedge question: a row core refuses makes `apply_change` fail and the
     /// page `halted` with the cursor left in front of it, so every later row of the page
     /// waits and the next reconnect meets the same refusal. Here the database is not
-    /// bound, so `auth_status` is undeclared and core refuses the key even inside the lift.
+    /// bound and the person row names a key no type declares, so core refuses it even inside
+    /// the lift.
     #[tokio::test]
     async fn a_row_core_refuses_halts_the_page_and_the_cursor_stays_in_front_of_it() {
         let (ns, _dir) = unbound_ns().await;
         let pe = Arc::new(Mutex::new(PendingEdges::default()));
         let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
-        let mut page = peer_page(1, "first");
+        let mut page = peer_page_with_person(
+            1,
+            "first",
+            serde_json::json!({ "person": { "undeclared_field": "x" } }),
+        );
         // seq 4 (an ordinary note), then the person (seq 110, refused) and the chat (seq 112).
         page.insert(
             0,
@@ -17523,11 +17511,6 @@ mod tests {
                 "plugin owner key",
                 "collection",
                 serde_json::json!({ "collection": { "plugin:owner_person_id": "p-1" } }),
-            ),
-            (
-                "plugin status key",
-                "person",
-                serde_json::json!({ "person": { "plugin:auth_status": "bound" } }),
             ),
         ];
         let (apply, _dir) = parked_apply().await;
@@ -17819,7 +17802,7 @@ mod tests {
             (
                 PLAIN_COLL,
                 "person",
-                serde_json::json!({ "person": { "auth_status": "bound" } }),
+                serde_json::json!({ "person": { "first_name": "Ada" } }),
             ),
         ] {
             let content = if ty == "person" { "" } else { "Row" };

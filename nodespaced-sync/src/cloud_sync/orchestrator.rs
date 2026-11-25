@@ -8465,17 +8465,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ns = typed_local(dir.path()).await;
         let person = ns
-            .maintaining_system_fields(
-                ns.create_node(nodespace_core::Node::new(
-                    "person".into(),
-                    String::new(),
-                    nodespace_sync::node_kinds::with_auth_status(
-                        &serde_json::json!({ "person": { "first_name": "Ada" } }),
-                        "bound",
-                    )
-                    .unwrap(),
-                )),
-            )
+            .create_node(nodespace_core::Node::new(
+                "person".into(),
+                String::new(),
+                serde_json::json!({ "person": { "first_name": "Ada" } }),
+            ))
             .await
             .unwrap();
         let script: Arc<CloudScript> = Arc::new(|method, path| match method {
@@ -8528,7 +8522,7 @@ mod tests {
             .unwrap_or_else(|| panic!("a plain row is sent: {requests:?}"));
         let body: serde_json::Value = serde_json::from_str(&plain.2).unwrap();
         assert_eq!(body["node_type"], "person");
-        assert_eq!(body["properties"]["person"]["auth_status"], "bound");
+        assert_eq!(body["properties"]["person"]["first_name"], "Ada");
     }
 
     /// The match is on the content, not on the id: a cloud row whose text, properties or
@@ -12429,22 +12423,6 @@ mod tests {
         let person = make("person", "").await;
         let sync_person = make("person", "").await;
         let note = make("text", "doc").await;
-        let current = ns.get_node(&sync_person).await.unwrap().unwrap();
-        ns.maintaining_system_fields(
-            ns.update_node(
-                &current.id,
-                current.version,
-                nodespace_core::NodeUpdate {
-                    properties: Some(
-                        nodespace_sync::node_kinds::with_auth_status(&current.properties, "bound")
-                            .unwrap(),
-                    ),
-                    ..Default::default()
-                },
-            ),
-        )
-        .await
-        .unwrap();
         for member in [&person, &sync_person, &note] {
             ns.store()
                 .add_to_collection(member, &coll, &serde_json::json!({}))
@@ -15498,12 +15476,12 @@ mod tests {
         ))
         .await
         .unwrap();
-        ns.maintaining_system_fields(ns.create_node(Node::new_with_id(
+        ns.create_node(Node::new_with_id(
             MEMBER.into(),
             "person".into(),
             String::new(),
-            nodespace_sync::node_kinds::with_auth_status(&serde_json::json!({}), "bound").unwrap(),
-        )))
+            serde_json::json!({}),
+        ))
         .await
         .unwrap();
         ns

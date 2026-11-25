@@ -55,6 +55,8 @@ pub fn node_row(node: &Node) -> Value {
     // that a database not yet moved still holds) can carry the prefixed key too: only the
     // bare key is sent, the bare value winning.
     let properties = crate::node_kinds::without_prefixed_state(&properties).into_owned();
+    // A person carries no Sync state; the `auth_status` an earlier build stored is never sent.
+    let properties = crate::node_kinds::without_dead_person_state(&properties).into_owned();
     json!({
         "id": node.id,
         "node_type": node.node_type,
@@ -785,12 +787,42 @@ mod tests {
             "p1".into(),
             "person".into(),
             String::new(),
-            json!({ "person": { "auth_status": "bound" }, crate::node_kinds::LEGACY_SYNC_PERSON: null }),
+            json!({ "person": { "first_name": "Ada" }, crate::node_kinds::LEGACY_SYNC_PERSON: null }),
         );
         assert_eq!(
             node_row(&person)["properties"],
-            json!({ "person": { "auth_status": "bound" } })
+            json!({ "person": { "first_name": "Ada" } })
         );
+    }
+
+    /// A person carries no Sync state: the `auth_status` an earlier build stored on it (bare or
+    /// prefixed) is never sent, and the rest of the person goes as it was.
+    #[test]
+    fn node_row_never_carries_a_persons_dead_auth_status() {
+        for dead in [
+            json!({ "auth_status": "bound" }),
+            json!({ "plugin:auth_status": "bound" }),
+            json!({ "plugin:auth_status": "local", "auth_status": "bound" }),
+        ] {
+            let mut person = json!({ "first_name": "Ada" });
+            person
+                .as_object_mut()
+                .unwrap()
+                .extend(dead.as_object().unwrap().clone());
+            let node = Node::new_with_id(
+                "p1".into(),
+                "person".into(),
+                String::new(),
+                json!({ "person": person }),
+            );
+            let row = node_row(&node);
+            assert_eq!(
+                row["properties"],
+                json!({ "person": { "first_name": "Ada" } }),
+                "{dead}"
+            );
+            assert!(crate::node_kinds::retired_shape("person", &row["properties"]).is_none());
+        }
     }
 
     /// Core cannot remove a stored key, so a node whose state was moved to its bare key
@@ -806,19 +838,9 @@ mod tests {
                 json!({ "collection": { "description": "d", "owner_person_id": "p" } }),
             ),
             (
-                "person",
-                json!({ "person": { "plugin:auth_status": "local", "auth_status": "bound" } }),
-                json!({ "person": { "auth_status": "bound" } }),
-            ),
-            (
                 "collection",
                 json!({ "collection": { "plugin:owner_person_id": "p" } }),
                 json!({ "collection": { "owner_person_id": "p" } }),
-            ),
-            (
-                "person",
-                json!({ "person": { "plugin:auth_status": "bound" } }),
-                json!({ "person": { "auth_status": "bound" } }),
             ),
         ];
         for (ty, held, expected) in cases {
