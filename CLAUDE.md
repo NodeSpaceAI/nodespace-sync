@@ -265,18 +265,18 @@ If you start implementation work without completing the startup sequence:
 
 ## Architecture Documentation
 
-All architecture decisions and specifications live in `nodespace-docs` (sibling directory) — not in this repo. Start here:
+All architecture decisions, specifications and design documents live in the NodeSpace workspace — not in this repo. Reach them by title with the CLI: `nodespace search "<title>"`, then `nodespace node get <id>`. The process skills are nodes in the same workspace. Start here:
 
-| Document | When to Read |
+| Document (title) | When to Read |
 |----------|-------------|
-| [`architecture/cloud-sync.md`](../nodespace-docs/architecture/cloud-sync.md) | Before any sync implementation work |
-| [`architecture/cloud-sync-error-handling.md`](../nodespace-docs/architecture/cloud-sync-error-handling.md) | When implementing error handling |
-| [`architecture/pro-auth-identity-model.md`](../nodespace-docs/architecture/pro-auth-identity-model.md) | Auto-sign-in identity, keychain token, bind invariants |
-| [`architecture/tenant-database-schema.md`](../nodespace-docs/architecture/tenant-database-schema.md) | Per-tenant Postgres schema, RLS, access functions |
-| [`architecture/daemon-cli-overview.md`](../nodespace-docs/architecture/daemon-cli-overview.md) | Daemon process model and lifecycle |
-| [`architecture/daemon-cli-protocol.md`](../nodespace-docs/architecture/daemon-cli-protocol.md) | gRPC protocol design |
-| [`operations/cloud-operations.md`](../nodespace-docs/operations/cloud-operations.md) | Cloudflare + Supabase account/credential/secret runbook |
-| [`development/pro-sync-runbooks.md`](../nodespace-docs/development/pro-sync-runbooks.md) | Two-device / two-window / membership-UI demo runbooks |
+| "Cloud Sync Architecture" | Before any sync implementation work |
+| "Cloud Sync Error Handling" | When implementing error handling |
+| "Sync auto-sign-in identity model" | Auto-sign-in identity, keychain token, bind invariants |
+| "Tenant database schema" | Per-tenant Postgres schema, RLS, access functions |
+| "Daemon Architecture Overview" | Daemon process model and lifecycle |
+| "Daemon Protocol (gRPC)" | gRPC protocol design |
+| "Cloud operations" | Cloudflare + Supabase account/credential/secret runbook |
+| "NodeSpace Sync runbooks" | Two-device / two-window / membership-UI demo runbooks |
 
 Key ADRs: 025 (cloud-sync architecture), 026 (write-flow conflict resolution), 027 (local-first sync service), 031 (daemon-client architecture), 036 (Supabase Postgres cloud-sync backend), 037 (collection access model), 039 (open-core repo separation), 050 (provisioning-credential scoping).
 
@@ -284,11 +284,11 @@ Key ADRs: 025 (cloud-sync architecture), 026 (write-flow conflict resolution), 0
 
 ## Documentation Location (STRICT)
 
-This repo carries **only** a root `CLAUDE.md` and a root `README.md` for documentation. Everything else lives in `nodespace-docs`.
+This repo carries **only** a root `CLAUDE.md` and a root `README.md` for documentation. Everything else lives in the NodeSpace workspace.
 
 - ❌ No `docs/` tree, no nested `README.md` files, no other `.md` documentation anywhere in this repo.
 - ❌ No GitHub issue/ticket numbers in `CLAUDE.md`, `README.md`, or any code comment. Describe the thing directly; reference decisions by ADR number/title, not by ticket.
-- ✅ New architecture, specs, runbooks, and decisions go into `nodespace-docs` — add or edit a page there and link to it from here.
+- ✅ New architecture, specs, runbooks, and decisions go into the NodeSpace workspace as design documents or decision records — add or edit the document there and refer to it from here by title.
 - `.claude/` tooling (skills, commands, settings) is not documentation and stays in this repo.
 - `reference/core-sync-origin/` is the one exception: a verbatim copy of core's former sync code, with its own
   `README.md` and `INDEX.md`, kept for the sync rebuild (ADR-081 step 1). It is not built, tested,
@@ -314,8 +314,8 @@ required prerequisite** for working in this repo (install: `curl -fsSL https://b
 
 ### The desktop app (`app/`)
 
-The app follows [ADR-082](../nodespace-docs/decisions/082-core-extension-points-for-the-pro-app.md)
-and the [extension points guide](../nodespace-docs/architecture/extension-points.md). The assembly,
+The app follows "ADR-082: Core Extension Points for the Pro App"
+and the "Extension Points" guide (both in the NodeSpace workspace). The assembly,
 in short:
 
 - **Crates.** `app/` (`nodespace-sync-app`) calls core's `nodespace_app_lib::run` with the Sync
@@ -668,7 +668,7 @@ When a mistake is caught during development or review, the fix MUST be recorded 
 - [ ] Created/switched to appropriate branch
 - [ ] Assigned issue to self
 - [ ] Read issue requirements and acceptance criteria
-- [ ] Read relevant architecture docs from `nodespace-docs`
+- [ ] Read relevant design documents from the NodeSpace workspace (`nodespace search "<title>"`)
 
 ### During Implementation:
 - [ ] Following self-contained approach (feature works independently)

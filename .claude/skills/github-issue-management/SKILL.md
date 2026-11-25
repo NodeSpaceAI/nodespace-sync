@@ -33,7 +33,7 @@ This is a **private** Rust crate that implements the NodeSpace cloud sync servic
 
 **Dependency direction:** `nodespace-sync` depends on `nodespace-core` (public, via git tag). The public repo has zero references to this private repo.
 
-**Architecture docs:** All architecture decisions live in `nodespace-docs` — reference them by linking to the docs repo, not by duplicating content here.
+**Architecture docs:** All architecture decisions and design documents live in the NodeSpace workspace — reference them by title (find them with `nodespace search "<title>"`), not by duplicating content here.
 
 ## When to Use This Skill
 
@@ -139,8 +139,8 @@ gh issue create \
 - [ ] Integration test with [specific setup]
 
 ## Architecture References
-- [Cloud Sync Architecture](https://github.com/NodeSpaceAI/nodespace-docs/blob/main/architecture/cloud-sync.md)
-- [ADR-027: Local-First Sync Service](https://github.com/NodeSpaceAI/nodespace-docs/blob/main/decisions/027-local-first-sync-service.md)
+- Design document "Cloud Sync Architecture" (NodeSpace workspace)
+- Decision record "ADR-027: Local-First Sync Service" (NodeSpace workspace)
 
 ## Related Issues
 - #[number] (relationship)
@@ -238,8 +238,8 @@ Key technical constraints and patterns:
 - [ ] Error handling follows [error taxonomy from cloud-sync-error-handling.md]
 
 ## Architecture References
-- [Relevant architecture doc](https://github.com/NodeSpaceAI/nodespace-docs/blob/main/architecture/...)
-- [Relevant ADR](https://github.com/NodeSpaceAI/nodespace-docs/blob/main/decisions/...)
+- Design document "[title]" (NodeSpace workspace)
+- Decision record "[ADR title]" (NodeSpace workspace)
 
 ## Related Issues
 - #[number] (relationship)
@@ -293,7 +293,7 @@ Validate a SurrealDB Cloud behavior or architectural assumption before implement
 - [ ] Architecture doc updated if assumption was wrong
 
 ## Architecture References
-- [Relevant doc section](https://github.com/NodeSpaceAI/nodespace-docs/blob/main/architecture/...)
+- Design document "[title]", section "[section]" (NodeSpace workspace)
 
 ## Related Issues
 - #[number] (relationship)
@@ -345,7 +345,7 @@ Phase 2: Implement echo prevention (1 day)
 - Merge PRs or make git decisions
 - Create issues for core app code (that belongs in `nodespace-core`)
 - Create issues for cloud infrastructure (that belongs in `nodespace-cloud`)
-- Create issues for documentation (that belongs in `nodespace-docs`)
+- Create issues for documentation (design documents and decision records belong in the NodeSpace workspace)
 - Create temporary markdown files for drafts
 
 ## Success Criteria
