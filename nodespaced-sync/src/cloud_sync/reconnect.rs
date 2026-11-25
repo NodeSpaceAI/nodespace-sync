@@ -654,6 +654,37 @@ fn markable_nodes(page: &[RemoteApply], outcome: &PageApplyOutcome) -> Vec<(Stri
         .collect()
 }
 
+/// The rows of a node replay minus those the replay only returned because it re-reads below
+/// the cursor (`pull::replay::OVERLAP`) and that this device already holds: a live row at or
+/// below `cursor` whose version is no newer than the cloud version this device last converged
+/// on. A row below the cursor that is new to this device (it committed late), or newer than
+/// what is held, is kept; so is every row above the cursor and every tombstone, whose
+/// application is idempotent. Without `cursor` nothing was re-read.
+fn without_held_overlap(
+    state: &SyncStateManager,
+    cursor: Option<u64>,
+    applies: Vec<RemoteApply>,
+) -> Vec<RemoteApply> {
+    let Some(cursor) = cursor else {
+        return applies;
+    };
+    applies
+        .into_iter()
+        .filter(|change| {
+            let RemoteApply::NodeUpsert { node } = change else {
+                return true;
+            };
+            let below_cursor = u64::try_from(node.sync_seq).is_ok_and(|seq| seq <= cursor);
+            let held = u64::try_from(node.version).is_ok_and(|version| {
+                state
+                    .get_node_state(&node.id)
+                    .is_some_and(|held| held.last_synced_cloud_version >= version)
+            });
+            node.is_deleted || !(below_cursor && held)
+        })
+        .collect()
+}
+
 /// Is this row for a note deleted on this device whose cloud delete has not landed yet
 /// (it sits in the pending-delete outbox) and that is still gone locally? Applying the
 /// cloud's live copy would bring it back; the delete push wins instead. A note that
@@ -787,6 +818,9 @@ pub async fn run_reconnect_replay(
     .await
     {
         Ok((applies, _batch_max)) => {
+            // The replay re-reads below the cursor to catch a row that committed late; what
+            // this device already holds is not applied again.
+            let applies = without_held_overlap(&*sync_state.lock().await, cursor, applies);
             // Advance the cursor only to the highest *successfully-applied* seq.
             // On the first failure, stop — that row (and everything after it) is
             // replayed again on the next reconnect, never silently skipped.
@@ -2541,6 +2575,54 @@ mod tests {
                 .unwrap(),
             ),
         }
+    }
+
+    /// The re-read below the cursor returns rows this device already holds; only those are
+    /// dropped. A row below the cursor that the device has not got (it committed late) or holds
+    /// at an older version stays, as does everything above the cursor, a tombstone, and every
+    /// row when there was no cursor.
+    #[test]
+    fn the_overlap_re_read_drops_only_the_rows_this_device_already_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = SyncStateManager::load(dir.path().join("state.json")).unwrap();
+        st.mark_synced("held", 3);
+        st.mark_synced("older-held", 3);
+        st.mark_synced("above", 3);
+        st.mark_synced("deleted", 3);
+        let tombstone = RemoteApply::NodeUpsert {
+            node: Box::new(
+                serde_json::from_value(serde_json::json!({
+                    "id": "deleted", "node_type": "text", "content": "", "properties": {},
+                    "version": 3, "sync_seq": 92, "is_deleted": true,
+                }))
+                .unwrap(),
+            ),
+        };
+        let page = vec![
+            replayed("held", 3, 90),
+            replayed("late", 3, 95),
+            replayed("older-held", 4, 96),
+            replayed("above", 3, 101),
+            tombstone,
+        ];
+        let ids = |rows: &[RemoteApply]| -> Vec<String> {
+            rows.iter().map(|c| c.id().to_string()).collect()
+        };
+        assert_eq!(
+            ids(&without_held_overlap(&st, Some(100), page.clone())),
+            ["late", "older-held", "above", "deleted"]
+        );
+        // A row held at a newer version than the cloud row's is held too.
+        st.mark_synced("older-held", 5);
+        assert_eq!(
+            ids(&without_held_overlap(&st, Some(100), page.clone())),
+            ["late", "above", "deleted"]
+        );
+        // No cursor: nothing was re-read, nothing is dropped.
+        assert_eq!(
+            without_held_overlap(&st, None, page.clone()).len(),
+            page.len()
+        );
     }
 
     /// The merge base a replay page records is the digest of the cloud's own row, not of

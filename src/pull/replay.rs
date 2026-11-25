@@ -125,6 +125,17 @@ pub fn max_cursor(nodes: &[SupabaseNode]) -> Option<u64> {
 /// against the live large-tenant `sync_seq` distribution + `statement_timeout`.
 const WINDOW: u64 = 1000;
 
+/// How far below the cursor a node replay starts reading again, in `sync_seq` values.
+///
+/// `sync_seq` is taken from a sequence when a row is written, not when its transaction
+/// commits, so a row can become visible after a row with a higher number. A cursor that sits
+/// at the highest number seen would never return it. Reading `(cursor - OVERLAP, …]` again
+/// lets such a row arrive once its transaction has committed; the caller skips the rows it
+/// already holds by comparing versions (`reconnect::without_held_overlap`). One window is
+/// far longer than any single transaction is open at the write rates a tenant sees, and the
+/// extra read is one window request on a replay that is otherwise already caught up.
+pub const OVERLAP: u64 = WINDOW;
+
 /// Hard ceiling on windows per replay. `sync_seq` is sparse (a sequence value is
 /// consumed per write, and `node_sync_seq` is bumped on every relationship change
 /// via trigger), so the span can exceed the live-row count — but never by the
@@ -189,11 +200,16 @@ async fn max_visible_sync_seq(
 /// plus the max `sync_seq` actually fetched (the cursor to persist once applied), or
 /// the unchanged `cursor` when nothing was fetched.
 ///
-/// Caught up in bounded [`WINDOW`]-wide `sync_seq` windows from `cursor` up to the
+/// The read starts [`OVERLAP`] values below `cursor` (never below 0), so a row that committed
+/// late with a number the cursor had already passed is still returned; the cursor handed back
+/// is never lower than the one passed in, whatever the re-read returns.
+///
+/// Caught up in bounded [`WINDOW`]-wide `sync_seq` windows from there up to the
 /// caller's highest visible row, so each statement's RLS scan stays under the
 /// server `statement_timeout` on a large tenant (see [`window_query`]). Rows written
 /// after the initial max probe carry a higher `sync_seq` and are picked up on the
-/// next replay — the same snapshot boundary a single cursor pass always had.
+/// next replay — the same snapshot boundary a single cursor pass always had; a row
+/// that commits late below the probe max is picked up by the overlap.
 ///
 /// **Boundary — what this primitive can and cannot carry.** A *delete* it does
 /// carry: a soft delete (ADR-042) leaves the row in `nodes` with `is_deleted` set
@@ -212,9 +228,10 @@ pub async fn replay_nodes_since(
     cursor: Option<u64>,
 ) -> Result<(Vec<RemoteApply>, Option<u64>)> {
     let url = format!("{}/rest/v1/nodes", base_url.trim_end_matches('/'));
-    let start = cursor.unwrap_or(0);
-    // Upper bound: the caller's highest visible row. Nothing visible / already
-    // caught up ⇒ no work, cursor unchanged.
+    // Re-read below the cursor: see [`OVERLAP`].
+    let start = cursor.unwrap_or(0).saturating_sub(OVERLAP);
+    // Upper bound: the caller's highest visible row. Nothing visible / nothing above the
+    // re-read start ⇒ no work, cursor unchanged.
     let Some(max_seq) = max_visible_sync_seq(http, &url, anon_key, schema, jwt).await? else {
         return Ok((Vec::new(), cursor));
     };
@@ -267,7 +284,8 @@ pub async fn replay_nodes_since(
         // increases (WINDOW ≥ 1), so this always terminates at `max_seq`.
         lo = hi;
     }
-    Ok((applies, applied_max.or(cursor)))
+    // Never below the cursor passed in: a re-read of rows below it must not rewind it.
+    Ok((applies, applied_max.max(cursor)))
 }
 
 /// Cap the `id=in.(...)` list per request so the URL stays well under server
@@ -642,6 +660,228 @@ mod tests {
             .unwrap_err();
         assert_eq!(cloud_retry_after(&err), None);
         assert!(err.to_string().contains("HTTP 503"), "{err}");
+    }
+
+    /// A tenant's `nodes` table as the replay sees it: rows are written with a sequence number
+    /// taken at write time and become visible only when their transaction commits, so the
+    /// numbers visible at any moment can have a gap that a later commit fills.
+    #[derive(Default)]
+    struct FakeTenant {
+        next: u64,
+        /// `(sync_seq, id, version)` of the committed rows.
+        committed: Vec<(u64, String, i64)>,
+    }
+
+    impl FakeTenant {
+        /// A write takes the next sequence number; its row is not visible yet.
+        fn begin(&mut self) -> u64 {
+            self.next += 1;
+            self.next
+        }
+
+        fn commit(&mut self, seq: u64, id: &str, version: i64) {
+            self.committed.push((seq, id.to_string(), version));
+        }
+
+        /// What the server answers for `path`: the probe (`limit=1`, highest first) or a window.
+        fn answer(&self, path: &str) -> String {
+            let number = |key: &str| -> Option<u64> {
+                let rest = path.split(key).nth(1)?;
+                rest.chars()
+                    .take_while(char::is_ascii_digit)
+                    .collect::<String>()
+                    .parse()
+                    .ok()
+            };
+            let row = |(seq, id, version): &(u64, String, i64)| {
+                json!({
+                    "id": id, "node_type": "text", "content": "c", "properties": {},
+                    "version": version, "sync_seq": seq, "is_deleted": false,
+                })
+            };
+            if path.contains("limit=1") {
+                let top = self.committed.iter().max_by_key(|r| r.0);
+                return json!(top
+                    .map(|(seq, _, _)| json!({ "sync_seq": seq }))
+                    .into_iter()
+                    .collect::<Vec<_>>())
+                .to_string();
+            }
+            let lo = number("sync_seq=gt.").expect("a window has a lower bound");
+            let hi = number("sync_seq=lte.").expect("a window has an upper bound");
+            let mut rows: Vec<_> = self
+                .committed
+                .iter()
+                .filter(|r| r.0 > lo && r.0 <= hi)
+                .collect();
+            rows.sort_by_key(|r| r.0);
+            json!(rows.into_iter().map(row).collect::<Vec<_>>()).to_string()
+        }
+    }
+
+    /// Serve `tenant` and return the base URL plus the `(gt, lte)` of every window asked for.
+    async fn serve_tenant(
+        tenant: std::sync::Arc<std::sync::Mutex<FakeTenant>>,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use crate::push::test_server;
+        let script: std::sync::Arc<test_server::Script> =
+            std::sync::Arc::new(move |_, path| (200, tenant.lock().unwrap().answer(path)));
+        let (base, seen) = test_server::spawn(script).await;
+        (base, seen)
+    }
+
+    fn ids_of(applies: &[RemoteApply]) -> Vec<String> {
+        applies.iter().map(|a| a.id().to_string()).collect()
+    }
+
+    /// Two transactions take sequence numbers 10 and 11 and commit in the other order. A device
+    /// catches up between the commits (it sees 11, the cursor becomes 11), then loses its
+    /// connection and 10 commits. The next catch-up must return the late row, and must not
+    /// rewind the cursor.
+    #[tokio::test]
+    async fn a_row_that_commits_late_below_the_cursor_is_returned_by_the_next_replay() {
+        let tenant = std::sync::Arc::new(std::sync::Mutex::new(FakeTenant::default()));
+        {
+            let mut t = tenant.lock().unwrap();
+            for seq in 1..=9 {
+                let s = t.begin();
+                t.commit(s, &format!("old-{seq}"), 1);
+            }
+        }
+        let (slow, fast) = {
+            let mut t = tenant.lock().unwrap();
+            (t.begin(), t.begin())
+        };
+        assert_eq!((slow, fast), (10, 11));
+        tenant.lock().unwrap().commit(fast, "fast", 1);
+        let (base, _seen) = serve_tenant(tenant.clone()).await;
+        let http = reqwest::Client::new();
+
+        // The device is caught up to 9 and reads while 10 is still in flight.
+        let (applies, cursor) = replay_nodes_since(&http, &base, "anon", "t", "jwt", Some(9))
+            .await
+            .unwrap();
+        assert!(ids_of(&applies).contains(&"fast".to_string()));
+        assert_eq!(cursor, Some(11));
+
+        // 10 commits after the cursor passed it.
+        tenant.lock().unwrap().commit(slow, "slow", 1);
+        let (applies, next) = replay_nodes_since(&http, &base, "anon", "t", "jwt", cursor)
+            .await
+            .unwrap();
+        let ids = ids_of(&applies);
+        assert!(
+            ids.contains(&"slow".to_string()),
+            "the late row arrives: {ids:?}"
+        );
+        assert_eq!(next, Some(11), "the cursor does not move back");
+    }
+
+    /// With nothing newer than the cursor, the re-read still happens (the late row is below
+    /// the highest visible number), and a cursor with nothing visible at all stays as it is.
+    #[tokio::test]
+    async fn the_overlap_is_read_when_the_device_is_otherwise_caught_up() {
+        let tenant = std::sync::Arc::new(std::sync::Mutex::new(FakeTenant::default()));
+        let (base, seen) = serve_tenant(tenant.clone()).await;
+        let http = reqwest::Client::new();
+        // Nothing visible: nothing is asked beyond the probe, and the cursor is unchanged.
+        let (applies, cursor) = replay_nodes_since(&http, &base, "anon", "t", "jwt", Some(5))
+            .await
+            .unwrap();
+        assert!(applies.is_empty());
+        assert_eq!(cursor, Some(5));
+        assert_eq!(seen.lock().unwrap().len(), 1, "only the probe");
+        {
+            let mut t = tenant.lock().unwrap();
+            let a = t.begin();
+            let b = t.begin();
+            t.commit(b, "b", 1);
+            t.commit(a, "a", 1);
+        }
+        // The cursor is already at the top: both rows lie inside the overlap.
+        let (applies, cursor) = replay_nodes_since(&http, &base, "anon", "t", "jwt", Some(2))
+            .await
+            .unwrap();
+        assert_eq!(ids_of(&applies), ["a", "b"]);
+        assert_eq!(cursor, Some(2));
+        // A cursor above everything the re-read returns is handed back as it was.
+        let (applies, cursor) = replay_nodes_since(&http, &base, "anon", "t", "jwt", Some(10))
+            .await
+            .unwrap();
+        assert_eq!(ids_of(&applies), ["a", "b"]);
+        assert_eq!(cursor, Some(10), "the re-read never rewinds the cursor");
+    }
+
+    /// The re-read start is `cursor - OVERLAP`, clamped at 0, and the windows still tile
+    /// `(start, max]` with no gap: the first row above the start and the top row of the last
+    /// window both arrive exactly once, in order; a row at the start is not read.
+    #[tokio::test]
+    async fn windows_from_below_the_cursor_page_without_gaps_or_duplicates() {
+        let tenant = std::sync::Arc::new(std::sync::Mutex::new(FakeTenant::default()));
+        let cursor = 2 * WINDOW + 1;
+        // The re-read is `(start, ..]`: a row AT `start` is not read, the next one is.
+        let start = cursor - OVERLAP;
+        {
+            let mut t = tenant.lock().unwrap();
+            for seq in [
+                start + 1,
+                start + 2,
+                2 * WINDOW,
+                2 * WINDOW + 1,
+                3 * WINDOW + 50,
+            ] {
+                t.commit(seq, &format!("n{seq}"), 1);
+            }
+            t.commit(start, "at-start", 1);
+            t.commit(1, "oldest", 1);
+        }
+        let (base, seen) = serve_tenant(tenant.clone()).await;
+        let http = reqwest::Client::new();
+        let (applies, next) = replay_nodes_since(&http, &base, "anon", "t", "jwt", Some(cursor))
+            .await
+            .unwrap();
+        assert_eq!(
+            ids_of(&applies),
+            [
+                format!("n{}", start + 1),
+                format!("n{}", start + 2),
+                format!("n{}", 2 * WINDOW),
+                format!("n{}", 2 * WINDOW + 1),
+                format!("n{}", 3 * WINDOW + 50),
+            ]
+        );
+        assert_eq!(next, Some(3 * WINDOW + 50));
+        // The windows asked for start at cursor - OVERLAP and are contiguous.
+        let bounds: Vec<(u64, u64)> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|p| p.contains("sync_seq=gt."))
+            .map(|p| {
+                let n = |key: &str| -> u64 {
+                    p.split(key)
+                        .nth(1)
+                        .unwrap()
+                        .chars()
+                        .take_while(char::is_ascii_digit)
+                        .collect::<String>()
+                        .parse()
+                        .unwrap()
+                };
+                (n("sync_seq=gt."), n("sync_seq=lte."))
+            })
+            .collect();
+        assert_eq!(bounds.first().map(|b| b.0), Some(start));
+        for pair in bounds.windows(2) {
+            assert_eq!(pair[0].1, pair[1].0, "contiguous: {bounds:?}");
+        }
+        assert_eq!(bounds.last().map(|b| b.1), Some(3 * WINDOW + 50));
+
+        // A cursor below the overlap reads from 0.
+        let (applies, _) = replay_nodes_since(&http, &base, "anon", "t", "jwt", Some(5))
+            .await
+            .unwrap();
+        assert!(ids_of(&applies).contains(&"oldest".to_string()));
     }
 
     /// Live replay against a seeded tenant. Insert a node, then replay from cursor
