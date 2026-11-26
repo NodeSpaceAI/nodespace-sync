@@ -287,19 +287,16 @@ fn remove_typed(properties: &mut Value, node_type: &str, chain: &[String], name:
     }
 }
 
-/// Remove `props[declaring][name]` independent of the node's type (a dormant
-/// bucket survives a retype), and the nested form under any bucket.
+/// Remove `props[declaring][name]` independent of the node's type (a dormant bucket survives
+/// a retype). Only the top-level bucket: the nested form core lifts into an ancestor bucket
+/// belongs to the node's own chain ([`remove_typed`]); looking for it under every bucket
+/// would remove a synced field of another type that happens to be named like `declaring`.
 fn remove_by_declaring(properties: &mut Value, declaring: &str, name: &str) {
     let Some(obj) = properties.as_object_mut() else {
         return;
     };
     if let Some(inner) = bucket_mut(obj, declaring) {
         inner.remove(name);
-    }
-    for (_, v) in obj.iter_mut() {
-        if let Some(nested) = v.as_object_mut().and_then(|o| bucket_mut(o, declaring)) {
-            nested.remove(name);
-        }
     }
 }
 
@@ -511,6 +508,40 @@ mod tests {
         strip_for_push(ty, &mut flat);
         assert_eq!(flat, json!({ "label": "kept" }));
         remember_chain(ty, None);
+    }
+
+    /// Two types share the bare field name `x`: A declares it localOnly, B synced. A synced
+    /// field of B that happens to be named like A's id and holds an `x` is B's data, not A's
+    /// bucket, and survives the push scrub (and a pull's reconcile).
+    #[test]
+    fn a_synced_field_named_like_another_type_keeps_its_data() {
+        let (a, b) = ("user-type-nest-a", "user-type-nest-b");
+        remember_chain(
+            a,
+            Some(Entry {
+                chain: vec![a.to_string()],
+                fields: vec![(a.to_string(), "x".to_string())],
+            }),
+        );
+        remember_chain(
+            b,
+            Some(Entry {
+                chain: vec![b.to_string()],
+                fields: vec![],
+            }),
+        );
+        let props = json!({ b: { a: { "x": "kept" }, "x": "synced" }, a: { "x": "dropped" } });
+        let mut pushed = props.clone();
+        strip_for_push(b, &mut pushed);
+        assert_eq!(
+            pushed,
+            json!({ b: { a: { "x": "kept" }, "x": "synced" }, a: {} })
+        );
+        let mut pulled = props.clone();
+        reconcile_for_pull_with_chain(b, &mut pulled, None, remembered_chain(b).as_ref());
+        assert_eq!(pulled[b][a]["x"], json!("kept"));
+        remember_chain(a, None);
+        remember_chain(b, None);
     }
 
     #[test]
@@ -824,15 +855,16 @@ mod tests {
     }
 
     #[test]
-    fn nested_intermediate_and_foreign_bucket_forms_are_dropped() {
+    fn nested_intermediate_form_is_dropped_and_a_foreign_bucket_is_left_alone() {
         let m = mid_chain();
         let mut props = json!({ "leaf": { "mid": { "enabled": true, "k": 1 } } });
         strip_with(&m, "leaf", &mut props, None);
         assert_eq!(props, json!({ "leaf": { "mid": { "k": 1 } } }));
-        // Under an unrelated type's bucket on a row of a type with no entry.
+        // Under an unrelated type's bucket (a row of a type with no entry) the nested form is
+        // not looked for: it could be that type's own synced field named like another type.
         let mut incoming = json!({ "text": { "base": { "enabled": true } } });
         reconcile_with(&m, "text", &mut incoming, None, None);
-        assert_eq!(incoming, json!({ "text": { "base": {} } }));
+        assert_eq!(incoming, json!({ "text": { "base": { "enabled": true } } }));
     }
 
     #[test]

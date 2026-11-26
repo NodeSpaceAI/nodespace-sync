@@ -923,8 +923,15 @@ impl PostgrestWriter {
         }
         // Which fields of a user-defined type stay on the device is known only once its chain
         // is resolved: until then the row is not sent (the push is retried).
-        if let Some(node_type) = node_type {
-            crate::local_only::require_chain_known(node_type)?;
+        match node_type {
+            Some(node_type) => crate::local_only::require_chain_known(node_type)?,
+            // Properties of a node of no named type cannot be scrubbed: never sent.
+            None if row.get("properties").is_some_and(Value::is_object) => {
+                return Err(anyhow::Error::new(crate::local_only::ChainUnresolved {
+                    node_type: String::new(),
+                }))
+            }
+            None => {}
         }
         Ok(())
     }
@@ -4124,6 +4131,12 @@ mod tests {
             .await
             .unwrap_err();
         assert!(unresolved(&e), "insert_node_with_member_of: {e:#}");
+        let untyped = json!({ "content": "x", "properties": { "k": 1 } });
+        let e = writer
+            .update_node("jwt", "n-1", &untyped, 1, 2)
+            .await
+            .unwrap_err();
+        assert!(unresolved(&e), "a patch with properties and no type: {e:#}");
         assert!(requests.lock().unwrap().is_empty(), "nothing was sent");
 
         crate::local_only::remember_chain(ty, Some(crate::local_only::ResolvedChain::default()));
