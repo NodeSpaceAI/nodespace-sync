@@ -132,7 +132,8 @@ export function bindChoiceDescription(prompt: BindChoicePrompt): string {
 /** What happens to the current database when a new one is created. */
 export function bindChoiceKeptNote(prompt: BindChoicePrompt): string {
   const which = prompt.currentDatabaseName ? `the database "${prompt.currentDatabaseName}"` : 'your current database';
-  const tail = 'It is not connected to the workspace, nothing in it is shared or merged, and you can switch to it from the database list at any time.';
+  const listed = 'It stays in the Databases list, named after it with "(local copy)" (a number is added if that name is taken)';
+  const tail = `${listed}. It is not connected to the workspace, nothing in it is shared, merged or deleted, and you can switch to it from the Databases list at any time.`;
   if (prompt.ownerFirstBind) return `If you create a new database, ${which} is kept as it is. ${tail}`;
   return `${which.charAt(0).toUpperCase()}${which.slice(1)} is kept as it is. ${tail}`;
 }
