@@ -3686,6 +3686,36 @@ impl PushSweepContext {
             if node.version > 1 {
                 self.snapshot_superseded_edit(node, cloud.version, cloud_modified_at);
             }
+            // A built-in root (a seeded item, a core schema) is one the person edits on a
+            // device that was bound to the workspace's own copy of it: the workspace's row
+            // is now seen, and recording it as the base makes the person's next edit an
+            // ordinary push at the workspace's version + 1. Without it every later edit
+            // meets this same first-contact guard and yields again, and nothing the
+            // person types in the root ever reaches the workspace. Any other node keeps the
+            // guard: a regenerated scaffold row never descended from the workspace's row.
+            if nodespace_sync::built_in_policy::is_built_in_root(node) {
+                if let Some(body) = &cloud.body {
+                    let local_v = node.version.max(0) as u64;
+                    let cloud_v = cloud.version.max(0) as u64;
+                    let fingerprint = nodespace_sync::merge::fingerprint_of_cloud_columns(
+                        &body.node_type,
+                        &body.content,
+                        &body.properties,
+                        &body.lifecycle_status,
+                    );
+                    let mut st = self.sync_state.lock().await;
+                    st.record_first_contact_base(
+                        id,
+                        nodespace_sync::pull::supabase::synced_mark_version(local_v, cloud_v),
+                        local_v,
+                        fingerprint,
+                        cloud_v,
+                    );
+                    if let Err(e) = st.save() {
+                        warn!(node = %id, error = %e, "unsynced push sweep: could not persist the base recorded for a built-in root");
+                    }
+                }
+            }
             return ReconcileOutcome::CloudWins;
         }
 
@@ -8897,6 +8927,247 @@ mod tests {
             seen.lock().unwrap().len(),
             after_first_pass,
             "a node yielded to the cloud is not re-probed until its local version moves"
+        );
+    }
+
+    /// A seeded (built-in) root the person edited before its first pull is yielded to the
+    /// workspace's row at first contact, the edit set aside in the journal. A LATER edit of
+    /// the same root is the person's deliberate change on a row the device has now seen:
+    /// the sweep writes it at the workspace's version + 1 instead of yielding again.
+    /// The workspace row behind the device, tied with it and ahead of it are all
+    /// covered.
+    #[tokio::test]
+    async fn push_sweep_pushes_a_second_edit_of_a_built_in_root_after_the_first_contact_yield() {
+        use nodespace_core::NodeUpdate;
+        for cloud_version in [1_i64, 2, 7] {
+            let dir = tempfile::tempdir().unwrap();
+            let (ns, _own) = local_node_with_edits(dir.path(), &[]).await;
+            let root = ns
+                .create_node_with_parent(nodespace_core::services::CreateNodeParams {
+                    id: None,
+                    node_type: "text".into(),
+                    content: "built-in root".into(),
+                    parent_id: None,
+                    position: nodespace_core::services::InsertPositionOwned::End,
+                    properties: serde_json::json!({"_seed": {"key": "k"}}),
+                    lifecycle_status: None,
+                })
+                .await
+                .unwrap();
+            let edit = |text: &'static str| {
+                let ns = ns.clone();
+                let root = root.clone();
+                async move {
+                    let current = ns.get_node(&root).await.unwrap().unwrap();
+                    ns.update_node(
+                        &root,
+                        current.version,
+                        NodeUpdate {
+                            content: Some(text.to_string()),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .unwrap();
+                }
+            };
+            edit("first edit, before the pull").await;
+            let mut theirs = ns.get_node(&root).await.unwrap().unwrap();
+            theirs.content = "the workspace's own text".into();
+            // The workspace row is also the NEWER write by the clock: only the recorded base, not
+            // last-writer-wins, lets the second edit through.
+            let probe = probe_body_of(&theirs, cloud_version as u64)
+                .replace("2020-01-01T00:00:00Z", "2099-01-01T00:00:00Z");
+
+            let root_in_script = root.clone();
+            let script: Arc<CloudScript> = Arc::new(move |method, path| match method {
+                "POST"
+                    if path.starts_with("/rest/v1/rpc/insert_node_with_member_of")
+                        || path == "/rest/v1/nodes" =>
+                {
+                    (409, DUPLICATE_PK.to_string())
+                }
+                "POST" if path.starts_with("/rest/v1/relationships") => (201, String::new()),
+                "GET" if path.starts_with("/rest/v1/nodes") && path.contains(&root_in_script) => {
+                    (200, probe.clone())
+                }
+                "GET" => (200, "[]".to_string()),
+                "PATCH" => (200, format!(r#"[{{"version":{}}}]"#, cloud_version + 1)),
+                _ => (500, format!("unexpected {method} {path}")),
+            });
+            let (base, seen) = spawn_scripted_cloud(script).await;
+            let (ctx, sync_state) =
+                scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+            let journal = test_journal(dir.path());
+            let wrote_root = |seen: &Arc<std::sync::Mutex<Vec<SeenRequest>>>| {
+                seen.lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|(m, p, _)| m == "PATCH" && p.contains(&format!("id=eq.{root}")))
+                    .cloned()
+                    .collect::<Vec<_>>()
+            };
+
+            // First contact: the workspace's row stands and the edit is set aside.
+            with_task_journal(journal.clone(), async {
+                ctx.push_unsynced_once("jwt", &CancellationToken::new())
+                    .await
+                    .unwrap();
+            })
+            .await;
+            assert!(
+                wrote_root(&seen).is_empty(),
+                "cloud v{cloud_version}: the first edit never overwrites the workspace's row"
+            );
+            assert_eq!(
+                journal.read_all().len(),
+                1,
+                "the first edit is set aside once"
+            );
+            let recorded = sync_state.lock().await.get_node_state(&root).cloned();
+            assert!(
+                recorded
+                    .as_ref()
+                    .is_some_and(|s| s.last_synced_cloud_version > 0),
+                "cloud v{cloud_version}: the workspace's row is recorded as the base: {recorded:?}"
+            );
+
+            // A further pass with no new edit sends nothing and sets nothing aside.
+            let after_first = seen.lock().unwrap().len();
+            with_task_journal(journal.clone(), async {
+                ctx.push_unsynced_once("jwt", &CancellationToken::new())
+                    .await
+                    .unwrap();
+            })
+            .await;
+            assert_eq!(seen.lock().unwrap().len(), after_first);
+
+            // A restart (a new sweep context over the persisted state) does not select the
+            // edit that was set aside again either: nothing is sent, nothing is journaled twice.
+            let (ctx_after_restart, _state) =
+                scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+            with_task_journal(journal.clone(), async {
+                ctx_after_restart
+                    .push_unsynced_once("jwt", &CancellationToken::new())
+                    .await
+                    .unwrap();
+            })
+            .await;
+            assert!(
+                wrote_root(&seen).is_empty(),
+                "cloud v{cloud_version}: after a restart the first edit still does not overwrite the workspace's row"
+            );
+            assert_eq!(
+                journal.read_all().len(),
+                1,
+                "cloud v{cloud_version}: not set aside again after a restart"
+            );
+
+            // The second edit is an ordinary push at the workspace's version + 1.
+            edit("second edit, after the yield").await;
+            with_task_journal(journal.clone(), async {
+                ctx.push_unsynced_once("jwt", &CancellationToken::new())
+                    .await
+                    .unwrap();
+            })
+            .await;
+            let writes = wrote_root(&seen);
+            assert_eq!(
+                writes.len(),
+                1,
+                "cloud v{cloud_version}: the second edit is written: {:?}",
+                seen.lock().unwrap()
+            );
+            assert!(
+                writes[0].1.contains(&format!("version=eq.{cloud_version}")),
+                "written against the workspace's version: {}",
+                writes[0].1
+            );
+            assert!(
+                writes[0].2.contains("second edit, after the yield")
+                    && writes[0]
+                        .2
+                        .contains(&format!("\"version\":{}", cloud_version + 1)),
+                "written at cloud + 1 with the second edit: {}",
+                writes[0].2
+            );
+            assert_eq!(
+                journal.read_all().len(),
+                1,
+                "nothing more is set aside: the first edit stays the only record"
+            );
+        }
+    }
+
+    /// The same two edits on a node that is NOT a built-in root keep the first-contact
+    /// guard: a regenerated scaffold row never descended from the workspace's row, so the
+    /// yield records no base and a later edit yields again instead of overwriting it.
+    #[tokio::test]
+    async fn a_plain_node_keeps_the_first_contact_guard_after_the_yield() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, id) = local_node_with_edits(dir.path(), &["first edit"]).await;
+        let mut theirs = ns.get_node(&id).await.unwrap().unwrap();
+        theirs.content = "the workspace's own text".into();
+        let probe = probe_body_of(&theirs, 2);
+        let id_in_script = id.clone();
+        let script: Arc<CloudScript> = Arc::new(move |method, path| match method {
+            "POST"
+                if path.starts_with("/rest/v1/rpc/insert_node_with_member_of")
+                    || path == "/rest/v1/nodes" =>
+            {
+                (409, DUPLICATE_PK.to_string())
+            }
+            "POST" if path.starts_with("/rest/v1/relationships") => (201, String::new()),
+            "GET" if path.starts_with("/rest/v1/nodes") && path.contains(&id_in_script) => {
+                (200, probe.clone())
+            }
+            "GET" => (200, "[]".to_string()),
+            "PATCH" => (200, r#"[{"version":3}]"#.to_string()),
+            _ => (500, format!("unexpected {method} {path}")),
+        });
+        let (base, seen) = spawn_scripted_cloud(script).await;
+        let (ctx, sync_state) =
+            scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        let journal = test_journal(dir.path());
+        with_task_journal(journal.clone(), async {
+            ctx.push_unsynced_once("jwt", &CancellationToken::new())
+                .await
+                .unwrap();
+        })
+        .await;
+        assert_eq!(
+            sync_state
+                .lock()
+                .await
+                .get_node_state(&id)
+                .map(|s| s.last_synced_cloud_version),
+            None,
+            "a plain node records no base at the yield"
+        );
+        let current = ns.get_node(&id).await.unwrap().unwrap();
+        ns.update_node(
+            &id,
+            current.version,
+            nodespace_core::NodeUpdate {
+                content: Some("second edit".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        with_task_journal(journal.clone(), async {
+            ctx.push_unsynced_once("jwt", &CancellationToken::new())
+                .await
+                .unwrap();
+        })
+        .await;
+        assert!(
+            !seen
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(m, p, _)| m == "PATCH" && p.contains(&format!("id=eq.{id}"))),
+            "the first-contact guard still holds for a plain node"
         );
     }
 
