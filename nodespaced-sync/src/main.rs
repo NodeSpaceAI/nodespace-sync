@@ -1139,7 +1139,9 @@ async fn run(
         // JWT on the first tick) and start sync — no sign-in UI. A revoked/expired
         // token simply fails the refresh → falls back to the normal sign-in wait.
         info!("resuming persisted Sync session — refreshing without sign-in");
-        let handles = cloud_sync.handles();
+        let handles = cloud_sync
+            .handles()
+            .following(manager.clone(), &default_id.to_string());
         cloud_sync::seed_resumed_session(&handles, sess).await;
         // Register the boot session against the default database so a later
         // ActivateDatabase can stop it (single-active sync); the child of the

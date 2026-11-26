@@ -182,6 +182,38 @@ pub fn spawn_orchestrator(
     status_tx: watch::Sender<SyncStatusEvent>,
     cancel: CancellationToken,
 ) {
+    // A database the daemon closes when idle and reopens on a new `NodeService` would leave
+    // a session listening to the old service's events; with a source to ask, the session is
+    // supervised and restarted on the service the database is on now.
+    let Some(source) = handles.service_source.clone() else {
+        spawn_session(handles, node_service, config, status_tx, cancel);
+        return;
+    };
+    tokio::spawn(super::reattach::supervise(
+        source,
+        node_service,
+        cancel,
+        super::reattach::RESOLVE_INTERVAL,
+        move |ns, session| {
+            spawn_session(
+                handles.clone(),
+                ns,
+                config.clone(),
+                status_tx.clone(),
+                session,
+            )
+        },
+    ));
+}
+
+/// One session on one `NodeService`: runs until `cancel` fires.
+fn spawn_session(
+    handles: OrchestratorHandles,
+    node_service: Arc<NodeService>,
+    config: SyncConfig,
+    status_tx: watch::Sender<SyncStatusEvent>,
+    cancel: CancellationToken,
+) {
     // Single-active sync (ADR-053): callers spawn through
     // `CloudSyncSvc::session_registrar().begin(...)`, which cancels the previous
     // session's child token before minting this one — so at most one orchestrator
@@ -14019,6 +14051,7 @@ mod tests {
             state_root: dir.path().to_path_buf(),
             conflict_tx: nodespace_sync::conflict_journal::notice_channel(),
             transition_lock: Arc::new(Mutex::new(())),
+            service_source: None,
         };
         (handles, dir)
     }
