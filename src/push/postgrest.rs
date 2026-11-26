@@ -4955,6 +4955,38 @@ mod tests {
         );
     }
 
+    /// A row holding more custom values than one row may send a definition for is sent with
+    /// the capped definition (never none, never more than the cap).
+    #[tokio::test]
+    async fn a_row_over_the_definition_cap_is_sent_with_the_capped_definition() {
+        use crate::chat_policy::test_support::local_store;
+        let (_dir, ns) = local_store().await;
+        let n = crate::declarations::MAX_ENTRIES + 8;
+        let fields: Vec<Value> = (0..n)
+            .map(|i| json!({ "name": format!("f{i:03}"), "type": "text" }))
+            .collect();
+        nodespace_core::schema::handle_update_schema(
+            &ns,
+            json!({ "schema_id": "decision", "add_fields": fields }),
+        )
+        .await
+        .unwrap();
+        let held: serde_json::Map<String, Value> =
+            (0..n).map(|i| (format!("f{i:03}"), json!("v"))).collect();
+        let (writer, requests) = recording_writer(ChatGate::by_type_only()).await;
+        let writer = writer.with_built_in_gate(BuiltInGate::new(ns));
+        let row = json!({ "id": "d-9", "node_type": "decision", "content": "x", "version": 1,
+                          "properties": { "decision": held } });
+        let _ = writer.insert_node("jwt", &row, 1).await;
+        let seen = requests.lock().unwrap();
+        let body: Value = serde_json::from_str(&seen[0].body).unwrap();
+        let sent = body["properties"][crate::declarations::KEY]["fields"]
+            .as_array()
+            .unwrap()
+            .len();
+        assert_eq!(sent, crate::declarations::MAX_ENTRIES);
+    }
+
     /// A mention edge from a note to a chat would reveal the chat's existence; it is
     /// refused like any edge with a chat at an end. (Core refuses to create one, and
     /// the push never builds one; the writer holds the line regardless.) The note's

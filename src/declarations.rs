@@ -97,8 +97,16 @@ pub struct Problem {
 /// The most entries (fields and relationships) one row may carry a definition for, and the most
 /// bytes the definition may take. A peer chooses both, so both are bounded: a larger one parks
 /// the row with a named status and declares nothing.
+///
+/// The sender publishes at most this much ([`collect`] drops the entries past it, in a fixed order).
+/// A receiver applies the cap to what it is MISSING (a device that already declares everything a
+/// row names takes the row whatever its size); only a definition that is itself larger than
+/// [`RAW_MAX_ENTRIES`] / [`RAW_MAX_BYTES`] is refused unread, so a peer cannot make a device read
+/// the schemas thousands of times.
 pub const MAX_ENTRIES: usize = 32;
 pub const MAX_BYTES: usize = 16 * 1024;
+pub const RAW_MAX_ENTRIES: usize = 1024;
+pub const RAW_MAX_BYTES: usize = 1024 * 1024;
 
 /// The longest text of a peer's or core's wording shown in a status line.
 const MAX_DETAIL: usize = 120;
@@ -116,7 +124,8 @@ fn bounded(text: &str) -> String {
     out
 }
 
-/// Is the definition a row carries too large to take (see [`MAX_ENTRIES`], [`MAX_BYTES`])?
+/// Is the definition a row carries absurdly large (see [`RAW_MAX_ENTRIES`], [`RAW_MAX_BYTES`])?
+/// Refused unread. What a device is missing is capped separately, in [`declare`].
 pub fn too_large(properties: &Value) -> Option<Problem> {
     let raw = properties.get(KEY)?;
     let entries = ["fields", "relationships"]
@@ -124,13 +133,17 @@ pub fn too_large(properties: &Value) -> Option<Problem> {
         .filter_map(|k| raw.get(k).and_then(Value::as_array))
         .map(Vec::len)
         .sum::<usize>();
-    (entries > MAX_ENTRIES || raw.to_string().len() > MAX_BYTES).then(|| Problem {
+    (entries > RAW_MAX_ENTRIES || raw.to_string().len() > RAW_MAX_BYTES).then(too_large_problem)
+}
+
+fn too_large_problem() -> Problem {
+    Problem {
         schema: String::new(),
         name: String::new(),
         detail: "the definition sent with the item is too large".to_string(),
         clash: false,
         relationship: false,
-    })
+    }
 }
 
 /// The text a parked row's reason starts with when it waits on a declaration this device
@@ -269,7 +282,27 @@ pub async fn collect(
         .sort_by(|a, b| (&a.schema, &a.field.name).cmp(&(&b.schema, &b.field.name)));
     out.relationships
         .sort_by(|a, b| (&a.schema, &a.relationship.name).cmp(&(&b.schema, &b.relationship.name)));
-    Ok(Some(out))
+    trim_to_cap(&mut out);
+    Ok(if out.is_empty() { None } else { Some(out) })
+}
+
+/// Keep what a row may carry ([`MAX_ENTRIES`] entries, [`MAX_BYTES`] bytes): the entries are in
+/// name order, so the ones past the cap are dropped from the end, relationships before fields. A
+/// device that then lacks a dropped field parks the row as for any field nobody has declared.
+fn trim_to_cap(d: &mut Declarations) {
+    let before = d.fields.len() + d.relationships.len();
+    d.fields.truncate(MAX_ENTRIES);
+    d.relationships
+        .truncate(MAX_ENTRIES.saturating_sub(d.fields.len()));
+    while serde_json::to_string(&*d).map_or(0, |t| t.len()) > MAX_BYTES && !d.is_empty() {
+        if d.relationships.pop().is_none() {
+            d.fields.pop();
+        }
+    }
+    let after = d.fields.len() + d.relationships.len();
+    if after < before {
+        tracing::warn!(kept = after, dropped = before - after, "a row carries more custom definitions than one row may send; the rest are not sent with it");
+    }
 }
 
 /// Put `declarations` under [`KEY`] in the `properties` of a cloud row about to be sent. A row
@@ -354,6 +387,16 @@ enum Action {
     Field(String, SchemaField),
     Values(String, FieldValueAddition),
     Relationship(String, SchemaRelationship),
+}
+
+/// Is what this device would have to declare more than one row may send?
+fn missing_too_large(actions: &[Action]) -> bool {
+    let size = |a: &Action| match a {
+        Action::Field(_, f) => serde_json::to_string(f).map_or(0, |t| t.len()),
+        Action::Values(_, v) => v.values.iter().map(|x| x.value.len() + x.label.len()).sum(),
+        Action::Relationship(_, r) => serde_json::to_string(r).map_or(0, |t| t.len()),
+    };
+    actions.len() > MAX_ENTRIES || actions.iter().map(size).sum::<usize>() > MAX_BYTES
 }
 
 async fn write(ns: &std::sync::Arc<NodeService>, action: Action, done: &mut Declared) {
@@ -530,6 +573,9 @@ pub async fn declare(
             }
         }
     }
+    if field_problems.is_empty() && missing_too_large(&field_actions) {
+        field_problems.push(too_large_problem());
+    }
     if field_problems.is_empty() {
         for action in field_actions {
             write(ns, action, &mut done).await;
@@ -592,6 +638,12 @@ pub async fn declare(
                 entry.relationship.clone(),
             )),
         }
+    }
+    if rel_problems.is_empty() && missing_too_large(&rel_actions) {
+        rel_problems.push(Problem {
+            relationship: true,
+            ..too_large_problem()
+        });
     }
     if rel_problems.is_empty() {
         for action in rel_actions {
@@ -993,10 +1045,10 @@ mod tests {
     #[test]
     fn an_oversized_definition_is_named_and_shown_text_is_bounded() {
         let many = json!({ KEY: { "v": 1, "relationships": [],
-            "fields": (0..=MAX_ENTRIES).map(|i| json!({ "schema": "decision", "field": { "name": format!("f{i}"), "type": "text" } })).collect::<Vec<_>>() } });
+            "fields": (0..=RAW_MAX_ENTRIES).map(|i| json!({ "schema": "decision", "field": { "name": format!("f{i}"), "type": "text" } })).collect::<Vec<_>>() } });
         let p = too_large(&many).expect("too many entries");
         assert!(p.status_line().contains("too large"));
-        let big = json!({ KEY: { "v": 1, "fields": [], "relationships": [], "pad": "x".repeat(MAX_BYTES) } });
+        let big = json!({ KEY: { "v": 1, "fields": [], "relationships": [], "pad": "x".repeat(RAW_MAX_BYTES) } });
         assert!(too_large(&big).is_some(), "too many bytes");
         assert!(
             too_large(&json!({ KEY: { "v": 1, "fields": [], "relationships": [] } })).is_none()
@@ -1038,5 +1090,96 @@ mod tests {
                 .unwrap()
                 .local_only
         );
+    }
+
+    fn text_fields(n: usize) -> Vec<Value> {
+        (0..n)
+            .map(|i| json!({ "name": format!("f{i:03}"), "type": "text" }))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn the_sender_publishes_at_most_the_cap_in_a_fixed_order() {
+        let (_d, a) = device().await;
+        update(
+            &a,
+            json!({ "schema_id": "decision", "add_fields": text_fields(MAX_ENTRIES + 8) }),
+        )
+        .await;
+        let held: serde_json::Map<String, Value> = (0..MAX_ENTRIES + 8)
+            .map(|i| (format!("f{i:03}"), json!("v")))
+            .collect();
+        let props = json!({ "decision": held });
+        let d = collect(&a, "decision", &props).await.unwrap().unwrap();
+        assert_eq!(d.fields.len(), MAX_ENTRIES);
+        assert_eq!(d.fields[0].field.name, "f000", "the first names are kept");
+        assert!(serde_json::to_string(&d).unwrap().len() <= MAX_BYTES);
+        let again = collect(&a, "decision", &props).await.unwrap().unwrap();
+        assert_eq!(
+            serde_json::to_string(&d).unwrap(),
+            serde_json::to_string(&again).unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_device_that_already_declares_everything_takes_a_large_definition_and_one_missing_too_much_does_not(
+    ) {
+        let (_da, a) = device().await;
+        let (_db, have) = device().await;
+        let (_dc, lack) = device().await;
+        let n = MAX_ENTRIES + 8;
+        update(
+            &a,
+            json!({ "schema_id": "decision", "add_fields": text_fields(n) }),
+        )
+        .await;
+        update(
+            &have,
+            json!({ "schema_id": "decision", "add_fields": text_fields(n) }),
+        )
+        .await;
+        let big = Declarations {
+            v: VERSION,
+            fields: a
+                .get_schema_node("decision")
+                .await
+                .unwrap()
+                .unwrap()
+                .custom_fields
+                .into_iter()
+                .map(|field| FieldDeclaration {
+                    schema: "decision".into(),
+                    field,
+                })
+                .collect(),
+            relationships: vec![],
+        };
+        assert_eq!(big.fields.len(), n);
+        assert_eq!(declare(&have, "decision", &big).await, Declared::default());
+        let done = declare(&lack, "decision", &big).await;
+        assert_eq!(done.added, 0);
+        assert!(
+            done.problems.len() == 1 && done.problems[0].status_line().contains("too large"),
+            "{done:?}"
+        );
+        let schema = lack.get_schema_node("decision").await.unwrap().unwrap();
+        assert!(schema.custom_fields.is_empty(), "nothing declared");
+    }
+
+    #[tokio::test]
+    async fn the_sender_also_keeps_to_the_byte_cap() {
+        let (_d, a) = device().await;
+        let fields: Vec<Value> = (0..20)
+            .map(|i| json!({ "name": format!("g{i:02}"), "type": "text", "description": "d".repeat(2000) }))
+            .collect();
+        update(&a, json!({ "schema_id": "decision", "add_fields": fields })).await;
+        let held: serde_json::Map<String, Value> =
+            (0..20).map(|i| (format!("g{i:02}"), json!("v"))).collect();
+        let d = collect(&a, "decision", &json!({ "decision": held }))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!d.fields.is_empty() && d.fields.len() < 20);
+        assert!(serde_json::to_string(&d).unwrap().len() <= MAX_BYTES);
     }
 }
