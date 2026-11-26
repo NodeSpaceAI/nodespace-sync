@@ -86,6 +86,9 @@ impl SupabaseNode {
         // person type declares it, so core would refuse the row for it.
         let properties =
             crate::node_kinds::without_dead_person_state(&self.properties).into_owned();
+        // The definition a peer sent with the row is read before the row is applied and is
+        // never part of the node.
+        let properties = crate::declarations::without_declarations(&properties).into_owned();
         let id = self.id.clone();
         Node {
             id,
