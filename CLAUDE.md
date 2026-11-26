@@ -364,7 +364,9 @@ in short:
   `@nodespace/extension-api`, `@tauri-apps/api` and `svelte` (`bun run check:app-frontend`).
   It contributes the account card (sign-in, signed-in workspace, "Sign in again", bind failures,
   sign-out) to the Sync settings section and to core's `collaboration.entry` slot, and a
-  first-launch prompt as an `app-shell-modal` chrome contribution. The workspace states are two more
+  first-launch prompt as an `app-shell-modal` chrome contribution. It also contributes a badge to core's `database.row` slot of the Databases settings page
+  (`database-badge.svelte`, logic in `database-badge.ts`): "Syncs to workspace" for a database whose registry entry carries the
+  workspace binding the daemon mirrors (`sync_bound_tenant_schema`), "Local only" for one that does not, nothing for a database the registry does not hold. The workspace states are two more
   chrome contributions: `bind-choice-dialog.svelte` (`app-shell-modal`; names the workspace and says the current database is kept and set aside; the owner's first bind offers "Use my current database" or "Create a new database"), `first-sync-dialog.svelte` (`app-shell-modal`; shown while the bound database has not confirmed; the workspace name and node count the
   daemon reports, Confirm calls `confirm_first_sync`, Not now keeps the database bound and shares nothing, and
   the account card's "Review and confirm" reopens it) and `state-notices.svelte` (`app-shell-overlay`; the

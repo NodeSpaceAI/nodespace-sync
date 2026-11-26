@@ -25,6 +25,7 @@ describe('the Sync frontend extension', () => {
     expect(extensions[0].id).toBe(SYNC_EXTENSION_ID);
     expect(extensions[0].settingsSections?.map((s) => s.id)).toEqual(['sync']);
     expect(extensions[0].replaceableSlots?.map((s) => [s.id, s.slot])).toEqual([['account', 'collaboration.entry']]);
+    expect(extensions[0].settingsSlots?.map((s) => [s.id, s.slot])).toEqual([['database-sync-badge', 'database.row']]);
     expect(extensions[0].treeItemActions?.map((a) => a.id)).toEqual(['collection-lock']);
     expect(extensions[0].chrome?.map((c) => [c.id, c.slot])).toEqual([
       ['collection-roster', 'app-shell-modal'],
@@ -58,5 +59,6 @@ describe('the Sync frontend extension', () => {
     expect((await entry.load()).default).toBeTruthy();
     for (const chrome of extensions[0].chrome!) expect((await chrome.load()).default).toBeTruthy();
     for (const action of extensions[0].treeItemActions!) expect((await action.load()).default).toBeTruthy();
+    for (const slot of extensions[0].settingsSlots!) expect((await slot.load()).default).toBeTruthy();
   });
 });
