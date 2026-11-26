@@ -202,7 +202,7 @@ impl LocalResolver for DaemonLocalResolver {
                 let mut st = self.sync_state.lock().await;
                 st.note_incoming(&[(
                     core.id.clone(),
-                    Some(nodespace_sync::merge::content_fingerprint(
+                    Some(nodespace_sync::merge::fingerprint_of_cloud_columns(
                         &node.node_type,
                         &node.content,
                         &node.properties,

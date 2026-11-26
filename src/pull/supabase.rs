@@ -269,7 +269,7 @@ impl RemoteApply {
     pub fn synced_content(&self) -> Option<String> {
         match self {
             RemoteApply::NodeUpsert { node } if !node.is_deleted => {
-                Some(crate::merge::content_fingerprint(
+                Some(crate::merge::fingerprint_of_cloud_columns(
                     &node.node_type,
                     &node.content,
                     &node.properties,
@@ -709,6 +709,29 @@ fn commit_time(change: &PostgresChange) -> Option<DateTime<Utc>> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// The base a pull records for a person row an earlier build wrote (it still holds the
+    /// retired status) is the digest of the person as this device holds it, so a later peer
+    /// edit is read as a take-cloud and not a conflict.
+    #[test]
+    fn the_synced_content_of_a_legacy_person_row_matches_the_local_person() {
+        let row = serde_json::from_value::<SupabaseNode>(json!({
+            "id": "p1", "node_type": "person", "content": "", "version": 1,
+            "properties": { "person": { "first_name": "Ada", "auth_status": "bound" } }
+        }))
+        .unwrap();
+        let apply = RemoteApply::NodeUpsert {
+            node: Box::new(row),
+        };
+        let local = crate::merge::content_fingerprint(
+            "person",
+            "",
+            &json!({ "person": { "first_name": "Ada" } }),
+            "active",
+        );
+        let synced = apply.synced_content().unwrap();
+        assert!(crate::merge::same_content(&synced, &local));
+    }
 
     /// A peer's person row from an earlier build carries `auth_status`; no person type
     /// declares it, so the node a pull builds drops it and keeps the rest.
