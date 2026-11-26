@@ -3456,8 +3456,8 @@ dependencies = [
 
 [[package]]
 name = "nodespace-agent"
-version = "0.3.13"
-source = "git+https://github.com/NodeSpaceAI/nodespace-core.git?rev=f8e0f3d1dd4a911473da3f613073e3af1859d5cc#f8e0f3d1dd4a911473da3f613073e3af1859d5cc"
+version = "0.3.14"
+source = "git+https://github.com/NodeSpaceAI/nodespace-core.git?rev=e364d6a0700b5005a71f82f1466f21f23d02b9b9#e364d6a0700b5005a71f82f1466f21f23d02b9b9"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3493,16 +3493,16 @@ dependencies = [
 
 [[package]]
 name = "nodespace-app-build"
-version = "0.3.13"
-source = "git+https://github.com/NodeSpaceAI/nodespace-core.git?rev=f8e0f3d1dd4a911473da3f613073e3af1859d5cc#f8e0f3d1dd4a911473da3f613073e3af1859d5cc"
+version = "0.3.14"
+source = "git+https://github.com/NodeSpaceAI/nodespace-core.git?rev=e364d6a0700b5005a71f82f1466f21f23d02b9b9#e364d6a0700b5005a71f82f1466f21f23d02b9b9"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "nodespace-app-lib"
-version = "0.3.13"
-source = "git+https://github.com/NodeSpaceAI/nodespace-core.git?rev=f8e0f3d1dd4a911473da3f613073e3af1859d5cc#f8e0f3d1dd4a911473da3f613073e3af1859d5cc"
+version = "0.3.14"
+source = "git+https://github.com/NodeSpaceAI/nodespace-core.git?rev=e364d6a0700b5005a71f82f1466f21f23d02b9b9#e364d6a0700b5005a71f82f1466f21f23d02b9b9"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -3541,8 +3541,8 @@ dependencies = [
 
 [[package]]
 name = "nodespace-core"
-version = "0.3.13"
-source = "git+https://github.com/NodeSpaceAI/nodespace-core.git?rev=f8e0f3d1dd4a911473da3f613073e3af1859d5cc#f8e0f3d1dd4a911473da3f613073e3af1859d5cc"
+version = "0.3.14"
+source = "git+https://github.com/NodeSpaceAI/nodespace-core.git?rev=e364d6a0700b5005a71f82f1466f21f23d02b9b9#e364d6a0700b5005a71f82f1466f21f23d02b9b9"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3561,6 +3561,7 @@ dependencies = [
  "nodespace-types",
  "pulldown-cmark",
  "regex",
+ "security-framework 3.7.0",
  "serde",
  "serde_json",
  "serde_yaml_ng",
@@ -3579,14 +3580,15 @@ dependencies = [
 
 [[package]]
 name = "nodespace-daemon"
-version = "0.3.13"
-source = "git+https://github.com/NodeSpaceAI/nodespace-core.git?rev=f8e0f3d1dd4a911473da3f613073e3af1859d5cc#f8e0f3d1dd4a911473da3f613073e3af1859d5cc"
+version = "0.3.14"
+source = "git+https://github.com/NodeSpaceAI/nodespace-core.git?rev=e364d6a0700b5005a71f82f1466f21f23d02b9b9#e364d6a0700b5005a71f82f1466f21f23d02b9b9"
 dependencies = [
  "anyhow",
  "async-stream",
  "async-trait",
  "block2",
  "chrono",
+ "core-foundation 0.10.1",
  "dirs 5.0.1",
  "hyper-util",
  "image",
@@ -3600,8 +3602,10 @@ dependencies = [
  "objc2-foundation",
  "objc2-local-authentication",
  "prost 0.13.5",
+ "security-framework 3.7.0",
  "serde",
  "serde_json",
+ "sha2",
  "sysinfo",
  "tao 0.31.1",
  "tokio",
@@ -3621,8 +3625,8 @@ dependencies = [
 
 [[package]]
 name = "nodespace-nlp-engine"
-version = "0.3.13"
-source = "git+https://github.com/NodeSpaceAI/nodespace-core.git?rev=f8e0f3d1dd4a911473da3f613073e3af1859d5cc#f8e0f3d1dd4a911473da3f613073e3af1859d5cc"
+version = "0.3.14"
+source = "git+https://github.com/NodeSpaceAI/nodespace-core.git?rev=e364d6a0700b5005a71f82f1466f21f23d02b9b9#e364d6a0700b5005a71f82f1466f21f23d02b9b9"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3645,8 +3649,8 @@ dependencies = [
 
 [[package]]
 name = "nodespace-proto"
-version = "0.3.13"
-source = "git+https://github.com/NodeSpaceAI/nodespace-core.git?rev=f8e0f3d1dd4a911473da3f613073e3af1859d5cc#f8e0f3d1dd4a911473da3f613073e3af1859d5cc"
+version = "0.3.14"
+source = "git+https://github.com/NodeSpaceAI/nodespace-core.git?rev=e364d6a0700b5005a71f82f1466f21f23d02b9b9#e364d6a0700b5005a71f82f1466f21f23d02b9b9"
 dependencies = [
  "prost 0.13.5",
  "protoc-bin-vendored",
@@ -3701,8 +3705,8 @@ dependencies = [
 
 [[package]]
 name = "nodespace-types"
-version = "0.3.13"
-source = "git+https://github.com/NodeSpaceAI/nodespace-core.git?rev=f8e0f3d1dd4a911473da3f613073e3af1859d5cc#f8e0f3d1dd4a911473da3f613073e3af1859d5cc"
+version = "0.3.14"
+source = "git+https://github.com/NodeSpaceAI/nodespace-core.git?rev=e364d6a0700b5005a71f82f1466f21f23d02b9b9#e364d6a0700b5005a71f82f1466f21f23d02b9b9"
 dependencies = [
  "chrono",
  "serde",
