@@ -138,7 +138,7 @@ do not copy its defaults into a script that injects the token.
 ## Documentation
 
 This repo carries only this `README.md` and `CLAUDE.md`. All architecture, decisions, and
-runbooks live in the NodeSpace workspace; find a document by title with `nodespace search "<title>"`:
+runbooks live in the NodeSpace workspace; find a document by title with `nodespace node query --title-contains "<title>"` (`nodespace search` is semantic and needs an embedding model):
 
 - Agent guide: [`CLAUDE.md`](CLAUDE.md)
 - Cloud-sync design: "Cloud sync"

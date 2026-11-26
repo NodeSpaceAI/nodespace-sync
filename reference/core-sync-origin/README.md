@@ -29,11 +29,11 @@ that commit. To see what changed in core since, run
   control, and `packages/skill/SKILL.md`. [`INDEX.md`](INDEX.md) lists the Pro symbols and line
   ranges in each one.
 - **[`removed-before-snapshot/`](removed-before-snapshot)**: diffs of the core commits that removed
-  Pro code between ADR-081's audit revision (`af8ddb6138e879230178930507569693bad13734`) and the
+  Pro code between the audit revision of "Core is complete and ships no Sync code" (`af8ddb6138e879230178930507569693bad13734`) and the
   commit above, such as the settings-node sync fields and their accessors. The removed code is in
   the `-` lines. [`INDEX.md`](INDEX.md) says what each diff covers.
 
-[`INDEX.md`](INDEX.md) is the entry point: it maps every item of ADR-081 §4 to the file, line range
+[`INDEX.md`](INDEX.md) is the entry point: it maps every item of section 4 of "Core is complete and ships no Sync code" to the file, line range
 or diff that holds it.
 
 ## How this repository's tooling ignores it
@@ -54,7 +54,7 @@ or diff that holds it.
 - "Sync installer and hosting" (NodeSpace workspace)
 - "AI chats do not sync unless the user opts in" (NodeSpace workspace)
 
-ADR-083 and ADR-085 change what Pro rebuilds: Pro data moves to `extends` subtypes and Pro edge
+"Sync keeps its state on its own types and files" and "AI chats do not sync unless the user opts in" change what Pro rebuilds: Pro data moves to `extends` subtypes and Pro edge
 fields instead of fields on core types, and AI chats stop syncing by default. Read this copy as
 what core had, not as the target design.
 

@@ -75,7 +75,7 @@ This command is used AFTER a PR has been reviewed (typically via `/pragmatic-cod
 2. **SHOULD Address** (🟡 Important):
    - Performance issues (blocking calls in async, unbounded channels, missing `moka` TTLs)
    - Maintainability concerns
-   - Missing error handling (`thiserror` / `anyhow`, retry taxonomy per `cloud-sync-error-handling.md`)
+   - Missing error handling (`thiserror` / `anyhow`, retry taxonomy per the "Sync error handling" document)
    - Inconsistent patterns
    - Incomplete test coverage for sync paths (reconnect phases, conflict resolution, echo prevention)
 

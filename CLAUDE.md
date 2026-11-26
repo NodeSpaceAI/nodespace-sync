@@ -24,7 +24,7 @@
 
 NodeSpace Sync is a **private Rust crate** that implements NodeSpace Sync, the cloud synchronization service for NodeSpace. It is part of an open-core model where `nodespace-core` (public, FSL) provides the full local-first desktop app, and this repo adds the proprietary sync layer.
 
-### Architecture (ADR-031: Daemon-Client)
+### Architecture (decision: "The daemon owns the data; the app and CLI are gRPC clients")
 
 The sync service runs inside the `nodespaced` daemon process — a background service that owns the database lock and hosts all core business logic. The daemon communicates with clients (Desktop UI, CLI) via gRPC.
 
@@ -112,7 +112,7 @@ The sync service consumes core's public APIs directly — no shared trait contra
 
 **Keep this surface minimal.** Push complexity into the sync crate. Sync should only import `EventEnvelope`, `CancellationToken`, `AppServices`, and node models from core.
 
-### Sync state on the settings node (ADR-083)
+### Sync state on the settings node (decision: "Core exposes generic extension points for the Sync app")
 
 The daemon composes core through `DaemonExtensions` (`nodespaced-sync/src/sync_settings.rs`):
 
@@ -153,7 +153,7 @@ A workspace starts from one local database, chosen once by its owner; everyone e
 - `BindTenant` does not bind a workspace any more (it only unbinds); there is no fallback that binds an existing
   unbound database for a member and no read of a first-sync marker from an earlier build.
 
-### Collection state is one declared `system` custom field on core's `collection` (ADR-112 section 12)
+### Collection state is one declared `system` custom field on core's `collection` (decision: "Fields added to a core type are declared in its schema under bare names")
 
 A person is a `person` and a collection is a `collection`, bound or not; binding retypes nothing. Sync's
 per-node state is declared on core's own schema, in `custom_fields` with `protection: system`, and stored
@@ -171,7 +171,7 @@ exists anywhere. A person carries no Sync state (the bound person is recorded in
   (`sync_types::prepare_database`, called by the orchestrator and by the daemon for its default database) does the
   same work for any database whose settings node is already `sync-database-settings`: it adds the settings fields
   the older schema lacks (`db_stamp`, `db_generation`), declares the state field (idempotent), and moves the
-  values the build before ADR-112 stored under the prefixed keys to the bare keys (the old key is only ever read,
+  values the build before that decision stored under the prefixed keys to the bare keys (the old key is only ever read,
   in `node_kinds::without_prefixed_state`). The declaration is checked first (`check_state_fields`). When it cannot (a name clash) the session does NOT carry on: it logs an error, shows the error
   pill with the reason and parks. `db_stamp`/`db_generation` stay `user` fields: the extension path for `system`
   declarations exists for core types only, and `update_schema` refuses a `system` field.
@@ -293,7 +293,7 @@ If you start implementation work without completing the startup sequence:
 
 ## Architecture Documentation
 
-All architecture decisions, specifications and design documents live in the NodeSpace workspace — not in this repo. Reach them by title with the CLI: `nodespace search "<title>"`, then `nodespace node get <id>`. The process skills are nodes in the same workspace. Start here:
+All architecture decisions, specifications and design documents live in the NodeSpace workspace — not in this repo. Reach them by title with the CLI: `nodespace node query --title-contains "<title>"` (exact words of the title; works with no model installed), then `nodespace node get <id>`. `nodespace search "<title>"` is semantic and fails with FailedPrecondition on a CLI-only install with no embedding model. The process skills are nodes in the same workspace. Start here:
 
 | Document (title) | When to Read |
 |----------|-------------|
@@ -319,7 +319,7 @@ This repo carries **only** a root `CLAUDE.md` and a root `README.md` for documen
 - ✅ New architecture, specs, runbooks, and decisions go into the NodeSpace workspace as design documents or decision records — add or edit the document there and refer to it from here by title.
 - `.claude/` tooling (skills, commands, settings) is not documentation and stays in this repo.
 - `reference/core-sync-origin/` is the one exception: a verbatim copy of core's former sync code, with its own
-  `README.md` and `INDEX.md`, kept for the sync rebuild (ADR-081 step 1). It is not built, tested,
+  `README.md` and `INDEX.md`, kept for the sync rebuild (step 1 of section 7 of "Core is complete and ships no Sync code"). It is not built, tested,
   linted or formatted (the cargo workspace `exclude`s it and `bunfig.toml` keeps `bun test` out).
   Do not edit or "fix" files in it; delete the directory once the sync rebuild no longer needs it.
 
@@ -696,7 +696,7 @@ When a mistake is caught during development or review, the fix MUST be recorded 
 - [ ] Created/switched to appropriate branch
 - [ ] Assigned issue to self
 - [ ] Read issue requirements and acceptance criteria
-- [ ] Read relevant design documents from the NodeSpace workspace (`nodespace search "<title>"`)
+- [ ] Read relevant design documents from the NodeSpace workspace (`nodespace node query --title-contains "<title>"`; `nodespace search` needs an embedding model)
 
 ### During Implementation:
 - [ ] Following self-contained approach (feature works independently)

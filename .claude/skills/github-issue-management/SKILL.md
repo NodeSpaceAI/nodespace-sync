@@ -33,7 +33,7 @@ This is a **private** Rust crate that implements the NodeSpace cloud sync servic
 
 **Dependency direction:** `nodespace-sync` depends on `nodespace-core` (public, via git tag). The public repo has zero references to this private repo.
 
-**Architecture docs:** All architecture decisions and design documents live in the NodeSpace workspace — reference them by title (find them with `nodespace search "<title>"`), not by duplicating content here.
+**Architecture docs:** All architecture decisions and design documents live in the NodeSpace workspace — reference them by title (find them with `nodespace node query --title-contains "<title>"`; `nodespace search` needs an embedding model), not by duplicating content here.
 
 ## When to Use This Skill
 
@@ -235,7 +235,7 @@ Key technical constraints and patterns:
 - [ ] [Specific behavior] works as described in [architecture doc section]
 - [ ] Unit tests covering [specific scenarios]
 - [ ] No panics or unwraps in production paths
-- [ ] Error handling follows [error taxonomy from cloud-sync-error-handling.md]
+- [ ] Error handling follows [error taxonomy from the "Sync error handling" document]
 
 ## Architecture References
 - Design document "[title]" (NodeSpace workspace)
