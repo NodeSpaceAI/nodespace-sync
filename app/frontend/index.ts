@@ -30,6 +30,15 @@ const syncExtension: NodespaceExtension = {
       load: () => import('./sync-settings-section.svelte')
     }
   ],
+  // Core's Databases settings page renders this once per database row with the row's database id: it says
+  // whether that database syncs to a workspace or stays on this device (database-badge.ts).
+  settingsSlots: [
+    {
+      id: 'database-sync-badge',
+      slot: 'database.row',
+      load: () => import('./database-badge.svelte')
+    }
+  ],
   replaceableSlots: [
     {
       id: 'account',

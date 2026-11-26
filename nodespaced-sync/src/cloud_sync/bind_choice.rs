@@ -93,6 +93,45 @@ pub(crate) fn decide(
     }
 }
 
+/// Suffix of the name a set-aside database is listed under in the Databases list.
+pub(crate) const LOCAL_COPY_SUFFIX: &str = " (local copy)";
+
+/// The name a set-aside database is listed under: its own name followed by "(local copy)",
+/// unless it already ends that way (optionally with a number), so the suffix never stacks.
+pub(crate) fn set_aside_name(name: &str) -> String {
+    let name = name.trim();
+    if name.is_empty() {
+        return format!("Local database{LOCAL_COPY_SUFFIX}");
+    }
+    let lower = name.to_lowercase();
+    let without_number = match lower.rsplit_once(' ') {
+        Some((head, tail)) if !tail.is_empty() && tail.chars().all(|c| c.is_ascii_digit()) => head,
+        _ => lower.as_str(),
+    };
+    if without_number.ends_with(LOCAL_COPY_SUFFIX.trim_start()) {
+        return name.to_string();
+    }
+    format!("{name}{LOCAL_COPY_SUFFIX}")
+}
+
+/// `base`, or `base 2`, `base 3`, ... the first one no entry of `taken` already has
+/// (compared trimmed and ignoring case), so every database in the Databases list is told
+/// apart by its name.
+pub(crate) fn unique_database_name(base: &str, taken: &[String]) -> String {
+    let is_taken = |c: &str| {
+        taken
+            .iter()
+            .any(|t| t.trim().to_lowercase() == c.trim().to_lowercase())
+    };
+    if !is_taken(base) {
+        return base.to_string();
+    }
+    (2u32..)
+        .map(|n| format!("{base} {n}"))
+        .find(|candidate| !is_taken(candidate))
+        .expect("an unbounded counter finds a free name")
+}
+
 /// How long a sign-in waits for the person's answer. Then it is dropped, with the token it
 /// holds, and the status goes back to what it was.
 pub(crate) const BIND_CHOICE_TTL: std::time::Duration = std::time::Duration::from_secs(10 * 60);
@@ -227,6 +266,46 @@ impl BindChoiceGate {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_local_copy_suffix_never_stacks() {
+        assert_eq!(set_aside_name("Notes"), "Notes (local copy)");
+        assert_eq!(set_aside_name("Notes (local copy)"), "Notes (local copy)");
+        assert_eq!(
+            set_aside_name("Notes (local copy) 2"),
+            "Notes (local copy) 2"
+        );
+        assert_eq!(set_aside_name("  "), "Local database (local copy)");
+    }
+
+    #[test]
+    fn names_collide_ignoring_case_and_surrounding_space() {
+        let taken = vec!["notes (local copy) ".to_string()];
+        assert_eq!(
+            unique_database_name("Notes (local copy)", &taken),
+            "Notes (local copy) 2"
+        );
+    }
+
+    #[test]
+    fn a_database_name_is_made_unique_with_a_numeric_suffix() {
+        let taken = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            unique_database_name("Notes (local copy)", &taken(&["Notes"])),
+            "Notes (local copy)"
+        );
+        assert_eq!(
+            unique_database_name("Notes (local copy)", &taken(&["Notes (local copy)"])),
+            "Notes (local copy) 2"
+        );
+        assert_eq!(
+            unique_database_name(
+                "Notes (local copy)",
+                &taken(&["Notes (local copy)", "Notes (local copy) 2"])
+            ),
+            "Notes (local copy) 3"
+        );
+    }
 
     fn go(t: SigninTarget) -> Result<Step, &'static str> {
         Ok(Step::Go(t))

@@ -2516,6 +2516,41 @@ impl SyncStateManager {
         self.mark_dirty(node_id);
     }
 
+    /// A push sweep yielded a built-in root to the workspace's row at first contact: the
+    /// device has now seen that row. Record it as the sync base, so the person's NEXT edit
+    /// of the root is an ordinary push at the workspace's version + 1 and the first-contact
+    /// guard (which protects the workspace from the device's scaffolding and from the edit
+    /// already set aside) no longer stops it.
+    ///
+    /// `mark_version` is the sweep mark in local version space (the lower of the two
+    /// counters, [`crate::pull::supabase::synced_mark_version`]); `local_version` is the
+    /// local row's version at the yield, recorded as converged so the edit that was just
+    /// set aside is not selected again, across a restart too; `fingerprint` and
+    /// `cloud_version` identify the workspace's row, the base a later field-wise merge
+    /// compares both sides against. The sweep mark is only ever raised. Unlike
+    /// [`Self::mark_synced`] it does not claim that the device holds the cloud's text, so
+    /// the record a lost local delete is recovered from is left alone.
+    pub fn record_first_contact_base(
+        &mut self,
+        node_id: &str,
+        mark_version: u64,
+        local_version: u64,
+        fingerprint: String,
+        cloud_version: u64,
+    ) {
+        let entry = self
+            .nodes
+            .entry(node_id.to_owned())
+            .or_insert_with(|| NodeSyncState::new(node_id));
+        if mark_version > entry.last_synced_cloud_version {
+            entry.last_synced_cloud_version = mark_version;
+        }
+        if local_version > entry.converged_local_version {
+            entry.converged_local_version = local_version;
+        }
+        self.record_synced_content(node_id, fingerprint, cloud_version);
+    }
+
     /// Record the content (see [`crate::merge::content_fingerprint`]) this device and
     /// the cloud now hold in common for `node_id` and the cloud's own version of that
     /// row. Call it wherever a pull

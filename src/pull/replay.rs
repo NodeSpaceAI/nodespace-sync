@@ -125,13 +125,15 @@ pub fn max_cursor(nodes: &[SupabaseNode]) -> Option<u64> {
 /// against the live large-tenant `sync_seq` distribution + `statement_timeout`.
 const WINDOW: u64 = 1000;
 
-/// How far below the cursor a node replay starts reading again, in `sync_seq` values.
+/// How far below the cursor a node or relationship replay starts reading again, in `sync_seq`
+/// values.
 ///
 /// `sync_seq` is taken from a sequence when a row is written, not when its transaction
 /// commits, so a row can become visible after a row with a higher number. A cursor that sits
 /// at the highest number seen would never return it. Reading `(cursor - OVERLAP, …]` again
 /// lets such a row arrive once its transaction has committed; the caller skips the rows it
-/// already holds by comparing versions (`reconnect::without_held_overlap`). One window is
+/// already holds (a node by comparing versions, `reconnect::without_held_overlap`; an edge by
+/// its id and endpoints, `reconnect::without_held_edge_overlap`). One window is
 /// far longer than any single transaction is open at the write rates a tenant sees, and the
 /// extra read is one window request on a replay that is otherwise already caught up.
 pub const OVERLAP: u64 = WINDOW;
@@ -362,6 +364,11 @@ pub async fn replay_nodes_by_ids(
 /// `sync_seq > cursor`, RLS-gated as the acting user, in `sync_seq` order, paged
 /// to completion, as [`RemoteApply::RelUpsert`]s plus the max `sync_seq`.
 ///
+/// As for nodes ([`replay_nodes_since`]) the read starts [`OVERLAP`] values below `cursor`, so
+/// an edge that committed late with a number the cursor had already passed is returned; the
+/// cursor handed back is never lower than the one passed in. An edge carries no version, so
+/// the caller drops the re-read edges it already holds by id and endpoints.
+///
 /// **Why this exists.** The node replay above re-pulls `nodes` rows, but a
 /// `NodeUpsert` only restores a node's *content* — it does NOT recreate the
 /// `has_child` edge that attaches it to its parent. The edge lives in the
@@ -381,7 +388,8 @@ pub async fn replay_relationships_since(
     cursor: Option<u64>,
 ) -> Result<(Vec<RemoteApply>, Option<u64>)> {
     let url = format!("{}/rest/v1/relationships", base_url.trim_end_matches('/'));
-    let start = cursor.unwrap_or(0);
+    // Re-read below the cursor: see [`OVERLAP`].
+    let start = cursor.unwrap_or(0).saturating_sub(OVERLAP);
     let Some(max_seq) = max_visible_sync_seq(http, &url, anon_key, schema, jwt).await? else {
         return Ok((Vec::new(), cursor));
     };
@@ -439,7 +447,8 @@ pub async fn replay_relationships_since(
         );
         lo = hi;
     }
-    Ok((applies, applied_max.or(cursor)))
+    // Never below the cursor passed in: a re-read of rows below it must not rewind it.
+    Ok((applies, applied_max.max(cursor)))
 }
 
 #[cfg(test)]
@@ -670,6 +679,8 @@ mod tests {
         next: u64,
         /// `(sync_seq, id, version)` of the committed rows.
         committed: Vec<(u64, String, i64)>,
+        /// `(sync_seq, id, in_node, out_node)` of the committed `has_child` edges.
+        edges: Vec<(u64, String, String, String)>,
     }
 
     impl FakeTenant {
@@ -683,6 +694,11 @@ mod tests {
             self.committed.push((seq, id.to_string(), version));
         }
 
+        fn commit_edge(&mut self, seq: u64, id: &str, parent: &str, child: &str) {
+            self.edges
+                .push((seq, id.to_string(), parent.to_string(), child.to_string()));
+        }
+
         /// What the server answers for `path`: the probe (`limit=1`, highest first) or a window.
         fn answer(&self, path: &str) -> String {
             let number = |key: &str| -> Option<u64> {
@@ -693,6 +709,35 @@ mod tests {
                     .parse()
                     .ok()
             };
+            if path.contains("/relationships") {
+                let edges: Vec<_> = if path.contains("limit=1") {
+                    self.edges
+                        .iter()
+                        .max_by_key(|e| e.0)
+                        .map(|e| json!({ "sync_seq": e.0 }))
+                        .into_iter()
+                        .collect()
+                } else {
+                    let lo = number("sync_seq=gt.").expect("a window has a lower bound");
+                    let hi = number("sync_seq=lte.").expect("a window has an upper bound");
+                    let mut rows: Vec<_> = self
+                        .edges
+                        .iter()
+                        .filter(|e| e.0 > lo && e.0 <= hi)
+                        .collect();
+                    rows.sort_by_key(|e| e.0);
+                    rows.into_iter()
+                        .map(|(seq, id, parent, child)| {
+                            json!({
+                                "id": id, "in_node": parent, "out_node": child,
+                                "relationship_type": "has_child", "properties": {},
+                                "sync_seq": seq,
+                            })
+                        })
+                        .collect()
+                };
+                return json!(edges).to_string();
+            }
             let row = |(seq, id, version): &(u64, String, i64)| {
                 json!({
                     "id": id, "node_type": "text", "content": "c", "properties": {},
@@ -773,6 +818,53 @@ mod tests {
         assert!(
             ids.contains(&"slow".to_string()),
             "the late row arrives: {ids:?}"
+        );
+        assert_eq!(next, Some(11), "the cursor does not move back");
+    }
+
+    /// The same interleaving on `relationships`: an edge takes number 10 and commits after the
+    /// edge that took 11 was read, so the cursor is already 11. The next catch-up returns the
+    /// late edge, and the cursor does not move back.
+    #[tokio::test]
+    async fn an_edge_that_commits_late_below_the_cursor_is_returned_by_the_next_replay() {
+        let tenant = std::sync::Arc::new(std::sync::Mutex::new(FakeTenant::default()));
+        {
+            let mut t = tenant.lock().unwrap();
+            for seq in 1..=9 {
+                let s = t.begin();
+                t.commit_edge(s, &format!("old-{seq}"), "p", &format!("c{seq}"));
+            }
+        }
+        let (slow, fast) = {
+            let mut t = tenant.lock().unwrap();
+            (t.begin(), t.begin())
+        };
+        assert_eq!((slow, fast), (10, 11));
+        tenant
+            .lock()
+            .unwrap()
+            .commit_edge(fast, "fast", "p", "c-fast");
+        let (base, _seen) = serve_tenant(tenant.clone()).await;
+        let http = reqwest::Client::new();
+
+        let (applies, cursor) =
+            replay_relationships_since(&http, &base, "anon", "t", "jwt", Some(9))
+                .await
+                .unwrap();
+        assert!(ids_of(&applies).contains(&"fast".to_string()));
+        assert_eq!(cursor, Some(11));
+
+        tenant
+            .lock()
+            .unwrap()
+            .commit_edge(slow, "slow", "p", "c-slow");
+        let (applies, next) = replay_relationships_since(&http, &base, "anon", "t", "jwt", cursor)
+            .await
+            .unwrap();
+        let ids = ids_of(&applies);
+        assert!(
+            ids.contains(&"slow".to_string()),
+            "the late edge arrives: {ids:?}"
         );
         assert_eq!(next, Some(11), "the cursor does not move back");
     }

@@ -423,7 +423,7 @@ impl Tombstone {
     pub(super) fn of(node: &nodespace_sync::pull::supabase::SupabaseNode) -> Self {
         Self {
             version: node.version,
-            fingerprint: nodespace_sync::merge::content_fingerprint(
+            fingerprint: nodespace_sync::merge::fingerprint_of_cloud_columns(
                 &node.node_type,
                 &node.content,
                 &node.properties,

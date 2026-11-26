@@ -1,8 +1,8 @@
 //! The cloud's typed-wire capability (ADR-083, ADR-105).
 //!
 //! The wire has one shape: a person is a `person`, a collection is a `collection`, Sync's
-//! state is the declared bare field in the type's own bucket (`auth_status`,
-//! `owner_person_id`), and a `member_of` edge carries its tier at `sync.permission` only.
+//! state is the declared bare field in the type's own bucket (a collection's
+//! `owner_person_id`; a person carries none), and a `member_of` edge carries its tier at `sync.permission` only.
 //! A workspace speaks it from `typed_wire_level() >= 3` ([`REQUIRED_LEVEL`]).
 //!
 //! A workspace that answers a lower level, or has no such function, is not written to in

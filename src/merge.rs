@@ -134,12 +134,30 @@ pub fn same_text(a: &str, b: &str) -> bool {
 /// The fingerprint of a cloud-shaped node row (what `node_row` builds, or what a
 /// probe reads back). `None` when the row lacks one of the content columns.
 pub fn fingerprint_of_row(row: &Value) -> Option<String> {
-    Some(content_fingerprint(
+    Some(fingerprint_of_cloud_columns(
         row.get("node_type")?.as_str()?,
         row.get("content")?.as_str()?,
         row.get("properties")?,
         row.get("lifecycle_status")?.as_str()?,
     ))
+}
+
+/// The fingerprint of the content columns of a row read from the cloud. A person row an
+/// earlier build wrote can still hold the retired status (`plugin:auth_status`, or a bare
+/// `auth_status` of `local` / `bound`), which no local node carries: it is left out here
+/// as it is when a row is built, so the two forms of one person compare equal.
+pub fn fingerprint_of_cloud_columns(
+    node_type: &str,
+    content: &str,
+    properties: &Value,
+    lifecycle_status: &str,
+) -> String {
+    content_fingerprint(
+        node_type,
+        content,
+        &crate::node_kinds::without_dead_person_state(properties),
+        lifecycle_status,
+    )
 }
 
 /// The fingerprint of a local node, as it would be pushed.
@@ -631,5 +649,28 @@ mod tests {
             "active",
         );
         assert!(!same_content(&bound, &local_status));
+    }
+
+    #[test]
+    fn a_cloud_row_holding_the_retired_person_status_fingerprints_as_the_local_person() {
+        let local = content_fingerprint(
+            "person",
+            "",
+            &json!({ "person": { "first_name": "Ada" } }),
+            "active",
+        );
+        for retired in [
+            json!({ "person": { "first_name": "Ada", "auth_status": "bound" } }),
+            json!({ "person": { "first_name": "Ada", "auth_status": "local" } }),
+            json!({ "person": { "first_name": "Ada", "plugin:auth_status": "bound" } }),
+        ] {
+            let row = json!({ "node_type": "person", "content": "", "properties": retired,
+                              "lifecycle_status": "active" });
+            assert_eq!(fingerprint_of_row(&row).as_deref(), Some(local.as_str()));
+        }
+        // A user's own field of that name holding another value is content.
+        let own = json!({ "node_type": "person", "content": "", "lifecycle_status": "active",
+                          "properties": { "person": { "first_name": "Ada", "auth_status": "away" } } });
+        assert_ne!(fingerprint_of_row(&own).as_deref(), Some(local.as_str()));
     }
 }

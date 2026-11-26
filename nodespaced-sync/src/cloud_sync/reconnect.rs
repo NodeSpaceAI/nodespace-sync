@@ -685,6 +685,36 @@ fn without_held_overlap(
         .collect()
 }
 
+/// The rows of a relationship replay minus those the replay only returned because it re-reads
+/// below the cursor (`pull::replay::OVERLAP`) and that this device already holds: an edge at or
+/// below `cursor` whose id this device has recorded with the same endpoints. An edge carries no
+/// version, so identity is the whole comparison: an edge below the cursor that is unknown here
+/// (it committed late), or known with other endpoints, is kept, as is every edge above the
+/// cursor. A held edge is dropped because applying it again could undo a move or removal made
+/// here since. Without `cursor` nothing was re-read.
+fn without_held_edge_overlap(
+    state: &SyncStateManager,
+    cursor: Option<u64>,
+    applies: Vec<RemoteApply>,
+) -> Vec<RemoteApply> {
+    let Some(cursor) = cursor else {
+        return applies;
+    };
+    applies
+        .into_iter()
+        .filter(|change| {
+            let RemoteApply::RelUpsert { rel } = change else {
+                return true;
+            };
+            let below_cursor = u64::try_from(rel.sync_seq).is_ok_and(|seq| seq <= cursor);
+            let held = state
+                .edge_endpoints(&rel.id)
+                .is_some_and(|(a, b)| a == rel.in_node && b == rel.out_node);
+            !(below_cursor && held)
+        })
+        .collect()
+}
+
 /// Is this row for a note deleted on this device whose cloud delete has not landed yet
 /// (it sits in the pending-delete outbox) and that is still gone locally? Applying the
 /// cloud's live copy would bring it back; the delete push wins instead. A note that
@@ -1033,6 +1063,13 @@ pub async fn run_reconnect_replay(
             .await
             {
                 Ok((rel_applies, rel_max)) => {
+                    // The replay re-reads below the cursor to catch an edge that committed
+                    // late; what this device already holds is not applied again.
+                    let rel_applies = without_held_edge_overlap(
+                        &*sync_state.lock().await,
+                        rel_cursor,
+                        rel_applies,
+                    );
                     let rn = rel_applies.len();
                     live.note_pulled(None, rel_max);
                     // Cold-sweep fast path: on a from-scratch sweep
@@ -2621,6 +2658,48 @@ mod tests {
         // No cursor: nothing was re-read, nothing is dropped.
         assert_eq!(
             without_held_overlap(&st, None, page.clone()).len(),
+            page.len()
+        );
+    }
+
+    fn replayed_edge(id: &str, parent: &str, child: &str, seq: i64) -> RemoteApply {
+        RemoteApply::RelUpsert {
+            rel: Box::new(
+                serde_json::from_value(serde_json::json!({
+                    "id": id, "in_node": parent, "out_node": child,
+                    "relationship_type": "has_child", "properties": {}, "sync_seq": seq,
+                }))
+                .unwrap(),
+            ),
+        }
+    }
+
+    /// The re-read below the cursor returns edges this device already holds; only those are
+    /// dropped. An edge below the cursor that the device has not recorded (it committed late),
+    /// or holds with other endpoints, stays, as does everything above the cursor and every edge
+    /// when there was no cursor.
+    #[test]
+    fn the_edge_overlap_re_read_drops_only_the_edges_this_device_already_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = SyncStateManager::load(dir.path().join("state.json")).unwrap();
+        st.record_edge_endpoints("held", "p", "a");
+        st.record_edge_endpoints("moved", "p", "b");
+        st.record_edge_endpoints("above", "p", "c");
+        let page = vec![
+            replayed_edge("held", "p", "a", 90),
+            replayed_edge("late", "p", "d", 95),
+            replayed_edge("moved", "q", "b", 96),
+            replayed_edge("above", "p", "c", 101),
+        ];
+        let ids = |rows: &[RemoteApply]| -> Vec<String> {
+            rows.iter().map(|c| c.id().to_string()).collect()
+        };
+        assert_eq!(
+            ids(&without_held_edge_overlap(&st, Some(100), page.clone())),
+            ["late", "moved", "above"]
+        );
+        assert_eq!(
+            without_held_edge_overlap(&st, None, page.clone()).len(),
             page.len()
         );
     }

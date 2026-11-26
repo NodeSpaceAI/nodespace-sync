@@ -290,6 +290,10 @@ describe('the bind choice (ADR-106)', () => {
     expect(bindChoiceKeptNote(owner)).toMatch(/^If you create a new database, the database "My notes" is kept as it is\./);
     expect(bindChoiceTitle(owner)).toContain('Which database');
     expect(bindChoiceKeptNote({ ...member, currentDatabaseName: '' })).toMatch(/^Your current database is kept/);
+    // The wording says where the set-aside database stays listed and that nothing is deleted.
+    expect(bindChoiceKeptNote(member)).toContain('stays in the Databases list, named after it with "(local copy)" (a number is added if that name is taken)');
+    expect(bindChoiceKeptNote(member)).toContain('nothing in it is shared, merged or deleted');
+    expect(bindChoiceKeptNote({ ...member, currentDatabaseName: '' })).toContain('Databases list');
   });
 
   it('opens on the wait, closes on dismiss, reopens on review and resets when the daemon moves on', () => {

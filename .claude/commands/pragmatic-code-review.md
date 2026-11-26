@@ -69,13 +69,13 @@ Run `gh pr checks` and record every job's state. The outcome drives the review:
 Analyze the diff using this prioritized framework:
 
 ### 1. Architecture & Sync Protocol Alignment (Critical)
-- Consistent with ADR-025 (Stamped ACL), ADR-027 (Local-First Sync), ADR-028 (Repo Separation), ADR-031 (Daemon).
+- Consistent with the decisions "Every write is local; sync is added on top", "Core is public and complete; Sync lives in private repositories" and "The daemon owns the data; the app and CLI are gRPC clients".
 - Integration surface with `nodespace-core` is minimal (only `EventEnvelope`, `CancellationToken`, `AppServices`, node models).
 - No sync-specific logic leaking into patterns that should live in core or cloud repos.
 - Correct separation between push path, pull path, echo prevention, and conflict resolution.
 
 ### 2. Correctness (Critical)
-- Sync protocol behavior matches `cloud-sync.md` specification.
+- Sync protocol behavior matches the "Cloud sync" document.
 - Echo prevention: origin tagging + version comparison both present and correct.
 - OCC version checks on all writes (`WHERE version = N`).
 - LWW conflict resolution follows the documented flow.
@@ -92,7 +92,7 @@ Analyze the diff using this prioritized framework:
 
 ### 4. Error Handling & Resilience (High Priority)
 - Proper use of `thiserror` / `anyhow` (no `unwrap` / `expect` in production paths).
-- Error taxonomy matches `cloud-sync-error-handling.md` (transient vs. permanent, retry strategies).
+- Error taxonomy matches the "Sync error handling" document (transient vs. permanent, retry strategies).
 - Network failures handled gracefully (sync pauses, app continues).
 - Auth failures trigger re-login flow, not silent retry loops.
 - A write refused by row-level security replaces the local node with the cloud version (an INSERT drops it), is recorded in the local conflict journal with cause `rls`, and notifies the user.
@@ -183,7 +183,7 @@ Current code pushes node updates without a version guard:
 [code snippet]
 
 Recommendation: Include `WHERE version = expected_version` in the MERGE statement so SurrealDB rejects stale writes.
-Engineering Principle: Optimistic concurrency control requires the sender to prove they hold the current version; without it, concurrent edits silently overwrite each other. See ADR-026.
+Engineering Principle: Optimistic concurrency control requires the sender to prove they hold the current version; without it, concurrent edits silently overwrite each other. See the decision "The daemon alone decides version conflicts".
 ```
 
 **IMPORTANT: Only two outcomes are allowed.** Never use COMMENT. If you have ANY feedback — even minor suggestions or nits — use REQUEST CHANGES. Use APPROVE only when the PR is fully ready to merge with zero outstanding items. This binary approach ensures the implementor agent can always determine whether action is needed.
