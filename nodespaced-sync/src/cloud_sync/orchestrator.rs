@@ -2156,6 +2156,31 @@ enum ReconcileOutcome {
     Failed,
 }
 
+/// The content verdict of `node` against the cloud's own body, from the content this device
+/// last synced (`base`). The body is fingerprinted as a cloud row (the retired person status a
+/// legacy row still holds is not content). `None` when both sides hold the same content.
+fn cloud_content_verdict(
+    base: &str,
+    node: &nodespace_core::Node,
+    body: &nodespace_sync::push::postgrest::CloudNodeBody,
+) -> Option<ContentMerge> {
+    let cloud_fp = nodespace_sync::merge::fingerprint_of_cloud_columns(
+        &body.node_type,
+        &body.content,
+        &body.properties,
+        &body.lifecycle_status,
+    );
+    let local_fp = nodespace_sync::merge::fingerprint_of_node(node);
+    if nodespace_sync::merge::same_content(&cloud_fp, &local_fp) {
+        return None;
+    }
+    Some(nodespace_sync::merge::merge_content(
+        Some(base),
+        &local_fp,
+        &cloud_fp,
+    ))
+}
+
 /// Does the probed cloud row hold exactly the content `node` would write: text,
 /// properties (as pushed, without the machine-bound ones), type and lifecycle? `false`
 /// when the probe carried no content columns.
@@ -3983,21 +4008,7 @@ impl PushSweepContext {
             .synced_content
             .clone()?;
         let body = cloud.body.as_ref()?;
-        let cloud_fp = nodespace_sync::merge::content_fingerprint(
-            &body.node_type,
-            &body.content,
-            &body.properties,
-            &body.lifecycle_status,
-        );
-        let local_fp = nodespace_sync::merge::fingerprint_of_node(node);
-        if nodespace_sync::merge::same_content(&cloud_fp, &local_fp) {
-            return None;
-        }
-        Some(nodespace_sync::merge::merge_content(
-            Some(&base),
-            &local_fp,
-            &cloud_fp,
-        ))
+        cloud_content_verdict(&base, node, body)
     }
 
     /// [`settle_structure`] for `node`: the PLACE of a node whose parents may differ,
@@ -8745,6 +8756,26 @@ mod tests {
         let fetch = build_fetch(ns, "c-own".to_string(), None);
         let push = fetch(id).await.unwrap().expect("node exists");
         assert_eq!(push.collection_id.as_deref(), Some("c-own"));
+    }
+
+    /// A legacy cloud person row still holding the retired bare status is the same person as
+    /// the local one (which never carries it): no verdict, not a take-cloud.
+    #[test]
+    fn the_content_verdict_ignores_the_retired_status_a_legacy_person_row_holds() {
+        let node = nodespace_core::Node::new_with_id(
+            "p1".into(),
+            "person".into(),
+            String::new(),
+            serde_json::json!({ "person": { "first_name": "Ada" } }),
+        );
+        let base = nodespace_sync::merge::fingerprint_of_node(&node);
+        let body = nodespace_sync::push::postgrest::CloudNodeBody {
+            content: String::new(),
+            properties: serde_json::json!({ "person": { "first_name": "Ada", "auth_status": "bound" } }),
+            node_type: "person".into(),
+            lifecycle_status: node.lifecycle_status.clone(),
+        };
+        assert_eq!(cloud_content_verdict(&base, &node, &body), None);
     }
 
     /// The live-push resolver reports when the note was MOVED under its parent, not the
