@@ -1,0 +1,147 @@
+[
+  {
+    "declare_text_peerfield_first": false,
+    "label": "enum_field_on_decision_undeclared_on_the_old_device",
+    "row": {
+      "content": "c",
+      "id": "00000000-0000-4000-8000-0000000000b1",
+      "lifecycle_status": "active",
+      "modified_at": "2099-01-01T00:00:00+00:00",
+      "node_type": "decision",
+      "properties": {
+        "_declares": {
+          "fields": [
+            {
+              "field": {
+                "coreValues": [
+                  {
+                    "label": "Open",
+                    "value": "open"
+                  },
+                  {
+                    "label": "Done",
+                    "value": "done"
+                  }
+                ],
+                "friendlyName": "Work status",
+                "indexed": false,
+                "name": "work_status",
+                "protection": "user",
+                "type": "enum"
+              },
+              "schema": "decision"
+            }
+          ],
+          "relationships": [],
+          "v": 1
+        },
+        "decision": {
+          "work_status": "open"
+        }
+      },
+      "sync_seq": 5,
+      "version": 1
+    }
+  },
+  {
+    "declare_text_peerfield_first": true,
+    "label": "text_field_declared_on_the_old_device",
+    "row": {
+      "content": "c",
+      "id": "00000000-0000-4000-8000-0000000000b2",
+      "lifecycle_status": "active",
+      "modified_at": "2099-01-01T00:00:00+00:00",
+      "node_type": "text",
+      "properties": {
+        "_declares": {
+          "fields": [
+            {
+              "field": {
+                "friendlyName": "Peerfield",
+                "indexed": false,
+                "name": "peerfield",
+                "protection": "user",
+                "type": "text"
+              },
+              "schema": "text"
+            }
+          ],
+          "relationships": [],
+          "v": 1
+        },
+        "text": {
+          "peerfield": "v"
+        }
+      },
+      "sync_seq": 6,
+      "version": 1
+    }
+  },
+  {
+    "declare_text_peerfield_first": false,
+    "label": "text_field_undeclared_on_the_old_device",
+    "row": {
+      "content": "c",
+      "id": "00000000-0000-4000-8000-0000000000b3",
+      "lifecycle_status": "active",
+      "modified_at": "2099-01-01T00:00:00+00:00",
+      "node_type": "text",
+      "properties": {
+        "_declares": {
+          "fields": [
+            {
+              "field": {
+                "friendlyName": "Peerfield",
+                "indexed": false,
+                "name": "peerfield",
+                "protection": "user",
+                "type": "text"
+              },
+              "schema": "text"
+            }
+          ],
+          "relationships": [],
+          "v": 1
+        },
+        "text": {
+          "peerfield": "v"
+        }
+      },
+      "sync_seq": 7,
+      "version": 1
+    }
+  },
+  {
+    "declare_text_peerfield_first": false,
+    "label": "relationship_only",
+    "row": {
+      "content": "c",
+      "id": "00000000-0000-4000-8000-0000000000b4",
+      "lifecycle_status": "active",
+      "modified_at": "2099-01-01T00:00:00+00:00",
+      "node_type": "text",
+      "properties": {
+        "_declares": {
+          "fields": [],
+          "relationships": [
+            {
+              "relationship": {
+                "cardinality": "many",
+                "direction": "out",
+                "name": "described_by",
+                "reverseCardinality": "many",
+                "reverseName": "describes",
+                "targetType": "text"
+              },
+              "schema": "text"
+            }
+          ],
+          "v": 1
+        },
+        "text": {}
+      },
+      "sync_seq": 8,
+      "version": 1
+    }
+  }
+]

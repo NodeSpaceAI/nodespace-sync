@@ -196,6 +196,22 @@ exists anywhere. A person carries no Sync state (the bound person is recorded in
   and `sync_types` (`migrate_legacy_subtypes`, `migrate_prefixed_state`). The content digest is still taken over the form
   earlier builds recorded their digests in (`node_kinds::digest_properties`), so an upgrade makes no node look edited.
   `tests/wire_shape_source_guard.rs` fails when a retired name appears in `src` outside an explicit allow-list.
+- **A custom field or relationship travels with the rows that depend on it** (`src/declarations.rs`). Schemas of built-in
+  types are device-only, so the writer (`PostgrestWriter::declared`, on every node-row write: insert, atomic insert, plain
+  insert, patch) puts the definitions of the row's `user` custom fields it holds a value for, and the relationships its types
+  declare beyond core's own seed, under the bookkeeping key `properties._declares` (a `_` key: core accepts it in any
+  type and hides it from reads, so a build that does not know it applies the row unchanged). It is never stored and never
+  part of a fingerprint: `without_declarations` strips it in `SupabaseNode::to_core_node`, `fingerprint_of_cloud_columns`
+  and `node_row`. Before a pulled row is applied (`apply_change`, the batched page pre-pass) `declarations::declare` adds
+  what the row's type lacks (idempotent; the incoming protection is ignored, the field is always `user`; an extensible enum
+  takes missing values). A name the type already declares is never changed: a different definition (another field type, an
+  enum with values the local field cannot take, a relationship with another target, direction or cardinality) parks the row
+  with reason `declaration: ...` (field unnamed, so the one-minute tick does not retry it; session start and schema events do)
+  and the pill says "... is defined differently here and on another device; nothing was changed. Make the two definitions
+  the same, or remove one." A field removed on one device is not removed elsewhere. A custom edge never leaves a device (the
+  tenant table accepts only `has_child`, `member_of`, `mentions`), so only the declaration of a relationship travels. A row
+  sent without a definition parks as below. Adding a key to the wire row must be checked against the previous released
+  build's apply code before it ships.
 - **A pulled row core refuses for an undeclared key** (a peer's custom field; schemas are device-only) is parked,
   not fatal: `apply_change` stores the whole row in its own table of the node-state database (`parked_rows`: one
   insert or delete per row, never a rewrite of the state file; version, whether the node was on this device, the
@@ -246,7 +262,7 @@ exists anywhere. A person carries no Sync state (the bound person is recorded in
     never saw the field it would be deleting and a pushed delete would take a peer's newer content from everyone.
     The cloud keeps its copy, and the node reappears here when a peer next changes it (a normal pull). Recreating
     the same id before the retry makes the retry overwrite the recreated node (the row wins by version).
-  - Visibility: while rows are parked the sync pill shows the error state with text naming the fields to declare
+  - Visibility: while rows are parked the sync pill shows the error state with text naming the fields to declare and the action (add the field here, or change the item on a device that has it)
     (`type.field`, at most ten, plain identifiers that are keys the row really carries). It is shown only over a
     connected status (never over an error, offline or syncing state), published only when the text changes, and the
     connected status is put back when the last row is released. The retry also runs on a schema node created or updated, on a lagged event channel and on a one-minute tick, and the notice is put back at once when another status replaces it (compare-and-set on the status it read). Each parked row also logs a warning once per process.

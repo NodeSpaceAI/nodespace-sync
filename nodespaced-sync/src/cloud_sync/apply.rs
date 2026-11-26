@@ -2247,6 +2247,55 @@ fn undeclared_field(
     }
 }
 
+/// Declare what the definitions a pulled row carries name and this device lacks, before the row
+/// is applied (see `nodespace_sync::declarations`). `None`: the row can go on to core (it
+/// carries none, they are all here already, or they were just declared). `Some`: a definition
+/// this device could not take over; the row is set aside with that reason and nothing was changed.
+/// A definition this build cannot read is not a reason to hold the row: core still decides on
+/// the keys it carries, as it does for a row sent without one.
+async fn declare_from_row(
+    ns: &Arc<NodeService>,
+    node: &nodespace_sync::pull::supabase::SupabaseNode,
+) -> Option<nodespace_sync::declarations::Problem> {
+    declare_cached(ns, node, &mut HashMap::new()).await
+}
+
+/// [`declare_from_row`] with the answer kept per distinct definition, so a page of rows that
+/// carry the same one reads the schemas once.
+async fn declare_cached(
+    ns: &Arc<NodeService>,
+    node: &nodespace_sync::pull::supabase::SupabaseNode,
+    seen: &mut HashMap<String, Option<nodespace_sync::declarations::Problem>>,
+) -> Option<nodespace_sync::declarations::Problem> {
+    use nodespace_sync::declarations;
+    if node.is_deleted {
+        return None;
+    }
+    let raw = node.properties.get(declarations::KEY)?;
+    let key = format!("{}|{raw}", node.node_type);
+    if let Some(done) = seen.get(&key) {
+        return done.clone();
+    }
+    let outcome = match declarations::read(&node.properties) {
+        Some(Ok(d)) => {
+            let done = declarations::declare(ns, &node.node_type, &d).await;
+            if done.added + done.values_added > 0 {
+                info!(node_type = %node.node_type, declared = done.added, values = done.values_added, "declared the custom fields or relationships a pulled row depends on");
+            }
+            done.problems.into_iter().next()
+        }
+        Some(Err(why)) => {
+            if first_report_of(&key) {
+                warn!(node_type = %node.node_type, %why, "a pulled row carries a definition this version cannot read; the row goes to core as it is");
+            }
+            None
+        }
+        None => None,
+    };
+    seen.insert(key, outcome.clone());
+    outcome
+}
+
 /// Is `e` core's refusal of a key the node's type does not declare (ADR-112 section 11)?
 fn is_undeclared_key_refusal(e: &NodeServiceError) -> bool {
     let text = e.to_string();
@@ -2782,6 +2831,15 @@ pub async fn apply_change(
                     return Ok(Applied::parked_row());
                 }
                 error!(node_id = %node.id, "apply: a row in a retired shape could not be parked");
+                return Err(());
+            }
+            // The custom fields and relationships the row depends on are declared before core
+            // sees it; one this device cannot take over holds the row, named, and changes nothing.
+            if let Some(problem) = declare_from_row(ns, &node).await {
+                if park_refused_row(ns, order_cache, &node, problem.reason(), String::new()).await {
+                    return Ok(Applied::parked_row());
+                }
+                error!(node_id = %node.id, "apply: a row whose definition this device cannot take over could not be parked");
                 return Err(());
             }
             let core = node.to_core_node();
@@ -4936,6 +4994,19 @@ pub async fn apply_node_upserts_batched(
                 && nodespace_sync::node_kinds::retired_shape(&node.node_type, &node.properties).is_some())
     }) {
         return apply_page_per_row(ns, pending_edges, order_cache, page).await;
+    }
+
+    // Definitions the rows carry are declared first. A page with a definition this device cannot
+    // take over goes through the per-row path, which sets those rows aside.
+    {
+        let mut seen = HashMap::new();
+        for c in page {
+            if let RemoteApply::NodeUpsert { node } = c {
+                if declare_cached(ns, node, &mut seen).await.is_some() {
+                    return apply_page_per_row(ns, pending_edges, order_cache, page).await;
+                }
+            }
+        }
     }
 
     // A tombstone in the page: a parked copy of that row must never be applied.
@@ -18004,5 +18075,246 @@ mod tests {
         let row =
             nodespace_sync::migration::push::node_row(&ns.get_node(&mine).await.unwrap().unwrap());
         assert_eq!(row["properties"]["collection"]["owner_person_id"], "p-1");
+    }
+
+    /// A peer device that declared `work_status` on `decision`, and the row it sends for a
+    /// decision holding a value: the wire body the writer builds, with the definition under
+    /// `properties._declares`.
+    async fn decision_row_from_a(
+        id: &str,
+        status: &str,
+        seq: i64,
+        field: serde_json::Value,
+    ) -> (RemoteApply, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Arc::new(SqliteStore::new(dir.path().join("db")).await.unwrap());
+        let a = Arc::new(NodeService::new(&mut store).await.unwrap());
+        nodespace_core::schema::handle_update_schema(
+            &a,
+            serde_json::json!({ "schema_id": "decision", "add_fields": [field] }),
+        )
+        .await
+        .unwrap();
+        let mut row = serde_json::json!({
+            "id": id, "node_type": "decision", "content": "d", "lifecycle_status": "active",
+            "properties": { "decision": { "work_status": status } },
+            "version": 1, "modified_at": "2099-01-01T00:00:00+00:00", "sync_seq": seq,
+        });
+        let d = nodespace_sync::declarations::collect(&a, "decision", &row["properties"])
+            .await
+            .unwrap()
+            .unwrap();
+        nodespace_sync::declarations::attach(&mut row, &d);
+        let node = serde_json::from_value(row).unwrap();
+        (
+            RemoteApply::NodeUpsert {
+                node: Box::new(node),
+            },
+            dir,
+        )
+    }
+
+    fn work_status(kind: &str) -> serde_json::Value {
+        if kind == "enum" {
+            serde_json::json!({ "name": "work_status", "type": "enum",
+                "coreValues": [{ "value": "open", "label": "Open" }, { "value": "done", "label": "Done" }] })
+        } else {
+            serde_json::json!({ "name": "work_status", "type": "text" })
+        }
+    }
+
+    const DEC: &str = "00000000-0000-4000-8000-0000000000d1";
+
+    /// The failure this exists to prevent: a fresh device pulls a row whose custom field it
+    /// lacks. The definition came with the row, so the device declares it and applies the row:
+    /// nothing parked, no Problem, the definition is not kept on the node.
+    #[tokio::test]
+    async fn a_row_sent_with_its_definition_applies_on_a_fresh_device() {
+        for per_row in [false, true] {
+            let (row, _peer) = decision_row_from_a(DEC, "open", 5, work_status("enum")).await;
+            let (mut apply, _dir) = daemon_apply(0).await;
+            apply.order_cache =
+                Arc::new(Mutex::new(EdgeCache::persistent(&apply.sync_state).await));
+            let (pe, oc) = (apply.pending_edges.clone(), apply.order_cache.clone());
+            if per_row {
+                assert!(apply_change(&apply.ns, &pe, &oc, row).await.is_ok());
+            } else {
+                let out = apply_node_upserts_batched(&apply.ns, &pe, &oc, &[row]).await;
+                assert!(!out.halted);
+            }
+            let node = apply.ns.get_node(DEC).await.unwrap().expect("applied");
+            assert_eq!(
+                node.properties["decision"]["work_status"], "open",
+                "per_row {per_row}"
+            );
+            assert!(
+                node.properties
+                    .get(nodespace_sync::declarations::KEY)
+                    .is_none(),
+                "the definition is not stored on the node"
+            );
+            let st = apply.sync_state.lock().await;
+            assert!(st.parked_rows().is_empty(), "per_row {per_row}");
+            assert!(st.parked_fields_summary().is_none());
+        }
+    }
+
+    /// A definition that clashes with the local field of the same name changes nothing: the
+    /// row is parked, the status names the field and says what to do, the local field is as it
+    /// was. Once the person removes the conflicting field, the retry declares and applies.
+    #[tokio::test]
+    async fn a_row_whose_definition_clashes_is_parked_with_a_named_status_and_nothing_changes() {
+        let (row, _peer) = decision_row_from_a(DEC, "open", 5, work_status("enum")).await;
+        let (mut apply, _dir) = daemon_apply(0).await;
+        apply.order_cache = Arc::new(Mutex::new(EdgeCache::persistent(&apply.sync_state).await));
+        let (pe, oc) = (apply.pending_edges.clone(), apply.order_cache.clone());
+        nodespace_core::schema::handle_update_schema(
+            &apply.ns,
+            serde_json::json!({ "schema_id": "decision", "add_fields": [work_status("text")] }),
+        )
+        .await
+        .unwrap();
+        let out = apply_node_upserts_batched(&apply.ns, &pe, &oc, &[row]).await;
+        assert!(!out.halted, "the pull goes on");
+        assert!(
+            apply.ns.get_node(DEC).await.unwrap().is_none(),
+            "nothing applied"
+        );
+        {
+            let st = apply.sync_state.lock().await;
+            assert_eq!(st.parked_rows().len(), 1);
+            assert!(st.is_unconfirmed_root(DEC), "held from every push");
+            let text = st.parked_fields_summary().unwrap();
+            assert!(
+                text.contains("decision.work_status is defined differently"),
+                "{text}"
+            );
+            assert!(text.contains("Make the two definitions the same"), "{text}");
+        }
+        let schema = apply.ns.get_schema_node("decision").await.unwrap().unwrap();
+        let f = schema
+            .custom_fields
+            .iter()
+            .find(|f| f.name == "work_status")
+            .unwrap();
+        assert_eq!(
+            f.field_type,
+            nodespace_core::models::schema::SchemaFieldType::Text
+        );
+
+        nodespace_core::schema::handle_update_schema(
+            &apply.ns,
+            serde_json::json!({ "schema_id": "decision", "remove_fields": ["work_status"], "force": true }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(retry_parked_rows(&apply.ns, &pe, &oc).await, 1);
+        let node = apply.ns.get_node(DEC).await.unwrap().unwrap();
+        assert_eq!(node.properties["decision"]["work_status"], "open");
+        assert!(apply.sync_state.lock().await.parked_rows().is_empty());
+    }
+
+    /// A row sent without its definition (by a build that does not send them, or before) is
+    /// parked as before, and the status now says what to do.
+    #[tokio::test]
+    async fn a_row_with_no_definition_is_parked_and_the_status_names_the_action() {
+        let (row, _peer) = decision_row_from_a(DEC, "open", 5, work_status("enum")).await;
+        let RemoteApply::NodeUpsert { mut node } = row else {
+            unreachable!()
+        };
+        node.properties
+            .as_object_mut()
+            .unwrap()
+            .remove(nodespace_sync::declarations::KEY);
+        let (mut apply, _dir) = daemon_apply(0).await;
+        apply.order_cache = Arc::new(Mutex::new(EdgeCache::persistent(&apply.sync_state).await));
+        let (pe, oc) = (apply.pending_edges.clone(), apply.order_cache.clone());
+        let out =
+            apply_node_upserts_batched(&apply.ns, &pe, &oc, &[RemoteApply::NodeUpsert { node }])
+                .await;
+        assert!(!out.halted);
+        let text = apply
+            .sync_state
+            .lock()
+            .await
+            .parked_fields_summary()
+            .unwrap();
+        assert!(text.contains("decision.work_status"), "{text}");
+        assert!(text.contains("Add each field to its type here"), "{text}");
+    }
+
+    /// The rows this build sends for custom data, kept in
+    /// `tests/fixtures/next_build_rows.json`: the compatibility check feeds them to the previous
+    /// release's apply code (a throwaway checkout of its tag). The test fails when the writer's
+    /// output no longer matches the file; `UPDATE_FIXTURE=1` rewrites it.
+    #[tokio::test]
+    async fn the_rows_sent_for_custom_data_match_the_compatibility_fixture() {
+        async fn wire_row(
+            id: &str,
+            node_type: &str,
+            props: serde_json::Value,
+            updates: Vec<serde_json::Value>,
+            seq: i64,
+        ) -> serde_json::Value {
+            let dir = tempfile::tempdir().unwrap();
+            let mut store = Arc::new(SqliteStore::new(dir.path().join("db")).await.unwrap());
+            let a = Arc::new(NodeService::new(&mut store).await.unwrap());
+            for u in updates {
+                nodespace_core::schema::handle_update_schema(&a, u)
+                    .await
+                    .unwrap();
+            }
+            let mut row = serde_json::json!({
+                "id": id, "node_type": node_type, "content": "c", "lifecycle_status": "active",
+                "properties": props, "version": 1,
+                "modified_at": "2099-01-01T00:00:00+00:00", "sync_seq": seq,
+            });
+            if let Some(d) =
+                nodespace_sync::declarations::collect(&a, node_type, &row["properties"])
+                    .await
+                    .unwrap()
+            {
+                nodespace_sync::declarations::attach(&mut row, &d);
+            }
+            row
+        }
+        let text_field = serde_json::json!({ "name": "peerfield", "type": "text" });
+        let cases = serde_json::json!([
+            { "label": "enum_field_on_decision_undeclared_on_the_old_device",
+              "declare_text_peerfield_first": false,
+              "row": wire_row("00000000-0000-4000-8000-0000000000b1", "decision",
+                    serde_json::json!({ "decision": { "work_status": "open" } }),
+                    vec![serde_json::json!({ "schema_id": "decision", "add_fields": [work_status("enum")] })], 5).await },
+            { "label": "text_field_declared_on_the_old_device",
+              "declare_text_peerfield_first": true,
+              "row": wire_row("00000000-0000-4000-8000-0000000000b2", "text",
+                    serde_json::json!({ "text": { "peerfield": "v" } }),
+                    vec![serde_json::json!({ "schema_id": "text", "add_fields": [text_field.clone()] })], 6).await },
+            { "label": "text_field_undeclared_on_the_old_device",
+              "declare_text_peerfield_first": false,
+              "row": wire_row("00000000-0000-4000-8000-0000000000b3", "text",
+                    serde_json::json!({ "text": { "peerfield": "v" } }),
+                    vec![serde_json::json!({ "schema_id": "text", "add_fields": [text_field.clone()] })], 7).await },
+            { "label": "relationship_only",
+              "declare_text_peerfield_first": false,
+              "row": wire_row("00000000-0000-4000-8000-0000000000b4", "text",
+                    serde_json::json!({ "text": {} }),
+                    vec![serde_json::json!({ "schema_id": "text", "add_relationships": [{
+                        "name": "described_by", "targetType": "text", "direction": "out", "cardinality": "many",
+                        "reverseName": "describes", "reverseCardinality": "many" }] })], 8).await },
+        ]);
+        let path = format!(
+            "{}/tests/fixtures/next_build_rows.json",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let rendered = serde_json::to_string_pretty(&cases).unwrap() + "\n";
+        if std::env::var("UPDATE_FIXTURE").is_ok() {
+            std::fs::write(&path, &rendered).unwrap();
+        }
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            rendered,
+            "the fixture of the rows this build sends is stale (UPDATE_FIXTURE=1 rewrites it)"
+        );
     }
 }

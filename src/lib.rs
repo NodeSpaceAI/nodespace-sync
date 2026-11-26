@@ -20,6 +20,7 @@ pub mod chat_sync;
 pub mod conflict;
 pub mod conflict_handling;
 pub mod conflict_journal;
+pub mod declarations;
 pub mod device_local;
 pub mod echo;
 pub mod error;

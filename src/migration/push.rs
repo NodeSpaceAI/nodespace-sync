@@ -57,6 +57,8 @@ pub fn node_row(node: &Node) -> Value {
     let properties = crate::node_kinds::without_prefixed_state(&properties).into_owned();
     // A person carries no Sync state; the `auth_status` an earlier build stored is never sent.
     let properties = crate::node_kinds::without_dead_person_state(&properties).into_owned();
+    // A definition kept on the row is sent fresh by the writer, never from the stored copy.
+    let properties = crate::declarations::without_declarations(&properties).into_owned();
     json!({
         "id": node.id,
         "node_type": node.node_type,

@@ -182,6 +182,15 @@ impl std::fmt::Debug for BuiltInGate {
 }
 
 impl BuiltInGate {
+    /// The database's local store, when this gate reads one (the writer reads the schemas of
+    /// a row's type from it to send the definitions the row depends on).
+    pub fn store(&self) -> Option<Arc<NodeService>> {
+        match &self.local {
+            Some(Local::Store(ns)) => Some(ns.clone()),
+            _ => None,
+        }
+    }
+
     /// The production gate over the database's local store.
     pub fn new(ns: Arc<NodeService>) -> Self {
         Self {

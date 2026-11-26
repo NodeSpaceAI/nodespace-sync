@@ -1691,29 +1691,54 @@ impl SyncStateManager {
         if self.parked.is_empty() {
             return None;
         }
-        let mut names: Vec<String> = self
+        let prefix = crate::declarations::PROBLEM_PREFIX;
+        let (problems, waiting): (Vec<&ParkedRow>, Vec<&ParkedRow>) = self
             .parked
             .values()
-            .map(|p| {
-                if p.field.is_empty() {
-                    "(unreadable)".to_string()
-                } else {
-                    format!("{}.{}", p.node_type, p.field)
-                }
-            })
-            .collect();
-        names.sort();
-        names.dedup();
-        let more = names.len().saturating_sub(10);
-        names.truncate(10);
-        let mut list = names.join(", ");
-        if more > 0 {
-            list.push_str(&format!(" and {more} more"));
+            .partition(|p| p.reason.starts_with(prefix));
+        let limited = |mut names: Vec<String>| {
+            names.sort();
+            names.dedup();
+            let more = names.len().saturating_sub(10);
+            names.truncate(10);
+            let mut list = names.join(", ");
+            if more > 0 {
+                list.push_str(&format!(" and {more} more"));
+            }
+            list
+        };
+        let mut parts = Vec::new();
+        if !waiting.is_empty() {
+            let list = limited(
+                waiting
+                    .iter()
+                    .map(|p| {
+                        if p.field.is_empty() {
+                            "(unreadable)".to_string()
+                        } else {
+                            format!("{}.{}", p.node_type, p.field)
+                        }
+                    })
+                    .collect(),
+            );
+            parts.push(format!(
+                "{} synced item(s) are waiting for fields this device does not have: {list}. Add each field to its type here, or change the item on a device that has the field (that device then sends its definition).",
+                waiting.len()
+            ));
         }
-        Some(format!(
-            "{} synced item(s) are waiting for fields this device does not have. Declare: {list}",
-            self.parked.len()
-        ))
+        if !problems.is_empty() {
+            let list = limited(
+                problems
+                    .iter()
+                    .map(|p| p.reason.trim_start_matches(prefix).to_string())
+                    .collect(),
+            );
+            parts.push(format!(
+                "{} synced item(s) are not applied: {list}. Make the two definitions the same, or remove one.",
+                problems.len()
+            ));
+        }
+        Some(parts.join(" "))
     }
 
     /// How many rows are parked.

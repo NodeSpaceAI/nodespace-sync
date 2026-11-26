@@ -908,6 +908,33 @@ impl PostgrestWriter {
 
     /// Refuse a row in a shape this build no longer sends (a retired subtype name or bucket,
     /// a prefixed state key): the writer is the last place a legacy row could leave the device.
+    /// `row` with the definitions its custom values depend on (see [`crate::declarations`])
+    /// under `properties._declares`; the row itself when there are none or this writer has no
+    /// local store. A schema that cannot be read fails the write, which is retried later: the
+    /// row is never sent without a definition it needs.
+    async fn declared<'a>(&self, row: &'a Value) -> Result<std::borrow::Cow<'a, Value>> {
+        let Some(ns) = self.built_in_gate.store() else {
+            return Ok(std::borrow::Cow::Borrowed(row));
+        };
+        let (Some(node_type), Some(props)) = (
+            row.get("node_type").and_then(Value::as_str),
+            row.get("properties"),
+        ) else {
+            return Ok(std::borrow::Cow::Borrowed(row));
+        };
+        let declarations = crate::declarations::collect(&ns, node_type, props)
+            .await
+            .map_err(|e| anyhow::anyhow!("could not read the type of a row to send: {e}"))?;
+        Ok(match declarations {
+            Some(d) => {
+                let mut owned = row.clone();
+                crate::declarations::attach(&mut owned, &d);
+                std::borrow::Cow::Owned(owned)
+            }
+            None => std::borrow::Cow::Borrowed(row),
+        })
+    }
+
     fn refuse_retired_row(row: &Value) -> Result<()> {
         let node_type = row.get("node_type").and_then(Value::as_str);
         let props = row.get("properties").unwrap_or(&Value::Null);
@@ -948,6 +975,7 @@ impl PostgrestWriter {
         let id = require_id(node)?;
         self.permit_node_row(node).await?;
         self.require_upgraded(jwt).await?;
+        let node = &*self.declared(node).await?;
         let resp = self
             .auth(
                 self.http.post(table_url(&self.config.base_url, "nodes")),
@@ -997,7 +1025,7 @@ impl PostgrestWriter {
         )
         .await?;
         self.require_upgraded(jwt).await?;
-        let mut body_obj = patch.clone();
+        let mut body_obj = self.declared(patch).await?.into_owned();
         if carries_bucket {
             self.keep_cloud_state_keys(
                 jwt,
@@ -1202,6 +1230,7 @@ impl PostgrestWriter {
             Some(private) => Some(private),
             None => super::named_collection(Some(collection_id)),
         };
+        let node = &*self.declared(node).await?;
         let args = serde_json::json!({ "p_node": node, "p_collection_id": collection });
         let (status, body) = self.call_insert_node_with_member_of(jwt, &args).await?;
         // Only the edge column of the old RPC means "cloud too old"; a NOT NULL on a node column
@@ -1370,6 +1399,7 @@ impl PostgrestWriter {
         self.require_upgraded(jwt).await?;
         Self::refuse_retired_row(node)?;
         let id = require_id(node)?;
+        let node = &*self.declared(node).await?;
         let resp = self
             .auth(
                 self.http.post(table_url(&self.config.base_url, "nodes")),
@@ -4873,6 +4903,56 @@ mod tests {
         let edge = json!({ "id": "e", "in_node": "n-1", "out_node": "n-2", "relationship_type": "has_child", "properties": {} });
         let _ = writer.insert_relationship("jwt", &edge).await;
         assert!(requests.lock().unwrap().len() >= 2);
+    }
+
+    /// A row with a value for a user custom field is sent with the field's definition under
+    /// `properties._declares`, on every write path; a row with no custom value is sent exactly
+    /// as it was built.
+    #[tokio::test]
+    async fn a_row_with_a_custom_value_is_sent_with_its_definition() {
+        use crate::chat_policy::test_support::local_store;
+        let (_dir, ns) = local_store().await;
+        nodespace_core::schema::handle_update_schema(
+            &ns,
+            json!({ "schema_id": "decision", "add_fields": [{ "name": "work_status", "type": "text" }] }),
+        )
+        .await
+        .unwrap();
+        let (writer, requests) = recording_writer(ChatGate::by_type_only()).await;
+        let writer = writer.with_built_in_gate(BuiltInGate::new(ns));
+        let with = json!({ "id": "d-1", "node_type": "decision", "content": "x", "version": 1,
+                           "properties": { "decision": { "work_status": "open" } } });
+        let without = json!({ "id": "d-2", "node_type": "decision", "content": "x", "version": 1,
+                              "properties": { "decision": {} } });
+        let _ = writer.insert_node("jwt", &with, 1).await;
+        let _ = writer.insert_node("jwt", &without, 1).await;
+        let _ = writer.update_node("jwt", "d-1", &with, 1, 2).await;
+        let _ = writer
+            .insert_node_with_member_of("jwt", &with, "c-1", 1)
+            .await;
+        let _ = writer.insert_plain_node("jwt", &with, 1).await;
+        let seen = requests.lock().unwrap();
+        let bodies: Vec<Value> = seen
+            .iter()
+            .filter_map(|r| serde_json::from_str(&r.body).ok())
+            .collect();
+        let carried = |v: &Value| {
+            let node = v.get("p_node").unwrap_or(v);
+            node["properties"].get(crate::declarations::KEY).cloned()
+        };
+        let with_decl = bodies.iter().filter(|b| carried(b).is_some()).count();
+        assert_eq!(
+            with_decl, 4,
+            "insert, patch, atomic insert and plain insert: {bodies:?}"
+        );
+        let sent = bodies.iter().find_map(carried).unwrap();
+        assert_eq!(sent["fields"][0]["field"]["name"], "work_status");
+        assert!(
+            bodies.iter().any(
+                |b| b["id"] == "d-2" && b["properties"].get(crate::declarations::KEY).is_none()
+            ),
+            "a row with no custom value is sent as it is"
+        );
     }
 
     /// A mention edge from a note to a chat would reveal the chat's existence; it is
