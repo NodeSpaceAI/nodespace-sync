@@ -85,12 +85,6 @@ pub(super) async fn supervise<F>(
                     session.cancel();
                     return;
                 }
-                // The session ended itself (a rejected refresh token): it is over, and
-                // the token it shares with the caller says so.
-                _ = session.cancelled() => {
-                    cancel.cancel();
-                    return;
-                }
                 _ = tick.tick() => {}
                 changed = changes.changed() => {
                     if changed.is_err() {
@@ -374,5 +368,39 @@ mod tests {
         cancel.cancel();
         let session = token.lock().unwrap().clone().expect("started");
         assert!(until(|| session.is_cancelled()).await);
+    }
+
+    /// A swap ends the session it replaces and leaves exactly one live, whatever the
+    /// old session did with its token.
+    #[tokio::test]
+    async fn a_reattach_cancels_the_previous_session_and_leaves_one_live() {
+        let dir = tempfile::tempdir().unwrap();
+        let (manager, id, ns) = manager_with_db(dir.path()).await;
+        let tokens = Arc::new(Mutex::new(Vec::<CancellationToken>::new()));
+        let recorded = tokens.clone();
+        let cancel = CancellationToken::new();
+        tokio::spawn(supervise(
+            ServiceSource::new(manager.clone(), id.clone()),
+            ns,
+            cancel.clone(),
+            FAST,
+            move |_ns, session| recorded.lock().unwrap().push(session),
+        ));
+        for swaps in 1..=2usize {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            evict(&manager, &id).await;
+            let _ = service_of(&manager, &id).await;
+            assert!(until(|| tokens.lock().unwrap().len() == swaps + 1).await);
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let all = tokens.lock().unwrap().clone();
+            assert_eq!(all.len(), swaps + 1, "one session per service");
+            let live = all.iter().filter(|t| !t.is_cancelled()).count();
+            assert_eq!(live, 1, "exactly one live session after {swaps} swap(s)");
+            assert!(
+                !all.last().unwrap().is_cancelled(),
+                "the newest is the live one"
+            );
+        }
+        cancel.cancel();
     }
 }
