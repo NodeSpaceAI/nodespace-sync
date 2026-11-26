@@ -838,6 +838,9 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
         // Rows set aside because this device does not declare a field they carry: tried
         // again now (a session start) and whenever a schema changes, so a row applies as
         // soon as its field is declared.
+        // A failure leaves the pass pending: the tick below retries, and until it succeeds a
+        // user-defined type whose chain is not resolved is not pushed.
+        let _ = super::apply::refresh_local_only_chains(&apply.ns).await;
         let parked_retry = {
             let (a_ns, a_pe, a_oc) = (
                 apply.ns.clone(),
@@ -864,6 +867,9 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
                         // The tick retries too (one schema read per parked entry, no write), so a
                         // declaration whose event was missed still lands within a minute.
                         _ = tick.tick() => {
+                            if nodespace_sync::local_only::refresh_pending() {
+                                let _ = super::apply::refresh_local_only_chains(&a_ns).await;
+                            }
                             super::apply::retry_parked_rows_declared_only(&a_ns, &a_pe, &a_oc).await;
                             parked_pill_tick(&pill_state, &pill_tx, &retry_cancel, &mut overlay).await;
                         }
@@ -877,6 +883,7 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
                         }
                         ev = events.recv() => {
                             if should_retry_parked(&ev) {
+                                let _ = super::apply::refresh_local_only_chains(&a_ns).await;
                                 // A lagged channel retries only what is known to be declared;
                                 // a schema event retries everything.
                                 if ev.is_ok() {
@@ -3114,7 +3121,17 @@ impl PushSweepContext {
                         let jwt = jwt_owned.clone();
                         let ns = ns_owned.clone();
                         async move {
-                            let outcome = push_node(&ns, &writer, &jwt, &node, &collection).await;
+                            let outcome =
+                                match super::apply::ensure_local_only_chain(&ns, &node.node_type)
+                                    .await
+                                {
+                                    Ok(()) => {
+                                        push_node(&ns, &writer, &jwt, &node, &collection).await
+                                    }
+                                    Err(e) => {
+                                        Err(anyhow!("localOnly chain of {}: {e}", node.node_type))
+                                    }
+                                };
                             (id, outcome)
                         }
                     })
@@ -3842,6 +3859,12 @@ impl PushSweepContext {
         // local counter needs many edits to reach — blinding their sweep on exactly
         // the nodes that are being contested.
         let rebased_version = cloud.version.saturating_add(1);
+        if let Err(e) =
+            super::apply::ensure_local_only_chain(&self.node_service, &node.node_type).await
+        {
+            warn!(node = %id, error = %e, "unsynced push sweep: the localOnly chain of the type is not resolved — retry next sweep");
+            return ReconcileOutcome::Failed;
+        }
         match self
             .writer
             .update_node(jwt, id, &node_row(node), cloud.version, rebased_version)
@@ -5436,6 +5459,9 @@ fn build_fetch(
             // so the live push and the connect-heal sweep
             // both route through one point — none can leak them (e.g. a PTY
             // capture's raw transcript / agent session id). `title` stays local.
+            super::apply::ensure_local_only_chain(&ns, &node.node_type)
+                .await
+                .map_err(|e| anyhow!("localOnly chain of {}: {e}", node.node_type))?;
             let row = nodespace_sync::migration::push::node_row(&node);
             // OCC base = local.version - 1, valid only for the single-writer-per-
             // node pattern (cloud's version tracks local's previous push). This is
@@ -8786,6 +8812,56 @@ mod tests {
         let fetch = build_fetch(ns, "c-own".to_string(), None);
         let push = fetch(id).await.unwrap().expect("node exists");
         assert_eq!(push.collection_id.as_deref(), Some("c-own"));
+    }
+
+    /// A field a user-defined type declares localOnly never reaches the push row the live
+    /// resolver builds (the chain is resolved from the schema when the node is read), and the
+    /// row's fingerprint does not move with it.
+    #[tokio::test]
+    async fn the_push_resolver_scrubs_a_user_types_local_only_field() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, _id) = local_node_with_edits(dir.path(), &[]).await;
+        nodespace_core::schema::handle_create_schema(
+            &ns,
+            serde_json::json!({
+                "name": "vault-note-push",
+                "fields": [
+                    { "name": "secret_path", "type": "text", "protection": "user", "indexed": false, "localOnly": true },
+                    { "name": "label", "type": "text", "protection": "user", "indexed": false }
+                ]
+            }),
+        )
+        .await
+        .unwrap();
+        let node = ns
+            .create_node(nodespace_core::Node::new_with_id(
+                "7c1b6f0e-3a52-4f55-9a63-1088a0000001".into(),
+                "vault-note-push".into(),
+                "n".into(),
+                serde_json::json!({ "vault-note-push": { "secret_path": "/home/me/key", "label": "kept" } }),
+            ))
+            .await
+            .unwrap();
+
+        let fetch = build_fetch(ns.clone(), String::new(), None);
+        let push = fetch(node).await.unwrap().expect("node exists");
+
+        let props = &push.row["properties"];
+        assert!(
+            !props.to_string().contains("secret_path"),
+            "the localOnly field must not be pushed: {props}"
+        );
+        assert!(props.to_string().contains("kept"), "{props}");
+        // The fingerprint of the node as it is pushed does not move with the localOnly value.
+        let node = ns
+            .get_node("7c1b6f0e-3a52-4f55-9a63-1088a0000001")
+            .await
+            .unwrap()
+            .unwrap();
+        let before = nodespace_sync::merge::fingerprint_of_node(&node);
+        let mut changed = node.clone();
+        changed.properties = serde_json::json!({ "vault-note-push": { "secret_path": "/elsewhere", "label": "kept" } });
+        assert_eq!(before, nodespace_sync::merge::fingerprint_of_node(&changed));
     }
 
     /// A legacy cloud person row still holding the retired bare status is the same person as

@@ -19,7 +19,7 @@
 //!   an edit to a *synced* field cannot clobber them.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::OnceLock;
+use std::sync::{OnceLock, RwLock};
 
 use serde_json::{json, Value};
 
@@ -48,6 +48,143 @@ type LocalOnlyMap = HashMap<String, Entry>;
 /// user-defined or extension subtype): built from core's
 /// `NodeService::resolve_field_owners` (fields, owners, chain).
 pub type ResolvedChain = Entry;
+
+/// The chains of the user-defined and extension types the daemon has resolved, shared by
+/// every synchronous row builder ([`crate::migration::push::node_row`] and so every
+/// fingerprint), which has no schema access of its own. A type is *known* once its chain was
+/// resolved (even one with no localOnly field); only a known type may be pushed
+/// ([`require_chain_known`]), so a push never builds a row from a type whose chain is
+/// unresolved. Every write is stamped with a rising clock so that a full pass that started
+/// before a write never overwrites it.
+#[derive(Default)]
+struct Registry {
+    clock: u64,
+    /// `node_type` -> (its chain, the stamp of the write that set it).
+    known: HashMap<String, (Entry, u64)>,
+}
+
+fn registry() -> &'static RwLock<Registry> {
+    static REG: OnceLock<RwLock<Registry>> = OnceLock::new();
+    REG.get_or_init(|| RwLock::new(Registry::default()))
+}
+
+fn reg_write() -> std::sync::RwLockWriteGuard<'static, Registry> {
+    registry()
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Set once a full pass over the schemas failed and not yet cleared by one that succeeded.
+static REFRESH_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Record that the last full pass did (`false`) or did not (`true`) fail.
+pub fn set_refresh_pending(pending: bool) {
+    REFRESH_PENDING.store(pending, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Did the last full pass over the schemas fail, so the daemon should try again?
+pub fn refresh_pending() -> bool {
+    REFRESH_PENDING.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// A node of a type whose localOnly chain is not resolved is never sent: which of its fields
+/// stay on the device is not known. The push is retried once the chain is resolved.
+#[derive(Debug, thiserror::Error)]
+#[error("the localOnly chain of node type {node_type} is not resolved; not sending the row")]
+pub struct ChainUnresolved {
+    pub node_type: String,
+}
+
+/// Is `node_type` one whose chain is known: a core type, or one the daemon resolved?
+pub fn chain_known(node_type: &str) -> bool {
+    is_core_type(node_type)
+        || registry()
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .known
+            .contains_key(node_type)
+}
+
+/// `Ok` for a known type, [`ChainUnresolved`] otherwise.
+pub fn require_chain_known(node_type: &str) -> Result<(), ChainUnresolved> {
+    if chain_known(node_type) {
+        Ok(())
+    } else {
+        Err(ChainUnresolved {
+            node_type: node_type.to_string(),
+        })
+    }
+}
+
+/// Record the resolved chain of `node_type` (known, with or without localOnly fields),
+/// replacing what was held. `None` forgets the type (it becomes unresolved). A core type is
+/// never held.
+pub fn remember_chain(node_type: &str, chain: Option<ResolvedChain>) {
+    if is_core_type(node_type) {
+        return;
+    }
+    let mut reg = reg_write();
+    reg.clock += 1;
+    let stamp = reg.clock;
+    match chain {
+        Some(c) => {
+            reg.known.insert(node_type.to_string(), (c, stamp));
+        }
+        None => {
+            reg.known.remove(node_type);
+        }
+    }
+}
+
+/// The clock value a full pass takes before it reads the schemas; give it back to
+/// [`merge_remembered_chains`].
+pub fn refresh_started() -> u64 {
+    registry()
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clock
+}
+
+/// Fold the chains a full pass resolved into the set. A type the pass did not resolve keeps
+/// the chain it had; a type written after the pass started (`started`) keeps that newer write.
+pub fn merge_remembered_chains(started: u64, chains: HashMap<String, ResolvedChain>) {
+    let mut reg = reg_write();
+    for (node_type, chain) in chains {
+        if is_core_type(&node_type) {
+            continue;
+        }
+        if reg
+            .known
+            .get(&node_type)
+            .is_some_and(|(_, at)| *at > started)
+        {
+            continue;
+        }
+        reg.clock += 1;
+        let stamp = reg.clock;
+        reg.known.insert(node_type, (chain, stamp));
+    }
+}
+
+fn remembered_chain(node_type: &str) -> Option<Entry> {
+    registry()
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .known
+        .get(node_type)
+        .map(|(e, _)| e.clone())
+}
+
+/// Every (declaring type, field) of every remembered chain.
+fn remembered_declared() -> Vec<Declared> {
+    registry()
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .known
+        .values()
+        .flat_map(|(e, _)| e.fields.iter().cloned())
+        .collect()
+}
 
 /// Build a [`ResolvedChain`] from `resolve_field_owners`' result.
 pub fn resolved_chain(
@@ -150,18 +287,61 @@ fn remove_typed(properties: &mut Value, node_type: &str, chain: &[String], name:
     }
 }
 
-/// Remove `props[declaring][name]` independent of the node's type (a dormant
-/// bucket survives a retype), and the nested form under any bucket.
-fn remove_by_declaring(properties: &mut Value, declaring: &str, name: &str) {
+/// Remove `props[declaring][name]` independent of the node's type (a dormant bucket survives
+/// a retype), and the nested form `props[k][declaring][name]` core lifts into an ancestor
+/// bucket under every top-level key `k` other than the node's own type: a node retyped away
+/// from a subtype keeps that subtype's bucket (whether or not that type's chain is still
+/// known), and its nested ancestor form must not leave the device. The node's own bucket is
+/// handled precisely by [`remove_typed`]; a field of the node's own type that is named like
+/// another type sits inside that bucket and is not touched.
+fn remove_by_declaring(properties: &mut Value, node_type: &str, declaring: &str, name: &str) {
     let Some(obj) = properties.as_object_mut() else {
         return;
     };
     if let Some(inner) = bucket_mut(obj, declaring) {
         inner.remove(name);
     }
-    for (_, v) in obj.iter_mut() {
+    for (k, v) in obj.iter_mut() {
+        if k == node_type {
+            continue;
+        }
         if let Some(nested) = v.as_object_mut().and_then(|o| bucket_mut(o, declaring)) {
             nested.remove(name);
+        }
+    }
+}
+
+/// Put back the local nested value `props[k][declaring][name]` (for every top-level `k`
+/// other than the node's own type) that [`remove_by_declaring`] took out of `incoming`.
+fn restore_nested(
+    incoming: &mut Value,
+    existing: Option<&Value>,
+    node_type: &str,
+    declaring: &str,
+    name: &str,
+) {
+    let Some(local) = existing.and_then(Value::as_object) else {
+        return;
+    };
+    let Some(obj) = incoming.as_object_mut() else {
+        return;
+    };
+    for (k, v) in local {
+        if k == node_type {
+            continue;
+        }
+        let Some(value) = v.get(declaring).and_then(|b| b.get(name)) else {
+            continue;
+        };
+        let bucket = obj.entry(k.clone()).or_insert_with(|| json!({}));
+        let Some(bucket) = bucket.as_object_mut() else {
+            continue;
+        };
+        let nested = bucket
+            .entry(declaring.to_string())
+            .or_insert_with(|| json!({}));
+        if let Some(nested) = nested.as_object_mut() {
+            nested.insert(name.to_string(), value.clone());
         }
     }
 }
@@ -208,12 +388,13 @@ fn effective(map: &LocalOnlyMap, node_type: &str, extra: Option<&ResolvedChain>)
 }
 
 /// Every (declaring type, field) known anywhere, for the type-independent scrub.
-fn all_declared(map: &LocalOnlyMap, e: &Entry) -> Vec<Declared> {
+fn all_declared(map: &LocalOnlyMap, e: &Entry, also: &[Declared]) -> Vec<Declared> {
     let mut set: Vec<Declared> = Vec::new();
     for d in map
         .values()
         .flat_map(|v| v.fields.iter())
         .chain(e.fields.iter())
+        .chain(also.iter())
     {
         if !set.contains(d) {
             set.push(d.clone());
@@ -228,6 +409,19 @@ fn strip_with(
     properties: &mut Value,
     extra: Option<&ResolvedChain>,
 ) {
+    strip_inner(map, node_type, properties, extra, &[]);
+}
+
+/// [`strip_with`] that also scrubs `also` (every remembered chain's fields) from whatever
+/// bucket they sit in, so a node retyped from one user type to another leaves the old type's
+/// localOnly bucket behind.
+fn strip_inner(
+    map: &LocalOnlyMap,
+    node_type: &str,
+    properties: &mut Value,
+    extra: Option<&ResolvedChain>,
+    also: &[Declared],
+) {
     // A seeded item's provenance is per device whatever the node's type: each device's
     // own reconcile keeps it, so it never leaves the device.
     if let Some(obj) = properties.as_object_mut() {
@@ -238,17 +432,20 @@ fn strip_with(
         remove_typed(properties, node_type, &e.chain, name);
     }
     // Independent of the node's type: a retyped node keeps its old type's bucket.
-    for (declaring, name) in all_declared(map, &e) {
-        remove_by_declaring(properties, &declaring, &name);
+    for (declaring, name) in all_declared(map, &e, also) {
+        remove_by_declaring(properties, node_type, &declaring, &name);
     }
 }
 
-fn reconcile_with(
+/// Reconcile an incoming node's properties; scrubs `also` (every remembered chain's fields)
+/// as the push scrub does.
+fn reconcile_inner(
     map: &LocalOnlyMap,
     node_type: &str,
     incoming: &mut Value,
     existing: Option<&Value>,
     extra: Option<&ResolvedChain>,
+    also: &[Declared],
 ) {
     // Seed provenance is this device's own: drop what arrived, keep the local value.
     if let Some(obj) = incoming.as_object_mut() {
@@ -266,8 +463,9 @@ fn reconcile_with(
     }
     // Independent of the node's type (and of `existing`'s type): a foreign value
     // in any known declaring bucket is dropped, the stored local one kept.
-    for (declaring, name) in all_declared(map, &e) {
-        remove_by_declaring(incoming, &declaring, &name);
+    for (declaring, name) in all_declared(map, &e, also) {
+        remove_by_declaring(incoming, node_type, &declaring, &name);
+        restore_nested(incoming, existing, node_type, &declaring, &name);
         let local = existing
             .and_then(|x| x.get(&declaring))
             .and_then(|b| b.get(&name))
@@ -286,8 +484,18 @@ fn reconcile_with(
 
 /// PUSH: strip every localOnly property (own and inherited through `extends`)
 /// from a node's outbound properties so it is never included in a sync push.
+///
+/// A user-defined or extension type's chain comes from the chains the daemon remembered
+/// ([`remember_chain`]): this function has no schema access of its own.
 pub fn strip_for_push(node_type: &str, properties: &mut Value) {
-    strip_with(local_only_fields(), node_type, properties, None);
+    let remembered = remembered_chain(node_type);
+    strip_inner(
+        local_only_fields(),
+        node_type,
+        properties,
+        remembered.as_ref(),
+        &remembered_declared(),
+    );
 }
 
 /// [`strip_for_push`] with a chain resolved at run time for a non-core type.
@@ -305,7 +513,15 @@ pub fn strip_for_push_with_chain(
 /// (if it already exists) so a pulled edit to a synced field cannot clobber them.
 /// `existing` is the current local node's properties, if the node exists locally.
 pub fn reconcile_for_pull(node_type: &str, incoming: &mut Value, existing: Option<&Value>) {
-    reconcile_with(local_only_fields(), node_type, incoming, existing, None);
+    let remembered = remembered_chain(node_type);
+    reconcile_inner(
+        local_only_fields(),
+        node_type,
+        incoming,
+        existing,
+        remembered.as_ref(),
+        &remembered_declared(),
+    );
 }
 
 /// [`reconcile_for_pull`] with a chain resolved at run time for a non-core type.
@@ -315,13 +531,295 @@ pub fn reconcile_for_pull_with_chain(
     existing: Option<&Value>,
     resolved: Option<&ResolvedChain>,
 ) {
-    reconcile_with(local_only_fields(), node_type, incoming, existing, resolved);
+    reconcile_inner(
+        local_only_fields(),
+        node_type,
+        incoming,
+        existing,
+        resolved,
+        &remembered_declared(),
+    );
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn reconcile_with(
+        map: &LocalOnlyMap,
+        node_type: &str,
+        incoming: &mut Value,
+        existing: Option<&Value>,
+        extra: Option<&ResolvedChain>,
+    ) {
+        reconcile_inner(map, node_type, incoming, existing, extra, &[]);
+    }
+
+    /// The chain the daemon resolves for a user-defined type `ty` (extending the core `task`)
+    /// that declares a localOnly `secret_path` itself.
+    fn user_chain(ty: &str) -> ResolvedChain {
+        Entry {
+            chain: vec![ty.to_string(), "task".to_string()],
+            fields: vec![(ty.to_string(), "secret_path".to_string())],
+        }
+    }
+
+    #[test]
+    fn push_strips_a_user_types_own_localonly_field_once_its_chain_is_remembered() {
+        let ty = "user-type-push-strip";
+        let props = json!({ ty: { "secret_path": "/home/me/key", "label": "kept" } });
+        // Nothing remembered yet: the type is unknown to the built-in map.
+        let mut before = props.clone();
+        strip_for_push(ty, &mut before);
+        assert_eq!(before, props);
+
+        remember_chain(ty, Some(user_chain(ty)));
+        let mut after = props.clone();
+        strip_for_push(ty, &mut after);
+        assert_eq!(after, json!({ ty: { "label": "kept" } }));
+        // The flat form is dropped too.
+        let mut flat = json!({ "secret_path": "/x", "label": "kept" });
+        strip_for_push(ty, &mut flat);
+        assert_eq!(flat, json!({ "label": "kept" }));
+        remember_chain(ty, None);
+    }
+
+    /// Two types share the bare field name `x`: A declares it localOnly, B synced. A synced
+    /// field of B that happens to be named like A's id and holds an `x` is B's data, not A's
+    /// bucket, and survives the push scrub (and a pull's reconcile).
+    #[test]
+    fn a_synced_field_named_like_another_type_keeps_its_data() {
+        let (a, b) = ("user-type-nest-a", "user-type-nest-b");
+        remember_chain(
+            a,
+            Some(Entry {
+                chain: vec![a.to_string()],
+                fields: vec![(a.to_string(), "x".to_string())],
+            }),
+        );
+        remember_chain(
+            b,
+            Some(Entry {
+                chain: vec![b.to_string()],
+                fields: vec![],
+            }),
+        );
+        let props = json!({ b: { a: { "x": "kept" }, "x": "synced" }, a: { "x": "dropped" } });
+        let mut pushed = props.clone();
+        strip_for_push(b, &mut pushed);
+        assert_eq!(
+            pushed,
+            json!({ b: { a: { "x": "kept" }, "x": "synced" }, a: {} })
+        );
+        let mut pulled = props.clone();
+        reconcile_for_pull_with_chain(b, &mut pulled, None, remembered_chain(b).as_ref());
+        assert_eq!(pulled[b][a]["x"], json!("kept"));
+        remember_chain(a, None);
+        remember_chain(b, None);
+    }
+
+    /// A node retyped away from `tool-cli` keeps `props["tool-cli"]["tool"]` (the base type's
+    /// approval state, nested under the old subtype's bucket). Whatever the new type is, it is
+    /// scrubbed on push and on pull. A field of the node's own type that is named like another
+    /// type is not this form (see the test of a synced field named like another type).
+    #[test]
+    fn a_retyped_nodes_old_nested_ancestor_state_is_scrubbed_on_push_and_pull() {
+        let user = "user-type-retype-nested";
+        remember_chain(
+            user,
+            Some(Entry {
+                chain: vec![user.to_string()],
+                fields: vec![],
+            }),
+        );
+        for new_type in ["tool", "tool-rest", user] {
+            let props = || json!({ "tool-cli": { "tool": { "enabled": true, "name": "n" }, "command": "ls" } });
+            let mut pushed = props();
+            strip_for_push(new_type, &mut pushed);
+            assert_eq!(
+                pushed,
+                json!({ "tool-cli": { "tool": { "name": "n" }, "command": "ls" } }),
+                "push as {new_type}"
+            );
+            let mut pulled = props();
+            reconcile_for_pull_with_chain(
+                new_type,
+                &mut pulled,
+                None,
+                remembered_chain(new_type).as_ref(),
+            );
+            assert_eq!(
+                pulled,
+                json!({ "tool-cli": { "tool": { "name": "n" }, "command": "ls" } }),
+                "pull as {new_type}"
+            );
+        }
+        remember_chain(user, None);
+    }
+
+    /// The old type is a user type whose chain is no longer (or not yet) known: the nested
+    /// ancestor state it left in its bucket is still scrubbed on push and on pull.
+    #[test]
+    fn a_retyped_nodes_nested_state_under_an_unremembered_user_type_is_scrubbed() {
+        let old = "user-type-unremembered-old";
+        assert!(!chain_known(old));
+        let props = || json!({ old: { "tool": { "enabled": true, "name": "n" } } });
+        for new_type in ["tool", "tool-rest"] {
+            let mut pushed = props();
+            strip_for_push(new_type, &mut pushed);
+            assert_eq!(
+                pushed,
+                json!({ old: { "tool": { "name": "n" } } }),
+                "push {new_type}"
+            );
+            let mut pulled = props();
+            reconcile_for_pull(new_type, &mut pulled, None);
+            assert_eq!(
+                pulled,
+                json!({ old: { "tool": { "name": "n" } } }),
+                "pull {new_type}"
+            );
+        }
+    }
+
+    /// A pulled edit to a retyped node does not take the device's own nested approval state
+    /// away, and the peer's value does not replace it.
+    #[test]
+    fn a_pull_keeps_the_local_nested_state_of_a_retyped_node() {
+        let existing = json!({ "tool-cli": { "tool": { "enabled": true, "name": "mine" } } });
+        let mut incoming =
+            json!({ "tool-cli": { "tool": { "enabled": false, "name": "theirs" } } });
+        reconcile_for_pull("tool", &mut incoming, Some(&existing));
+        assert_eq!(
+            incoming,
+            json!({ "tool-cli": { "tool": { "enabled": true, "name": "theirs" } } })
+        );
+        // No local value: the peer's is dropped and none is invented.
+        let mut incoming = json!({ "tool-cli": { "tool": { "enabled": false } } });
+        reconcile_for_pull("tool", &mut incoming, Some(&json!({})));
+        assert_eq!(incoming, json!({ "tool-cli": { "tool": {} } }));
+    }
+
+    /// A field only the old user type declares is scrubbed from its dormant bucket on pull
+    /// after a user-to-user retype, and the device's own value is kept.
+    #[test]
+    fn a_pull_scrubs_a_field_only_the_old_user_type_declares() {
+        let (u1, u2) = ("user-type-pull-old", "user-type-pull-new");
+        remember_chain(u1, Some(user_chain(u1)));
+        remember_chain(
+            u2,
+            Some(Entry {
+                chain: vec![u2.to_string()],
+                fields: vec![],
+            }),
+        );
+        let mut incoming = json!({ u1: { "secret_path": "theirs", "label": "l" } });
+        reconcile_for_pull(u2, &mut incoming, None);
+        assert_eq!(incoming, json!({ u1: { "label": "l" } }));
+        let mut incoming = json!({ u1: { "secret_path": "theirs" } });
+        reconcile_for_pull(
+            u2,
+            &mut incoming,
+            Some(&json!({ u1: { "secret_path": "mine" } })),
+        );
+        assert_eq!(incoming, json!({ u1: { "secret_path": "mine" } }));
+        remember_chain(u1, None);
+        remember_chain(u2, None);
+    }
+
+    #[test]
+    fn a_remembered_chain_is_dropped_when_the_type_no_longer_declares_the_field() {
+        let ty = "user-type-push-forget";
+        remember_chain(ty, Some(user_chain(ty)));
+        remember_chain(
+            ty,
+            Some(Entry {
+                chain: vec![ty.to_string()],
+                fields: vec![],
+            }),
+        );
+        let mut props = json!({ ty: { "secret_path": "/p" } });
+        strip_for_push(ty, &mut props);
+        assert_eq!(props, json!({ ty: { "secret_path": "/p" } }));
+    }
+
+    #[test]
+    fn a_full_pass_keeps_the_chains_it_did_not_resolve() {
+        let (a, b) = ("user-type-merge-a", "user-type-merge-b");
+        remember_chain(a, Some(user_chain(a)));
+        let started = refresh_started();
+        merge_remembered_chains(started, HashMap::from([(b.to_string(), user_chain(b))]));
+        let mut pa = json!({ a: { "secret_path": "/p" } });
+        strip_for_push(a, &mut pa);
+        assert_eq!(pa, json!({ a: {} }), "a keeps the chain it had");
+        let mut pb = json!({ b: { "secret_path": "/p" } });
+        strip_for_push(b, &mut pb);
+        assert_eq!(pb, json!({ b: {} }));
+        remember_chain(a, None);
+        remember_chain(b, None);
+    }
+
+    #[test]
+    fn a_full_pass_never_overwrites_a_chain_stored_after_it_started() {
+        let ty = "user-type-merge-race";
+        let started = refresh_started();
+        // A newer resolution (declaring the field) lands while the pass is still reading.
+        remember_chain(ty, Some(user_chain(ty)));
+        // The pass resolved the type before that and saw no field.
+        merge_remembered_chains(
+            started,
+            HashMap::from([(
+                ty.to_string(),
+                Entry {
+                    chain: vec![ty.to_string()],
+                    fields: vec![],
+                },
+            )]),
+        );
+        let mut props = json!({ ty: { "secret_path": "/p" } });
+        strip_for_push(ty, &mut props);
+        assert_eq!(props, json!({ ty: {} }), "the newer chain stands");
+        remember_chain(ty, None);
+    }
+
+    #[test]
+    fn a_type_whose_chain_is_unresolved_is_refused_and_a_resolved_one_is_not() {
+        let ty = "user-type-require";
+        assert!(chain_known("text"));
+        assert!(require_chain_known(ty).is_err());
+        remember_chain(
+            ty,
+            Some(Entry {
+                chain: vec![ty.to_string()],
+                fields: vec![],
+            }),
+        );
+        assert!(
+            require_chain_known(ty).is_ok(),
+            "known with no field is known"
+        );
+        remember_chain(ty, None);
+        assert!(require_chain_known(ty).is_err());
+    }
+
+    #[test]
+    fn a_node_retyped_to_another_user_type_leaves_the_old_types_local_only_bucket_behind() {
+        let (old, new) = ("user-type-retype-old", "user-type-retype-new");
+        remember_chain(old, Some(user_chain(old)));
+        remember_chain(
+            new,
+            Some(Entry {
+                chain: vec![new.to_string()],
+                fields: vec![],
+            }),
+        );
+        let mut props = json!({ old: { "secret_path": "/p", "label": "l" }, new: { "x": 1 } });
+        strip_for_push(new, &mut props);
+        assert_eq!(props, json!({ old: { "label": "l" }, new: { "x": 1 } }));
+        remember_chain(old, None);
+        remember_chain(new, None);
+    }
 
     // ai-chat-pty is a localOnly-bearing type: session_id + transcript are
     // localOnly; the other keys used below are not.
@@ -541,15 +1039,16 @@ mod tests {
     }
 
     #[test]
-    fn nested_intermediate_and_foreign_bucket_forms_are_dropped() {
+    fn nested_intermediate_form_is_dropped_and_the_own_bucket_is_left_to_its_chain() {
         let m = mid_chain();
         let mut props = json!({ "leaf": { "mid": { "enabled": true, "k": 1 } } });
         strip_with(&m, "leaf", &mut props, None);
         assert_eq!(props, json!({ "leaf": { "mid": { "k": 1 } } }));
-        // Under an unrelated type's bucket on a row of a type with no entry.
+        // Under the node's own bucket the nested form is not looked for here (the chain's own
+        // pass does that): it could be the type's own synced field named like another type.
         let mut incoming = json!({ "text": { "base": { "enabled": true } } });
         reconcile_with(&m, "text", &mut incoming, None, None);
-        assert_eq!(incoming, json!({ "text": { "base": {} } }));
+        assert_eq!(incoming, json!({ "text": { "base": { "enabled": true } } }));
     }
 
     #[test]
@@ -744,7 +1243,7 @@ mod tests {
     /// key hold the field.
     #[test]
     fn real_core_unrelated_nested_objects_survive_push_and_pull() {
-        let declared = all_declared(local_only_fields(), &Entry::default());
+        let declared = all_declared(local_only_fields(), &Entry::default(), &[]);
         for name in ["enabled", "transcript"] {
             assert!(
                 declared.iter().any(|(_, n)| n == name),

@@ -4194,14 +4194,79 @@ async fn local_only_chain(
         return None;
     }
     match ns.resolve_field_owners(node_type).await {
-        Ok((fields, owners, chain)) => Some(nodespace_sync::local_only::resolved_chain(
-            &fields, &owners, chain,
-        )),
+        Ok((fields, owners, chain)) => {
+            let resolved = nodespace_sync::local_only::resolved_chain(&fields, &owners, chain);
+            // The synchronous row builders (a push row, a fingerprint) read it from here.
+            nodespace_sync::local_only::remember_chain(node_type, Some(resolved.clone()));
+            Some(resolved)
+        }
         Err(e) => {
             warn!(node_type, error = %e, "could not resolve the localOnly chain; scrubbing known buckets only");
             None
         }
     }
+}
+
+/// Make the localOnly chain of `node_type` known to the row builders before a row of that
+/// type is built for the cloud. A core type needs nothing. An error is returned, not
+/// swallowed: a push that cannot tell which fields stay on the device must not send the row.
+pub(crate) async fn ensure_local_only_chain(
+    ns: &Arc<NodeService>,
+    node_type: &str,
+) -> Result<(), NodeServiceError> {
+    if nodespace_sync::local_only::is_core_type(node_type) {
+        return Ok(());
+    }
+    let (fields, owners, chain) = ns.resolve_field_owners(node_type).await?;
+    nodespace_sync::local_only::remember_chain(
+        node_type,
+        Some(nodespace_sync::local_only::resolved_chain(
+            &fields, &owners, chain,
+        )),
+    );
+    Ok(())
+}
+
+/// Resolve the localOnly chain of every user-defined and extension type in the database and
+/// fold them into the remembered set (a session start, a schema event, and the retry tick
+/// while a pass is pending). A type that cannot be resolved keeps the chain it had, and a
+/// chain stored by a push while this pass was reading is not overwritten. Returns whether
+/// every type resolved; otherwise [`nodespace_sync::local_only::refresh_pending`] stays set
+/// so the tick tries again, and a push of a type that is not resolved fails (see
+/// [`nodespace_sync::local_only::require_chain_known`]).
+pub(crate) async fn refresh_local_only_chains(ns: &Arc<NodeService>) -> bool {
+    let started = nodespace_sync::local_only::refresh_started();
+    let schemas = match ns.get_all_schemas().await {
+        Ok(schemas) => schemas,
+        Err(e) => {
+            warn!(error = %e, "could not list the schemas to resolve localOnly chains; a type that is not resolved is not pushed");
+            nodespace_sync::local_only::set_refresh_pending(true);
+            return false;
+        }
+    };
+    let mut chains = std::collections::HashMap::new();
+    let mut complete = true;
+    for schema in schemas {
+        let id = schema.envelope.id;
+        if nodespace_sync::local_only::is_core_type(&id) {
+            continue;
+        }
+        match ns.resolve_field_owners(&id).await {
+            Ok((fields, owners, chain)) => {
+                chains.insert(
+                    id,
+                    nodespace_sync::local_only::resolved_chain(&fields, &owners, chain),
+                );
+            }
+            Err(e) => {
+                warn!(node_type = %id, error = %e, "could not resolve the localOnly chain; keeping the one held");
+                complete = false;
+            }
+        }
+    }
+    nodespace_sync::local_only::merge_remembered_chains(started, chains);
+    nodespace_sync::local_only::set_refresh_pending(!complete);
+    complete
 }
 
 /// Write a pulled update to a seeded root through the batched update (see the caller), after
@@ -11574,6 +11639,40 @@ mod tests {
         assert_eq!(records.len(), 1, "{records:?}");
         assert_alice_record(&records[0]);
         assert_eq!(records[0].occurrences, 1);
+    }
+
+    /// A full pass over the schemas makes a user type's localOnly fields (own and inherited
+    /// through `extends`) known to the synchronous row builders.
+    #[tokio::test]
+    async fn refreshing_the_chains_covers_a_user_types_own_and_inherited_local_only_fields() {
+        let (ns, _dir) = test_ns().await;
+        for schema in [
+            serde_json::json!({
+                "name": "vault-base-refresh",
+                "fields": [{ "name": "base_secret", "type": "text", "protection": "user", "indexed": false, "localOnly": true }]
+            }),
+            serde_json::json!({
+                "name": "vault-leaf-refresh",
+                "extends": "vault-base-refresh",
+                "fields": [{ "name": "leaf_secret", "type": "text", "protection": "user", "indexed": false, "localOnly": true }]
+            }),
+        ] {
+            nodespace_core::schema::handle_create_schema(&ns, schema)
+                .await
+                .unwrap();
+        }
+
+        assert!(refresh_local_only_chains(&ns).await);
+
+        let mut props = serde_json::json!({
+            "vault-base-refresh": { "base_secret": "a" },
+            "vault-leaf-refresh": { "leaf_secret": "b", "kept": 1 },
+        });
+        nodespace_sync::local_only::strip_for_push("vault-leaf-refresh", &mut props);
+        assert_eq!(
+            props,
+            serde_json::json!({ "vault-base-refresh": {}, "vault-leaf-refresh": { "kept": 1 } })
+        );
     }
 
     /// A subtype that inherits `person`'s unique email through `extends` is scanned:

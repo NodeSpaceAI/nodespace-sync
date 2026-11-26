@@ -290,6 +290,41 @@ mod tests {
         DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
     }
 
+    /// The same for a field a user-defined type declares itself: once the daemon has
+    /// resolved the type's chain, the fingerprint (and the row it is taken over) never
+    /// carries it.
+    #[test]
+    fn a_user_types_local_only_change_does_not_change_a_nodes_fingerprint() {
+        let ty = "user-type-fingerprint";
+        crate::local_only::remember_chain(
+            ty,
+            Some(crate::local_only::resolved_chain(
+                &[nodespace_core::models::SchemaField {
+                    name: "secret_path".into(),
+                    local_only: true,
+                    ..Default::default()
+                }],
+                &std::collections::HashMap::from([("secret_path".to_string(), ty.to_string())]),
+                vec![ty.to_string()],
+            )),
+        );
+        let node = |path: &str| {
+            nodespace_core::Node::new_with_id(
+                "u1".into(),
+                ty.into(),
+                "note".into(),
+                json!({ ty: {"secret_path": path, "label": "l"} }),
+            )
+        };
+        assert_eq!(
+            fingerprint_of_node(&node("/a")),
+            fingerprint_of_node(&node("/b"))
+        );
+        let row = crate::migration::push::node_row(&node("/a"));
+        assert_eq!(row["properties"], json!({ ty: {"label": "l"} }));
+        crate::local_only::remember_chain(ty, None);
+    }
+
     /// A note whose only change is a `localOnly` property counts as unedited: the
     /// fingerprint is of the row as pushed, which never carries those properties.
     #[test]
