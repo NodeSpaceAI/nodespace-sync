@@ -129,15 +129,10 @@ export function bindChoiceDescription(prompt: BindChoicePrompt): string {
   return `Joining ${workspaceLabel(prompt)} creates a new, empty database on this computer that fills from the workspace.`;
 }
 
-/** The suffix the daemon adds to the name of a set-aside database in the Databases list. */
-export const LOCAL_COPY_SUFFIX = ' (local copy)';
-
 /** What happens to the current database when a new one is created. */
 export function bindChoiceKeptNote(prompt: BindChoicePrompt): string {
   const which = prompt.currentDatabaseName ? `the database "${prompt.currentDatabaseName}"` : 'your current database';
-  const listed = prompt.currentDatabaseName
-    ? `It stays in the Databases list as "${prompt.currentDatabaseName}${LOCAL_COPY_SUFFIX}"`
-    : 'It stays in the Databases list under its name followed by "(local copy)"';
+  const listed = 'It stays in the Databases list, named after it with "(local copy)" (a number is added if that name is taken)';
   const tail = `${listed}. It is not connected to the workspace, nothing in it is shared, merged or deleted, and you can switch to it from the Databases list at any time.`;
   if (prompt.ownerFirstBind) return `If you create a new database, ${which} is kept as it is. ${tail}`;
   return `${which.charAt(0).toUpperCase()}${which.slice(1)} is kept as it is. ${tail}`;

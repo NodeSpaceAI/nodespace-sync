@@ -1995,12 +1995,7 @@ impl SigninTask {
                     .find(|l| l.entry.id.as_str() == old_id.as_str())
                     .map(|l| l.entry.name)
                     .unwrap_or_default();
-                let old_name = if old_name.is_empty() {
-                    "Local database".to_string()
-                } else {
-                    old_name
-                };
-                let label = format!("{old_name}{}", super::bind_choice::LOCAL_COPY_SUFFIX);
+                let label = super::bind_choice::set_aside_name(&old_name);
                 if let Err(e) = self.name_database(old_id, &label).await {
                     warn!(error = %e, "sign-in: naming the set-aside database failed");
                 }
@@ -9233,6 +9228,40 @@ mod tests {
         let new_db = database_of(&svc, "tenant_acme").await.unwrap();
         assert_eq!(database_name(&svc, &new_db).await, "Acme");
         assert_eq!(database_count(&svc).await, 3, "nothing was deleted");
+    }
+
+    /// A set-aside database that is already named as a local copy is not given the suffix
+    /// twice, and a database bound to another workspace is not relabelled at all.
+    #[tokio::test]
+    async fn the_local_copy_suffix_does_not_stack_and_a_bound_database_is_not_relabelled() {
+        let worker = Arc::new(crate::auth::fake_worker::FakeWorker::start().await);
+        let (svc, _dir, _pg) = svc_for_worker(&worker, "").await;
+        let typed = svc
+            .manager
+            .resolve_database_id(Some(svc.default_db_id.as_str()))
+            .await
+            .unwrap();
+        svc.manager
+            .rename(&typed, "Notes (local copy)".into())
+            .await
+            .unwrap();
+        browser_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
+        assert_eq!(
+            database_name(&svc, &svc.default_db_id).await,
+            "Notes (local copy)"
+        );
+
+        // A database bound to another workspace is not set aside, so it keeps its name.
+        let (svc, _dir, _pg) = svc_for_worker(&worker, "tenant_acme").await;
+        let typed = svc
+            .manager
+            .resolve_database_id(Some(svc.default_db_id.as_str()))
+            .await
+            .unwrap();
+        svc.manager.rename(&typed, "Notes".into()).await.unwrap();
+        legacy_sign_in(&svc, &worker, "tenant_beta").await.unwrap();
+        assert_eq!(database_name(&svc, &svc.default_db_id).await, "Notes");
+        assert!(database_of(&svc, "tenant_beta").await.is_some());
     }
 
     /// The owner who starts fresh gets a new empty database bound as the owner with its own

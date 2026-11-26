@@ -147,7 +147,7 @@ A workspace starts from one local database, chosen once by its owner; everyone e
   workspace, it stays bound to that workspace and the sign-in writes `auth_status=local` to it (its session
   ends). The tests' `assert_set_aside` snapshot covers the unbound case.
 - Names in the Databases list are unique and readable (`unique_database_name`): an unbound set-aside database is
-  relabelled `<its name> (local copy)` after a successful bind (registry label only, the database is not touched),
+  relabelled `<its name> (local copy)` (never stacked) after a successful bind (registry label only, the database is not touched),
   a numeric suffix (` 2`, ` 3`) is added on a collision, and the new database gets the workspace's name the same
   way. The daemon never deletes a database at startup (no sweep of empty leftovers); the prompt says the set-aside
   database stays listed in the Databases list and nothing is deleted.
