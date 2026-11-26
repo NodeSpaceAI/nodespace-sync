@@ -288,15 +288,26 @@ fn remove_typed(properties: &mut Value, node_type: &str, chain: &[String], name:
 }
 
 /// Remove `props[declaring][name]` independent of the node's type (a dormant bucket survives
-/// a retype). Only the top-level bucket: the nested form core lifts into an ancestor bucket
-/// belongs to the node's own chain ([`remove_typed`]); looking for it under every bucket
-/// would remove a synced field of another type that happens to be named like `declaring`.
-fn remove_by_declaring(properties: &mut Value, declaring: &str, name: &str) {
+/// a retype), and the nested form `props[k][declaring][name]` core lifts into an ancestor
+/// bucket under every `k` that is a known type id other than the node's own type: a node
+/// retyped away from a subtype keeps that subtype's bucket, and its nested ancestor form must
+/// not leave the device. The node's own bucket is handled precisely by [`remove_typed`], and a
+/// key that is no type id is a field of the node's own type (it may be named like another
+/// type) whose data is not touched.
+fn remove_by_declaring(properties: &mut Value, node_type: &str, declaring: &str, name: &str) {
     let Some(obj) = properties.as_object_mut() else {
         return;
     };
     if let Some(inner) = bucket_mut(obj, declaring) {
         inner.remove(name);
+    }
+    for (k, v) in obj.iter_mut() {
+        if k == node_type || !chain_known(k) {
+            continue;
+        }
+        if let Some(nested) = v.as_object_mut().and_then(|o| bucket_mut(o, declaring)) {
+            nested.remove(name);
+        }
     }
 }
 
@@ -387,7 +398,7 @@ fn strip_inner(
     }
     // Independent of the node's type: a retyped node keeps its old type's bucket.
     for (declaring, name) in all_declared(map, &e, also) {
-        remove_by_declaring(properties, &declaring, &name);
+        remove_by_declaring(properties, node_type, &declaring, &name);
     }
 }
 
@@ -415,7 +426,7 @@ fn reconcile_with(
     // Independent of the node's type (and of `existing`'s type): a foreign value
     // in any known declaring bucket is dropped, the stored local one kept.
     for (declaring, name) in all_declared(map, &e, &[]) {
-        remove_by_declaring(incoming, &declaring, &name);
+        remove_by_declaring(incoming, node_type, &declaring, &name);
         let local = existing
             .and_then(|x| x.get(&declaring))
             .and_then(|b| b.get(&name))
@@ -542,6 +553,45 @@ mod tests {
         assert_eq!(pulled[b][a]["x"], json!("kept"));
         remember_chain(a, None);
         remember_chain(b, None);
+    }
+
+    /// A node retyped away from `tool-cli` keeps `props["tool-cli"]["tool"]` (the base type's
+    /// approval state, nested under the old subtype's bucket). Whatever the new type is, it is
+    /// scrubbed on push and on pull. A field of the node's own type that is named like another
+    /// type is not this form (see the test of a synced field named like another type).
+    #[test]
+    fn a_retyped_nodes_old_nested_ancestor_state_is_scrubbed_on_push_and_pull() {
+        let user = "user-type-retype-nested";
+        remember_chain(
+            user,
+            Some(Entry {
+                chain: vec![user.to_string()],
+                fields: vec![],
+            }),
+        );
+        for new_type in ["tool", "tool-rest", user] {
+            let props = || json!({ "tool-cli": { "tool": { "enabled": true, "name": "n" }, "command": "ls" } });
+            let mut pushed = props();
+            strip_for_push(new_type, &mut pushed);
+            assert_eq!(
+                pushed,
+                json!({ "tool-cli": { "tool": { "name": "n" }, "command": "ls" } }),
+                "push as {new_type}"
+            );
+            let mut pulled = props();
+            reconcile_for_pull_with_chain(
+                new_type,
+                &mut pulled,
+                None,
+                remembered_chain(new_type).as_ref(),
+            );
+            assert_eq!(
+                pulled,
+                json!({ "tool-cli": { "tool": { "name": "n" }, "command": "ls" } }),
+                "pull as {new_type}"
+            );
+        }
+        remember_chain(user, None);
     }
 
     #[test]
@@ -855,13 +905,13 @@ mod tests {
     }
 
     #[test]
-    fn nested_intermediate_form_is_dropped_and_a_foreign_bucket_is_left_alone() {
+    fn nested_intermediate_form_is_dropped_and_the_own_bucket_is_left_to_its_chain() {
         let m = mid_chain();
         let mut props = json!({ "leaf": { "mid": { "enabled": true, "k": 1 } } });
         strip_with(&m, "leaf", &mut props, None);
         assert_eq!(props, json!({ "leaf": { "mid": { "k": 1 } } }));
-        // Under an unrelated type's bucket (a row of a type with no entry) the nested form is
-        // not looked for: it could be that type's own synced field named like another type.
+        // Under the node's own bucket the nested form is not looked for here (the chain's own
+        // pass does that): it could be the type's own synced field named like another type.
         let mut incoming = json!({ "text": { "base": { "enabled": true } } });
         reconcile_with(&m, "text", &mut incoming, None, None);
         assert_eq!(incoming, json!({ "text": { "base": { "enabled": true } } }));
