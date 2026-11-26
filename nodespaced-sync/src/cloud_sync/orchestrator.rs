@@ -838,7 +838,9 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
         // Rows set aside because this device does not declare a field they carry: tried
         // again now (a session start) and whenever a schema changes, so a row applies as
         // soon as its field is declared.
-        super::apply::refresh_local_only_chains(&apply.ns).await;
+        // A failure leaves the pass pending: the tick below retries, and until it succeeds a
+        // user-defined type whose chain is not resolved is not pushed.
+        let _ = super::apply::refresh_local_only_chains(&apply.ns).await;
         let parked_retry = {
             let (a_ns, a_pe, a_oc) = (
                 apply.ns.clone(),
@@ -865,6 +867,9 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
                         // The tick retries too (one schema read per parked entry, no write), so a
                         // declaration whose event was missed still lands within a minute.
                         _ = tick.tick() => {
+                            if nodespace_sync::local_only::refresh_pending() {
+                                let _ = super::apply::refresh_local_only_chains(&a_ns).await;
+                            }
                             super::apply::retry_parked_rows_declared_only(&a_ns, &a_pe, &a_oc).await;
                             parked_pill_tick(&pill_state, &pill_tx, &retry_cancel, &mut overlay).await;
                         }
@@ -878,7 +883,7 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
                         }
                         ev = events.recv() => {
                             if should_retry_parked(&ev) {
-                                super::apply::refresh_local_only_chains(&a_ns).await;
+                                let _ = super::apply::refresh_local_only_chains(&a_ns).await;
                                 // A lagged channel retries only what is known to be declared;
                                 // a schema event retries everything.
                                 if ev.is_ok() {
@@ -3091,7 +3096,17 @@ impl PushSweepContext {
                         let jwt = jwt_owned.clone();
                         let ns = ns_owned.clone();
                         async move {
-                            let outcome = push_node(&ns, &writer, &jwt, &node, &collection).await;
+                            let outcome =
+                                match super::apply::ensure_local_only_chain(&ns, &node.node_type)
+                                    .await
+                                {
+                                    Ok(()) => {
+                                        push_node(&ns, &writer, &jwt, &node, &collection).await
+                                    }
+                                    Err(e) => {
+                                        Err(anyhow!("localOnly chain of {}: {e}", node.node_type))
+                                    }
+                                };
                             (id, outcome)
                         }
                     })
@@ -3789,6 +3804,12 @@ impl PushSweepContext {
         // local counter needs many edits to reach — blinding their sweep on exactly
         // the nodes that are being contested.
         let rebased_version = cloud.version.saturating_add(1);
+        if let Err(e) =
+            super::apply::ensure_local_only_chain(&self.node_service, &node.node_type).await
+        {
+            warn!(node = %id, error = %e, "unsynced push sweep: the localOnly chain of the type is not resolved — retry next sweep");
+            return ReconcileOutcome::Failed;
+        }
         match self
             .writer
             .update_node(jwt, id, &node_row(node), cloud.version, rebased_version)
@@ -8790,6 +8811,16 @@ mod tests {
             "the localOnly field must not be pushed: {props}"
         );
         assert!(props.to_string().contains("kept"), "{props}");
+        // The fingerprint of the node as it is pushed does not move with the localOnly value.
+        let node = ns
+            .get_node("7c1b6f0e-3a52-4f55-9a63-1088a0000001")
+            .await
+            .unwrap()
+            .unwrap();
+        let before = nodespace_sync::merge::fingerprint_of_node(&node);
+        let mut changed = node.clone();
+        changed.properties = serde_json::json!({ "vault-note-push": { "secret_path": "/elsewhere", "label": "kept" } });
+        assert_eq!(before, nodespace_sync::merge::fingerprint_of_node(&changed));
     }
 
     /// The live-push resolver reports when the note was MOVED under its parent, not the

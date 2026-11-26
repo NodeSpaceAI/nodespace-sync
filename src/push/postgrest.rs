@@ -909,23 +909,24 @@ impl PostgrestWriter {
     /// Refuse a row in a shape this build no longer sends (a retired subtype name or bucket,
     /// a prefixed state key): the writer is the last place a legacy row could leave the device.
     fn refuse_retired_row(row: &Value) -> Result<()> {
+        let node_type = row.get("node_type").and_then(Value::as_str);
         let props = row.get("properties").unwrap_or(&Value::Null);
-        match crate::node_kinds::retired_shape(
-            row.get("node_type")
-                .and_then(Value::as_str)
-                .unwrap_or_default(),
-            props,
-        ) {
-            Some(why) => Err(anyhow::Error::new(RetiredRowShape {
+        if let Some(why) = crate::node_kinds::retired_shape(node_type.unwrap_or_default(), props) {
+            return Err(anyhow::Error::new(RetiredRowShape {
                 id: row
                     .get("id")
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .to_string(),
                 why,
-            })),
-            None => Ok(()),
+            }));
         }
+        // Which fields of a user-defined type stay on the device is known only once its chain
+        // is resolved: until then the row is not sent (the push is retried).
+        if let Some(node_type) = node_type {
+            crate::local_only::require_chain_known(node_type)?;
+        }
+        Ok(())
     }
 
     /// INSERT a node row. Uses `Prefer: return=minimal` (no read-after-insert).
@@ -4095,6 +4096,43 @@ mod tests {
         let e = writer.delete_node("jwt", "chat-1").await.unwrap_err();
         assert!(is_withheld(&e), "{e:#}");
         assert!(requests.lock().unwrap().is_empty(), "nothing was sent");
+    }
+
+    /// A row of a user-defined type whose localOnly chain is not resolved is refused by every
+    /// writer method that sends a row, before any request: which of its fields stay on the
+    /// device is unknown. Once the chain is known the same row is sent.
+    #[tokio::test]
+    async fn a_row_of_a_type_with_an_unresolved_chain_is_never_sent() {
+        let ty = "user-type-writer-unresolved";
+        let (writer, requests) = recording_writer(ChatGate::by_type_only()).await;
+        let row = json!({ "id": "n-1", "node_type": ty, "content": "x", "version": 1,
+                          "properties": { ty: { "secret_path": "/p" } } });
+        let unresolved = |e: &anyhow::Error| {
+            e.downcast_ref::<crate::local_only::ChainUnresolved>()
+                .is_some()
+        };
+
+        let e = writer.insert_node("jwt", &row, 1).await.unwrap_err();
+        assert!(unresolved(&e), "insert_node: {e:#}");
+        let e = writer
+            .update_node("jwt", "n-1", &row, 1, 2)
+            .await
+            .unwrap_err();
+        assert!(unresolved(&e), "update_node: {e:#}");
+        let e = writer
+            .insert_node_with_member_of("jwt", &row, "c-1", 1)
+            .await
+            .unwrap_err();
+        assert!(unresolved(&e), "insert_node_with_member_of: {e:#}");
+        assert!(requests.lock().unwrap().is_empty(), "nothing was sent");
+
+        crate::local_only::remember_chain(ty, Some(crate::local_only::ResolvedChain::default()));
+        let e = writer.update_node("jwt", "n-1", &row, 1, 2).await;
+        assert!(
+            e.as_ref().err().is_none_or(|e| !unresolved(e)),
+            "a resolved type passes the check: {e:?}"
+        );
+        crate::local_only::remember_chain(ty, None);
     }
 
     /// EVERY writer method that names a chat refuses before a request is made: the

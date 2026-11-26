@@ -4227,30 +4227,46 @@ pub(crate) async fn ensure_local_only_chain(
     Ok(())
 }
 
-/// Resolve the localOnly chain of every user-defined and extension type in the database
-/// and make them the remembered set (a session start, and whenever a schema changes).
-pub(crate) async fn refresh_local_only_chains(ns: &Arc<NodeService>) {
+/// Resolve the localOnly chain of every user-defined and extension type in the database and
+/// fold them into the remembered set (a session start, a schema event, and the retry tick
+/// while a pass is pending). A type that cannot be resolved keeps the chain it had, and a
+/// chain stored by a push while this pass was reading is not overwritten. Returns whether
+/// every type resolved; otherwise [`nodespace_sync::local_only::refresh_pending`] stays set
+/// so the tick tries again, and a push of a type that is not resolved fails (see
+/// [`nodespace_sync::local_only::require_chain_known`]).
+pub(crate) async fn refresh_local_only_chains(ns: &Arc<NodeService>) -> bool {
+    let started = nodespace_sync::local_only::refresh_started();
     let schemas = match ns.get_all_schemas().await {
         Ok(schemas) => schemas,
         Err(e) => {
-            warn!(error = %e, "could not list the schemas to resolve localOnly chains; each push resolves its own type");
-            return;
+            warn!(error = %e, "could not list the schemas to resolve localOnly chains; a type that is not resolved is not pushed");
+            nodespace_sync::local_only::set_refresh_pending(true);
+            return false;
         }
     };
     let mut chains = std::collections::HashMap::new();
+    let mut complete = true;
     for schema in schemas {
         let id = schema.envelope.id;
         if nodespace_sync::local_only::is_core_type(&id) {
             continue;
         }
-        if let Ok((fields, owners, chain)) = ns.resolve_field_owners(&id).await {
-            chains.insert(
-                id,
-                nodespace_sync::local_only::resolved_chain(&fields, &owners, chain),
-            );
+        match ns.resolve_field_owners(&id).await {
+            Ok((fields, owners, chain)) => {
+                chains.insert(
+                    id,
+                    nodespace_sync::local_only::resolved_chain(&fields, &owners, chain),
+                );
+            }
+            Err(e) => {
+                warn!(node_type = %id, error = %e, "could not resolve the localOnly chain; keeping the one held");
+                complete = false;
+            }
         }
     }
-    nodespace_sync::local_only::replace_remembered_chains(chains);
+    nodespace_sync::local_only::merge_remembered_chains(started, chains);
+    nodespace_sync::local_only::set_refresh_pending(!complete);
+    complete
 }
 
 /// Write a pulled update to a seeded root through the batched update (see the caller), after
@@ -11646,7 +11662,7 @@ mod tests {
                 .unwrap();
         }
 
-        refresh_local_only_chains(&ns).await;
+        assert!(refresh_local_only_chains(&ns).await);
 
         let mut props = serde_json::json!({
             "vault-base-refresh": { "base_secret": "a" },
