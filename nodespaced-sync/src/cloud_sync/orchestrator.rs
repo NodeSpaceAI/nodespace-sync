@@ -838,6 +838,7 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
         // Rows set aside because this device does not declare a field they carry: tried
         // again now (a session start) and whenever a schema changes, so a row applies as
         // soon as its field is declared.
+        super::apply::refresh_local_only_chains(&apply.ns).await;
         let parked_retry = {
             let (a_ns, a_pe, a_oc) = (
                 apply.ns.clone(),
@@ -877,6 +878,7 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
                         }
                         ev = events.recv() => {
                             if should_retry_parked(&ev) {
+                                super::apply::refresh_local_only_chains(&a_ns).await;
                                 // A lagged channel retries only what is known to be declared;
                                 // a schema event retries everything.
                                 if ev.is_ok() {
@@ -5395,6 +5397,9 @@ fn build_fetch(
             // so the live push and the connect-heal sweep
             // both route through one point — none can leak them (e.g. a PTY
             // capture's raw transcript / agent session id). `title` stays local.
+            super::apply::ensure_local_only_chain(&ns, &node.node_type)
+                .await
+                .map_err(|e| anyhow!("localOnly chain of {}: {e}", node.node_type))?;
             let row = nodespace_sync::migration::push::node_row(&node);
             // OCC base = local.version - 1, valid only for the single-writer-per-
             // node pattern (cloud's version tracks local's previous push). This is
@@ -8745,6 +8750,46 @@ mod tests {
         let fetch = build_fetch(ns, "c-own".to_string(), None);
         let push = fetch(id).await.unwrap().expect("node exists");
         assert_eq!(push.collection_id.as_deref(), Some("c-own"));
+    }
+
+    /// A field a user-defined type declares localOnly never reaches the push row the live
+    /// resolver builds (the chain is resolved from the schema when the node is read), and the
+    /// row's fingerprint does not move with it.
+    #[tokio::test]
+    async fn the_push_resolver_scrubs_a_user_types_local_only_field() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, _id) = local_node_with_edits(dir.path(), &[]).await;
+        nodespace_core::schema::handle_create_schema(
+            &ns,
+            serde_json::json!({
+                "name": "vault-note-push",
+                "fields": [
+                    { "name": "secret_path", "type": "text", "protection": "user", "indexed": false, "localOnly": true },
+                    { "name": "label", "type": "text", "protection": "user", "indexed": false }
+                ]
+            }),
+        )
+        .await
+        .unwrap();
+        let node = ns
+            .create_node(nodespace_core::Node::new_with_id(
+                "7c1b6f0e-3a52-4f55-9a63-1088a0000001".into(),
+                "vault-note-push".into(),
+                "n".into(),
+                serde_json::json!({ "vault-note-push": { "secret_path": "/home/me/key", "label": "kept" } }),
+            ))
+            .await
+            .unwrap();
+
+        let fetch = build_fetch(ns.clone(), String::new(), None);
+        let push = fetch(node).await.unwrap().expect("node exists");
+
+        let props = &push.row["properties"];
+        assert!(
+            !props.to_string().contains("secret_path"),
+            "the localOnly field must not be pushed: {props}"
+        );
+        assert!(props.to_string().contains("kept"), "{props}");
     }
 
     /// The live-push resolver reports when the note was MOVED under its parent, not the

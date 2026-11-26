@@ -19,7 +19,7 @@
 //!   an edit to a *synced* field cannot clobber them.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::OnceLock;
+use std::sync::{OnceLock, RwLock};
 
 use serde_json::{json, Value};
 
@@ -48,6 +48,54 @@ type LocalOnlyMap = HashMap<String, Entry>;
 /// user-defined or extension subtype): built from core's
 /// `NodeService::resolve_field_owners` (fields, owners, chain).
 pub type ResolvedChain = Entry;
+
+/// The chains of the user-defined and extension types the daemon has resolved, shared by
+/// every synchronous row builder ([`crate::migration::push::node_row`] and so every
+/// fingerprint), which has no schema access of its own. Only a type with a localOnly field
+/// is held. The daemon fills it ([`remember_chain`], [`replace_remembered_chains`]) before it
+/// builds the row of a node of such a type, and replaces it when a schema changes.
+fn remembered_chains() -> &'static RwLock<HashMap<String, Entry>> {
+    static CHAINS: OnceLock<RwLock<HashMap<String, Entry>>> = OnceLock::new();
+    CHAINS.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+/// Record the resolved chain of `node_type`, replacing what was held; a chain with no
+/// localOnly field (or `None`) removes the type from the set. A core type is never held.
+pub fn remember_chain(node_type: &str, chain: Option<ResolvedChain>) {
+    if is_core_type(node_type) {
+        return;
+    }
+    let mut held = remembered_chains()
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    match chain.filter(|c| !c.fields.is_empty()) {
+        Some(c) => {
+            held.insert(node_type.to_string(), c);
+        }
+        None => {
+            held.remove(node_type);
+        }
+    }
+}
+
+/// Replace every remembered chain with `chains` (a full pass over the schemas).
+pub fn replace_remembered_chains(chains: HashMap<String, ResolvedChain>) {
+    let chains: HashMap<String, Entry> = chains
+        .into_iter()
+        .filter(|(t, c)| !is_core_type(t) && !c.fields.is_empty())
+        .collect();
+    *remembered_chains()
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = chains;
+}
+
+fn remembered_chain(node_type: &str) -> Option<Entry> {
+    remembered_chains()
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(node_type)
+        .cloned()
+}
 
 /// Build a [`ResolvedChain`] from `resolve_field_owners`' result.
 pub fn resolved_chain(
@@ -286,8 +334,17 @@ fn reconcile_with(
 
 /// PUSH: strip every localOnly property (own and inherited through `extends`)
 /// from a node's outbound properties so it is never included in a sync push.
+///
+/// A user-defined or extension type's chain comes from the chains the daemon remembered
+/// ([`remember_chain`]): this function has no schema access of its own.
 pub fn strip_for_push(node_type: &str, properties: &mut Value) {
-    strip_with(local_only_fields(), node_type, properties, None);
+    let remembered = remembered_chain(node_type);
+    strip_with(
+        local_only_fields(),
+        node_type,
+        properties,
+        remembered.as_ref(),
+    );
 }
 
 /// [`strip_for_push`] with a chain resolved at run time for a non-core type.
@@ -322,6 +379,69 @@ pub fn reconcile_for_pull_with_chain(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// The chain the daemon resolves for a user-defined type `ty` (extending the core `task`)
+    /// that declares a localOnly `secret_path` itself.
+    fn user_chain(ty: &str) -> ResolvedChain {
+        Entry {
+            chain: vec![ty.to_string(), "task".to_string()],
+            fields: vec![(ty.to_string(), "secret_path".to_string())],
+        }
+    }
+
+    #[test]
+    fn push_strips_a_user_types_own_localonly_field_once_its_chain_is_remembered() {
+        let ty = "user-type-push-strip";
+        let props = json!({ ty: { "secret_path": "/home/me/key", "label": "kept" } });
+        // Nothing remembered yet: the type is unknown to the built-in map.
+        let mut before = props.clone();
+        strip_for_push(ty, &mut before);
+        assert_eq!(before, props);
+
+        remember_chain(ty, Some(user_chain(ty)));
+        let mut after = props.clone();
+        strip_for_push(ty, &mut after);
+        assert_eq!(after, json!({ ty: { "label": "kept" } }));
+        // The flat form is dropped too.
+        let mut flat = json!({ "secret_path": "/x", "label": "kept" });
+        strip_for_push(ty, &mut flat);
+        assert_eq!(flat, json!({ "label": "kept" }));
+        remember_chain(ty, None);
+    }
+
+    #[test]
+    fn a_remembered_chain_is_dropped_when_the_type_no_longer_declares_the_field() {
+        let ty = "user-type-push-forget";
+        remember_chain(ty, Some(user_chain(ty)));
+        remember_chain(
+            ty,
+            Some(Entry {
+                chain: vec![ty.to_string()],
+                fields: vec![],
+            }),
+        );
+        let mut props = json!({ ty: { "secret_path": "/p" } });
+        strip_for_push(ty, &mut props);
+        assert_eq!(props, json!({ ty: { "secret_path": "/p" } }));
+    }
+
+    #[test]
+    fn replacing_the_remembered_chains_swaps_the_whole_set() {
+        let (a, b) = ("user-type-replace-a", "user-type-replace-b");
+        remember_chain(a, Some(user_chain(a)));
+        replace_remembered_chains(HashMap::from([(b.to_string(), user_chain(b))]));
+        let mut pa = json!({ a: { "secret_path": "/p" } });
+        strip_for_push(a, &mut pa);
+        assert_eq!(
+            pa,
+            json!({ a: { "secret_path": "/p" } }),
+            "a is no longer held"
+        );
+        let mut pb = json!({ b: { "secret_path": "/p" } });
+        strip_for_push(b, &mut pb);
+        assert_eq!(pb, json!({ b: {} }));
+        replace_remembered_chains(HashMap::new());
+    }
 
     // ai-chat-pty is a localOnly-bearing type: session_id + transcript are
     // localOnly; the other keys used below are not.
