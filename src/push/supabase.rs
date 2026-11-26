@@ -2986,7 +2986,7 @@ where
             return None;
         }
         let body = full.body.as_ref()?;
-        let cloud_fp = crate::merge::content_fingerprint(
+        let cloud_fp = crate::merge::fingerprint_of_cloud_columns(
             &body.node_type,
             &body.content,
             &body.properties,
@@ -10019,6 +10019,77 @@ mod tests {
         assert_eq!(rows[0].losing_content.as_deref(), Some("edited elsewhere"));
         assert_eq!(rows[0].winning_version, Some(4));
         assert_eq!(rows[0].local_base_version, Some(3));
+    }
+
+    /// A cloud person row an earlier build wrote still holds the retired bare status
+    /// `bound`. It is the same person this device last synced (without that state), so
+    /// deleting it saves no copy.
+    #[tokio::test]
+    async fn delete_of_a_person_row_with_a_retired_status_saves_nothing() {
+        let tombstone: &'static str = r#"[{"id":"n1","node_type":"person","content":"","properties":{"person":{"first_name":"Ada","auth_status":"bound"}},"lifecycle_status":"active","version":4,"modified_at":"2027-01-15T08:00:10+00:00","is_deleted":true}]"#;
+        let (base, _seen) =
+            crate::push::test_server::spawn(scripted(tombstone, "[]", (201, ""))).await;
+        let (h, _local, _dir) = handling(true);
+        let sdir = tempfile::tempdir().unwrap();
+        let state = Arc::new(Mutex::new(
+            SyncStateManager::load(sdir.path().join("s.json")).unwrap(),
+        ));
+        state.lock().await.record_synced_content(
+            "n1",
+            crate::merge::content_fingerprint(
+                "person",
+                "",
+                &json!({"person": {"first_name": "Ada"}}),
+                "active",
+            ),
+            3,
+        );
+        let c = consumer_with(&base, None, Some(h.clone()), Some(state));
+
+        c.handle_node_delete("n1".into(), None).await.unwrap();
+
+        assert!(journaled(&h).is_empty(), "{:?}", journaled(&h));
+    }
+
+    /// The content verdict reads a cloud person row holding the retired bare status as
+    /// the person this device holds: `Same`, not a take-cloud or a conflict.
+    #[tokio::test]
+    async fn content_merge_reads_a_person_row_with_a_retired_status_as_the_same_person() {
+        let probe = r#"[{"content":"","properties":{"person":{"first_name":"Ada","auth_status":"bound"}},"node_type":"person","lifecycle_status":"active","version":5,"modified_at":"2027-01-15T08:00:10+00:00","is_deleted":false,"relationships":[]}]"#;
+        let (base, _seen) = crate::push::test_server::spawn(merge_cloud(probe.to_string())).await;
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(Mutex::new(
+            SyncStateManager::load(dir.path().join("s.json")).unwrap(),
+        ));
+        let local_props = json!({"person": {"first_name": "Ada"}});
+        state.lock().await.record_synced_content(
+            "n1",
+            crate::merge::content_fingerprint("person", "", &local_props, "active"),
+            1,
+        );
+        let person_push = || {
+            let mut push = merge_push("", "parent-a", "2027-02-01T00:00:00+00:00");
+            push.row = json!({ "id": "n1", "node_type": "person", "content": "",
+                               "properties": {"person": {"first_name": "Ada"}},
+                               "lifecycle_status": "active", "version": 2 });
+            push
+        };
+        let push = person_push();
+        let c = consumer_with_push(&base, person_push(), None, Some(state));
+        let cloud = CloudNodeProbe {
+            body: None,
+            version: 5,
+            modified_at: ts(CLOUD_T),
+            is_deleted: false,
+            parent_id: None,
+            parent_edge_created_at: None,
+            parent_edge_moved_at: None,
+            parent_edge_sync_seq: None,
+        };
+
+        let verdict = c.content_merge("n1", &push, &cloud).await;
+
+        assert_eq!(verdict, Some(ContentMerge::Same));
     }
 
     /// The same, through the outbox drain (a delete made offline, sent later).
