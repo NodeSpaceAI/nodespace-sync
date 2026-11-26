@@ -1211,7 +1211,9 @@ impl CloudSyncSvc {
                     .begin(db_id.clone(), tenant_schema.clone())
                     .await;
                 let user_email = self.user_email_tx.borrow().clone();
-                let handles = self.handles_for(sync_state, tenant_schema.clone());
+                let handles = self
+                    .handles_for(sync_state, tenant_schema.clone())
+                    .following(self.manager.clone(), &db_id);
                 handles.persist_session(&self.config.user_id).await;
                 let config = SyncConfig {
                     schema: tenant_schema.clone(),
@@ -2042,7 +2044,7 @@ impl SigninTask {
         // already confirmed, the session is held and the status stream asks.
         self.first_sync
             .start_or_await(Launch {
-                handles: self.handles,
+                handles: self.handles.following(self.manager.clone(), &self.db_id),
                 node_service: db_ns,
                 config: self.config,
                 child,

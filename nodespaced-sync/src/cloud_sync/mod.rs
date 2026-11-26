@@ -37,6 +37,7 @@ mod identity;
 mod membership_queue;
 mod membership_rpc;
 mod orchestrator;
+mod reattach;
 mod reconnect;
 mod retained_text;
 mod seed_adoption;
@@ -49,6 +50,7 @@ pub use first_sync::{FirstSyncGate, Launch};
 #[cfg(debug_assertions)]
 pub use orchestrator::AutoSignin;
 pub use orchestrator::{seed_resumed_session, spawn_orchestrator};
+pub use reattach::ServiceSource;
 pub use subtree_gate::SyncSubtreeAccessGate;
 
 use std::collections::{HashMap, HashSet};
@@ -837,6 +839,7 @@ impl CloudSyncSvc {
             conflict_tx: self.conflict_tx.clone(),
             state_root: self.state_root.clone(),
             transition_lock: self.transition_lock.clone(),
+            service_source: None,
         }
     }
 }
@@ -895,9 +898,24 @@ pub struct OrchestratorHandles {
     /// it while it ends a session whose refresh token was rejected, so that ending never
     /// interleaves with a sign-in, a sign-out or a switch.
     pub transition_lock: Arc<Mutex<()>>,
+    /// Where to ask which `NodeService` serves the session's database, so the session
+    /// follows the database when the daemon closes it when idle and reopens it. `None`
+    /// runs the session on the service it started with.
+    pub service_source: Option<ServiceSource>,
 }
 
 impl OrchestratorHandles {
+    /// Run the session on whichever `NodeService` `db_id` is served by (see
+    /// [`ServiceSource`]).
+    pub fn following(
+        mut self,
+        manager: Arc<nodespace_daemon::DatabaseManager>,
+        db_id: &str,
+    ) -> Self {
+        self.service_source = Some(ServiceSource::new(manager, db_id));
+        self
+    }
+
     /// The current JWT + refresh-token entry, or `None` if signed out.
     pub async fn current_token(&self) -> Option<TokenEntry> {
         self.token_store.current().await
@@ -1473,7 +1491,9 @@ impl CloudSyncSvc {
                     .begin(db_id.clone(), schema.clone())
                     .await;
                 let user_email = self.user_email_tx.borrow().clone();
-                let handles = self.handles_for(sync_state, schema.clone());
+                let handles = self
+                    .handles_for(sync_state, schema.clone())
+                    .following(self.manager.clone(), &db_id);
                 let started = self
                     .first_sync
                     .start_or_await(Launch {
