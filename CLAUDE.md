@@ -198,20 +198,24 @@ exists anywhere. A person carries no Sync state (the bound person is recorded in
   `tests/wire_shape_source_guard.rs` fails when a retired name appears in `src` outside an explicit allow-list.
 - **A custom field or relationship travels with the rows that depend on it** (`src/declarations.rs`). Schemas of built-in
   types are device-only, so the writer (`PostgrestWriter::declared`, on every node-row write: insert, atomic insert, plain
-  insert, patch) puts the definitions of the row's `user` custom fields it holds a value for, and the relationships its types
-  declare beyond core's own seed, under the bookkeeping key `properties._declares` (a `_` key: core accepts it in any
+  insert, patch) puts the definitions of the row's `user` custom fields it holds a value for, and the relationships its built-in types
+  declare beyond core's own seed (never a user-defined type's: that type travels as a node), under the bookkeeping key `properties._declares` (a `_` key: core accepts it in any
   type and hides it from reads, so a build that does not know it applies the row unchanged). It is never stored and never
   part of a fingerprint: `without_declarations` strips it in `SupabaseNode::to_core_node`, `fingerprint_of_cloud_columns`
   and `node_row`. Before a pulled row is applied (`apply_change`, the batched page pre-pass) `declarations::declare` adds
   what the row's type lacks (idempotent; the incoming protection is ignored, the field is always `user`; an extensible enum
   takes missing values). A name the type already declares is never changed: a different definition (another field type, an
-  enum with values the local field cannot take, a relationship with another target, direction or cardinality) parks the row
-  with reason `declaration: ...` (field unnamed, so the one-minute tick does not retry it; session start and schema events do)
+  enum with values the local field cannot take) parks the row; the fields are checked all together first and none is
+  declared when one clashes. A relationship this device defines differently is only logged: no row depends on it. A
+  definition of more than 32 entries or 16 KiB is refused (the row parks, named). The parked row's reason is `declaration: ...` (field unnamed, so the one-minute tick does not retry it; session start and schema events do)
   and the pill says "... is defined differently here and on another device; nothing was changed. Make the two definitions
   the same, or remove one." A field removed on one device is not removed elsewhere. A custom edge never leaves a device (the
   tenant table accepts only `has_child`, `member_of`, `mentions`), so only the declaration of a relationship travels. A row
   sent without a definition parks as below. Adding a key to the wire row must be checked against the previous released
-  build's apply code before it ships.
+  build's apply code before it ships: `bun run scripts/previous-release-compat.ts <previous-ref>` feeds the rows in
+  `nodespaced-sync/tests/fixtures/next_build_rows.json` (kept in step with the writer by a test) to that release's apply code.
+  A definition an older build re-sends unchanged after the field was removed and redefined here is stale: a device that redefined
+  the field reads it as a clash until the next send by a current build replaces it.
 - **A pulled row core refuses for an undeclared key** (a peer's custom field; schemas are device-only) is parked,
   not fatal: `apply_change` stores the whole row in its own table of the node-state database (`parked_rows`: one
   insert or delete per row, never a rewrite of the state file; version, whether the node was on this device, the

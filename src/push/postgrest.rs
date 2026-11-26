@@ -906,8 +906,6 @@ impl PostgrestWriter {
             .unwrap_or_else(|| Err(anyhow::Error::new(WorkspaceNotUpgraded { level: None })))
     }
 
-    /// Refuse a row in a shape this build no longer sends (a retired subtype name or bucket,
-    /// a prefixed state key): the writer is the last place a legacy row could leave the device.
     /// `row` with the definitions its custom values depend on (see [`crate::declarations`])
     /// under `properties._declares`; the row itself when there are none or this writer has no
     /// local store. A schema that cannot be read fails the write, which is retried later: the
@@ -935,6 +933,8 @@ impl PostgrestWriter {
         })
     }
 
+    /// Refuse a row in a shape this build no longer sends (a retired subtype name or bucket,
+    /// a prefixed state key): the writer is the last place a legacy row could leave the device.
     fn refuse_retired_row(row: &Value) -> Result<()> {
         let node_type = row.get("node_type").and_then(Value::as_str);
         let props = row.get("properties").unwrap_or(&Value::Null);

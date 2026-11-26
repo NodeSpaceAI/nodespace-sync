@@ -159,6 +159,14 @@ impl LocalResolver for DaemonLocalResolver {
             {
                 return Ok(false);
             }
+            // A definition the row depends on is declared first; one this device cannot take
+            // over leaves the local node, and the pull path sets the row aside.
+            if super::apply::declare_from_row(&self.ns, &node)
+                .await
+                .is_some()
+            {
+                return Ok(false);
+            }
             let core = node.to_core_node();
             // From the floor check to the sync mark this is ONE step against the pull
             // apply (live row or reconnect page): a pull landing cloud v+1 between the
@@ -572,6 +580,45 @@ mod tests {
         let kept = ns.get_node(ID).await.unwrap().unwrap();
         assert_eq!(kept.content, "mine");
         assert_eq!(kept.node_type, "text");
+    }
+
+    fn cloud_row_with_definition() -> &'static str {
+        let body = format!(
+            r#"[{{"id":"{ID}","node_type":"text","content":"cloud text","properties":{{"text":{{"peerfield":"theirs"}},"_declares":{{"v":1,"fields":[{{"schema":"text","field":{{"name":"peerfield","friendlyName":"Peerfield","type":"text","protection":"user"}}}}],"relationships":[]}}}},"version":2,"modified_at":"2099-01-01T00:00:00Z","sync_seq":9,"is_deleted":false}}]"#
+        );
+        Box::leak(body.into_boxed_str())
+    }
+
+    /// The cloud copy that replaces the local node carries the definition of a field this
+    /// device lacks: it is declared first, so the replace is not refused for the key.
+    #[tokio::test]
+    async fn replace_with_cloud_declares_the_field_the_cloud_row_depends_on() {
+        let (r, ns, _dir) =
+            resolver(serve_always(200, cloud_row_with_definition()).await, true).await;
+        local(&ns, ID, "mine").await;
+        assert!(r.replace_with_cloud(ID, None).await.unwrap());
+        let n = ns.get_node(ID).await.unwrap().unwrap();
+        assert_eq!(n.properties["text"]["peerfield"], "theirs");
+        assert!(n
+            .properties
+            .get(nodespace_sync::declarations::KEY)
+            .is_none());
+    }
+
+    /// A definition that clashes with the local field leaves the local node as it is.
+    #[tokio::test]
+    async fn replace_with_cloud_leaves_the_node_when_the_definition_clashes() {
+        let (r, ns, _dir) =
+            resolver(serve_always(200, cloud_row_with_definition()).await, true).await;
+        nodespace_core::schema::handle_update_schema(
+            &ns,
+            serde_json::json!({ "schema_id": "text", "add_fields": [{ "name": "peerfield", "type": "number" }] }),
+        )
+        .await
+        .unwrap();
+        local(&ns, ID, "mine").await;
+        assert!(!r.replace_with_cloud(ID, None).await.unwrap());
+        assert_eq!(ns.get_node(ID).await.unwrap().unwrap().content, "mine");
     }
 
     /// A node deleted locally (a refused DELETE) comes back from the cloud.

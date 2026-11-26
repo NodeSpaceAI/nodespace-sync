@@ -89,6 +89,48 @@ pub struct Problem {
     pub detail: String,
     /// `true` when the name is defined differently here: nothing was changed.
     pub clash: bool,
+    /// A relationship, not a field: its rows do not depend on it, so it is reported in the
+    /// log and never holds a row.
+    pub relationship: bool,
+}
+
+/// The most entries (fields and relationships) one row may carry a definition for, and the most
+/// bytes the definition may take. A peer chooses both, so both are bounded: a larger one parks
+/// the row with a named status and declares nothing.
+pub const MAX_ENTRIES: usize = 32;
+pub const MAX_BYTES: usize = 16 * 1024;
+
+/// The longest text of a peer's or core's wording shown in a status line.
+const MAX_DETAIL: usize = 120;
+
+/// `text` as one short plain line: control characters become spaces, then it is cut.
+fn bounded(text: &str) -> String {
+    let flat: String = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let mut out: String = flat.chars().take(MAX_DETAIL).collect();
+    if flat.chars().count() > MAX_DETAIL {
+        out.push_str("...");
+    }
+    out
+}
+
+/// Is the definition a row carries too large to take (see [`MAX_ENTRIES`], [`MAX_BYTES`])?
+pub fn too_large(properties: &Value) -> Option<Problem> {
+    let raw = properties.get(KEY)?;
+    let entries = ["fields", "relationships"]
+        .iter()
+        .filter_map(|k| raw.get(k).and_then(Value::as_array))
+        .map(Vec::len)
+        .sum::<usize>();
+    (entries > MAX_ENTRIES || raw.to_string().len() > MAX_BYTES).then(|| Problem {
+        schema: String::new(),
+        name: String::new(),
+        detail: "the definition sent with the item is too large".to_string(),
+        clash: false,
+        relationship: false,
+    })
 }
 
 /// The text a parked row's reason starts with when it waits on a declaration this device
@@ -104,18 +146,18 @@ impl Problem {
 
     /// One line for the status pill.
     pub fn status_line(&self) -> String {
-        let what = if self.name.is_empty() {
-            self.schema.clone()
-        } else {
-            format!("{}.{}", self.schema, self.name)
+        let what = match (self.schema.is_empty(), self.name.is_empty()) {
+            (true, _) => "a definition".to_string(),
+            (false, true) => self.schema.clone(),
+            (false, false) => format!("{}.{}", self.schema, self.name),
         };
+        let detail = bounded(&self.detail);
         if self.clash {
             format!(
-                "{what} is defined differently here and on another device ({}); nothing was changed",
-                self.detail
+                "{what} is defined differently here and on another device ({detail}); nothing was changed"
             )
         } else {
-            format!("{what} could not be declared here ({})", self.detail)
+            format!("{what} could not be declared here ({detail})")
         }
     }
 }
@@ -205,6 +247,10 @@ pub async fn collect(
                 }
             }
         }
+        // A user-defined type travels as a node, so the types a peer needs are not sent for it.
+        if !schema.is_core {
+            continue;
+        }
         let seeded = seeded_relationships().get(schema_id);
         for rel in &schema.relationships {
             if !seeded.is_some_and(|names| names.contains(&rel.name)) {
@@ -215,6 +261,7 @@ pub async fn collect(
             }
         }
     }
+
     if out.is_empty() {
         return Ok(None);
     }
@@ -302,9 +349,85 @@ fn plain(name: &str) -> String {
     }
 }
 
+/// One write `declare` has checked and is ready to make.
+enum Action {
+    Field(String, SchemaField),
+    Values(String, FieldValueAddition),
+    Relationship(String, SchemaRelationship),
+}
+
+async fn write(ns: &std::sync::Arc<NodeService>, action: Action, done: &mut Declared) {
+    let (_schema, params, values, problem) = match action {
+        Action::Field(schema, field) => (
+            schema.clone(),
+            UpdateSchemaParams {
+                schema_id: schema.clone(),
+                add_fields: Some(vec![field.clone()]),
+                ..Default::default()
+            },
+            0,
+            Problem {
+                schema,
+                name: plain(&field.name),
+                detail: String::new(),
+                clash: false,
+                relationship: false,
+            },
+        ),
+        Action::Values(schema, addition) => {
+            let count = addition.values.len();
+            let name = plain(&addition.field);
+            (
+                schema.clone(),
+                UpdateSchemaParams {
+                    schema_id: schema.clone(),
+                    add_field_values: Some(vec![addition]),
+                    ..Default::default()
+                },
+                count,
+                Problem {
+                    schema,
+                    name,
+                    detail: String::new(),
+                    clash: false,
+                    relationship: false,
+                },
+            )
+        }
+        Action::Relationship(schema, rel) => (
+            schema.clone(),
+            UpdateSchemaParams {
+                schema_id: schema.clone(),
+                add_relationships: Some(vec![rel.clone()]),
+                ..Default::default()
+            },
+            0,
+            Problem {
+                schema,
+                name: plain(&rel.name),
+                detail: String::new(),
+                clash: false,
+                relationship: true,
+            },
+        ),
+    };
+    match nodespace_core::schema::update_schema(ns, params).await {
+        Ok(_) if values > 0 => done.values_added += values,
+        Ok(_) => done.added += 1,
+        Err(e) => done.problems.push(Problem {
+            detail: e.to_string(),
+            ..problem
+        }),
+    }
+}
+
 /// Declare what `declarations` (read from a row of `row_type`) names and this device lacks.
-/// Never changes a definition this device already has. Reads before it writes, so a row
-/// whose declarations are all present costs reads only.
+/// Never changes a definition this device already has. Every definition is checked against the
+/// schemas as they stand BEFORE anything is written, and the fields are declared only if all of
+/// them pass (the relationships likewise, as a separate group: a row does not depend on them),
+/// so a clash leaves the type exactly as it was. Core can still refuse a write it accepted on
+/// the check (for instance a relationship to a type that has just gone); the entries before it
+/// stay declared and the refusal is reported. Reads only when all definitions are present.
 pub async fn declare(
     ns: &std::sync::Arc<NodeService>,
     row_type: &str,
@@ -319,10 +442,13 @@ pub async fn declare(
                 name: String::new(),
                 detail: format!("this device could not read the type: {e}"),
                 clash: false,
+                relationship: false,
             });
             return done;
         }
     };
+    let mut field_actions = Vec::new();
+    let mut field_problems = Vec::new();
     for entry in &d.fields {
         let name = plain(&entry.field.name);
         let problem = |detail: String, clash: bool| Problem {
@@ -330,10 +456,10 @@ pub async fn declare(
             name: name.clone(),
             detail,
             clash,
+            relationship: false,
         };
         let Some(schema) = ns.get_schema_node(&entry.schema).await.ok().flatten() else {
-            done.problems
-                .push(problem("this device has no such type".into(), false));
+            field_problems.push(problem("this device has no such type".into(), false));
             continue;
         };
         if !schema.is_core {
@@ -341,7 +467,7 @@ pub async fn declare(
             continue;
         }
         if !chain.contains(&entry.schema) {
-            done.problems.push(problem(
+            field_problems.push(problem(
                 format!(
                     "the item is of type {row_type}, which does not extend {}",
                     plain(&entry.schema)
@@ -354,23 +480,11 @@ pub async fn declare(
             None => {
                 let mut field = entry.field.clone();
                 field.protection = SchemaProtectionLevel::User;
-                match nodespace_core::schema::update_schema(
-                    ns,
-                    UpdateSchemaParams {
-                        schema_id: entry.schema.clone(),
-                        add_fields: Some(vec![field]),
-                        ..Default::default()
-                    },
-                )
-                .await
-                {
-                    Ok(_) => done.added += 1,
-                    Err(e) => done.problems.push(problem(e.to_string(), false)),
-                }
+                field_actions.push(Action::Field(entry.schema.clone(), field));
             }
             Some(local) => {
                 if local.field_type != entry.field.field_type {
-                    done.problems.push(problem(
+                    field_problems.push(problem(
                         format!(
                             "here it is {}, there it is {}",
                             local.field_type, entry.field.field_type
@@ -394,9 +508,9 @@ pub async fn declare(
                 }
                 let extensible = local.protection == SchemaProtectionLevel::User
                     && local.extensible == Some(true);
-                let names: Vec<&str> = missing.iter().map(|v| v.value.as_str()).collect();
                 if !extensible {
-                    done.problems.push(problem(
+                    let names: Vec<&str> = missing.iter().map(|v| v.value.as_str()).collect();
+                    field_problems.push(problem(
                         format!("there it also allows {}", names.join(", ")),
                         true,
                     ));
@@ -406,26 +520,26 @@ pub async fn declare(
                     .get(&local.name)
                     .cloned()
                     .unwrap_or_else(|| entry.schema.clone());
-                let count = missing.len();
-                match nodespace_core::schema::update_schema(
-                    ns,
-                    UpdateSchemaParams {
-                        schema_id: owner,
-                        add_field_values: Some(vec![FieldValueAddition {
-                            field: local.name.clone(),
-                            values: missing,
-                        }]),
-                        ..Default::default()
+                field_actions.push(Action::Values(
+                    owner,
+                    FieldValueAddition {
+                        field: local.name.clone(),
+                        values: missing,
                     },
-                )
-                .await
-                {
-                    Ok(_) => done.values_added += count,
-                    Err(e) => done.problems.push(problem(e.to_string(), false)),
-                }
+                ));
             }
         }
     }
+    if field_problems.is_empty() {
+        for action in field_actions {
+            write(ns, action, &mut done).await;
+        }
+    } else {
+        done.problems.extend(field_problems);
+    }
+
+    let mut rel_actions = Vec::new();
+    let mut rel_problems = Vec::new();
     for entry in &d.relationships {
         let name = plain(&entry.relationship.name);
         let problem = |detail: String, clash: bool| Problem {
@@ -433,14 +547,15 @@ pub async fn declare(
             name: name.clone(),
             detail,
             clash,
+            relationship: true,
         };
-        let Some(_) = ns.get_schema_node(&entry.schema).await.ok().flatten() else {
-            done.problems
-                .push(problem("this device has no such type".into(), false));
-            continue;
-        };
+        // A user-defined type's relationships are not sent; one that arrives is ignored.
+        match ns.get_schema_node(&entry.schema).await.ok().flatten() {
+            Some(s) if s.is_core => {}
+            _ => continue,
+        }
         if !chain.contains(&entry.schema) {
-            done.problems.push(problem(
+            rel_problems.push(problem(
                 format!(
                     "the item is of type {row_type}, which does not extend {}",
                     plain(&entry.schema)
@@ -464,7 +579,7 @@ pub async fn declare(
         }
         match local {
             Some(local) if same_relationship(&local, &entry.relationship) => {}
-            Some(local) => done.problems.push(problem(
+            Some(local) => rel_problems.push(problem(
                 format!(
                     "here: {}; there: {}",
                     describe_relationship(&local),
@@ -472,22 +587,18 @@ pub async fn declare(
                 ),
                 true,
             )),
-            None => {
-                match nodespace_core::schema::update_schema(
-                    ns,
-                    UpdateSchemaParams {
-                        schema_id: entry.schema.clone(),
-                        add_relationships: Some(vec![entry.relationship.clone()]),
-                        ..Default::default()
-                    },
-                )
-                .await
-                {
-                    Ok(_) => done.added += 1,
-                    Err(e) => done.problems.push(problem(e.to_string(), false)),
-                }
-            }
+            None => rel_actions.push(Action::Relationship(
+                entry.schema.clone(),
+                entry.relationship.clone(),
+            )),
         }
+    }
+    if rel_problems.is_empty() {
+        for action in rel_actions {
+            write(ns, action, &mut done).await;
+        }
+    } else {
+        done.problems.extend(rel_problems);
     }
     done
 }
@@ -812,5 +923,120 @@ mod tests {
         let mut newer = row.clone();
         newer["properties"][KEY]["v"] = json!(2);
         assert!(read(&newer["properties"]).unwrap().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_user_defined_type_sends_and_takes_no_relationship_definition() {
+        let (_da, a) = device().await;
+        let made = nodespace_core::schema::handle_create_schema(
+            &a,
+            json!({ "name": "Invoice", "fields": [{ "name": "amount", "type": "text" }] }),
+        )
+        .await
+        .unwrap();
+        let id = made["schemaId"].as_str().unwrap().to_string();
+        update(
+            &a,
+            json!({ "schema_id": id, "add_relationships": [{ "name": "billed_to", "targetType": "text",
+                "direction": "out", "cardinality": "one", "reverseName": "bills", "reverseCardinality": "many" }] }),
+        )
+        .await;
+        assert!(collect(&a, &id, &json!({ id.clone(): {} }))
+            .await
+            .unwrap()
+            .is_none());
+        // One that arrives anyway is ignored, with or without the type here.
+        let (_db, b) = device().await;
+        let d = Declarations {
+            v: VERSION,
+            fields: vec![],
+            relationships: vec![RelationshipDeclaration {
+                schema: id.clone(),
+                relationship: a.get_schema_node(&id).await.unwrap().unwrap().relationships[0]
+                    .clone(),
+            }],
+        };
+        assert_eq!(declare(&b, &id, &d).await, Declared::default());
+        assert_eq!(declare(&a, &id, &d).await, Declared::default());
+    }
+
+    #[tokio::test]
+    async fn a_clash_declares_none_of_the_fields_and_a_relationship_problem_holds_no_row() {
+        let (_da, a) = device().await;
+        let (_db, b) = device().await;
+        update(
+            &a,
+            json!({ "schema_id": "decision", "add_fields": [
+            { "name": "effort", "type": "number" }, { "name": "owner_note", "type": "text" }] }),
+        )
+        .await;
+        update(&b, json!({ "schema_id": "decision", "add_fields": [{ "name": "effort", "type": "text" }] })).await;
+        let d = collect(
+            &a,
+            "decision",
+            &json!({ "decision": { "effort": 1, "owner_note": "x" } }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(d.fields.len(), 2);
+        let done = declare(&b, "decision", &d).await;
+        assert_eq!(
+            done.added, 0,
+            "owner_note is not declared when effort clashes"
+        );
+        let schema = b.get_schema_node("decision").await.unwrap().unwrap();
+        assert!(!schema.custom_fields.iter().any(|f| f.name == "owner_note"));
+        assert!(done.problems.iter().all(|p| !p.relationship));
+    }
+
+    #[test]
+    fn an_oversized_definition_is_named_and_shown_text_is_bounded() {
+        let many = json!({ KEY: { "v": 1, "relationships": [],
+            "fields": (0..=MAX_ENTRIES).map(|i| json!({ "schema": "decision", "field": { "name": format!("f{i}"), "type": "text" } })).collect::<Vec<_>>() } });
+        let p = too_large(&many).expect("too many entries");
+        assert!(p.status_line().contains("too large"));
+        let big = json!({ KEY: { "v": 1, "fields": [], "relationships": [], "pad": "x".repeat(MAX_BYTES) } });
+        assert!(too_large(&big).is_some(), "too many bytes");
+        assert!(
+            too_large(&json!({ KEY: { "v": 1, "fields": [], "relationships": [] } })).is_none()
+        );
+        let long = Problem {
+            schema: "decision".into(),
+            name: "work_status".into(),
+            detail: format!("a\nb{}", "z".repeat(5000)),
+            clash: true,
+            relationship: false,
+        };
+        let line = long.status_line();
+        assert!(line.len() < 400 && !line.contains('\n'), "{}", line.len());
+        assert!(long.reason().len() < 420);
+    }
+
+    #[tokio::test]
+    async fn the_local_only_flag_of_a_definition_travels_and_a_stripped_value_sends_none() {
+        let (_da, a) = device().await;
+        let (_db, b) = device().await;
+        update(&a, json!({ "schema_id": "decision", "add_fields": [{ "name": "scratch", "type": "text", "localOnly": true }] })).await;
+        // The value is removed from the row before the writer sees it, so nothing is sent for it.
+        assert!(collect(&a, "decision", &json!({ "decision": {} }))
+            .await
+            .unwrap()
+            .is_none());
+        let d = collect(&a, "decision", &json!({ "decision": { "scratch": "v" } }))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(d.fields[0].field.local_only);
+        declare(&b, "decision", &d).await;
+        let schema = b.get_schema_node("decision").await.unwrap().unwrap();
+        assert!(
+            schema
+                .custom_fields
+                .iter()
+                .find(|f| f.name == "scratch")
+                .unwrap()
+                .local_only
+        );
     }
 }

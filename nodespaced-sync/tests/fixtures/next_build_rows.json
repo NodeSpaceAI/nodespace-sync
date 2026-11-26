@@ -113,6 +113,52 @@
   },
   {
     "declare_text_peerfield_first": false,
+    "label": "baseline_no_own_bucket_no_definition",
+    "row": {
+      "content": "c",
+      "id": "00000000-0000-4000-8000-0000000000b6",
+      "lifecycle_status": "active",
+      "modified_at": "2099-01-01T00:00:00+00:00",
+      "node_type": "text",
+      "properties": {},
+      "sync_seq": 10,
+      "version": 1
+    }
+  },
+  {
+    "declare_text_peerfield_first": false,
+    "label": "no_own_bucket_relationship_only",
+    "row": {
+      "content": "c",
+      "id": "00000000-0000-4000-8000-0000000000b5",
+      "lifecycle_status": "active",
+      "modified_at": "2099-01-01T00:00:00+00:00",
+      "node_type": "text",
+      "properties": {
+        "_declares": {
+          "fields": [],
+          "relationships": [
+            {
+              "relationship": {
+                "cardinality": "many",
+                "direction": "out",
+                "name": "described_by",
+                "reverseCardinality": "many",
+                "reverseName": "describes",
+                "targetType": "text"
+              },
+              "schema": "text"
+            }
+          ],
+          "v": 1
+        }
+      },
+      "sync_seq": 9,
+      "version": 1
+    }
+  },
+  {
+    "declare_text_peerfield_first": false,
     "label": "relationship_only",
     "row": {
       "content": "c",

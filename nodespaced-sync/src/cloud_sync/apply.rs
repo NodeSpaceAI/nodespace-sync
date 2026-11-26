@@ -2253,7 +2253,7 @@ fn undeclared_field(
 /// this device could not take over; the row is set aside with that reason and nothing was changed.
 /// A definition this build cannot read is not a reason to hold the row: core still decides on
 /// the keys it carries, as it does for a row sent without one.
-async fn declare_from_row(
+pub(super) async fn declare_from_row(
     ns: &Arc<NodeService>,
     node: &nodespace_sync::pull::supabase::SupabaseNode,
 ) -> Option<nodespace_sync::declarations::Problem> {
@@ -2272,25 +2272,40 @@ async fn declare_cached(
         return None;
     }
     let raw = node.properties.get(declarations::KEY)?;
-    let key = format!("{}|{raw}", node.node_type);
+    let key = if raw.to_string().len() > 4 * nodespace_sync::declarations::MAX_BYTES {
+        format!("{}|oversized", node.node_type)
+    } else {
+        format!("{}|{raw}", node.node_type)
+    };
     if let Some(done) = seen.get(&key) {
         return done.clone();
     }
-    let outcome = match declarations::read(&node.properties) {
-        Some(Ok(d)) => {
-            let done = declarations::declare(ns, &node.node_type, &d).await;
-            if done.added + done.values_added > 0 {
-                info!(node_type = %node.node_type, declared = done.added, values = done.values_added, "declared the custom fields or relationships a pulled row depends on");
+    let outcome = if let Some(problem) = declarations::too_large(&node.properties) {
+        Some(problem)
+    } else {
+        match declarations::read(&node.properties) {
+            Some(Ok(d)) => {
+                let done = declarations::declare(ns, &node.node_type, &d).await;
+                if done.added + done.values_added > 0 {
+                    info!(node_type = %node.node_type, declared = done.added, values = done.values_added, "declared the custom fields or relationships a pulled row depends on");
+                }
+                // A row does not depend on a relationship (its edges never sync), so a
+                // relationship this device cannot take over is logged and holds nothing.
+                for p in done.problems.iter().filter(|p| p.relationship) {
+                    if first_report_of(&format!("rel:{key}:{}", p.name)) {
+                        warn!(node_type = %node.node_type, "{}", p.status_line());
+                    }
+                }
+                done.problems.into_iter().find(|p| !p.relationship)
             }
-            done.problems.into_iter().next()
-        }
-        Some(Err(why)) => {
-            if first_report_of(&key) {
-                warn!(node_type = %node.node_type, %why, "a pulled row carries a definition this version cannot read; the row goes to core as it is");
+            Some(Err(why)) => {
+                if first_report_of(&key) {
+                    warn!(node_type = %node.node_type, %why, "a pulled row carries a definition this version cannot read; the row goes to core as it is");
+                }
+                None
             }
-            None
+            None => None,
         }
-        None => None,
     };
     seen.insert(key, outcome.clone());
     outcome
@@ -18214,6 +18229,94 @@ mod tests {
         assert!(apply.sync_state.lock().await.parked_rows().is_empty());
     }
 
+    /// A definition larger than the cap is not taken: the row is parked with a named status and
+    /// nothing is declared (a peer chooses the size).
+    #[tokio::test]
+    async fn a_row_with_an_oversized_definition_is_parked_and_declares_nothing() {
+        let (row, _peer) = decision_row_from_a(DEC, "open", 5, work_status("enum")).await;
+        let RemoteApply::NodeUpsert { mut node } = row else {
+            unreachable!()
+        };
+        let fields: Vec<serde_json::Value> = (0..=nodespace_sync::declarations::MAX_ENTRIES)
+            .map(|i| serde_json::json!({ "schema": "decision", "field": { "name": format!("f{i}"), "type": "text" } }))
+            .collect();
+        node.properties[nodespace_sync::declarations::KEY]["fields"] =
+            serde_json::Value::Array(fields);
+        let (mut apply, _dir) = daemon_apply(0).await;
+        apply.order_cache = Arc::new(Mutex::new(EdgeCache::persistent(&apply.sync_state).await));
+        let (pe, oc) = (apply.pending_edges.clone(), apply.order_cache.clone());
+        let out =
+            apply_node_upserts_batched(&apply.ns, &pe, &oc, &[RemoteApply::NodeUpsert { node }])
+                .await;
+        assert!(!out.halted);
+        let text = apply
+            .sync_state
+            .lock()
+            .await
+            .parked_fields_summary()
+            .unwrap();
+        assert!(text.contains("too large"), "{text}");
+        let schema = apply.ns.get_schema_node("decision").await.unwrap().unwrap();
+        assert!(
+            schema
+                .custom_fields
+                .iter()
+                .all(|f| !f.name.starts_with('f')),
+            "nothing declared"
+        );
+    }
+
+    /// A relationship this device defines differently is logged, never held: the row applies
+    /// (its edges never sync, so nothing in the row depends on the relationship).
+    #[tokio::test]
+    async fn a_relationship_clash_does_not_hold_the_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Arc::new(SqliteStore::new(dir.path().join("db")).await.unwrap());
+        let a = Arc::new(NodeService::new(&mut store).await.unwrap());
+        let rel = |card: &str| {
+            serde_json::json!({ "name": "described_by", "targetType": "text",
+            "direction": "out", "cardinality": card, "reverseName": "describes", "reverseCardinality": "many" })
+        };
+        nodespace_core::schema::handle_update_schema(
+            &a,
+            serde_json::json!({ "schema_id": "text", "add_relationships": [rel("many")] }),
+        )
+        .await
+        .unwrap();
+        let mut row = serde_json::json!({ "id": DEC, "node_type": "text", "content": "t", "lifecycle_status": "active",
+            "properties": { "text": {} }, "version": 1, "modified_at": "2099-01-01T00:00:00+00:00", "sync_seq": 5 });
+        let d = nodespace_sync::declarations::collect(&a, "text", &row["properties"])
+            .await
+            .unwrap()
+            .unwrap();
+        nodespace_sync::declarations::attach(&mut row, &d);
+        let node = serde_json::from_value(row).unwrap();
+        let (mut apply, _dir) = daemon_apply(0).await;
+        apply.order_cache = Arc::new(Mutex::new(EdgeCache::persistent(&apply.sync_state).await));
+        let (pe, oc) = (apply.pending_edges.clone(), apply.order_cache.clone());
+        nodespace_core::schema::handle_update_schema(
+            &apply.ns,
+            serde_json::json!({ "schema_id": "text", "add_relationships": [rel("one")] }),
+        )
+        .await
+        .unwrap();
+        let out = apply_node_upserts_batched(
+            &apply.ns,
+            &pe,
+            &oc,
+            &[RemoteApply::NodeUpsert {
+                node: Box::new(node),
+            }],
+        )
+        .await;
+        assert!(!out.halted);
+        assert!(
+            apply.ns.get_node(DEC).await.unwrap().is_some(),
+            "the row applies"
+        );
+        assert!(apply.sync_state.lock().await.parked_rows().is_empty());
+    }
+
     /// A row sent without its definition (by a build that does not send them, or before) is
     /// parked as before, and the status now says what to do.
     #[tokio::test]
@@ -18295,6 +18398,17 @@ mod tests {
               "row": wire_row("00000000-0000-4000-8000-0000000000b3", "text",
                     serde_json::json!({ "text": { "peerfield": "v" } }),
                     vec![serde_json::json!({ "schema_id": "text", "add_fields": [text_field.clone()] })], 7).await },
+            { "label": "baseline_no_own_bucket_no_definition",
+              "declare_text_peerfield_first": false,
+              "row": wire_row("00000000-0000-4000-8000-0000000000b6", "text",
+                    serde_json::json!({}), vec![], 10).await },
+            { "label": "no_own_bucket_relationship_only",
+              "declare_text_peerfield_first": false,
+              "row": wire_row("00000000-0000-4000-8000-0000000000b5", "text",
+                    serde_json::json!({}),
+                    vec![serde_json::json!({ "schema_id": "text", "add_relationships": [{
+                        "name": "described_by", "targetType": "text", "direction": "out", "cardinality": "many",
+                        "reverseName": "describes", "reverseCardinality": "many" }] })], 9).await },
             { "label": "relationship_only",
               "declare_text_peerfield_first": false,
               "row": wire_row("00000000-0000-4000-8000-0000000000b4", "text",
