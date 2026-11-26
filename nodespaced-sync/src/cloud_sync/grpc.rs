@@ -1583,9 +1583,25 @@ impl SigninTask {
         Ok((id.to_string(), ns))
     }
 
-    async fn name_database(&self, id: &str, name: &str) -> anyhow::Result<()> {
+    /// Give the database `id` the name `base`, made unique among the other registered
+    /// databases. Only the registry's label changes, never the database itself.
+    async fn name_database(&self, id: &str, base: &str) -> anyhow::Result<()> {
+        let taken: Vec<String> = self
+            .manager
+            .list()
+            .await
+            .databases
+            .into_iter()
+            .filter(|l| l.entry.id.as_str() != id)
+            .map(|l| l.entry.name)
+            .collect();
         let typed = self.manager.resolve_database_id(Some(id)).await?;
-        self.manager.rename(&typed, name.to_string()).await
+        self.manager
+            .rename(
+                &typed,
+                super::bind_choice::unique_database_name(base, &taken),
+            )
+            .await
     }
 
     /// Take away a database this sign-in created and the bind never completed on: its
@@ -1966,6 +1982,27 @@ impl SigninTask {
                         .await
                 {
                     warn!(error = %e, "sign-in: reflecting auth_status=local on the outgoing database failed");
+                }
+            } else if let Some((old_id, _)) = &outgoing {
+                // The set-aside database stays in the Databases list under a readable name
+                // of its own (best effort; only its registry label changes).
+                let old_name = self
+                    .manager
+                    .list()
+                    .await
+                    .databases
+                    .into_iter()
+                    .find(|l| l.entry.id.as_str() == old_id.as_str())
+                    .map(|l| l.entry.name)
+                    .unwrap_or_default();
+                let old_name = if old_name.is_empty() {
+                    "Local database".to_string()
+                } else {
+                    old_name
+                };
+                let label = format!("{old_name}{}", super::bind_choice::LOCAL_COPY_SUFFIX);
+                if let Err(e) = self.name_database(old_id, &label).await {
+                    warn!(error = %e, "sign-in: naming the set-aside database failed");
                 }
             }
         }
@@ -8216,6 +8253,17 @@ mod tests {
         svc.manager.list().await.databases.len()
     }
 
+    async fn database_name(svc: &CloudSyncSvc, db_id: &str) -> String {
+        svc.manager
+            .list()
+            .await
+            .databases
+            .into_iter()
+            .find(|l| l.entry.id.as_str() == db_id)
+            .map(|l| l.entry.name)
+            .expect("registered")
+    }
+
     async fn active_database(svc: &CloudSyncSvc) -> Option<String> {
         svc.active.lock().await.as_ref().map(|a| a.db_id.clone())
     }
@@ -9152,6 +9200,39 @@ mod tests {
         assert!(svc.first_sync.is_pending().await);
         assert!(!crate::sync_settings::get_sync_enabled(&ns).await.unwrap());
         svc.deactivate_locked().await;
+    }
+
+    /// The set-aside database is listed under a readable name of its own, a numeric suffix
+    /// is added when that name is taken, and nothing is deleted.
+    #[tokio::test]
+    async fn a_set_aside_database_is_listed_as_a_local_copy_with_a_unique_name() {
+        let worker = Arc::new(crate::auth::fake_worker::FakeWorker::start().await);
+        let (svc, _dir, _pg) = svc_for_worker(&worker, "").await;
+        let typed = svc
+            .manager
+            .resolve_database_id(Some(svc.default_db_id.as_str()))
+            .await
+            .unwrap();
+        svc.manager.rename(&typed, "Notes".into()).await.unwrap();
+        let taken = svc
+            .manager
+            .create("Notes (local copy)".into(), None)
+            .await
+            .unwrap();
+
+        browser_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
+
+        assert_eq!(
+            database_name(&svc, &svc.default_db_id).await,
+            "Notes (local copy) 2"
+        );
+        assert_eq!(
+            database_name(&svc, taken.id.as_str()).await,
+            "Notes (local copy)"
+        );
+        let new_db = database_of(&svc, "tenant_acme").await.unwrap();
+        assert_eq!(database_name(&svc, &new_db).await, "Acme");
+        assert_eq!(database_count(&svc).await, 3, "nothing was deleted");
     }
 
     /// The owner who starts fresh gets a new empty database bound as the owner with its own

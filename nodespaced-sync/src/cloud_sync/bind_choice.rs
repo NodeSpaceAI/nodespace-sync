@@ -93,6 +93,21 @@ pub(crate) fn decide(
     }
 }
 
+/// Suffix of the name a set-aside database is listed under in the Databases list.
+pub(crate) const LOCAL_COPY_SUFFIX: &str = " (local copy)";
+
+/// `base`, or `base 2`, `base 3`, ... the first one no entry of `taken` already has, so every
+/// database in the Databases list is told apart by its name.
+pub(crate) fn unique_database_name(base: &str, taken: &[String]) -> String {
+    if !taken.iter().any(|t| t == base) {
+        return base.to_string();
+    }
+    (2u32..)
+        .map(|n| format!("{base} {n}"))
+        .find(|candidate| !taken.iter().any(|t| t == candidate))
+        .expect("an unbounded counter finds a free name")
+}
+
 /// How long a sign-in waits for the person's answer. Then it is dropped, with the token it
 /// holds, and the status goes back to what it was.
 pub(crate) const BIND_CHOICE_TTL: std::time::Duration = std::time::Duration::from_secs(10 * 60);
@@ -227,6 +242,26 @@ impl BindChoiceGate {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_database_name_is_made_unique_with_a_numeric_suffix() {
+        let taken = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            unique_database_name("Notes (local copy)", &taken(&["Notes"])),
+            "Notes (local copy)"
+        );
+        assert_eq!(
+            unique_database_name("Notes (local copy)", &taken(&["Notes (local copy)"])),
+            "Notes (local copy) 2"
+        );
+        assert_eq!(
+            unique_database_name(
+                "Notes (local copy)",
+                &taken(&["Notes (local copy)", "Notes (local copy) 2"])
+            ),
+            "Notes (local copy) 3"
+        );
+    }
 
     fn go(t: SigninTarget) -> Result<Step, &'static str> {
         Ok(Step::Go(t))
