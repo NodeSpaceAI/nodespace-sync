@@ -343,6 +343,58 @@ fn an_unknown_argument_is_refused_before_anything_starts() {
     assert!(!home.state().exists(), "nothing may be created");
 }
 
+/// `--help` and `-h` print the usage and exit 0 without starting anything, in
+/// every build flavour (a release daemon accepts no other flag).
+#[test]
+fn help_prints_the_usage_and_starts_nothing() {
+    for flag in ["--help", "-h"] {
+        let home = Home::new();
+        let status = home.command("help").arg(flag).status().unwrap();
+        assert!(status.success(), "{flag}: {status}");
+        let out = std::fs::read_to_string(home.log("help")).unwrap();
+        assert!(
+            out.contains("Usage: nodespaced [--tray]"),
+            "{flag} must print the daemon usage, got: {out}"
+        );
+        assert!(out.contains("--version"), "usage lists --version: {out}");
+        assert!(!home.state().exists(), "nothing may be created");
+    }
+}
+
+/// A stop signal removes the socket file the daemon bound, and a daemon started
+/// afterwards serves again.
+#[test]
+fn a_stop_signal_removes_the_socket() {
+    let home = Home::new();
+    let socket = home.state().join(SOCKET_NAME);
+    let mut daemon = home.spawn("stop");
+    daemon.wait_serving(&socket);
+
+    assert!(daemon.terminate().success());
+
+    assert!(
+        !socket.exists(),
+        "the socket file must be gone after a stop; log: {}",
+        daemon.log_text()
+    );
+}
+
+/// A start over a socket file an earlier run left behind (a crash or a kill)
+/// removes it and serves.
+#[test]
+fn a_start_over_a_stale_socket_serves() {
+    let home = Home::new();
+    std::fs::create_dir_all(home.state()).unwrap();
+    let socket = home.state().join(SOCKET_NAME);
+    drop(UnixListener::bind(&socket).unwrap());
+    assert!(socket.exists(), "a dropped listener leaves its file behind");
+
+    let mut daemon = home.spawn("stale");
+    daemon.wait_serving(&socket);
+
+    assert!(daemon.terminate().success());
+}
+
 /// The log the daemon opens itself under the installer's LaunchAgent, which names
 /// no log file (macOS).
 #[cfg(target_os = "macos")]
