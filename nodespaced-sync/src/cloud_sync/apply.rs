@@ -15,7 +15,7 @@ use nodespace_core::{InsertPosition, NodeService, NodeServiceError, NodeUpdate};
 use nodespace_sync::chat_policy::{is_chat_family_type, ChatGate, Subject};
 use nodespace_sync::conflict_journal::{ConflictCause, ConflictJournal, SupersededEdit};
 use nodespace_sync::pull::supabase::{synced_mark_version, ApplySupabase, RemoteApply};
-use nodespace_sync::state::{PushedEdit, SyncStateManager};
+use nodespace_sync::state::{PushedEdit, SyncStateManager, TypedEdge, TypedEdgeState};
 
 use super::retained_text::RetainedTextReader;
 use tokio::sync::{Mutex, Notify};
@@ -710,6 +710,15 @@ pub enum PendingEdge {
     },
     /// `member` joins `collection` (collection membership).
     MemberOf { member: String, collection: String },
+    /// An edge of any other kind (see `nodespace_sync::typed_edges`): `in_node` is the source,
+    /// `out_node` the target, `properties` what the edge carries. The kind's own endpoints are
+    /// not the parent and child of the structural kinds, so it is told apart by `kind`.
+    Typed {
+        in_node: String,
+        out_node: String,
+        kind: String,
+        properties: serde_json::Value,
+    },
 }
 
 impl PendingEdge {
@@ -723,32 +732,50 @@ impl PendingEdge {
             PendingEdge::MemberOf { member, collection } => {
                 landed.contains(member) || landed.contains(collection)
             }
+            PendingEdge::Typed {
+                in_node, out_node, ..
+            } => landed.contains(in_node) || landed.contains(out_node),
         }
     }
 
     /// The link this edge is, whatever its sibling order or age: two entries with the
     /// same key are the same link between the same two nodes.
-    fn link_key(&self) -> (bool, &str, &str) {
+    fn link_key(&self) -> (&str, &str, &str) {
         match self {
-            PendingEdge::HasChild { child, parent, .. } => (true, parent, child),
-            PendingEdge::MemberOf { member, collection } => (false, collection, member),
+            PendingEdge::HasChild { child, parent, .. } => ("has_child", parent, child),
+            PendingEdge::MemberOf { member, collection } => ("member_of", collection, member),
+            PendingEdge::Typed {
+                in_node,
+                out_node,
+                kind,
+                ..
+            } => (kind, in_node, out_node),
         }
     }
 }
 
-/// A buffered link: `(is has_child, parent or collection, child or member)`.
-pub(super) type EdgeLink = (bool, String, String);
+/// A buffered link: `(relationship type, parent / collection / source, child / member / target)`.
+pub(super) type EdgeLink = (String, String, String);
 
 /// The link a pulled `has_child` or `member_of` edge row would be buffered as, matching
 /// [`PendingEdge::link_key`] (the cloud stores both as `in_node` = parent or collection,
 /// `out_node` = child or member).
 pub(super) fn link_of(change: &RemoteApply) -> Option<EdgeLink> {
     match change {
-        RemoteApply::RelUpsert { rel } if rel.relationship_type == "has_child" => {
-            Some((true, rel.in_node.clone(), rel.out_node.clone()))
-        }
-        RemoteApply::RelUpsert { rel } if rel.relationship_type == "member_of" => {
-            Some((false, rel.in_node.clone(), rel.out_node.clone()))
+        RemoteApply::RelUpsert { rel }
+            if rel.relationship_type == "has_child"
+                || rel.relationship_type == "member_of"
+                || nodespace_sync::typed_edges::is_typed_edge(
+                    &rel.in_node,
+                    &rel.out_node,
+                    &rel.relationship_type,
+                ) =>
+        {
+            Some((
+                rel.relationship_type.clone(),
+                rel.in_node.clone(),
+                rel.out_node.clone(),
+            ))
         }
         _ => None,
     }
@@ -759,9 +786,9 @@ pub(super) async fn buffer_holds_any(
     pending_edges: &Arc<Mutex<PendingEdges>>,
     links: &[EdgeLink],
 ) -> bool {
-    let wanted: HashSet<(bool, &str, &str)> = links
+    let wanted: HashSet<(&str, &str, &str)> = links
         .iter()
-        .map(|(k, a, b)| (*k, a.as_str(), b.as_str()))
+        .map(|(k, a, b)| (k.as_str(), a.as_str(), b.as_str()))
         .collect();
     pending_edges
         .lock()
@@ -782,6 +809,9 @@ pub(super) async fn buffered_edge_endpoints(
         let (a, b) = match edge {
             PendingEdge::HasChild { child, parent, .. } => (child, parent),
             PendingEdge::MemberOf { member, collection } => (member, collection),
+            PendingEdge::Typed {
+                in_node, out_node, ..
+            } => (in_node, out_node),
         };
         for id in [a, b] {
             if seen.insert(id.clone()) {
@@ -796,7 +826,7 @@ pub(super) async fn buffered_edge_endpoints(
 /// the landing of its missing endpoint must not create it. Reports whether one was held.
 async fn purge_buffered_link(
     pending_edges: &Arc<Mutex<PendingEdges>>,
-    link: (bool, &str, &str),
+    link: (&str, &str, &str),
 ) -> bool {
     let mut buf = pending_edges.lock().await;
     let before = buf.len();
@@ -812,7 +842,7 @@ async fn purge_buffered_member_of_by_id(pending_edges: &Arc<Mutex<PendingEdges>>
         PendingEdge::MemberOf { member, collection } => {
             nodespace_sync::push::postgrest::member_of_edge_id(collection, member) != edge_id
         }
-        PendingEdge::HasChild { .. } => true,
+        PendingEdge::HasChild { .. } | PendingEdge::Typed { .. } => true,
     });
 }
 
@@ -877,7 +907,7 @@ fn buffer_edges(buf: &mut PendingEdges, edges: Vec<PendingEdge>, replace: bool) 
     // Which of the incoming edges to keep: the last of each link within the batch, and
     // (when not replacing) none whose link is already held.
     let keep: Vec<bool> = {
-        let mut last: HashMap<(bool, &str, &str), usize> = HashMap::new();
+        let mut last: HashMap<(&str, &str, &str), usize> = HashMap::new();
         for (i, e) in edges.iter().enumerate() {
             last.insert(e.link_key(), i);
         }
@@ -889,7 +919,7 @@ fn buffer_edges(buf: &mut PendingEdges, edges: Vec<PendingEdge>, replace: bool) 
         if replace {
             buf.retain(|h| !last.contains_key(&h.link_key()));
         } else {
-            let held: HashSet<(bool, &str, &str)> = buf.iter().map(|h| h.link_key()).collect();
+            let held: HashSet<(&str, &str, &str)> = buf.iter().map(|h| h.link_key()).collect();
             for (i, e) in edges.iter().enumerate() {
                 if held.contains(&e.link_key()) {
                     keep[i] = false;
@@ -2674,7 +2704,7 @@ async fn retry_parked(
             }
         }
     }
-    let waiting = state.lock().await.parked_fields_summary();
+    let waiting = state.lock().await.status_notice();
     {
         let mut last = LAST_PARKED_SUMMARY
             .lock()
@@ -3019,7 +3049,7 @@ pub async fn apply_change(
         // no-op. Endpoints are raw TEXT ids, matching the local ids.
         RemoteApply::RelDelete { rel } if rel.relationship_type == "has_child" => {
             detach_has_child(ns, &rel.in_node, &rel.out_node).await;
-            purge_buffered_link(pending_edges, (true, &rel.in_node, &rel.out_node)).await;
+            purge_buffered_link(pending_edges, ("has_child", &rel.in_node, &rel.out_node)).await;
             forget_local_move(order_cache, &rel.out_node).await;
             // Keep the durable table bounded to edges that currently exist —
             // this one just stopped existing.
@@ -3035,6 +3065,21 @@ pub async fn apply_change(
         RemoteApply::RelDeleteById { id } => {
             // A member_of edge still waiting in the buffer is named by its derived id.
             purge_buffered_member_of_by_id(pending_edges, &id).await;
+            // A typed edge is named by its recorded kind: the id alone cannot tell its
+            // type, which the other kinds' endpoint cache does not hold.
+            if let Some(edge) = recorded_typed_edge(order_cache, &id).await {
+                drop_typed_edge(
+                    ns,
+                    pending_edges,
+                    order_cache,
+                    &edge.in_node,
+                    &edge.out_node,
+                    &edge.rel_type,
+                )
+                .await;
+                return Ok(Applied::no_node(true));
+            }
+            purge_buffered_typed_by_id(pending_edges, &id).await;
             match resolve_edge_endpoint(order_cache, &id).await {
                 // A recorded member_of edge (collection, member): the note left the
                 // collection on another device. The id tells the two kinds apart, as
@@ -3063,7 +3108,7 @@ pub async fn apply_change(
                 }
                 Some((parent, child)) => {
                     detach_has_child(ns, &parent, &child).await;
-                    purge_buffered_link(pending_edges, (true, &parent, &child)).await;
+                    purge_buffered_link(pending_edges, ("has_child", &parent, &child)).await;
                     forget_local_move(order_cache, &child).await;
                     forget_edge_endpoint(order_cache, &id).await;
                 }
@@ -3149,7 +3194,7 @@ pub async fn apply_change(
             }
             // The edge may still be waiting in the buffer for an endpoint: the cloud
             // deleted it, so the endpoint landing must not create it.
-            purge_buffered_link(pending_edges, (false, &rel.in_node, &rel.out_node)).await;
+            purge_buffered_link(pending_edges, ("member_of", &rel.in_node, &rel.out_node)).await;
             // Keep the durable table bounded to edges that currently exist, as the
             // has_child and by-id deletes do.
             forget_edge_endpoint(order_cache, &rel.id).await;
@@ -3163,7 +3208,82 @@ pub async fn apply_change(
             drop_pulled_mention(ns, &rel.in_node, &rel.out_node).await;
             forget_edge_endpoint(order_cache, &rel.id).await;
         }
-        // Custom edge types aren't routed through the sync apply path.
+        // Every other kind of edge between two nodes (a task's assignee and project, decision
+        // links, blocks, duplicates, relates_to, a relationship a person declared): the
+        // workspace's row is applied as the edge, properties included. Edges of the
+        // device-only kinds never reach here (the pull drops them first).
+        RemoteApply::RelUpsert { rel }
+            if nodespace_sync::typed_edges::is_typed_edge(
+                &rel.in_node,
+                &rel.out_node,
+                &rel.relationship_type,
+            ) =>
+        {
+            if typed_edge_is_ours(order_cache, &rel.id).await {
+                debug!(kind = %rel.relationship_type, "apply: typed edge skipped — this device's own copy of it is still owed to the workspace");
+                return Ok(Applied::no_node(true));
+            }
+            match apply_typed_edge(
+                ns,
+                order_cache,
+                &rel.in_node,
+                &rel.out_node,
+                &rel.relationship_type,
+                &rel.properties,
+            )
+            .await
+            {
+                TypedApply::Applied => {}
+                // Node and relationship streams are independent: the edge can beat its
+                // node. Buffered for the landing of the missing node, and the cursor is
+                // held so a restart before then re-pulls it.
+                TypedApply::Waiting => {
+                    buffer_edge(
+                        &mut *pending_edges.lock().await,
+                        PendingEdge::Typed {
+                            in_node: rel.in_node.clone(),
+                            out_node: rel.out_node.clone(),
+                            kind: rel.relationship_type.clone(),
+                            properties: rel.properties.clone(),
+                        },
+                    );
+                    return Ok(Applied::no_node(false));
+                }
+                // A final refusal (the relationship is not declared here, the target is
+                // of another type, a cardinality or edge-field rule): the cursor passes it
+                // and the person is told, so it neither wedges the pull nor vanishes.
+                TypedApply::Refused(reason) => {
+                    record_typed_edge(
+                        order_cache,
+                        TypedEdge::refused(
+                            &rel.in_node,
+                            &rel.out_node,
+                            &rel.relationship_type,
+                            &reason,
+                        ),
+                    )
+                    .await;
+                }
+            }
+        }
+        RemoteApply::RelDelete { rel }
+            if nodespace_sync::typed_edges::is_typed_edge(
+                &rel.in_node,
+                &rel.out_node,
+                &rel.relationship_type,
+            ) =>
+        {
+            drop_typed_edge(
+                ns,
+                pending_edges,
+                order_cache,
+                &rel.in_node,
+                &rel.out_node,
+                &rel.relationship_type,
+            )
+            .await;
+        }
+        // An edge of a kind that stays on this device is never applied from the workspace.
         RemoteApply::RelUpsert { .. } | RemoteApply::RelDelete { .. } => {}
     }
     Ok(Applied {
@@ -3972,6 +4092,143 @@ async fn apply_has_child(
     ns.create_parent_edge(child, parent, position).await
 }
 
+/// What applying one typed edge from the workspace did.
+enum TypedApply {
+    /// The edge is on this device with the workspace's properties.
+    Applied,
+    /// An endpoint is not on this device yet.
+    Waiting,
+    /// The local store refuses the edge for good, with the reason to show.
+    Refused(String),
+}
+
+/// The longest reason kept for a refused edge (it is shown in the status text).
+const MAX_REFUSAL_REASON: usize = 120;
+
+/// Make the typed edge `in_node -[kind]-> out_node` here, carrying `properties`. An edge
+/// already held with other properties has them replaced (the workspace's row is the one
+/// being applied); one held with the same properties is left alone. Written through the
+/// apply service, which is Sync-tagged, so nothing is pushed back. A cardinality-one
+/// relationship evicts the edge it replaces locally, as core does for any write.
+async fn apply_typed_edge(
+    ns: &Arc<NodeService>,
+    order_cache: &OrderCache,
+    in_node: &str,
+    out_node: &str,
+    kind: &str,
+    properties: &serde_json::Value,
+) -> TypedApply {
+    let properties = nodespace_sync::typed_edges::wire_properties(properties);
+    let held = ns
+        .store()
+        .get_relationship_record(in_node, out_node, kind)
+        .await
+        .ok()
+        .flatten();
+    let result = match held {
+        Some(record) if record.properties == properties => Ok(()),
+        Some(_) => {
+            ns.update_relationship_properties(in_node, kind, out_node, properties.clone())
+                .await
+        }
+        None => ns
+            .create_relationship(in_node, kind, out_node, properties.clone())
+            .await
+            .map(|_| ()),
+    };
+    match result {
+        Ok(()) => {
+            record_typed_edge(
+                order_cache,
+                TypedEdge::new(in_node, out_node, kind, TypedEdgeState::Synced),
+            )
+            .await;
+            TypedApply::Applied
+        }
+        Err(e) if is_node_not_found_error(&e) => TypedApply::Waiting,
+        Err(e) => {
+            let mut reason = e.to_string();
+            if reason.len() > MAX_REFUSAL_REASON {
+                reason = reason.chars().take(MAX_REFUSAL_REASON).collect::<String>() + "...";
+            }
+            warn!(in_node, out_node, kind, reason = %reason, "apply: typed edge refused here — not applied");
+            TypedApply::Refused(format!("this device could not apply it: {reason}"))
+        }
+    }
+}
+
+/// The workspace no longer holds the typed edge: take it out here and forget it. A copy
+/// this device made and has not delivered yet is left (it is pushed, and the workspace's
+/// delete says nothing about it).
+async fn drop_typed_edge(
+    ns: &Arc<NodeService>,
+    pending_edges: &Arc<Mutex<PendingEdges>>,
+    order_cache: &OrderCache,
+    in_node: &str,
+    out_node: &str,
+    kind: &str,
+) {
+    let id = nodespace_sync::push::supabase::edge_id(in_node, out_node, kind);
+    purge_buffered_link(pending_edges, (kind, in_node, out_node)).await;
+    if typed_edge_is_ours(order_cache, &id).await {
+        return;
+    }
+    if let Err(e) = ns.delete_relationship(in_node, kind, out_node).await {
+        debug!(in_node, out_node, kind, error = %e, "apply: typed edge delete — local edge absent, skipping");
+    }
+    forget_typed_edge_record(order_cache, &id).await;
+}
+
+/// Drop every buffered typed edge whose derived id is `edge_id`: a delete that carries only
+/// the id names an edge still waiting in the buffer, which no table of applied edges holds.
+async fn purge_buffered_typed_by_id(pending_edges: &Arc<Mutex<PendingEdges>>, edge_id: &str) {
+    pending_edges.lock().await.retain(|held| match held {
+        PendingEdge::Typed {
+            in_node,
+            out_node,
+            kind,
+            ..
+        } => nodespace_sync::push::supabase::edge_id(in_node, out_node, kind) != edge_id,
+        _ => true,
+    });
+}
+
+/// Record `edge` durably (a persistent cache only: a default one keeps nothing).
+async fn record_typed_edge(order_cache: &OrderCache, edge: TypedEdge) {
+    let durable = order_cache.lock().await.durable_handle();
+    if let Some(state) = durable {
+        state.lock().await.set_typed_edge(&edge);
+    }
+}
+
+async fn forget_typed_edge_record(order_cache: &OrderCache, id: &str) {
+    let durable = order_cache.lock().await.durable_handle();
+    if let Some(state) = durable {
+        state.lock().await.forget_typed_edge(id);
+    }
+}
+
+/// The recorded typed edge `id`, if this device has applied or pushed it.
+async fn recorded_typed_edge(order_cache: &OrderCache, id: &str) -> Option<TypedEdge> {
+    let durable = order_cache.lock().await.durable_handle()?;
+    let edge = durable.lock().await.typed_edge(id);
+    edge.filter(|e| e.state != TypedEdgeState::Refused)
+}
+
+/// Is this device's own copy of the typed edge `id` still owed to the workspace (made here
+/// and not delivered, or removed here and the delete not delivered)? A pull of the same
+/// edge must not undo it: the delivery settles the question.
+async fn typed_edge_is_ours(order_cache: &OrderCache, id: &str) -> bool {
+    let durable = order_cache.lock().await.durable_handle();
+    match durable {
+        Some(state) => matches!(
+            state.lock().await.typed_edge(id).map(|e| e.state),
+            Some(TypedEdgeState::Owed | TypedEdgeState::RemovalOwed)
+        ),
+        None => false,
+    }
+}
+
 /// A node just landed — retry any buffered edges that reference it (as either
 /// endpoint). An edge still not applicable (its *other* endpoint also hasn't landed)
 /// is re-buffered until that node arrives too; a `member_of` edge the store now
@@ -4101,6 +4358,34 @@ async fn drain_pending_edges_for(
                     Err(e) => {
                         debug!(member = %member, collection = %collection, error = %e, "apply: buffered member_of edge still not applicable — re-buffering");
                         failed.push(edge);
+                    }
+                }
+            }
+            PendingEdge::Typed {
+                in_node,
+                out_node,
+                kind,
+                properties,
+            } => {
+                if typed_edge_is_ours(
+                    order_cache,
+                    &nodespace_sync::push::supabase::edge_id(in_node, out_node, kind),
+                )
+                .await
+                {
+                    continue;
+                }
+                match apply_typed_edge(ns, order_cache, in_node, out_node, kind, properties).await {
+                    TypedApply::Applied => {
+                        debug!(kind = %kind, "apply: attached buffered typed edge after node landed")
+                    }
+                    TypedApply::Waiting => failed.push(edge),
+                    TypedApply::Refused(reason) => {
+                        record_typed_edge(
+                            order_cache,
+                            TypedEdge::refused(in_node, out_node, kind, &reason),
+                        )
+                        .await
                     }
                 }
             }
@@ -10198,13 +10483,21 @@ mod tests {
             link_of(&RemoteApply::RelUpsert {
                 rel: rel("member_of")
             }),
-            Some((false, "coll".to_string(), "member".to_string()))
+            Some((
+                "member_of".to_string(),
+                "coll".to_string(),
+                "member".to_string()
+            ))
         );
         assert_eq!(
             link_of(&RemoteApply::RelUpsert {
                 rel: rel("has_child")
             }),
-            Some((true, "coll".to_string(), "member".to_string()))
+            Some((
+                "has_child".to_string(),
+                "coll".to_string(),
+                "member".to_string()
+            ))
         );
         assert_eq!(
             link_of(&RemoteApply::RelUpsert {
@@ -10268,6 +10561,349 @@ mod tests {
             .is_empty());
         assert!(!oc.lock().await.endpoints.contains_key(&id), "memory");
         assert!(state.lock().await.edge_endpoints(&id).is_none(), "durable");
+    }
+
+    const TASK_A: &str = "00000000-0000-4000-8000-000000c00001";
+    const TASK_B: &str = "00000000-0000-4000-8000-000000c00002";
+
+    async fn typed_env() -> (
+        Arc<NodeService>,
+        Arc<Mutex<PendingEdges>>,
+        Arc<Mutex<SyncStateManager>>,
+        OrderCache,
+        tempfile::TempDir,
+    ) {
+        let (ns, dir) = test_ns().await;
+        let pe = Arc::new(Mutex::new(PendingEdges::default()));
+        let state = Arc::new(Mutex::new(
+            SyncStateManager::load(dir.path().join("state.json")).unwrap(),
+        ));
+        let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::persistent(&state).await));
+        (ns, pe, state, oc, dir)
+    }
+
+    async fn make_node(ns: &Arc<NodeService>, id: &str, ty: &str) {
+        ns.create_node(Node::new_with_id(
+            id.into(),
+            ty.into(),
+            "x".into(),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+    }
+
+    fn typed_row(
+        from: &str,
+        to: &str,
+        kind: &str,
+        props: serde_json::Value,
+    ) -> Box<nodespace_sync::pull::supabase::SupabaseRelationship> {
+        Box::new(
+            serde_json::from_value(serde_json::json!({
+                "id": nodespace_sync::push::supabase::edge_id(from, to, kind),
+                "in_node": from, "out_node": to, "relationship_type": kind,
+                "properties": props, "sync_seq": 7,
+            }))
+            .unwrap(),
+        )
+    }
+
+    async fn held_props(
+        ns: &Arc<NodeService>,
+        from: &str,
+        kind: &str,
+        to: &str,
+    ) -> Option<serde_json::Value> {
+        ns.get_related_nodes_with_edges(from, kind, "out")
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|(n, _)| n.id == to)
+            .map(|(_, props)| props)
+    }
+
+    /// Every kind of edge a task can hold applies from the workspace's row, with the
+    /// properties it carries, and is recorded as held by the workspace.
+    #[tokio::test]
+    async fn a_pulled_typed_edge_applies_with_its_properties_and_is_recorded() {
+        for kind in ["blocks", "relates_to", "duplicates"] {
+            let (ns, pe, state, oc, _dir) = typed_env().await;
+            make_node(&ns, TASK_A, "task").await;
+            make_node(&ns, TASK_B, "task").await;
+            let applied = apply_change(
+                &ns,
+                &pe,
+                &oc,
+                RemoteApply::RelUpsert {
+                    rel: typed_row(TASK_A, TASK_B, kind, serde_json::json!({ "why": "dup" })),
+                },
+            )
+            .await
+            .unwrap();
+            assert!(applied.durable, "{kind}");
+            assert_eq!(
+                held_props(&ns, TASK_A, kind, TASK_B).await,
+                Some(serde_json::json!({ "why": "dup" })),
+                "{kind}"
+            );
+            let id = nodespace_sync::push::supabase::edge_id(TASK_A, TASK_B, kind);
+            assert_eq!(
+                state.lock().await.typed_edge(&id).unwrap().state,
+                TypedEdgeState::Synced,
+                "{kind}"
+            );
+        }
+    }
+
+    /// A changed property on an edge the device already holds replaces the old ones.
+    #[tokio::test]
+    async fn a_pulled_typed_edge_with_new_properties_updates_the_held_edge() {
+        let (ns, pe, _state, oc, _dir) = typed_env().await;
+        make_node(&ns, TASK_A, "task").await;
+        make_node(&ns, TASK_B, "task").await;
+        for props in [serde_json::json!({ "n": 1 }), serde_json::json!({ "n": 2 })] {
+            apply_change(
+                &ns,
+                &pe,
+                &oc,
+                RemoteApply::RelUpsert {
+                    rel: typed_row(TASK_A, TASK_B, "blocks", props),
+                },
+            )
+            .await
+            .unwrap();
+        }
+        assert_eq!(
+            held_props(&ns, TASK_A, "blocks", TASK_B).await,
+            Some(serde_json::json!({ "n": 2 }))
+        );
+    }
+
+    /// An edge that arrives before its target waits (the cursor is held), and applies
+    /// when the node lands.
+    #[tokio::test]
+    async fn a_typed_edge_that_beats_its_target_waits_and_applies_when_it_lands() {
+        let (ns, pe, _state, oc, _dir) = typed_env().await;
+        make_node(&ns, TASK_A, "task").await;
+        let applied = apply_change(
+            &ns,
+            &pe,
+            &oc,
+            RemoteApply::RelUpsert {
+                rel: typed_row(TASK_A, TASK_B, "blocks", serde_json::json!({ "k": 1 })),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!applied.durable, "the cursor is held while the edge waits");
+        assert!(
+            buffer_holds_any(
+                &pe,
+                &[("blocks".to_string(), TASK_A.to_string(), TASK_B.to_string())]
+            )
+            .await
+        );
+        assert!(held_props(&ns, TASK_A, "blocks", TASK_B).await.is_none());
+
+        make_node(&ns, TASK_B, "task").await;
+        drain_pending_edges(&ns, &pe, &oc, TASK_B).await;
+        assert_eq!(
+            held_props(&ns, TASK_A, "blocks", TASK_B).await,
+            Some(serde_json::json!({ "k": 1 }))
+        );
+        assert!(pe.lock().await.is_empty());
+    }
+
+    /// A relationship a person declared applies like a built-in one once its declaration is
+    /// here; one that is not declared is refused for good, recorded and shown, and does not
+    /// hold the cursor.
+    #[tokio::test]
+    async fn a_declared_relationship_applies_and_an_undeclared_one_is_refused_and_shown() {
+        let (ns, pe, state, oc, _dir) = typed_env().await;
+        make_node(&ns, TASK_A, "text").await;
+        make_node(&ns, TASK_B, "text").await;
+        let undeclared = apply_change(
+            &ns,
+            &pe,
+            &oc,
+            RemoteApply::RelUpsert {
+                rel: typed_row(TASK_A, TASK_B, "described_by", serde_json::json!({})),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(undeclared.durable, "a refusal must not wedge the pull");
+        assert!(held_props(&ns, TASK_A, "described_by", TASK_B)
+            .await
+            .is_none());
+        {
+            let st = state.lock().await;
+            let notice = st.status_notice().unwrap();
+            assert!(notice.contains("described_by"), "{notice}");
+        }
+        nodespace_core::schema::handle_update_schema(
+            &ns,
+            serde_json::json!({ "schema_id": "text", "add_relationships": [{
+                "name": "described_by", "targetType": "text", "direction": "out",
+                "cardinality": "many", "reverseName": "describes", "reverseCardinality": "many" }] }),
+        )
+        .await
+        .unwrap();
+        apply_change(
+            &ns,
+            &pe,
+            &oc,
+            RemoteApply::RelUpsert {
+                rel: typed_row(
+                    TASK_A,
+                    TASK_B,
+                    "described_by",
+                    serde_json::json!({ "p": 1 }),
+                ),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            held_props(&ns, TASK_A, "described_by", TASK_B).await,
+            Some(serde_json::json!({ "p": 1 }))
+        );
+        assert!(
+            state.lock().await.status_notice().is_none(),
+            "delivered, so no longer refused"
+        );
+    }
+
+    /// A delete that carries the whole row, and one that carries only the id (the common
+    /// realtime case, resolved from the record even in a new session), both remove the edge.
+    #[tokio::test]
+    async fn a_pulled_typed_edge_delete_removes_the_edge_by_row_or_by_id() {
+        let (ns, pe, state, oc, _dir) = typed_env().await;
+        make_node(&ns, TASK_A, "task").await;
+        make_node(&ns, TASK_B, "task").await;
+        let id = nodespace_sync::push::supabase::edge_id(TASK_A, TASK_B, "blocks");
+        apply_change(
+            &ns,
+            &pe,
+            &oc,
+            RemoteApply::RelUpsert {
+                rel: typed_row(TASK_A, TASK_B, "blocks", serde_json::json!({})),
+            },
+        )
+        .await
+        .unwrap();
+        // By id, from a cache that never saw the upsert (a restarted session).
+        let fresh: OrderCache = Arc::new(Mutex::new(EdgeCache::persistent(&state).await));
+        apply_change(
+            &ns,
+            &pe,
+            &fresh,
+            RemoteApply::RelDeleteById { id: id.clone() },
+        )
+        .await
+        .unwrap();
+        assert!(held_props(&ns, TASK_A, "blocks", TASK_B).await.is_none());
+        assert!(state.lock().await.typed_edge(&id).is_none());
+
+        apply_change(
+            &ns,
+            &pe,
+            &oc,
+            RemoteApply::RelUpsert {
+                rel: typed_row(TASK_A, TASK_B, "blocks", serde_json::json!({})),
+            },
+        )
+        .await
+        .unwrap();
+        apply_change(
+            &ns,
+            &pe,
+            &oc,
+            RemoteApply::RelDelete {
+                rel: typed_row(TASK_A, TASK_B, "blocks", serde_json::json!({})),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(held_props(&ns, TASK_A, "blocks", TASK_B).await.is_none());
+    }
+
+    /// A delete of an edge still waiting in the buffer (named by its id) keeps the node's
+    /// landing from creating it.
+    #[tokio::test]
+    async fn a_typed_edge_delete_by_id_cancels_the_edge_waiting_for_its_node() {
+        let (ns, pe, _state, oc, _dir) = typed_env().await;
+        make_node(&ns, TASK_A, "task").await;
+        apply_change(
+            &ns,
+            &pe,
+            &oc,
+            RemoteApply::RelUpsert {
+                rel: typed_row(TASK_A, TASK_B, "blocks", serde_json::json!({})),
+            },
+        )
+        .await
+        .unwrap();
+        let id = nodespace_sync::push::supabase::edge_id(TASK_A, TASK_B, "blocks");
+        apply_change(&ns, &pe, &oc, RemoteApply::RelDeleteById { id })
+            .await
+            .unwrap();
+        make_node(&ns, TASK_B, "task").await;
+        drain_pending_edges(&ns, &pe, &oc, TASK_B).await;
+        assert!(held_props(&ns, TASK_A, "blocks", TASK_B).await.is_none());
+    }
+
+    /// An edge made here and not delivered yet (or removed here and the delete not
+    /// delivered) is not undone by a pull of the workspace's older row.
+    #[tokio::test]
+    async fn a_pull_does_not_undo_a_typed_edge_change_still_owed_to_the_workspace() {
+        let (ns, pe, state, oc, _dir) = typed_env().await;
+        make_node(&ns, TASK_A, "task").await;
+        make_node(&ns, TASK_B, "task").await;
+        state.lock().await.set_typed_edge(&TypedEdge::new(
+            TASK_A,
+            TASK_B,
+            "blocks",
+            TypedEdgeState::RemovalOwed,
+        ));
+        let applied = apply_change(
+            &ns,
+            &pe,
+            &oc,
+            RemoteApply::RelUpsert {
+                rel: typed_row(TASK_A, TASK_B, "blocks", serde_json::json!({})),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(applied.durable);
+        assert!(held_props(&ns, TASK_A, "blocks", TASK_B).await.is_none());
+    }
+
+    /// The owner's `has_role` edge and the settings singleton's edges are never applied
+    /// from the workspace, whatever it sends.
+    #[tokio::test]
+    async fn a_device_only_edge_row_is_never_applied() {
+        let (ns, pe, state, oc, _dir) = typed_env().await;
+        make_node(&ns, TASK_A, "task").await;
+        let applied = apply_change(
+            &ns,
+            &pe,
+            &oc,
+            RemoteApply::RelUpsert {
+                rel: typed_row(
+                    TASK_A,
+                    "database-settings-singleton",
+                    "blocks",
+                    serde_json::json!({}),
+                ),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(applied.durable);
+        assert!(state.lock().await.typed_edge_ids().is_empty());
     }
 
     /// A mixed page: some `member_of` edges have both endpoints present, one is
@@ -15521,7 +16157,15 @@ mod tests {
                 "{name}: the gate holds back the child once both were seen"
             );
             assert!(
-                !buffer_holds_any(&pe, &[(true, CLOUD_CHAT.to_string(), child.to_string())]).await,
+                !buffer_holds_any(
+                    &pe,
+                    &[(
+                        "has_child".to_string(),
+                        CLOUD_CHAT.to_string(),
+                        child.to_string()
+                    )]
+                )
+                .await,
                 "{name}: the chat's edge does not wait in the buffer for a parent that never lands"
             );
             // A later cloud edit is withheld.
@@ -18405,20 +19049,71 @@ mod tests {
             serde_json::json!({ "label": label, "kind": "node",
                 "declare_text_peerfield_first": false, "row": row.clone(), "baseline_row": row })
         };
-        let edge_case = |label: &str,
-                         kind: &str,
-                         props: serde_json::Value,
-                         base: serde_json::Value| {
-            let edge = |props: serde_json::Value| {
-                serde_json::json!({
+        // An edge case carries the edge, the baseline (an edge of the kind the previous release
+        // knows, possibly another kind and without the extra properties), and the outcome the
+        // previous release is expected to have: `applied`, or `ignored_by_old_build` for a kind it
+        // does not know (dropped without a park or a status). `ends` are the node types of the
+        // source and target the harness creates; `source_content` the text of the source, where
+        // `{target}` stands for the target's id (the marker a mention is derived from).
+        let edge_row = |kind: &str, props: serde_json::Value| {
+            serde_json::json!({
                 "id": "00000000-0000-4000-8000-0000000e0001",
                 "in_node": "00000000-0000-4000-8000-0000000f0001",
                 "out_node": "00000000-0000-4000-8000-0000000f0002",
                 "relationship_type": kind, "properties": props, "sync_seq": 20 })
-            };
-            serde_json::json!({ "label": label, "kind": "edge", "declare_text_peerfield_first": false,
-                "row": edge(props), "baseline_row": edge(base) })
         };
+        let edge_case = |label: &str,
+                         kind: &str,
+                         props: serde_json::Value,
+                         base_kind: &str,
+                         base: serde_json::Value,
+                         expect: &str,
+                         ends: (&str, &str),
+                         source_content: Option<&str>| {
+            let mut case = serde_json::json!({ "label": label, "kind": "edge",
+                "expect": expect, "in_type": ends.0, "out_type": ends.1,
+                "declare_text_peerfield_first": false,
+                "row": edge_row(kind, props), "baseline_row": edge_row(base_kind, base) });
+            if let Some(content) = source_content {
+                case["source_content"] = content.into();
+            }
+            case
+        };
+        // The kinds the previous release knows: applied, and their own baseline.
+        let known = |label: &str,
+                     kind: &str,
+                     props: serde_json::Value,
+                     base: serde_json::Value,
+                     ends: (&str, &str),
+                     content: Option<&str>| {
+            edge_case(label, kind, props, kind, base, "applied", ends, content)
+        };
+        // A kind that is new in this build: dropped by the previous release, and judged against
+        // a parent edge between the same two nodes. Each kind with and without properties.
+        // The row is the one this build's writer makes (`typed_edges::edge_row`), so a change to
+        // its shape changes this file.
+        let new_kind = |kind: &str, props: serde_json::Value, label: String| {
+            let mut case = edge_case(
+                &label,
+                kind,
+                props.clone(),
+                "has_child",
+                serde_json::json!({ "order": 1.0 }),
+                "ignored_by_old_build",
+                ("text", "text"),
+                None,
+            );
+            let mut written = nodespace_sync::typed_edges::edge_row(
+                "00000000-0000-4000-8000-0000000f0001",
+                "00000000-0000-4000-8000-0000000f0002",
+                kind,
+                &props,
+            );
+            written["sync_seq"] = 20.into();
+            case["row"] = written;
+            case
+        };
+
         let cases = serde_json::json!([
             node_case("enum_field_on_decision_undeclared_on_the_old_device", false,
                 wire_row("00000000-0000-4000-8000-0000000000b1", "decision",
@@ -18450,14 +19145,31 @@ mod tests {
             unchanged_case("private_collection_row_is_skipped",
                 wire_row("00000000-0000-4000-8000-0000000000b9", "collection",
                     serde_json::json!({ "collection": { "owner_person_id": "00000000-0000-4000-8000-0000000000b8" } }), vec![], 13).await),
-            edge_case("has_child_edge_with_order_and_moved_at", "has_child",
+            known("has_child_edge_with_order_and_moved_at", "has_child",
                 serde_json::json!({ "order": 1.5, "moved_at": "2099-01-01T00:00:00+00:00" }),
-                serde_json::json!({ "order": 1.5 })),
-            edge_case("has_child_edge_with_order", "has_child",
-                serde_json::json!({ "order": 1.5 }), serde_json::json!({ "order": 1.5 })),
-            edge_case("member_of_edge_with_permission", "member_of",
-                serde_json::json!({ "sync": { "permission": "modify" } }), serde_json::json!({})),
-            edge_case("mentions_edge", "mentions", serde_json::json!({}), serde_json::json!({})),
+                serde_json::json!({ "order": 1.5 }), ("text", "text"), None),
+            known("has_child_edge_with_order", "has_child",
+                serde_json::json!({ "order": 1.5 }), serde_json::json!({ "order": 1.5 }), ("text", "text"), None),
+            known("member_of_edge_with_permission", "member_of",
+                serde_json::json!({ "sync": { "permission": "modify" } }), serde_json::json!({}),
+                ("collection", "text"), None),
+            known("mentions_edge", "mentions", serde_json::json!({}), serde_json::json!({}),
+                ("text", "text"), Some("see [t](nodespace://{target})")),
+            // The assignee and the project of a task are both a `tasks` edge (the person or
+            // project is the source); decision links, `blocks`, `duplicates`, `relates_to`, and a
+            // relationship a person declared (`described_by`) are the other kinds this build sends.
+            new_kind("tasks", serde_json::json!({}), "tasks_edge_assignee_or_project".into()),
+            new_kind("tasks", serde_json::json!({ "role": "lead" }), "tasks_edge_assignee_or_project_with_properties".into()),
+            new_kind("decisions", serde_json::json!({}), "decisions_edge".into()),
+            new_kind("decisions", serde_json::json!({ "note": "n" }), "decisions_edge_with_properties".into()),
+            new_kind("blocks", serde_json::json!({}), "blocks_edge".into()),
+            new_kind("blocks", serde_json::json!({ "why": "api" }), "blocks_edge_with_properties".into()),
+            new_kind("duplicates", serde_json::json!({}), "duplicates_edge".into()),
+            new_kind("duplicates", serde_json::json!({ "why": "same" }), "duplicates_edge_with_properties".into()),
+            new_kind("relates_to", serde_json::json!({}), "relates_to_edge".into()),
+            new_kind("relates_to", serde_json::json!({ "note": "n" }), "relates_to_edge_with_properties".into()),
+            new_kind("described_by", serde_json::json!({}), "user_declared_edge".into()),
+            new_kind("described_by", serde_json::json!({ "p": 1 }), "user_declared_edge_with_properties".into()),
         ]);
         let path = format!(
             "{}/tests/fixtures/next_build_rows.json",

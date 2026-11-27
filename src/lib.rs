@@ -40,6 +40,7 @@ pub mod push;
 pub mod state;
 pub mod supabase_sync;
 pub mod sync_service;
+pub mod typed_edges;
 pub mod typed_wire;
 
 pub use supabase_sync::{SupabaseSyncConfig, SupabaseSyncService};

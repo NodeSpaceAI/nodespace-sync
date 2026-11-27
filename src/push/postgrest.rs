@@ -428,6 +428,46 @@ pub fn mention_refusal(err: &anyhow::Error) -> Option<MentionRefusal> {
     }
 }
 
+/// What a refused write of a typed edge means (see [`typed_edge_answer`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EdgeAnswer {
+    /// Never sent, on purpose (an AI chat's or a built-in item's edge): nothing is owed and
+    /// nothing is shown.
+    Withheld,
+    /// The workspace's final refusal: recorded and shown to the person, not retried.
+    Refused(String),
+    /// Not final and not a fault: an endpoint is not in the workspace yet, or the local
+    /// store could not classify an endpoint yet. Stays owed; offered on a later pass.
+    Held,
+    /// The workspace is not at the level that takes the edge (or cannot be asked): stays
+    /// owed until it is.
+    NotUpgraded,
+}
+
+/// Classify the error of a typed edge write. `None` is a fault (offline, a 5xx) that the
+/// retry timer should hear about.
+pub fn typed_edge_answer(err: &anyhow::Error) -> Option<EdgeAnswer> {
+    if err.downcast_ref::<ChatWithheld>().is_some()
+        || err.downcast_ref::<BuiltInWithheld>().is_some()
+    {
+        Some(EdgeAnswer::Withheld)
+    } else if err.downcast_ref::<CheckViolation>().is_some() {
+        Some(EdgeAnswer::Refused(
+            "the workspace does not accept this kind of relationship".to_string(),
+        ))
+    } else if err.downcast_ref::<WorkspaceNotUpgraded>().is_some() {
+        Some(EdgeAnswer::NotUpgraded)
+    } else if err.downcast_ref::<FkViolation>().is_some()
+        || err.downcast_ref::<ChatNotClassified>().is_some()
+        || err.downcast_ref::<ChatAwaitingTypedWorkspace>().is_some()
+        || err.downcast_ref::<BuiltInNotClassified>().is_some()
+    {
+        Some(EdgeAnswer::Held)
+    } else {
+        None
+    }
+}
+
 /// A foreign-key violation (`23503`) on a cloud write, carried as a typed error
 /// so callers can recognize it (via `anyhow` downcast), materialize the missing
 /// referenced row, and retry — e.g. a relationship edge racing ahead of its
@@ -873,6 +913,13 @@ impl PostgrestWriter {
     /// cannot be asked all refuse with [`WorkspaceNotUpgraded`]: nothing is sent in another
     /// shape, and the caller retries later like any other failed write.
     async fn require_upgraded(&self, jwt: &str) -> Result<()> {
+        self.require_level(jwt, crate::typed_wire::REQUIRED_LEVEL)
+            .await
+    }
+
+    /// [`Self::require_upgraded`] against `required` (the kinds of edge that need
+    /// [`crate::typed_wire::EDGE_LEVEL`]).
+    async fn require_level(&self, jwt: &str, required: i64) -> Result<()> {
         use crate::typed_wire::Standing;
         let wire = &self.config.typed_wire;
         let decide = |standing: Standing| match standing {
@@ -882,13 +929,13 @@ impl PostgrestWriter {
             }))),
             Standing::Unknown => None,
         };
-        if let Some(decided) = decide(wire.standing()) {
+        if let Some(decided) = decide(wire.standing_at(required)) {
             return decided;
         }
         // Writers that find the answer stale together take turns: the one in front asks, the
         // others find its answer.
         let _turn = wire.probe_turn().await;
-        if let Some(decided) = decide(wire.standing()) {
+        if let Some(decided) = decide(wire.standing_at(required)) {
             return decided;
         }
         if !wire.claim_reprobe() {
@@ -902,7 +949,7 @@ impl PostgrestWriter {
         )
         .await;
         wire.record(&probe, &self.config.schema);
-        decide(wire.standing())
+        decide(wire.standing_at(required))
             .unwrap_or_else(|| Err(anyhow::Error::new(WorkspaceNotUpgraded { level: None })))
     }
 
@@ -1537,6 +1584,44 @@ impl PostgrestWriter {
         )
         .await?;
         self.post_relationship(jwt, edge, "return=minimal, resolution=ignore-duplicates")
+            .await
+    }
+
+    /// DELETE a typed edge by id (see [`Self::upsert_typed_edge`]). A workspace below the
+    /// level that takes typed edges holds none, so the call refuses with
+    /// [`WorkspaceNotUpgraded`] and the removal stays owed. Zero rows → `NotApplied`.
+    pub async fn delete_typed_edge(
+        &self,
+        jwt: &str,
+        id: &str,
+        in_node: &str,
+        out_node: &str,
+    ) -> Result<WriteOutcome> {
+        self.permit_edge(in_node, out_node).await?;
+        self.require_level(jwt, crate::typed_wire::EDGE_LEVEL)
+            .await?;
+        self.delete_relationship(jwt, id, in_node, out_node).await
+    }
+
+    /// UPSERT an edge of a kind other than `has_child`, `member_of` and `mentions` (see
+    /// [`crate::typed_edges`]), with its properties. Sent only to a workspace at
+    /// [`crate::typed_wire::EDGE_LEVEL`] or above: below it (or when the level cannot be
+    /// asked) nothing is sent and the call refuses with [`WorkspaceNotUpgraded`], so the
+    /// edge stays owed. `merge-duplicates`, so a change to the properties of an edge the
+    /// workspace holds lands.
+    pub async fn upsert_typed_edge(&self, jwt: &str, edge: &Value) -> Result<WriteOutcome> {
+        self.permit_edge(
+            edge.get("in_node")
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
+            edge.get("out_node")
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
+        )
+        .await?;
+        self.require_level(jwt, crate::typed_wire::EDGE_LEVEL)
+            .await?;
+        self.post_relationship(jwt, edge, "return=minimal, resolution=merge-duplicates")
             .await
     }
 
@@ -5493,6 +5578,92 @@ mod tests {
             PostgrestConfig::new(base, "anon", "tenant_test"),
             Arc::new(EchoGuard::new()),
         )
+    }
+
+    /// A typed edge goes to a workspace at the edge level with its properties, and the
+    /// request is an upsert that lets a change to the properties land.
+    #[tokio::test]
+    async fn a_typed_edge_is_sent_with_its_properties_at_the_edge_level() {
+        use crate::push::test_server;
+        let script: Arc<test_server::Script> = Arc::new(|_, path| match path {
+            "/rest/v1/relationships" => (201, String::new()),
+            _ => (500, format!("unexpected request: {path}")),
+        });
+        let (base, _seen, requests) = test_server::spawn_recording(script).await;
+        let writer = writer_with_level(base, crate::typed_wire::EDGE_LEVEL);
+        let edge = crate::typed_edges::edge_row("p1", "t1", "tasks", &json!({ "role": "lead" }));
+        let out = writer.upsert_typed_edge("jwt", &edge).await.unwrap();
+        assert!(matches!(out, WriteOutcome::Applied { .. }), "{out:?}");
+        let seen = sent(&requests);
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        let body: Value = serde_json::from_str(&seen[0].1).unwrap();
+        assert_eq!(body["relationship_type"], "tasks");
+        assert_eq!(body["properties"], json!({ "role": "lead" }));
+        let head = requests.lock().unwrap()[0].head.to_lowercase();
+        assert!(head.contains("resolution=merge-duplicates"), "{head}");
+    }
+
+    /// A workspace below the edge level (the level of the release before this one) is sent
+    /// no typed edge: nothing but the level question leaves, and the edge stays owed.
+    #[tokio::test]
+    async fn a_typed_edge_is_not_sent_to_a_workspace_below_the_edge_level() {
+        use crate::push::test_server;
+        let script: Arc<test_server::Script> = Arc::new(|_, path| match path {
+            "/rest/v1/rpc/typed_wire_level" => (200, "3".to_string()),
+            _ => (500, format!("unexpected request: {path}")),
+        });
+        let (base, _seen, requests) = test_server::spawn_recording(script).await;
+        let writer = writer_with_level(base, crate::typed_wire::REQUIRED_LEVEL);
+        let edge = crate::typed_edges::edge_row("p1", "t1", "tasks", &json!({}));
+        let err = writer.upsert_typed_edge("jwt", &edge).await.unwrap_err();
+        assert!(
+            err.downcast_ref::<WorkspaceNotUpgraded>().is_some(),
+            "{err:#}"
+        );
+        assert_eq!(typed_edge_answer(&err), Some(EdgeAnswer::NotUpgraded));
+        assert!(sent(&requests).is_empty(), "{:?}", sent(&requests));
+        // The delete of such an edge is held the same way.
+        let err = writer
+            .delete_typed_edge("jwt", "id", "p1", "t1")
+            .await
+            .unwrap_err();
+        assert!(err.downcast_ref::<WorkspaceNotUpgraded>().is_some());
+        assert!(sent(&requests).is_empty());
+        // The edges the previous release knew still go at the older level.
+        let ok_script: Arc<test_server::Script> = Arc::new(|_, _| (201, String::new()));
+        let (base, _seen, requests) = test_server::spawn_recording(ok_script).await;
+        let writer = writer_with_level(base, crate::typed_wire::REQUIRED_LEVEL);
+        writer
+            .insert_immutable_relationship(
+                "jwt",
+                &json!({ "id": "m", "in_node": "a", "out_node": "b", "relationship_type": "mentions", "properties": {} }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sent(&requests).len(), 1);
+    }
+
+    /// What the workspace answers to a typed edge decides what is owed and what is shown:
+    /// a CHECK refusal is final and shown, a foreign-key answer is held.
+    #[test]
+    fn a_typed_edge_refusal_is_final_and_a_missing_endpoint_is_held() {
+        let check = anyhow::Error::new(CheckViolation {
+            status: 400,
+            body: "{}".into(),
+        });
+        assert!(matches!(
+            typed_edge_answer(&check),
+            Some(EdgeAnswer::Refused(_))
+        ));
+        let fk = anyhow::Error::new(FkViolation {
+            status: 409,
+            body: "{}".into(),
+        });
+        assert_eq!(typed_edge_answer(&fk), Some(EdgeAnswer::Held));
+        assert_eq!(
+            typed_edge_answer(&anyhow::anyhow!("connection reset")),
+            None
+        );
     }
 
     /// A workspace that answers a low level is not asked again within the time an answer is

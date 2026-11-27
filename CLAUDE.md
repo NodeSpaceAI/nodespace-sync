@@ -126,6 +126,34 @@ The daemon composes core through `DaemonExtensions` (`nodespaced-sync/src/sync_s
 - The settings node and its `has_role` edge never leave the device: `nodespace_sync::device_local`
   defines the rule, and every push and pull path asks it.
 
+### Typed edges: every relationship between two nodes syncs (`src/typed_edges.rs`)
+
+Every edge whose two ends the user can read replicates, whatever its kind: the assignee and project of a task
+(a `tasks` edge, the person or project is the source), decision links, `blocks`, `duplicates`, `relates_to` and any
+relationship a person declared. The cloud admits the kind and carries the edge's properties from `typed_wire_level() >= 4`
+(`typed_wire::EDGE_LEVEL`); a workspace at level 3 takes everything else this build writes and none of these, so the edge
+stays owed (recorded `owed`, offered again by the sweep) and nothing is sent. `has_role` and any edge on the settings
+singleton never leave the device. An edge is readable when both ends are readable and grants no access.
+
+- **Row**: `in_node` is the source (core's `from_id`), `out_node` the target, `id` the deterministic `edge_id`, `properties` the
+  edge's properties whole. Sent as an upsert (`merge-duplicates`) so a changed property lands.
+- **Record**: the `typed_edges` table of the sync state keeps each edge's state: `synced` (the workspace holds it; also what
+  resolves an id-only realtime delete, which carries no type), `owed` (made here, not delivered), `refused` (final),
+  `removal_owed` (removed here, delete not delivered). A pull of an edge whose state is `owed` or `removal_owed` is skipped.
+- **Push**: the live path (`deliver_typed_edge`) and `push_unsynced_typed_edges_once` (every local edge of a declared
+  relationship with no record, every `owed` edge, every owed removal) share one delivery. An endpoint not in the cloud
+  yet holds the edge `owed` (the cloud checks access before the foreign key, so an access refusal counts only once both
+  nodes are known to be there). A chat's, a built-in item's and a schema node's edge is never sent.
+- **Refusal**: the cloud's final answer (a CHECK refusal, an access refusal) is recorded `refused` with its reason and
+  shown in the status text (`status_notice`: the parked rows' text and the refused edges' text), once, never retried. An edge
+  this device cannot apply from the workspace (an undeclared relationship, a target of another type) is recorded the same
+  way and the pull cursor passes it.
+- **Pull**: `apply_typed_edge` makes the edge through the Sync-tagged service (so nothing is pushed back) and replaces the
+  properties of one already held. An edge that beats its endpoint waits in the pending-edge buffer (`PendingEdge::Typed`,
+  keyed by kind and ends) and the cursor is held until the node lands.
+- **Deletes**: a local removal is sent by id (live path), or recorded `removal_owed` and sent by the sweep. A cloud removal
+  (realtime, with the full row or the id only) removes the local edge and its record.
+
 ### Which local database a bind uses
 
 A workspace starts from one local database, chosen once by its owner; everyone else gets a copy of it.
@@ -209,15 +237,20 @@ exists anywhere. A person carries no Sync state (the bound person is recorded in
   declared when one clashes. A relationship this device defines differently is only logged: no row depends on it. A
   definition of more than 32 entries or 16 KiB is refused (the row parks, named). The parked row's reason is `declaration: ...` (field unnamed, so the one-minute tick does not retry it; session start and schema events do)
   and the pill says "... is defined differently here and on another device; nothing was changed. Make the two definitions
-  the same, or remove one." A field removed on one device is not removed elsewhere. A custom edge never leaves a device (the
-  tenant table accepts only `has_child`, `member_of`, `mentions`), so only the declaration of a relationship travels. A row
-  sent without a definition parks as below. Adding a key to the wire row is checked against the previous
+  the same, or remove one." A field removed on one device is not removed elsewhere. The edge between two nodes
+  that carries such a relationship replicates (see "Typed edges" below), so the declaration travels with a node row and the
+  edge as its own row. A row sent without a definition parks as below. Adding a key to the wire row is checked against the previous
   released build before it ships: `bun run check:previous-release` makes a throwaway worktree of the previous release (the
   highest version published in the releases repository that is not newer than `app/Cargo.toml`), appends
   `scripts/previous-release-compat/*.rs` to its tests, and feeds it the rows in `nodespaced-sync/tests/fixtures/next_build_rows.json`
   (each with a baseline: the same row without the new data; edges too) through its batched and single-row apply and a replay,
   and the declarations in `next_build_schema.json` (state fields, the settings schema, the wire level) through its bind. It
-  fails when the new data makes the old build park a row, show a Problem status or a different status text, halt, or store a
+  An edge case records the outcome expected of the previous release (`expect`: `applied`, or `ignored_by_old_build` for a kind
+  it does not know and drops without a park or a status), is read back from the store by a generic relationship query, may
+  have a baseline of another kind, edits both ends on the old device afterwards, and asks the previous release's push path
+  whether it would send the kind (`push_harness.rs`, appended to `src/push/supabase.rs`). A new kind is recorded as ignored,
+  never left to compare equal to its baseline. The run prints the commit it resolved the previous release to.
+  It fails when the new data makes the old build park a row, show a Problem status or a different status text, halt, or store a
   node that no longer fingerprints equal, or when either build refuses the other's database, and prints a table that goes into
   the release notes. Both fixtures are rewritten from the writer by tests that fail on drift (`UPDATE_FIXTURE=1`): add a case
   for every new kind of row, edge or declaration. A failure is a known break to declare or a writer to change, never a shim to

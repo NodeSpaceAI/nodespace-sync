@@ -363,8 +363,11 @@
       "sync_seq": 20
     },
     "declare_text_peerfield_first": false,
+    "expect": "applied",
+    "in_type": "text",
     "kind": "edge",
     "label": "has_child_edge_with_order_and_moved_at",
+    "out_type": "text",
     "row": {
       "id": "00000000-0000-4000-8000-0000000e0001",
       "in_node": "00000000-0000-4000-8000-0000000f0001",
@@ -389,8 +392,11 @@
       "sync_seq": 20
     },
     "declare_text_peerfield_first": false,
+    "expect": "applied",
+    "in_type": "text",
     "kind": "edge",
     "label": "has_child_edge_with_order",
+    "out_type": "text",
     "row": {
       "id": "00000000-0000-4000-8000-0000000e0001",
       "in_node": "00000000-0000-4000-8000-0000000f0001",
@@ -412,8 +418,11 @@
       "sync_seq": 20
     },
     "declare_text_peerfield_first": false,
+    "expect": "applied",
+    "in_type": "collection",
     "kind": "edge",
     "label": "member_of_edge_with_permission",
+    "out_type": "text",
     "row": {
       "id": "00000000-0000-4000-8000-0000000e0001",
       "in_node": "00000000-0000-4000-8000-0000000f0001",
@@ -437,14 +446,342 @@
       "sync_seq": 20
     },
     "declare_text_peerfield_first": false,
+    "expect": "applied",
+    "in_type": "text",
     "kind": "edge",
     "label": "mentions_edge",
+    "out_type": "text",
     "row": {
       "id": "00000000-0000-4000-8000-0000000e0001",
       "in_node": "00000000-0000-4000-8000-0000000f0001",
       "out_node": "00000000-0000-4000-8000-0000000f0002",
       "properties": {},
       "relationship_type": "mentions",
+      "sync_seq": 20
+    },
+    "source_content": "see [t](nodespace://{target})"
+  },
+  {
+    "baseline_row": {
+      "id": "00000000-0000-4000-8000-0000000e0001",
+      "in_node": "00000000-0000-4000-8000-0000000f0001",
+      "out_node": "00000000-0000-4000-8000-0000000f0002",
+      "properties": {
+        "order": 1.0
+      },
+      "relationship_type": "has_child",
+      "sync_seq": 20
+    },
+    "declare_text_peerfield_first": false,
+    "expect": "ignored_by_old_build",
+    "in_type": "text",
+    "kind": "edge",
+    "label": "tasks_edge_assignee_or_project",
+    "out_type": "text",
+    "row": {
+      "id": "f1368a05-ffd4-5d3d-b30c-b85bb744917a",
+      "in_node": "00000000-0000-4000-8000-0000000f0001",
+      "out_node": "00000000-0000-4000-8000-0000000f0002",
+      "properties": {},
+      "relationship_type": "tasks",
+      "sync_seq": 20
+    }
+  },
+  {
+    "baseline_row": {
+      "id": "00000000-0000-4000-8000-0000000e0001",
+      "in_node": "00000000-0000-4000-8000-0000000f0001",
+      "out_node": "00000000-0000-4000-8000-0000000f0002",
+      "properties": {
+        "order": 1.0
+      },
+      "relationship_type": "has_child",
+      "sync_seq": 20
+    },
+    "declare_text_peerfield_first": false,
+    "expect": "ignored_by_old_build",
+    "in_type": "text",
+    "kind": "edge",
+    "label": "tasks_edge_assignee_or_project_with_properties",
+    "out_type": "text",
+    "row": {
+      "id": "f1368a05-ffd4-5d3d-b30c-b85bb744917a",
+      "in_node": "00000000-0000-4000-8000-0000000f0001",
+      "out_node": "00000000-0000-4000-8000-0000000f0002",
+      "properties": {
+        "role": "lead"
+      },
+      "relationship_type": "tasks",
+      "sync_seq": 20
+    }
+  },
+  {
+    "baseline_row": {
+      "id": "00000000-0000-4000-8000-0000000e0001",
+      "in_node": "00000000-0000-4000-8000-0000000f0001",
+      "out_node": "00000000-0000-4000-8000-0000000f0002",
+      "properties": {
+        "order": 1.0
+      },
+      "relationship_type": "has_child",
+      "sync_seq": 20
+    },
+    "declare_text_peerfield_first": false,
+    "expect": "ignored_by_old_build",
+    "in_type": "text",
+    "kind": "edge",
+    "label": "decisions_edge",
+    "out_type": "text",
+    "row": {
+      "id": "9ce0af96-9a9a-5061-98f6-e4b5352a4188",
+      "in_node": "00000000-0000-4000-8000-0000000f0001",
+      "out_node": "00000000-0000-4000-8000-0000000f0002",
+      "properties": {},
+      "relationship_type": "decisions",
+      "sync_seq": 20
+    }
+  },
+  {
+    "baseline_row": {
+      "id": "00000000-0000-4000-8000-0000000e0001",
+      "in_node": "00000000-0000-4000-8000-0000000f0001",
+      "out_node": "00000000-0000-4000-8000-0000000f0002",
+      "properties": {
+        "order": 1.0
+      },
+      "relationship_type": "has_child",
+      "sync_seq": 20
+    },
+    "declare_text_peerfield_first": false,
+    "expect": "ignored_by_old_build",
+    "in_type": "text",
+    "kind": "edge",
+    "label": "decisions_edge_with_properties",
+    "out_type": "text",
+    "row": {
+      "id": "9ce0af96-9a9a-5061-98f6-e4b5352a4188",
+      "in_node": "00000000-0000-4000-8000-0000000f0001",
+      "out_node": "00000000-0000-4000-8000-0000000f0002",
+      "properties": {
+        "note": "n"
+      },
+      "relationship_type": "decisions",
+      "sync_seq": 20
+    }
+  },
+  {
+    "baseline_row": {
+      "id": "00000000-0000-4000-8000-0000000e0001",
+      "in_node": "00000000-0000-4000-8000-0000000f0001",
+      "out_node": "00000000-0000-4000-8000-0000000f0002",
+      "properties": {
+        "order": 1.0
+      },
+      "relationship_type": "has_child",
+      "sync_seq": 20
+    },
+    "declare_text_peerfield_first": false,
+    "expect": "ignored_by_old_build",
+    "in_type": "text",
+    "kind": "edge",
+    "label": "blocks_edge",
+    "out_type": "text",
+    "row": {
+      "id": "68e84e37-d721-5ee4-9418-09695a0b1c4e",
+      "in_node": "00000000-0000-4000-8000-0000000f0001",
+      "out_node": "00000000-0000-4000-8000-0000000f0002",
+      "properties": {},
+      "relationship_type": "blocks",
+      "sync_seq": 20
+    }
+  },
+  {
+    "baseline_row": {
+      "id": "00000000-0000-4000-8000-0000000e0001",
+      "in_node": "00000000-0000-4000-8000-0000000f0001",
+      "out_node": "00000000-0000-4000-8000-0000000f0002",
+      "properties": {
+        "order": 1.0
+      },
+      "relationship_type": "has_child",
+      "sync_seq": 20
+    },
+    "declare_text_peerfield_first": false,
+    "expect": "ignored_by_old_build",
+    "in_type": "text",
+    "kind": "edge",
+    "label": "blocks_edge_with_properties",
+    "out_type": "text",
+    "row": {
+      "id": "68e84e37-d721-5ee4-9418-09695a0b1c4e",
+      "in_node": "00000000-0000-4000-8000-0000000f0001",
+      "out_node": "00000000-0000-4000-8000-0000000f0002",
+      "properties": {
+        "why": "api"
+      },
+      "relationship_type": "blocks",
+      "sync_seq": 20
+    }
+  },
+  {
+    "baseline_row": {
+      "id": "00000000-0000-4000-8000-0000000e0001",
+      "in_node": "00000000-0000-4000-8000-0000000f0001",
+      "out_node": "00000000-0000-4000-8000-0000000f0002",
+      "properties": {
+        "order": 1.0
+      },
+      "relationship_type": "has_child",
+      "sync_seq": 20
+    },
+    "declare_text_peerfield_first": false,
+    "expect": "ignored_by_old_build",
+    "in_type": "text",
+    "kind": "edge",
+    "label": "duplicates_edge",
+    "out_type": "text",
+    "row": {
+      "id": "3df914cc-c4cc-5f1c-9b29-dd10995b9c68",
+      "in_node": "00000000-0000-4000-8000-0000000f0001",
+      "out_node": "00000000-0000-4000-8000-0000000f0002",
+      "properties": {},
+      "relationship_type": "duplicates",
+      "sync_seq": 20
+    }
+  },
+  {
+    "baseline_row": {
+      "id": "00000000-0000-4000-8000-0000000e0001",
+      "in_node": "00000000-0000-4000-8000-0000000f0001",
+      "out_node": "00000000-0000-4000-8000-0000000f0002",
+      "properties": {
+        "order": 1.0
+      },
+      "relationship_type": "has_child",
+      "sync_seq": 20
+    },
+    "declare_text_peerfield_first": false,
+    "expect": "ignored_by_old_build",
+    "in_type": "text",
+    "kind": "edge",
+    "label": "duplicates_edge_with_properties",
+    "out_type": "text",
+    "row": {
+      "id": "3df914cc-c4cc-5f1c-9b29-dd10995b9c68",
+      "in_node": "00000000-0000-4000-8000-0000000f0001",
+      "out_node": "00000000-0000-4000-8000-0000000f0002",
+      "properties": {
+        "why": "same"
+      },
+      "relationship_type": "duplicates",
+      "sync_seq": 20
+    }
+  },
+  {
+    "baseline_row": {
+      "id": "00000000-0000-4000-8000-0000000e0001",
+      "in_node": "00000000-0000-4000-8000-0000000f0001",
+      "out_node": "00000000-0000-4000-8000-0000000f0002",
+      "properties": {
+        "order": 1.0
+      },
+      "relationship_type": "has_child",
+      "sync_seq": 20
+    },
+    "declare_text_peerfield_first": false,
+    "expect": "ignored_by_old_build",
+    "in_type": "text",
+    "kind": "edge",
+    "label": "relates_to_edge",
+    "out_type": "text",
+    "row": {
+      "id": "fb9479ae-4264-5f1b-b399-d89dd2985f2b",
+      "in_node": "00000000-0000-4000-8000-0000000f0001",
+      "out_node": "00000000-0000-4000-8000-0000000f0002",
+      "properties": {},
+      "relationship_type": "relates_to",
+      "sync_seq": 20
+    }
+  },
+  {
+    "baseline_row": {
+      "id": "00000000-0000-4000-8000-0000000e0001",
+      "in_node": "00000000-0000-4000-8000-0000000f0001",
+      "out_node": "00000000-0000-4000-8000-0000000f0002",
+      "properties": {
+        "order": 1.0
+      },
+      "relationship_type": "has_child",
+      "sync_seq": 20
+    },
+    "declare_text_peerfield_first": false,
+    "expect": "ignored_by_old_build",
+    "in_type": "text",
+    "kind": "edge",
+    "label": "relates_to_edge_with_properties",
+    "out_type": "text",
+    "row": {
+      "id": "fb9479ae-4264-5f1b-b399-d89dd2985f2b",
+      "in_node": "00000000-0000-4000-8000-0000000f0001",
+      "out_node": "00000000-0000-4000-8000-0000000f0002",
+      "properties": {
+        "note": "n"
+      },
+      "relationship_type": "relates_to",
+      "sync_seq": 20
+    }
+  },
+  {
+    "baseline_row": {
+      "id": "00000000-0000-4000-8000-0000000e0001",
+      "in_node": "00000000-0000-4000-8000-0000000f0001",
+      "out_node": "00000000-0000-4000-8000-0000000f0002",
+      "properties": {
+        "order": 1.0
+      },
+      "relationship_type": "has_child",
+      "sync_seq": 20
+    },
+    "declare_text_peerfield_first": false,
+    "expect": "ignored_by_old_build",
+    "in_type": "text",
+    "kind": "edge",
+    "label": "user_declared_edge",
+    "out_type": "text",
+    "row": {
+      "id": "e80d7b54-0edc-5ce3-bdab-2bc0da71df39",
+      "in_node": "00000000-0000-4000-8000-0000000f0001",
+      "out_node": "00000000-0000-4000-8000-0000000f0002",
+      "properties": {},
+      "relationship_type": "described_by",
+      "sync_seq": 20
+    }
+  },
+  {
+    "baseline_row": {
+      "id": "00000000-0000-4000-8000-0000000e0001",
+      "in_node": "00000000-0000-4000-8000-0000000f0001",
+      "out_node": "00000000-0000-4000-8000-0000000f0002",
+      "properties": {
+        "order": 1.0
+      },
+      "relationship_type": "has_child",
+      "sync_seq": 20
+    },
+    "declare_text_peerfield_first": false,
+    "expect": "ignored_by_old_build",
+    "in_type": "text",
+    "kind": "edge",
+    "label": "user_declared_edge_with_properties",
+    "out_type": "text",
+    "row": {
+      "id": "e80d7b54-0edc-5ce3-bdab-2bc0da71df39",
+      "in_node": "00000000-0000-4000-8000-0000000f0001",
+      "out_node": "00000000-0000-4000-8000-0000000f0002",
+      "properties": {
+        "p": 1
+      },
+      "relationship_type": "described_by",
       "sync_seq": 20
     }
   }

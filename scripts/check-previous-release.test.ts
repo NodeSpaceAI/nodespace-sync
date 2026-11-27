@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import {
-  appendToTestsModule, failed, judge, parseFacts, parseSchemaFact, previousVersion, renderTable, violations, type Fact,
+  appendToTestsModule, failed, judge, packageVersion, parseFacts, parsePushFacts, parseSchemaFact, previousVersion, renderTable, violations, type Fact,
 } from "./lib/previous-release";
 
 const fact = (over: Partial<Fact> = {}): Fact => ({
@@ -31,6 +31,49 @@ describe("violations", () => {
     expect(violations(fact({ replay_halted: true }), base)).toContain("a replay of the row halts");
     expect(violations(fact({ applied: false }), base)).toContain("the row is not applied");
     expect(violations(fact({ fingerprint_equal: false }), base)).toContain("the stored node does not re-fingerprint equal to the row");
+  });
+});
+
+describe("edge cases", () => {
+  const edge = (over: Partial<Fact> = {}): Fact => fact({ kind: "edge", expect: "ignored_by_old_build", applied: false, fingerprint_equal: undefined, after_edit_applied: false, after_edit_end_props: [{}, {}], ...over });
+  const base = (over: Partial<Fact> = {}): Fact => edge({ variant: "baseline", expect: "applied", applied: true, after_edit_applied: true, ...over });
+  test("a kind the old build drops passes only when it is recorded as ignored", () => {
+    expect(violations(edge(), base())).toEqual([]);
+  });
+  test("a drop that was recorded as applied fails: it cannot pass by matching its baseline", () => {
+    expect(violations(edge({ expect: "applied" }), base()).join("|")).toContain("not applied");
+  });
+  test("an edge the old build now applies fails until the new outcome is recorded", () => {
+    expect(violations(edge({ applied: true, after_edit_applied: true }), base()).join("|")).toContain("now applies this kind");
+  });
+  test("an edge case without an expectation, and an unknown readback, fail", () => {
+    expect(violations(edge({ expect: undefined }), base()).join("|")).toContain("no expected outcome");
+    expect(violations(edge({ applied: null }), base()).join("|")).toContain("now applies this kind");
+  });
+  test("a local edit that changes the edge, or the pushed ends, fails", () => {
+    expect(violations(edge({ after_edit_applied: true }), base()).join("|")).toContain("local edit");
+    expect(violations(edge({ after_edit_end_props: [{ x: 1 }, {}] }), base()).join("|")).toContain("pushes of the two ends");
+  });
+  test("a previous release that would push the kind fails, and a missing push result fails closed", () => {
+    const facts = [false, true].flatMap((per_row) => [edge({ case: "k", per_row }), base({ case: "k", per_row })]);
+    expect(judge(facts, ["k"], [{ case: "k", kind: "tasks", builds_a_row: false }]).every((r) => r.verdict === "pass")).toBe(true);
+    expect(judge(facts, ["k"], [{ case: "k", kind: "tasks", builds_a_row: true }]).some((r) => r.verdict === "FAIL")).toBe(true);
+    expect(judge(facts, ["k"], []).some((r) => r.verdict === "FAIL")).toBe(true);
+  });
+  test("push facts are read out of cargo's noise", () => {
+    expect(parsePushFacts('running\nCOMPAT_PUSH {"case":"k","kind":"tasks","builds_a_row":false}\n')).toEqual([{ case: "k", kind: "tasks", builds_a_row: false }]);
+  });
+});
+
+describe("packageVersion", () => {
+  test("reads the version of the package table only", () => {
+    expect(packageVersion('[package]\nname = "x"\nversion = "0.1.9"\n\n[dependencies]\nfoo = { version = "9.9.9" }\n')).toBe("0.1.9");
+    expect(packageVersion('[dependencies]\nversion = "1.2.3"\n[package]\nname = "x"\nversion = "0.1.9"\n')).toBe("0.1.9");
+  });
+  test("a version that is not x.y.z, or none in the package table, is none", () => {
+    expect(packageVersion('[package]\nversion = "0.1"\n')).toBeNull();
+    expect(packageVersion('[package]\nversion = "0.1.9-rc1"\n')).toBeNull();
+    expect(packageVersion('[package]\nname = "x"\n[dependencies]\nversion = "1.2.3"\n')).toBeNull();
   });
 });
 
