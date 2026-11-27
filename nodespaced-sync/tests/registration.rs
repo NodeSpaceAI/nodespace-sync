@@ -35,6 +35,19 @@ const LOCK_NAME: &str = if cfg!(debug_assertions) {
     "daemon.lock"
 };
 
+/// The line the daemon logs right after it binds its socket and before it serves it. A daemon
+/// has installed its signal handlers well before this line, so once it is in the log a stop is
+/// a deliberate stop; a successful connect alone proves nothing (see [`SPAWN_AND_BIND`]).
+const SERVING_LINE: &str = "CloudSyncService on UDS";
+
+/// Held while a test creates a socket of its own, and while any test spawns a daemon. On macOS
+/// a socket is made and then marked close-on-exec in two steps, so a daemon forked by another
+/// test thread in between inherits the listening socket and keeps it open after the test drops
+/// it: the stale socket then still accepts connections, a connect to it succeeds before the
+/// daemon under test has logged anything, and the stop signal that follows kills a daemon that
+/// has not installed its handlers yet (exit by SIGTERM, empty log).
+static SPAWN_AND_BIND: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 struct Home {
     dir: tempfile::TempDir,
 }
@@ -89,6 +102,7 @@ impl Home {
     ) -> Daemon {
         let mut command = self.command(name);
         configure(&mut command);
+        let _spawning = SPAWN_AND_BIND.lock().unwrap_or_else(|p| p.into_inner());
         Daemon {
             child: command.spawn().expect("spawn nodespaced"),
             log: self.log(name),
@@ -114,9 +128,22 @@ impl Daemon {
 
     /// Waits until `socket` accepts a connection. Fails if the daemon exits first.
     fn wait_serving(&mut self, socket: &Path) {
+        self.wait_until_serving(socket, false);
+    }
+
+    /// [`Self::wait_serving`] for a daemon whose output is this test's log file: also waits for
+    /// the daemon to log that it serves the socket, so a connection that something else accepts
+    /// (a socket another process still holds open) is not taken for the daemon.
+    fn wait_serving_logged(&mut self, socket: &Path) {
+        self.wait_until_serving(socket, true);
+    }
+
+    fn wait_until_serving(&mut self, socket: &Path, logged: bool) {
         let deadline = Instant::now() + STARTUP_TIMEOUT;
         loop {
-            if UnixStream::connect(socket).is_ok() {
+            if (!logged || self.log_text().contains(SERVING_LINE))
+                && UnixStream::connect(socket).is_ok()
+            {
                 return;
             }
             if let Some(status) = self.child.try_wait().expect("poll daemon") {
@@ -149,6 +176,17 @@ impl Daemon {
             );
             std::thread::sleep(Duration::from_millis(50));
         }
+    }
+
+    /// A deliberate stop that must end the daemon cleanly: asserts the exit status and, when it
+    /// is not a success, says how the daemon ended and what it logged.
+    fn terminate_cleanly(&mut self) {
+        let status = self.terminate();
+        assert!(
+            status.success(),
+            "the daemon did not stop cleanly: {status}; log: {}",
+            self.log_text()
+        );
     }
 
     /// A deliberate stop, as launchd or the installer does it.
@@ -211,7 +249,7 @@ fn the_socket_override_is_honoured_and_the_lock_follows_it() {
 
     assert!(home.dir.path().join("o.lock").exists());
     assert!(!home.state().join(SOCKET_NAME).exists());
-    assert!(daemon.terminate().success());
+    daemon.terminate_cleanly();
 }
 
 /// A second daemon on a socket a peer serves leaves it alone and exits 0.
@@ -368,9 +406,9 @@ fn a_stop_signal_removes_the_socket() {
     let home = Home::new();
     let socket = home.state().join(SOCKET_NAME);
     let mut daemon = home.spawn("stop");
-    daemon.wait_serving(&socket);
+    daemon.wait_serving_logged(&socket);
 
-    assert!(daemon.terminate().success());
+    daemon.terminate_cleanly();
 
     assert!(
         !socket.exists(),
@@ -386,13 +424,16 @@ fn a_start_over_a_stale_socket_serves() {
     let home = Home::new();
     std::fs::create_dir_all(home.state()).unwrap();
     let socket = home.state().join(SOCKET_NAME);
-    drop(UnixListener::bind(&socket).unwrap());
+    {
+        let _binding = SPAWN_AND_BIND.lock().unwrap_or_else(|p| p.into_inner());
+        drop(UnixListener::bind(&socket).unwrap());
+    }
     assert!(socket.exists(), "a dropped listener leaves its file behind");
 
     let mut daemon = home.spawn("stale");
-    daemon.wait_serving(&socket);
+    daemon.wait_serving_logged(&socket);
 
-    assert!(daemon.terminate().success());
+    daemon.terminate_cleanly();
 }
 
 /// The log the daemon opens itself under the installer's LaunchAgent, which names
@@ -441,7 +482,7 @@ fn with_null_stdio_the_daemon_writes_its_own_log() {
     assert_eq!(mode(&home.state().join("logs")), 0o700);
     assert_eq!(mode(&daemon.log), 0o600);
 
-    assert!(daemon.terminate().success());
+    daemon.terminate_cleanly();
 }
 
 /// Stdio that is a file (as a service manager with a log path gives it) or a pipe
@@ -456,7 +497,7 @@ fn stdio_on_a_file_or_a_pipe_is_left_alone() {
     let mut on_file = home.spawn("file");
     on_file.wait_serving(&home.state().join(SOCKET_NAME));
     assert!(on_file.log_text().contains("nodespaced: starting"));
-    assert!(on_file.terminate().success());
+    on_file.terminate_cleanly();
     assert_own_log_is_only_the_note(&home, "a daemon logging to a file does not write its own");
 
     let home = Home::new();
@@ -477,7 +518,7 @@ fn stdio_on_a_file_or_a_pipe_is_left_alone() {
         log: own_log(&home),
     };
     on_pipe.wait_serving(&home.state().join(SOCKET_NAME));
-    assert!(on_pipe.terminate().success());
+    on_pipe.terminate_cleanly();
     let piped = stdout.join().unwrap() + &stderr.join().unwrap();
 
     assert!(piped.contains("nodespaced: starting"), "piped: {piped}");
@@ -528,7 +569,7 @@ fn one_null_stdio_fd_is_not_enough() {
             log: home.log("half"),
         };
         daemon.wait_serving(&home.state().join(SOCKET_NAME));
-        assert!(daemon.terminate().success());
+        daemon.terminate_cleanly();
 
         assert_own_log_is_only_the_note(&home, &format!("{null_fd} alone on /dev/null"));
     }
