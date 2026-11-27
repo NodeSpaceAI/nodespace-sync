@@ -1678,7 +1678,7 @@ impl PostgrestWriter {
     /// Is an end of the edge a schema node (a relationship declaration is stored as an edge
     /// between schema nodes, and schemas stay on the device)? Judged from the local store; an
     /// unreadable end is not one. Always false for a writer without a local store.
-    pub async fn touches_schema_node(&self, in_node: &str, out_node: &str) -> bool {
+    pub(crate) async fn touches_schema_node(&self, in_node: &str, out_node: &str) -> bool {
         let Some(ns) = self.built_in_gate.store() else {
             return false;
         };
