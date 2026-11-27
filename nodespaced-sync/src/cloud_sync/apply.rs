@@ -18368,7 +18368,9 @@ mod tests {
                     .unwrap();
             }
             let mut row = serde_json::json!({
-                "id": id, "node_type": node_type, "content": "c", "lifecycle_status": "active",
+                "id": id, "node_type": node_type,
+                "content": if node_type == "person" { "" } else { "c" },
+                "lifecycle_status": "active",
                 "properties": props, "version": 1,
                 "modified_at": "2099-01-01T00:00:00+00:00", "sync_seq": seq,
             });
@@ -18382,40 +18384,80 @@ mod tests {
             row
         }
         let text_field = serde_json::json!({ "name": "peerfield", "type": "text" });
+        let rel = |name: &str| {
+            serde_json::json!({ "schema_id": "text", "add_relationships": [{
+                "name": name, "targetType": "text", "direction": "out", "cardinality": "many",
+                "reverseName": "reverse", "reverseCardinality": "many" }] })
+        };
+        // A node case carries its baseline: the same row without the data this build added
+        // (no custom bucket, no definition). An edge case carries the edge without its extra
+        // properties. A case with no baseline is a baseline itself.
+        let node_case = |label: &str, declared_first: bool, row: serde_json::Value| {
+            let mut baseline = row.clone();
+            baseline["properties"] = serde_json::json!({});
+            serde_json::json!({ "label": label, "kind": "node",
+                "declare_text_peerfield_first": declared_first, "row": row, "baseline_row": baseline })
+        };
+        // A row whose shape this build did not change (a person, a private collection, which
+        // another device never applies): its baseline is the row itself, so the case records
+        // that the previous release treats it the same way.
+        let unchanged_case = |label: &str, row: serde_json::Value| {
+            serde_json::json!({ "label": label, "kind": "node",
+                "declare_text_peerfield_first": false, "row": row.clone(), "baseline_row": row })
+        };
+        let edge_case = |label: &str,
+                         kind: &str,
+                         props: serde_json::Value,
+                         base: serde_json::Value| {
+            let edge = |props: serde_json::Value| {
+                serde_json::json!({
+                "id": "00000000-0000-4000-8000-0000000e0001",
+                "in_node": "00000000-0000-4000-8000-0000000f0001",
+                "out_node": "00000000-0000-4000-8000-0000000f0002",
+                "relationship_type": kind, "properties": props, "sync_seq": 20 })
+            };
+            serde_json::json!({ "label": label, "kind": "edge", "declare_text_peerfield_first": false,
+                "row": edge(props), "baseline_row": edge(base) })
+        };
         let cases = serde_json::json!([
-            { "label": "enum_field_on_decision_undeclared_on_the_old_device",
-              "declare_text_peerfield_first": false,
-              "row": wire_row("00000000-0000-4000-8000-0000000000b1", "decision",
+            node_case("enum_field_on_decision_undeclared_on_the_old_device", false,
+                wire_row("00000000-0000-4000-8000-0000000000b1", "decision",
                     serde_json::json!({ "decision": { "work_status": "open" } }),
-                    vec![serde_json::json!({ "schema_id": "decision", "add_fields": [work_status("enum")] })], 5).await },
-            { "label": "text_field_declared_on_the_old_device",
-              "declare_text_peerfield_first": true,
-              "row": wire_row("00000000-0000-4000-8000-0000000000b2", "text",
+                    vec![serde_json::json!({ "schema_id": "decision", "add_fields": [work_status("enum")] })], 5).await),
+            node_case("text_field_declared_on_the_old_device", true,
+                wire_row("00000000-0000-4000-8000-0000000000b2", "text",
                     serde_json::json!({ "text": { "peerfield": "v" } }),
-                    vec![serde_json::json!({ "schema_id": "text", "add_fields": [text_field.clone()] })], 6).await },
-            { "label": "text_field_undeclared_on_the_old_device",
-              "declare_text_peerfield_first": false,
-              "row": wire_row("00000000-0000-4000-8000-0000000000b3", "text",
+                    vec![serde_json::json!({ "schema_id": "text", "add_fields": [text_field.clone()] })], 6).await),
+            node_case("text_field_undeclared_on_the_old_device", false,
+                wire_row("00000000-0000-4000-8000-0000000000b3", "text",
                     serde_json::json!({ "text": { "peerfield": "v" } }),
-                    vec![serde_json::json!({ "schema_id": "text", "add_fields": [text_field.clone()] })], 7).await },
-            { "label": "baseline_no_own_bucket_no_definition",
-              "declare_text_peerfield_first": false,
-              "row": wire_row("00000000-0000-4000-8000-0000000000b6", "text",
-                    serde_json::json!({}), vec![], 10).await },
-            { "label": "no_own_bucket_relationship_only",
-              "declare_text_peerfield_first": false,
-              "row": wire_row("00000000-0000-4000-8000-0000000000b5", "text",
-                    serde_json::json!({}),
-                    vec![serde_json::json!({ "schema_id": "text", "add_relationships": [{
-                        "name": "described_by", "targetType": "text", "direction": "out", "cardinality": "many",
-                        "reverseName": "describes", "reverseCardinality": "many" }] })], 9).await },
-            { "label": "relationship_only",
-              "declare_text_peerfield_first": false,
-              "row": wire_row("00000000-0000-4000-8000-0000000000b4", "text",
-                    serde_json::json!({ "text": {} }),
-                    vec![serde_json::json!({ "schema_id": "text", "add_relationships": [{
-                        "name": "described_by", "targetType": "text", "direction": "out", "cardinality": "many",
-                        "reverseName": "describes", "reverseCardinality": "many" }] })], 8).await },
+                    vec![serde_json::json!({ "schema_id": "text", "add_fields": [text_field.clone()] })], 7).await),
+            node_case("relationship_only_with_own_bucket", false,
+                wire_row("00000000-0000-4000-8000-0000000000b4", "text",
+                    serde_json::json!({ "text": {} }), vec![rel("described_by")], 8).await),
+            node_case("relationship_only_no_own_bucket", false,
+                wire_row("00000000-0000-4000-8000-0000000000b5", "text",
+                    serde_json::json!({}), vec![rel("described_by")], 9).await),
+            node_case("plain_text_node", false,
+                wire_row("00000000-0000-4000-8000-0000000000b6", "text",
+                    serde_json::json!({}), vec![], 10).await),
+            node_case("plain_task_node_with_core_field", false,
+                wire_row("00000000-0000-4000-8000-0000000000b7", "task",
+                    serde_json::json!({ "task": { "status": "open" } }), vec![], 11).await),
+            unchanged_case("plain_person_node",
+                wire_row("00000000-0000-4000-8000-0000000000b8", "person",
+                    serde_json::json!({ "person": { "first_name": "Ada" } }), vec![], 12).await),
+            unchanged_case("private_collection_row_is_skipped",
+                wire_row("00000000-0000-4000-8000-0000000000b9", "collection",
+                    serde_json::json!({ "collection": { "owner_person_id": "00000000-0000-4000-8000-0000000000b8" } }), vec![], 13).await),
+            edge_case("has_child_edge_with_order_and_moved_at", "has_child",
+                serde_json::json!({ "order": 1.5, "moved_at": "2099-01-01T00:00:00+00:00" }),
+                serde_json::json!({ "order": 1.5 })),
+            edge_case("has_child_edge_with_order", "has_child",
+                serde_json::json!({ "order": 1.5 }), serde_json::json!({ "order": 1.5 })),
+            edge_case("member_of_edge_with_permission", "member_of",
+                serde_json::json!({ "sync": { "permission": "modify" } }), serde_json::json!({})),
+            edge_case("mentions_edge", "mentions", serde_json::json!({}), serde_json::json!({})),
         ]);
         let path = format!(
             "{}/tests/fixtures/next_build_rows.json",

@@ -211,9 +211,17 @@ exists anywhere. A person carries no Sync state (the bound person is recorded in
   and the pill says "... is defined differently here and on another device; nothing was changed. Make the two definitions
   the same, or remove one." A field removed on one device is not removed elsewhere. A custom edge never leaves a device (the
   tenant table accepts only `has_child`, `member_of`, `mentions`), so only the declaration of a relationship travels. A row
-  sent without a definition parks as below. Adding a key to the wire row must be checked against the previous released
-  build's apply code before it ships: `bun run scripts/previous-release-compat.ts <previous-ref>` feeds the rows in
-  `nodespaced-sync/tests/fixtures/next_build_rows.json` (kept in step with the writer by a test) to that release's apply code.
+  sent without a definition parks as below. Adding a key to the wire row is checked against the previous
+  released build before it ships: `bun run check:previous-release` makes a throwaway worktree of the previous release (the
+  highest version published in the releases repository that is not newer than `app/Cargo.toml`), appends
+  `scripts/previous-release-compat/*.rs` to its tests, and feeds it the rows in `nodespaced-sync/tests/fixtures/next_build_rows.json`
+  (each with a baseline: the same row without the new data; edges too) through its batched and single-row apply and a replay,
+  and the declarations in `next_build_schema.json` (state fields, the settings schema, the wire level) through its bind. It
+  fails when the new data makes the old build park a row, show a Problem status or a different status text, halt, or store a
+  node that no longer fingerprints equal, or when either build refuses the other's database, and prints a table that goes into
+  the release notes. Both fixtures are rewritten from the writer by tests that fail on drift (`UPDATE_FIXTURE=1`): add a case
+  for every new kind of row, edge or declaration. A failure is a known break to declare or a writer to change, never a shim to
+  pass the gate. It is a step of the release checklist, run before the version-bump PR merges.
   A definition an older build re-sends unchanged after the field was removed and redefined here is stale: a device that redefined
   the field reads it as a clash until the next send by a current build replaces it.
 - **A pulled row core refuses for an undeclared key** (a peer's custom field; schemas are device-only) is parked,

@@ -141,7 +141,7 @@ fn failure(context: &str, error: impl std::fmt::Display) -> NodeServiceError {
 }
 
 /// The schema of `sync-database-settings`, as `create_schema` takes it.
-fn schema_params() -> Value {
+pub(crate) fn schema_params() -> Value {
     let field = |name: &str, field_type: &str| json!({ "name": name, "type": field_type, "protection": "user", "indexed": false });
     json!({
         "name": SYNC_SETTINGS_TYPE,

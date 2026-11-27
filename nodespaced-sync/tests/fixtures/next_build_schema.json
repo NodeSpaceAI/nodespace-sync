@@ -1,0 +1,58 @@
+{
+  "required_wire_level": 3,
+  "settings_schema": {
+    "extends": "database-settings",
+    "fields": [
+      {
+        "indexed": false,
+        "name": "sync_enabled",
+        "protection": "user",
+        "type": "boolean"
+      },
+      {
+        "indexed": false,
+        "name": "auth_status",
+        "protection": "user",
+        "type": "text"
+      },
+      {
+        "indexed": false,
+        "name": "bound_tenant_schema",
+        "protection": "user",
+        "type": "text"
+      },
+      {
+        "indexed": false,
+        "name": "bound_tenant_collection",
+        "protection": "user",
+        "type": "text"
+      },
+      {
+        "indexed": false,
+        "name": "db_stamp",
+        "protection": "user",
+        "type": "text"
+      },
+      {
+        "indexed": false,
+        "name": "db_generation",
+        "protection": "user",
+        "type": "number"
+      }
+    ],
+    "name": "sync-database-settings"
+  },
+  "state_fields": [
+    {
+      "field": {
+        "description": "The person a private collection belongs to; empty for a collection open to every member. Maintained by Sync.",
+        "friendlyName": "Owner",
+        "indexed": false,
+        "name": "owner_person_id",
+        "protection": "system",
+        "type": "text"
+      },
+      "schema": "collection"
+    }
+  ]
+}

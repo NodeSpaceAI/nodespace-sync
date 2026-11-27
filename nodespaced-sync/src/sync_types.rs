@@ -1466,4 +1466,80 @@ mod tests {
             assert!(nodespace_sync::device_local::is_extension_schema_id(name));
         }
     }
+
+    /// What this build declares on core types at bind, and the wire level it needs. Kept in
+    /// `tests/fixtures/next_build_schema.json`; `scripts/check-previous-release.ts` has the
+    /// previous release open a database that carries it. `UPDATE_FIXTURE=1` rewrites it.
+    #[test]
+    fn the_schema_this_build_declares_matches_the_compatibility_fixture() {
+        let state_fields: Vec<Value> = state_field_declarations()
+            .into_iter()
+            .map(|(schema, field)| json!({ "schema": schema, "field": field }))
+            .collect();
+        let rendered = serde_json::to_string_pretty(&json!({
+            "state_fields": state_fields,
+            "settings_schema": crate::sync_settings::schema_params(),
+            "required_wire_level": nodespace_sync::typed_wire::REQUIRED_LEVEL,
+        }))
+        .unwrap()
+            + "\n";
+        let path = format!(
+            "{}/tests/fixtures/next_build_schema.json",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        if std::env::var("UPDATE_FIXTURE").is_ok() {
+            std::fs::write(&path, &rendered).unwrap();
+        }
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            rendered,
+            "the fixture of what this build declares at bind is stale (UPDATE_FIXTURE=1 rewrites it)"
+        );
+    }
+
+    /// A database as the previous release left it (`PREVIOUS_RELEASE_SCHEMA`, a file the
+    /// previous release's harness writes: its state fields, its settings schema, the wire
+    /// level it needs) opens in this build: Sync takes it over without an error and reads a
+    /// workspace at the previous release's level as upgraded. Skipped when the variable is
+    /// unset (it is set by `bun run check:previous-release`).
+    #[tokio::test]
+    async fn a_database_the_previous_release_wrote_opens_here() {
+        let Ok(path) = std::env::var("PREVIOUS_RELEASE_SCHEMA") else {
+            return;
+        };
+        let fixture: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let ns = node_service(dir.path()).await;
+        nodespace_core::schema::handle_create_schema(&ns, fixture["settings_schema"].clone())
+            .await
+            .unwrap();
+        for entry in fixture["state_fields"].as_array().unwrap() {
+            let field: SchemaField = serde_json::from_value(entry["field"].clone()).unwrap();
+            nodespace_core::schema::declare_system_custom_fields(
+                &ns,
+                entry["schema"].as_str().unwrap(),
+                vec![field],
+            )
+            .await
+            .unwrap();
+        }
+        crate::sync_settings::set_sync_enabled(&ns, true)
+            .await
+            .unwrap();
+        let state = Arc::new(Mutex::new(
+            SyncStateManager::load(dir.path().join("sync_state.json")).unwrap(),
+        ));
+        let opened = prepare_database(&ns, &state).await;
+        println!(
+            "COMPAT_SCHEMA new_opens_previous ok={} {opened:?}",
+            opened.is_ok()
+        );
+        assert!(opened.is_ok(), "{opened:?}");
+        let level = fixture["required_wire_level"].as_i64().unwrap();
+        assert_eq!(
+            nodespace_sync::typed_wire::TypedWire::with_level(level).standing(),
+            nodespace_sync::typed_wire::Standing::Upgraded,
+            "a workspace at wire level {level} (what the previous release needs) is not upgraded for this build"
+        );
+    }
 }
