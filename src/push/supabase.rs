@@ -564,7 +564,7 @@ pub async fn deliver_typed_removal(
         forget_typed_edge(state, &id).await;
         return Ok(TypedRemoval::Withheld);
     }
-    match writer.delete_typed_edge(jwt, &id, in_node, out_node).await {
+    match writer.delete_typed_edge(jwt, in_node, out_node, kind).await {
         Ok(WriteOutcome::Applied { .. }) => {
             debug!(kind, "supabase push: typed edge deleted");
             forget_typed_edge(state, &id).await;

@@ -458,6 +458,10 @@ pub struct SyncStateManager {
     /// Mirror of `state.unconfirmed_roots` shared with the built-in gate, which reads it
     /// without taking the state's lock.
     unconfirmed_roots: Arc<std::sync::Mutex<HashSet<String>>>,
+    /// How many typed edges removed on this device while it was offline the last reconcile found
+    /// too many to delete in the workspace (see [`Self::set_held_typed_removals`]). In memory:
+    /// shown in the status text until a later reconcile judges within the cap.
+    held_typed_removals: usize,
     /// Deterministic cloud has_child edge id → local `(parent, child)`
     /// endpoints, loaded from the `has_child_edge_endpoints` table at startup
     /// and mirrored back to it on `save()`. Durable so a `RelDeleteById`
@@ -655,6 +659,7 @@ impl SyncStateManager {
             dropped_held_removals: Vec::new(),
             intake_pending: Arc::new(AtomicUsize::new(0)),
             unconfirmed_roots: Arc::new(std::sync::Mutex::new(unconfirmed)),
+            held_typed_removals: 0,
             edges_by_node: index_edges_by_node(&edge_endpoints),
             edge_endpoints,
             edges_dirty: HashSet::new(),
@@ -1871,10 +1876,37 @@ impl SyncStateManager {
     /// The one text for the status pill: the parked rows' and the refused edges' notices,
     /// whichever exist. `None` when there is neither.
     pub fn status_notice(&self) -> Option<String> {
-        match (self.parked_fields_summary(), self.refused_edges_summary()) {
-            (Some(a), Some(b)) => Some(format!("{a} {b}")),
-            (a, b) => a.or(b),
+        let parts: Vec<String> = [
+            self.parked_fields_summary(),
+            self.refused_edges_summary(),
+            self.held_typed_removals_summary(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join(" "))
         }
+    }
+
+    /// Record how many typed edges removed here while offline were not deleted in the workspace
+    /// because there were more than one reconcile may delete (0 clears the notice).
+    pub fn set_held_typed_removals(&mut self, count: usize) {
+        self.held_typed_removals = count;
+    }
+
+    /// The text for the status pill while removals made here are held back (see
+    /// [`Self::set_held_typed_removals`]). `None` when none is.
+    pub fn held_typed_removals_summary(&self) -> Option<String> {
+        if self.held_typed_removals == 0 {
+            return None;
+        }
+        Some(format!(
+            "{} relationship(s) removed on this device while it was offline were not removed in the workspace: that many at once looks like a restored or rebuilt database, not an edit. They stay in the workspace and may come back here; remove them again if they should go.",
+            self.held_typed_removals
+        ))
     }
 
     /// How many rows are parked.
@@ -3352,6 +3384,31 @@ fn open_node_table(db_path: &Path) -> Result<Connection, anyhow::Error> {
             .with_context(|| format!("failed to add node_sync_state.{col}"))?;
         }
     }
+    // A `typed_edges` table made by an earlier build lacks the columns added since (the table is
+    // only created if missing): every write and read of it would fail and the reconcile would
+    // silently judge nothing.
+    let have: Vec<String> = {
+        let mut stmt = conn
+            .prepare("SELECT name FROM pragma_table_info('typed_edges')")
+            .context("failed to read typed_edges columns")?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .context("failed to read typed_edges columns")?;
+        rows.collect::<Result<_, _>>()
+            .context("failed to read typed_edges columns")?
+    };
+    for (col, definition) in [
+        ("properties", "TEXT NOT NULL DEFAULT '{}'"),
+        ("seq", "INTEGER NOT NULL DEFAULT 0"),
+    ] {
+        if !have.iter().any(|c| c == col) {
+            conn.execute(
+                &format!("ALTER TABLE typed_edges ADD COLUMN {col} {definition}"),
+                [],
+            )
+            .with_context(|| format!("failed to add typed_edges.{col}"))?;
+        }
+    }
     Ok(conn)
 }
 
@@ -3427,6 +3484,10 @@ pub enum TypedEdgeState {
     /// Taken out here and the delete is not delivered yet: sent again by the sweep, and a
     /// pull of the same edge is skipped meanwhile (it would undo the removal).
     RemovalOwed,
+    /// A workspace row that was not applied because this device holds a newer value of a
+    /// one-valued relationship that is not delivered yet. Kept (with its properties and
+    /// `seq`) so it can be applied if that value is refused or removed.
+    Superseded,
 }
 
 impl TypedEdgeState {
@@ -3436,6 +3497,7 @@ impl TypedEdgeState {
             TypedEdgeState::Owed => "owed",
             TypedEdgeState::Refused => "refused",
             TypedEdgeState::RemovalOwed => "removal_owed",
+            TypedEdgeState::Superseded => "superseded",
         }
     }
 
@@ -3445,6 +3507,7 @@ impl TypedEdgeState {
             "owed" => Some(TypedEdgeState::Owed),
             "refused" => Some(TypedEdgeState::Refused),
             "removal_owed" => Some(TypedEdgeState::RemovalOwed),
+            "superseded" => Some(TypedEdgeState::Superseded),
             _ => None,
         }
     }
@@ -3502,6 +3565,22 @@ impl TypedEdge {
         Self {
             properties: properties.clone(),
             ..Self::refused(in_node, out_node, rel_type, reason)
+        }
+    }
+
+    /// A workspace row set aside for a newer value made here (see [`TypedEdgeState::Superseded`]).
+    pub fn superseded(
+        in_node: &str,
+        out_node: &str,
+        rel_type: &str,
+        properties: &serde_json::Value,
+        seq: i64,
+    ) -> Self {
+        Self {
+            state: TypedEdgeState::Superseded,
+            properties: properties.clone(),
+            seq,
+            ..Self::new(in_node, out_node, rel_type, TypedEdgeState::Superseded)
         }
     }
 
@@ -3952,6 +4031,75 @@ mod tests {
         assert_eq!(
             SyncStateManager::load(path).unwrap().last_rel_cursor(),
             Some(500)
+        );
+    }
+
+    /// A `typed_edges` table made by the earlier build (no `seq` column) is migrated when the
+    /// state opens: writes and reads work, and what the old table held is kept.
+    #[test]
+    fn a_typed_edges_table_from_the_earlier_build_is_migrated() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sync_state.json");
+        drop(SyncStateManager::load(path.clone()).unwrap());
+        {
+            let c = Connection::open(dir.path().join("sync_state.db")).unwrap();
+            c.execute_batch(
+                "DROP TABLE typed_edges;
+                 CREATE TABLE typed_edges (
+                    edge_id TEXT PRIMARY KEY, in_node TEXT NOT NULL, out_node TEXT NOT NULL,
+                    rel_type TEXT NOT NULL, state TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '',
+                    properties TEXT NOT NULL DEFAULT '{}');
+                 INSERT INTO typed_edges (edge_id, in_node, out_node, rel_type, state)
+                    VALUES ('old', 'a', 'b', 'blocks', 'synced');",
+            )
+            .unwrap();
+        }
+        let mut mgr = SyncStateManager::load(path.clone()).unwrap();
+        let old = mgr.typed_edge("old").expect("the old row is still read");
+        assert_eq!((old.state, old.seq), (TypedEdgeState::Synced, 0));
+        mgr.set_typed_edge(&TypedEdge::new("a", "c", "blocks", TypedEdgeState::Synced).with_seq(9));
+        let id = crate::push::supabase::edge_id("a", "c", "blocks");
+        assert_eq!(
+            mgr.typed_edge(&id).unwrap().seq,
+            9,
+            "a write with a seq works"
+        );
+        assert_eq!(mgr.typed_edges_in(TypedEdgeState::Synced).len(), 2);
+        // Opening it again changes nothing (idempotent).
+        drop(mgr);
+        let again = SyncStateManager::load(path).unwrap();
+        assert_eq!(again.typed_edges_in(TypedEdgeState::Synced).len(), 2);
+    }
+
+    /// The removals held back by the cap show in the status text until a reconcile judges within
+    /// it; a superseded workspace row keeps its properties and order.
+    #[test]
+    fn held_removals_show_in_the_status_and_a_superseded_row_keeps_its_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut mgr = SyncStateManager::load(dir.path().join("sync_state.json")).unwrap();
+        assert!(mgr.status_notice().is_none());
+        mgr.set_held_typed_removals(21);
+        assert!(mgr.status_notice().unwrap().contains("21 relationship(s)"));
+        mgr.set_held_typed_removals(0);
+        assert!(mgr.status_notice().is_none());
+        mgr.set_typed_edge(&TypedEdge::superseded(
+            "a",
+            "b",
+            "owns",
+            &serde_json::json!({ "p": 1 }),
+            99,
+        ));
+        let got = mgr
+            .typed_edge(&crate::push::supabase::edge_id("a", "b", "owns"))
+            .unwrap();
+        assert_eq!(got.state, TypedEdgeState::Superseded);
+        assert_eq!(
+            (got.seq, got.properties),
+            (99, serde_json::json!({ "p": 1 }))
+        );
+        assert!(
+            mgr.status_notice().is_none(),
+            "not a refusal, nothing to show"
         );
     }
 

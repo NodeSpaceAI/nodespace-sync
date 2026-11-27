@@ -1587,20 +1587,55 @@ impl PostgrestWriter {
             .await
     }
 
-    /// DELETE a typed edge by id (see [`Self::upsert_typed_edge`]). A workspace below the
-    /// level that takes typed edges holds none, so the call refuses with
-    /// [`WorkspaceNotUpgraded`] and the removal stays owed. Zero rows → `NotApplied`.
+    /// DELETE a typed edge by its two ends and its kind (see [`Self::upsert_typed_edge`]), not by
+    /// id: the workspace may hold the same edge under another id (a row another client wrote),
+    /// and a removal must take it out all the same. A workspace below the level that takes
+    /// typed edges holds none, so the call refuses with [`WorkspaceNotUpgraded`] and the
+    /// removal stays owed. Zero rows → `NotApplied`.
     pub async fn delete_typed_edge(
         &self,
         jwt: &str,
-        id: &str,
         in_node: &str,
         out_node: &str,
+        kind: &str,
     ) -> Result<WriteOutcome> {
         self.permit_edge(in_node, out_node).await?;
         self.require_level(jwt, crate::typed_wire::EDGE_LEVEL)
             .await?;
-        self.delete_relationship(jwt, id, in_node, out_node).await
+        let resp = self
+            .auth(
+                self.http
+                    .delete(table_url(&self.config.base_url, "relationships")),
+                jwt,
+            )
+            .query(&[
+                ("in_node", format!("eq.{in_node}")),
+                ("out_node", format!("eq.{out_node}")),
+                ("relationship_type", format!("eq.{kind}")),
+            ])
+            .header("Content-Profile", &self.config.schema)
+            .header("Accept-Profile", &self.config.schema)
+            .header("Prefer", "return=representation")
+            .send()
+            .await
+            .context("DELETE typed edge request")?;
+        let status = resp.status().as_u16();
+        let body = resp.text().await.unwrap_or_default();
+        classify_mutation(status, &body, 0)
+    }
+
+    /// May the typed edge between these ends be sent or judged at all? `Ok(false)` for an edge
+    /// that never leaves the device (an AI chat's, a built-in item's) or whose ends cannot be
+    /// classified yet; an error only for a fault. A caller working through many edges skips
+    /// the ones that answer `false` instead of failing the batch.
+    pub async fn typed_edge_permitted(&self, in_node: &str, out_node: &str) -> Result<bool> {
+        match self.permit_edge(in_node, out_node).await {
+            Ok(()) => Ok(true),
+            Err(e) => match typed_edge_answer(&e) {
+                Some(EdgeAnswer::Withheld | EdgeAnswer::Held) => Ok(false),
+                _ => Err(e),
+            },
+        }
     }
 
     /// UPSERT an edge of a kind other than `has_child`, `member_of` and `mentions` (see
@@ -1662,8 +1697,9 @@ impl PostgrestWriter {
         }
     }
 
-    /// Does the workspace hold the typed edge (read by id, RLS-gated: an edge this person
-    /// cannot read is absent)? A failed read is an error, never "absent".
+    /// Does the workspace hold the typed edge (read by its two ends and kind, whatever its id;
+    /// RLS-gated: an edge this person cannot read is absent)? A failed read is an error, never
+    /// "absent".
     pub async fn typed_edge_present(
         &self,
         jwt: &str,
@@ -1672,14 +1708,18 @@ impl PostgrestWriter {
         kind: &str,
     ) -> Result<bool> {
         self.permit_edge(in_node, out_node).await?;
-        let id = crate::push::supabase::edge_id(in_node, out_node, kind);
         let resp = self
             .auth(
                 self.http
                     .get(table_url(&self.config.base_url, "relationships")),
                 jwt,
             )
-            .query(&[("id", format!("eq.{id}")), ("select", "id".to_string())])
+            .query(&[
+                ("in_node", format!("eq.{in_node}")),
+                ("out_node", format!("eq.{out_node}")),
+                ("relationship_type", format!("eq.{kind}")),
+                ("select", "id".to_string()),
+            ])
             .header("Accept-Profile", &self.config.schema)
             .send()
             .await
@@ -1728,17 +1768,19 @@ impl PostgrestWriter {
         false
     }
 
-    /// The `sync_seq` of each of the typed edges (`id` -> seq) the workspace still holds
-    /// among `ids` (RLS-gated, so an edge the person can no longer read is absent), read in
-    /// batches and pages with the exact total, like [`Self::member_of_edges_present`]: a
-    /// failed or cut-short read is an error, never an empty answer (an empty answer would
-    /// read as "every edge was removed"). A workspace below the edge level refuses with
-    /// [`WorkspaceNotUpgraded`], so it is never read as holding none.
+    /// The `sync_seq` of each of the typed edges (`(in, out, kind)` -> seq) the workspace still
+    /// holds among `edges` (RLS-gated, so an edge the person can no longer read is absent), read
+    /// in batches and pages with the exact total, like [`Self::member_of_edges_present`]: a
+    /// failed or cut-short read is an error, never an empty answer (an empty answer would read
+    /// as "every edge was removed"). An edge is matched by its two ends and its kind, not by
+    /// the derived id: the workspace may hold it under another id (a row another client
+    /// wrote), and the highest `sync_seq` of such rows is reported. A workspace below the edge
+    /// level refuses with [`WorkspaceNotUpgraded`], so it is never read as holding none.
     pub async fn typed_edges_present(
         &self,
         jwt: &str,
         edges: &[(String, String, String)],
-    ) -> Result<std::collections::HashMap<String, i64>> {
+    ) -> Result<std::collections::HashMap<(String, String, String), i64>> {
         for (in_node, out_node, _) in edges {
             self.permit_edge(in_node, out_node).await?;
         }
@@ -1746,14 +1788,18 @@ impl PostgrestWriter {
             .await?;
         const BATCH: usize = 50;
         const PAGE: usize = 500;
-        let mut ids: Vec<String> = edges
-            .iter()
-            .map(|(a, b, kind)| crate::push::supabase::edge_id(a, b, kind))
-            .collect();
-        ids.sort();
-        ids.dedup();
+        let wanted: std::collections::HashSet<&(String, String, String)> = edges.iter().collect();
         let mut found = std::collections::HashMap::new();
-        for chunk in ids.chunks(BATCH) {
+        for chunk in edges.chunks(BATCH) {
+            let distinct = |pick: fn(&(String, String, String)) -> &String| {
+                let mut v: Vec<String> = chunk.iter().map(|e| pick(e).clone()).collect();
+                v.sort();
+                v.dedup();
+                v
+            };
+            let sources = distinct(|e| &e.0);
+            let targets = distinct(|e| &e.1);
+            let kinds = distinct(|e| &e.2);
             let mut offset = 0usize;
             let mut collected = 0usize;
             loop {
@@ -1764,8 +1810,22 @@ impl PostgrestWriter {
                         jwt,
                     )
                     .query(&[
-                        ("id".to_string(), crate::postgrest_filter::in_filter(chunk)),
-                        ("select".to_string(), "id,sync_seq".to_string()),
+                        (
+                            "in_node".to_string(),
+                            crate::postgrest_filter::in_filter(&sources),
+                        ),
+                        (
+                            "out_node".to_string(),
+                            crate::postgrest_filter::in_filter(&targets),
+                        ),
+                        (
+                            "relationship_type".to_string(),
+                            crate::postgrest_filter::in_filter(&kinds),
+                        ),
+                        (
+                            "select".to_string(),
+                            "in_node,out_node,relationship_type,sync_seq".to_string(),
+                        ),
                         ("order".to_string(), "id.asc".to_string()),
                         ("limit".to_string(), PAGE.to_string()),
                         ("offset".to_string(), offset.to_string()),
@@ -1789,9 +1849,18 @@ impl PostgrestWriter {
                 let rows: Vec<Value> =
                     serde_json::from_str(&body).context("decode typed_edges_present response")?;
                 for row in &rows {
-                    if let Some(id) = row.get("id").and_then(Value::as_str) {
+                    let (Some(a), Some(b), Some(kind)) = (
+                        row.get("in_node").and_then(Value::as_str),
+                        row.get("out_node").and_then(Value::as_str),
+                        row.get("relationship_type").and_then(Value::as_str),
+                    ) else {
+                        continue;
+                    };
+                    let key = (a.to_string(), b.to_string(), kind.to_string());
+                    if wanted.contains(&key) {
                         let seq = row.get("sync_seq").and_then(Value::as_i64).unwrap_or(0);
-                        found.insert(id.to_string(), seq);
+                        let held = found.entry(key).or_insert(seq);
+                        *held = (*held).max(seq);
                     }
                 }
                 collected += rows.len();
@@ -5809,7 +5878,7 @@ mod tests {
         assert!(sent(&requests).is_empty(), "{:?}", sent(&requests));
         // The delete of such an edge is held the same way.
         let err = writer
-            .delete_typed_edge("jwt", "id", "p1", "t1")
+            .delete_typed_edge("jwt", "p1", "t1", "tasks")
             .await
             .unwrap_err();
         assert!(err.downcast_ref::<WorkspaceNotUpgraded>().is_some());
