@@ -1,6 +1,17 @@
 [
   {
+    "baseline_row": {
+      "content": "c",
+      "id": "00000000-0000-4000-8000-0000000000b1",
+      "lifecycle_status": "active",
+      "modified_at": "2099-01-01T00:00:00+00:00",
+      "node_type": "decision",
+      "properties": {},
+      "sync_seq": 5,
+      "version": 1
+    },
     "declare_text_peerfield_first": false,
+    "kind": "node",
     "label": "enum_field_on_decision_undeclared_on_the_old_device",
     "row": {
       "content": "c",
@@ -44,7 +55,18 @@
     }
   },
   {
+    "baseline_row": {
+      "content": "c",
+      "id": "00000000-0000-4000-8000-0000000000b2",
+      "lifecycle_status": "active",
+      "modified_at": "2099-01-01T00:00:00+00:00",
+      "node_type": "text",
+      "properties": {},
+      "sync_seq": 6,
+      "version": 1
+    },
     "declare_text_peerfield_first": true,
+    "kind": "node",
     "label": "text_field_declared_on_the_old_device",
     "row": {
       "content": "c",
@@ -78,7 +100,18 @@
     }
   },
   {
+    "baseline_row": {
+      "content": "c",
+      "id": "00000000-0000-4000-8000-0000000000b3",
+      "lifecycle_status": "active",
+      "modified_at": "2099-01-01T00:00:00+00:00",
+      "node_type": "text",
+      "properties": {},
+      "sync_seq": 7,
+      "version": 1
+    },
     "declare_text_peerfield_first": false,
+    "kind": "node",
     "label": "text_field_undeclared_on_the_old_device",
     "row": {
       "content": "c",
@@ -112,54 +145,19 @@
     }
   },
   {
-    "declare_text_peerfield_first": false,
-    "label": "baseline_no_own_bucket_no_definition",
-    "row": {
+    "baseline_row": {
       "content": "c",
-      "id": "00000000-0000-4000-8000-0000000000b6",
+      "id": "00000000-0000-4000-8000-0000000000b4",
       "lifecycle_status": "active",
       "modified_at": "2099-01-01T00:00:00+00:00",
       "node_type": "text",
       "properties": {},
-      "sync_seq": 10,
+      "sync_seq": 8,
       "version": 1
-    }
-  },
-  {
+    },
     "declare_text_peerfield_first": false,
-    "label": "no_own_bucket_relationship_only",
-    "row": {
-      "content": "c",
-      "id": "00000000-0000-4000-8000-0000000000b5",
-      "lifecycle_status": "active",
-      "modified_at": "2099-01-01T00:00:00+00:00",
-      "node_type": "text",
-      "properties": {
-        "_declares": {
-          "fields": [],
-          "relationships": [
-            {
-              "relationship": {
-                "cardinality": "many",
-                "direction": "out",
-                "name": "described_by",
-                "reverseCardinality": "many",
-                "reverseName": "describes",
-                "targetType": "text"
-              },
-              "schema": "text"
-            }
-          ],
-          "v": 1
-        }
-      },
-      "sync_seq": 9,
-      "version": 1
-    }
-  },
-  {
-    "declare_text_peerfield_first": false,
-    "label": "relationship_only",
+    "kind": "node",
+    "label": "relationship_only_with_own_bucket",
     "row": {
       "content": "c",
       "id": "00000000-0000-4000-8000-0000000000b4",
@@ -176,7 +174,7 @@
                 "direction": "out",
                 "name": "described_by",
                 "reverseCardinality": "many",
-                "reverseName": "describes",
+                "reverseName": "reverse",
                 "targetType": "text"
               },
               "schema": "text"
@@ -188,6 +186,266 @@
       },
       "sync_seq": 8,
       "version": 1
+    }
+  },
+  {
+    "baseline_row": {
+      "content": "c",
+      "id": "00000000-0000-4000-8000-0000000000b5",
+      "lifecycle_status": "active",
+      "modified_at": "2099-01-01T00:00:00+00:00",
+      "node_type": "text",
+      "properties": {},
+      "sync_seq": 9,
+      "version": 1
+    },
+    "declare_text_peerfield_first": false,
+    "kind": "node",
+    "label": "relationship_only_no_own_bucket",
+    "row": {
+      "content": "c",
+      "id": "00000000-0000-4000-8000-0000000000b5",
+      "lifecycle_status": "active",
+      "modified_at": "2099-01-01T00:00:00+00:00",
+      "node_type": "text",
+      "properties": {
+        "_declares": {
+          "fields": [],
+          "relationships": [
+            {
+              "relationship": {
+                "cardinality": "many",
+                "direction": "out",
+                "name": "described_by",
+                "reverseCardinality": "many",
+                "reverseName": "reverse",
+                "targetType": "text"
+              },
+              "schema": "text"
+            }
+          ],
+          "v": 1
+        }
+      },
+      "sync_seq": 9,
+      "version": 1
+    }
+  },
+  {
+    "baseline_row": {
+      "content": "c",
+      "id": "00000000-0000-4000-8000-0000000000b6",
+      "lifecycle_status": "active",
+      "modified_at": "2099-01-01T00:00:00+00:00",
+      "node_type": "text",
+      "properties": {},
+      "sync_seq": 10,
+      "version": 1
+    },
+    "declare_text_peerfield_first": false,
+    "kind": "node",
+    "label": "plain_text_node",
+    "row": {
+      "content": "c",
+      "id": "00000000-0000-4000-8000-0000000000b6",
+      "lifecycle_status": "active",
+      "modified_at": "2099-01-01T00:00:00+00:00",
+      "node_type": "text",
+      "properties": {},
+      "sync_seq": 10,
+      "version": 1
+    }
+  },
+  {
+    "baseline_row": {
+      "content": "c",
+      "id": "00000000-0000-4000-8000-0000000000b7",
+      "lifecycle_status": "active",
+      "modified_at": "2099-01-01T00:00:00+00:00",
+      "node_type": "task",
+      "properties": {},
+      "sync_seq": 11,
+      "version": 1
+    },
+    "declare_text_peerfield_first": false,
+    "kind": "node",
+    "label": "plain_task_node_with_core_field",
+    "row": {
+      "content": "c",
+      "id": "00000000-0000-4000-8000-0000000000b7",
+      "lifecycle_status": "active",
+      "modified_at": "2099-01-01T00:00:00+00:00",
+      "node_type": "task",
+      "properties": {
+        "task": {
+          "status": "open"
+        }
+      },
+      "sync_seq": 11,
+      "version": 1
+    }
+  },
+  {
+    "baseline_row": {
+      "content": "",
+      "id": "00000000-0000-4000-8000-0000000000b8",
+      "lifecycle_status": "active",
+      "modified_at": "2099-01-01T00:00:00+00:00",
+      "node_type": "person",
+      "properties": {
+        "person": {
+          "first_name": "Ada"
+        }
+      },
+      "sync_seq": 12,
+      "version": 1
+    },
+    "declare_text_peerfield_first": false,
+    "kind": "node",
+    "label": "plain_person_node",
+    "row": {
+      "content": "",
+      "id": "00000000-0000-4000-8000-0000000000b8",
+      "lifecycle_status": "active",
+      "modified_at": "2099-01-01T00:00:00+00:00",
+      "node_type": "person",
+      "properties": {
+        "person": {
+          "first_name": "Ada"
+        }
+      },
+      "sync_seq": 12,
+      "version": 1
+    }
+  },
+  {
+    "baseline_row": {
+      "content": "c",
+      "id": "00000000-0000-4000-8000-0000000000b9",
+      "lifecycle_status": "active",
+      "modified_at": "2099-01-01T00:00:00+00:00",
+      "node_type": "collection",
+      "properties": {
+        "collection": {
+          "owner_person_id": "00000000-0000-4000-8000-0000000000b8"
+        }
+      },
+      "sync_seq": 13,
+      "version": 1
+    },
+    "declare_text_peerfield_first": false,
+    "kind": "node",
+    "label": "private_collection_row_is_skipped",
+    "row": {
+      "content": "c",
+      "id": "00000000-0000-4000-8000-0000000000b9",
+      "lifecycle_status": "active",
+      "modified_at": "2099-01-01T00:00:00+00:00",
+      "node_type": "collection",
+      "properties": {
+        "collection": {
+          "owner_person_id": "00000000-0000-4000-8000-0000000000b8"
+        }
+      },
+      "sync_seq": 13,
+      "version": 1
+    }
+  },
+  {
+    "baseline_row": {
+      "id": "00000000-0000-4000-8000-0000000e0001",
+      "in_node": "00000000-0000-4000-8000-0000000f0001",
+      "out_node": "00000000-0000-4000-8000-0000000f0002",
+      "properties": {
+        "order": 1.5
+      },
+      "relationship_type": "has_child",
+      "sync_seq": 20
+    },
+    "declare_text_peerfield_first": false,
+    "kind": "edge",
+    "label": "has_child_edge_with_order_and_moved_at",
+    "row": {
+      "id": "00000000-0000-4000-8000-0000000e0001",
+      "in_node": "00000000-0000-4000-8000-0000000f0001",
+      "out_node": "00000000-0000-4000-8000-0000000f0002",
+      "properties": {
+        "moved_at": "2099-01-01T00:00:00+00:00",
+        "order": 1.5
+      },
+      "relationship_type": "has_child",
+      "sync_seq": 20
+    }
+  },
+  {
+    "baseline_row": {
+      "id": "00000000-0000-4000-8000-0000000e0001",
+      "in_node": "00000000-0000-4000-8000-0000000f0001",
+      "out_node": "00000000-0000-4000-8000-0000000f0002",
+      "properties": {
+        "order": 1.5
+      },
+      "relationship_type": "has_child",
+      "sync_seq": 20
+    },
+    "declare_text_peerfield_first": false,
+    "kind": "edge",
+    "label": "has_child_edge_with_order",
+    "row": {
+      "id": "00000000-0000-4000-8000-0000000e0001",
+      "in_node": "00000000-0000-4000-8000-0000000f0001",
+      "out_node": "00000000-0000-4000-8000-0000000f0002",
+      "properties": {
+        "order": 1.5
+      },
+      "relationship_type": "has_child",
+      "sync_seq": 20
+    }
+  },
+  {
+    "baseline_row": {
+      "id": "00000000-0000-4000-8000-0000000e0001",
+      "in_node": "00000000-0000-4000-8000-0000000f0001",
+      "out_node": "00000000-0000-4000-8000-0000000f0002",
+      "properties": {},
+      "relationship_type": "member_of",
+      "sync_seq": 20
+    },
+    "declare_text_peerfield_first": false,
+    "kind": "edge",
+    "label": "member_of_edge_with_permission",
+    "row": {
+      "id": "00000000-0000-4000-8000-0000000e0001",
+      "in_node": "00000000-0000-4000-8000-0000000f0001",
+      "out_node": "00000000-0000-4000-8000-0000000f0002",
+      "properties": {
+        "sync": {
+          "permission": "modify"
+        }
+      },
+      "relationship_type": "member_of",
+      "sync_seq": 20
+    }
+  },
+  {
+    "baseline_row": {
+      "id": "00000000-0000-4000-8000-0000000e0001",
+      "in_node": "00000000-0000-4000-8000-0000000f0001",
+      "out_node": "00000000-0000-4000-8000-0000000f0002",
+      "properties": {},
+      "relationship_type": "mentions",
+      "sync_seq": 20
+    },
+    "declare_text_peerfield_first": false,
+    "kind": "edge",
+    "label": "mentions_edge",
+    "row": {
+      "id": "00000000-0000-4000-8000-0000000e0001",
+      "in_node": "00000000-0000-4000-8000-0000000f0001",
+      "out_node": "00000000-0000-4000-8000-0000000f0002",
+      "properties": {},
+      "relationship_type": "mentions",
+      "sync_seq": 20
     }
   }
 ]

@@ -13,6 +13,7 @@
     "release:preflight": "bun run scripts/release-preflight.ts",
     "pkg:dry-run": "bash scripts/build-sync-pkg.sh --dry-run",
     "gen:tauri-conf": "bun run scripts/gen-sync-tauri-conf.ts",
+    "check:previous-release": "bun run scripts/check-previous-release.ts",
     "check:core-lock": "bun run scripts/check-core-lock-alignment.ts",
     "check:app-frontend": "bun run scripts/check-sync-frontend-imports.ts && bun run scripts/svelte-check-sync-frontend.ts",
     "fetch:core-artifacts": "bun run scripts/fetch-core-artifacts.ts",

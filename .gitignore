@@ -1,5 +1,6 @@
 # Rust build artifacts
 /target/
+/target-previous-release/
 
 # Bun tooling deps (Rust-first repo; JS deps are dev-only tooling typings)
 /node_modules/
