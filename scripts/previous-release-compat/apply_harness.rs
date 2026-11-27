@@ -145,6 +145,42 @@
                         }
                         out["after_edit_applied"] = edge_held(&apply.ns, row).await.into();
                         out["after_edit_end_props"] = pushed_ends.into();
+                        // The workspace removes the edge: once with the whole row, then (the
+                        // edge made again) with only its id, which is what realtime delivers.
+                        out["expect_remove"] = case["expect_remove"].clone();
+                        let removed = apply_change(
+                            &apply.ns,
+                            &pe,
+                            &oc,
+                            RemoteApply::RelDelete {
+                                rel: Box::new(serde_json::from_value(row.clone()).unwrap()),
+                            },
+                        )
+                        .await;
+                        out["delete_halted"] = removed.is_err().into();
+                        out["after_delete_held"] = edge_held(&apply.ns, row).await.into();
+                        let _ = apply_change(
+                            &apply.ns,
+                            &pe,
+                            &oc,
+                            RemoteApply::RelUpsert {
+                                rel: Box::new(serde_json::from_value(row.clone()).unwrap()),
+                            },
+                        )
+                        .await;
+                        let by_id = apply_change(
+                            &apply.ns,
+                            &pe,
+                            &oc,
+                            RemoteApply::RelDeleteById {
+                                id: row["id"].as_str().unwrap().to_string(),
+                            },
+                        )
+                        .await;
+                        out["delete_by_id_halted"] = by_id.is_err().into();
+                        out["after_delete_by_id_held"] = edge_held(&apply.ns, row).await.into();
+                        out["status_after_delete"] =
+                            apply.sync_state.lock().await.parked_fields_summary().into();
                     } else {
                         let node: nodespace_sync::pull::supabase::SupabaseNode =
                             serde_json::from_value(row.clone()).unwrap();

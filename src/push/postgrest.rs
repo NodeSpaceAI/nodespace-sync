@@ -1625,6 +1625,9 @@ impl PostgrestWriter {
         // (the upsert merges on the id, so only another unique constraint on the same two ends
         // can raise one; there is none today). It is rare and loud in the log, so it is not
         // capped here.
+        // The row is read back so the write's `sync_seq` is known: it is the order the
+        // workspace gave the write, which settles two devices' different values of a
+        // one-valued relationship (`cloud_version` carries it; 0 when the answer has none).
         let edge = &*crate::typed_wire::TypedWire::conform_edge(edge);
         let resp = self
             .auth(
@@ -1633,7 +1636,10 @@ impl PostgrestWriter {
                 jwt,
             )
             .header("Content-Profile", &self.config.schema)
-            .header("Prefer", "return=minimal, resolution=merge-duplicates")
+            .header(
+                "Prefer",
+                "return=representation, resolution=merge-duplicates",
+            )
             .json(edge)
             .send()
             .await
@@ -1644,7 +1650,16 @@ impl PostgrestWriter {
         // right for a row an upsert would have merged (the primary key). The upsert merges on the
         // id, so a unique violation here is another constraint on the same two ends and the
         // properties did not land: an error, never a success.
-        classify_insert(status, &body, 1)
+        match classify_insert(status, &body, 1)? {
+            WriteOutcome::Applied { .. } => {
+                let seq = serde_json::from_str::<Vec<Value>>(&body)
+                    .ok()
+                    .and_then(|rows| rows.first().and_then(|r| r.get("sync_seq")?.as_i64()))
+                    .unwrap_or(0);
+                Ok(WriteOutcome::Applied { cloud_version: seq })
+            }
+            other => Ok(other),
+        }
     }
 
     /// Does the workspace hold the typed edge (read by id, RLS-gated: an edge this person
@@ -1711,6 +1726,88 @@ impl PostgrestWriter {
             }
         }
         false
+    }
+
+    /// The `sync_seq` of each of the typed edges (`id` -> seq) the workspace still holds
+    /// among `ids` (RLS-gated, so an edge the person can no longer read is absent), read in
+    /// batches and pages with the exact total, like [`Self::member_of_edges_present`]: a
+    /// failed or cut-short read is an error, never an empty answer (an empty answer would
+    /// read as "every edge was removed"). A workspace below the edge level refuses with
+    /// [`WorkspaceNotUpgraded`], so it is never read as holding none.
+    pub async fn typed_edges_present(
+        &self,
+        jwt: &str,
+        edges: &[(String, String, String)],
+    ) -> Result<std::collections::HashMap<String, i64>> {
+        for (in_node, out_node, _) in edges {
+            self.permit_edge(in_node, out_node).await?;
+        }
+        self.require_level(jwt, crate::typed_wire::EDGE_LEVEL)
+            .await?;
+        const BATCH: usize = 50;
+        const PAGE: usize = 500;
+        let mut ids: Vec<String> = edges
+            .iter()
+            .map(|(a, b, kind)| crate::push::supabase::edge_id(a, b, kind))
+            .collect();
+        ids.sort();
+        ids.dedup();
+        let mut found = std::collections::HashMap::new();
+        for chunk in ids.chunks(BATCH) {
+            let mut offset = 0usize;
+            let mut collected = 0usize;
+            loop {
+                let resp = self
+                    .auth(
+                        self.http
+                            .get(table_url(&self.config.base_url, "relationships")),
+                        jwt,
+                    )
+                    .query(&[
+                        ("id".to_string(), crate::postgrest_filter::in_filter(chunk)),
+                        ("select".to_string(), "id,sync_seq".to_string()),
+                        ("order".to_string(), "id.asc".to_string()),
+                        ("limit".to_string(), PAGE.to_string()),
+                        ("offset".to_string(), offset.to_string()),
+                    ])
+                    .header("Accept-Profile", &self.config.schema)
+                    .header("Prefer", "count=exact")
+                    .send()
+                    .await
+                    .context("typed_edges_present request")?;
+                let status = resp.status().as_u16();
+                let total = resp
+                    .headers()
+                    .get("content-range")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.rsplit_once('/'))
+                    .and_then(|(_, total)| total.trim().parse::<usize>().ok());
+                let body = resp.text().await.unwrap_or_default();
+                if !(200..300).contains(&status) {
+                    bail!("PostgREST typed_edges_present failed: HTTP {status}: {body}");
+                }
+                let rows: Vec<Value> =
+                    serde_json::from_str(&body).context("decode typed_edges_present response")?;
+                for row in &rows {
+                    if let Some(id) = row.get("id").and_then(Value::as_str) {
+                        let seq = row.get("sync_seq").and_then(Value::as_i64).unwrap_or(0);
+                        found.insert(id.to_string(), seq);
+                    }
+                }
+                collected += rows.len();
+                let Some(total) = total else {
+                    bail!("typed_edges_present: the answer carried no total, so it cannot be told complete");
+                };
+                if collected >= total {
+                    break;
+                }
+                if rows.is_empty() {
+                    bail!("typed_edges_present: a page came back empty before the total ({total}) was reached");
+                }
+                offset += rows.len();
+            }
+        }
+        Ok(found)
     }
 
     /// UPSERT a relationship edge (`has_child` / `member_of`). `42501` →

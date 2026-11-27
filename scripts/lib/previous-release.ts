@@ -18,6 +18,13 @@ export interface Fact {
   after_edit_applied?: boolean | null;
   /** What the old device would push of the two ends after that edit. */
   after_edit_end_props?: unknown;
+  /** After the workspace removes the edge (the whole row, then only its id). */
+  expect_remove?: "removed" | "kept_by_content";
+  delete_halted?: boolean;
+  after_delete_held?: boolean;
+  delete_by_id_halted?: boolean;
+  after_delete_by_id_held?: boolean;
+  status_after_delete?: string | null;
   parked: number;
   status: string | null;
   fingerprint_equal?: boolean;
@@ -41,6 +48,10 @@ export interface PushFact {
   case: string;
   kind: string;
   builds_a_row: boolean;
+  /** Would the previous release's live push send a created or changed edge of this kind. */
+  upsert_attempted?: boolean;
+  /** Would it send the removal of one. */
+  delete_attempted?: boolean;
 }
 
 export interface SchemaFact {
@@ -96,6 +107,15 @@ export function violations(next: Fact, base: Fact): string[] {
       out.push("the edge case records no expected outcome");
     }
     if (next.after_edit_applied !== next.applied) out.push("a local edit on the old device changes whether it holds the edge");
+    // A removal from the workspace: no halt, no status, and the edge is gone unless its source's
+    // text still holds it (a mention: the content is the authority for which edges exist).
+    if (next.delete_halted || next.delete_by_id_halted) out.push("a removal from the workspace halts the pull");
+    if (next.status_after_delete !== (base.status_after_delete ?? null)) out.push("a removal changes the status text");
+    const wantHeld = next.expect_remove === "kept_by_content";
+    if (next.expect_remove !== "removed" && next.expect_remove !== "kept_by_content") out.push("the edge case records no expected outcome of a removal");
+    else if (next.after_delete_held !== wantHeld || next.after_delete_by_id_held !== wantHeld) {
+      out.push(`after a removal from the workspace the edge is held (by row: ${next.after_delete_held}, by id: ${next.after_delete_by_id_held}), expected ${wantHeld ? "kept" : "removed"}`);
+    }
     if (JSON.stringify(next.after_edit_end_props) !== JSON.stringify(base.after_edit_end_props)) {
       out.push("what the old device pushes of the two ends after an edit differs from the baseline's");
     }
@@ -144,7 +164,9 @@ export function judge(facts: Fact[], expectedCases: string[], pushFacts: PushFac
       const push = pushFacts?.find((f) => f.case === label);
       if (next.kind === "edge" && pushFacts) {
         if (!push) problems.push("no result from the previous release's push path");
-        else if (next.expect === "ignored_by_old_build" && push.builds_a_row) problems.push("the previous release would push this kind");
+        else if (next.expect === "ignored_by_old_build" && (push.builds_a_row || push.upsert_attempted || push.delete_attempted)) {
+          problems.push("the previous release would push this kind (or the removal of one)");
+        }
       }
       rows.push({ label, kind: next.kind, mode, behaviour: describe(next), verdict: problems.length ? "FAIL" : "pass", problems });
     }

@@ -471,9 +471,13 @@ pub async fn deliver_typed_edge(
     let edge = crate::typed_edges::edge_row(in_node, out_node, kind, properties);
     let record = |s: TypedEdgeState| TypedEdge::new(in_node, out_node, kind, s);
     match writer.upsert_typed_edge(jwt, &edge).await {
-        Ok(WriteOutcome::Applied { .. }) => {
+        Ok(WriteOutcome::Applied { cloud_version }) => {
             debug!(kind, "supabase push: typed edge applied");
-            set_typed_edge(state, record(TypedEdgeState::Synced)).await;
+            set_typed_edge(
+                state,
+                record(TypedEdgeState::Synced).with_seq(cloud_version),
+            )
+            .await;
             Ok(TypedDelivery::Delivered)
         }
         // The cloud checks access before the foreign key, so a refusal says nothing until
@@ -5308,6 +5312,40 @@ mod tests {
         assert!(st
             .edge_endpoints(&edge_id("note-a", "note-b", "mentions"))
             .is_none());
+    }
+
+    /// The workspace's `sync_seq` of the row a typed edge was written as is recorded with the
+    /// edge: it is the order that settles two devices' different values of a one-valued
+    /// relationship.
+    #[tokio::test]
+    async fn the_sync_seq_of_a_pushed_typed_edge_is_recorded() {
+        use crate::push::test_server;
+        let script: Arc<test_server::Script> = Arc::new(|_, path| match path {
+            "/rest/v1/relationships" => (201, r#"[{"id":"x","sync_seq":42}]"#.to_string()),
+            _ => (500, format!("unexpected request: {path}")),
+        });
+        let (base, _seen, requests) = test_server::spawn_recording(script).await;
+        let (state, _dir) = typed_state().await;
+        let consumer = test_consumer_at_level(
+            &base,
+            no_fetch as fn(String) -> GateFut,
+            Some(state.clone()),
+            None,
+            None,
+            crate::typed_wire::EDGE_LEVEL,
+        );
+        consumer
+            .handle_rel_upsert(typed_rel("node:a", "node:b", "tasks", json!({})), None)
+            .await
+            .unwrap();
+        let head = requests.lock().unwrap()[0].head.to_lowercase();
+        assert!(head.contains("return=representation"), "{head}");
+        let record = state
+            .lock()
+            .await
+            .typed_edge(&edge_id("a", "b", "tasks"))
+            .unwrap();
+        assert_eq!(record.seq, 42);
     }
 
     fn typed_rel(from: &str, to: &str, ty: &str, props: Value) -> RelationshipEvent {

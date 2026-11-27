@@ -971,12 +971,12 @@ impl SyncStateManager {
     /// record of the same id.
     pub fn set_typed_edge(&mut self, edge: &TypedEdge) {
         if let Err(e) = self.conn.execute(
-            "INSERT INTO typed_edges (edge_id, in_node, out_node, rel_type, state, reason, properties) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
+            "INSERT INTO typed_edges (edge_id, in_node, out_node, rel_type, state, reason, properties, seq) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
              ON CONFLICT(edge_id) DO UPDATE SET in_node = excluded.in_node, \
                out_node = excluded.out_node, rel_type = excluded.rel_type, \
                state = excluded.state, reason = excluded.reason, \
-               properties = excluded.properties",
+               properties = excluded.properties, seq = excluded.seq",
             params![
                 crate::push::supabase::edge_id(&edge.in_node, &edge.out_node, &edge.rel_type),
                 edge.in_node,
@@ -984,7 +984,8 @@ impl SyncStateManager {
                 edge.rel_type,
                 edge.state.as_str(),
                 edge.reason,
-                edge.properties.to_string()
+                edge.properties.to_string(),
+                edge.seq
             ],
         ) {
             tracing::error!(error = %e, "a typed edge record could not be written; it is offered again at the next sweep");
@@ -1005,7 +1006,7 @@ impl SyncStateManager {
     pub fn typed_edge(&self, edge_id: &str) -> Option<TypedEdge> {
         self.conn
             .query_row(
-                "SELECT in_node, out_node, rel_type, state, reason, properties FROM typed_edges WHERE edge_id = ?1",
+                "SELECT in_node, out_node, rel_type, state, reason, properties, seq FROM typed_edges WHERE edge_id = ?1",
                 params![edge_id],
                 typed_edge_from_row,
             )
@@ -1016,7 +1017,7 @@ impl SyncStateManager {
     /// Every recorded typed edge in `state`, in a stable order.
     pub fn typed_edges_in(&self, state: TypedEdgeState) -> Vec<TypedEdge> {
         let Ok(mut stmt) = self.conn.prepare(
-            "SELECT in_node, out_node, rel_type, state, reason, properties FROM typed_edges \
+            "SELECT in_node, out_node, rel_type, state, reason, properties, seq FROM typed_edges \
              WHERE state = ?1 ORDER BY in_node, out_node, rel_type",
         ) else {
             return Vec::new();
@@ -3298,7 +3299,8 @@ fn open_node_table(db_path: &Path) -> Result<Connection, anyhow::Error> {
             rel_type  TEXT NOT NULL,
             state     TEXT NOT NULL,
             reason    TEXT NOT NULL DEFAULT '',
-            properties TEXT NOT NULL DEFAULT '{}'
+            properties TEXT NOT NULL DEFAULT '{}',
+            seq       INTEGER NOT NULL DEFAULT 0
         );
         CREATE TABLE IF NOT EXISTS synced_ids (
             node_id TEXT PRIMARY KEY
@@ -3461,6 +3463,9 @@ pub struct TypedEdge {
     /// The properties the edge carried, kept with an edge this device could not apply so
     /// that it can be applied again when what it needed (a declaration) arrives.
     pub properties: serde_json::Value,
+    /// The `sync_seq` the workspace gave the row (0 when not known): the order that settles
+    /// two devices' different values of a one-valued relationship.
+    pub seq: i64,
 }
 
 /// How the reason of an edge this device could not apply from the workspace starts. Such an
@@ -3481,6 +3486,7 @@ impl TypedEdge {
             state,
             reason: String::new(),
             properties: serde_json::json!({}),
+            seq: 0,
         }
     }
 
@@ -3502,6 +3508,12 @@ impl TypedEdge {
     /// Was this edge refused here at apply (so a schema change may let it apply)?
     pub fn is_apply_refusal(&self) -> bool {
         self.state == TypedEdgeState::Refused && self.reason.starts_with(APPLY_REFUSAL_PREFIX)
+    }
+
+    /// This edge as the workspace's row number `seq`.
+    pub fn with_seq(mut self, seq: i64) -> Self {
+        self.seq = seq;
+        self
     }
 
     pub fn refused(in_node: &str, out_node: &str, rel_type: &str, reason: &str) -> Self {
@@ -3529,6 +3541,7 @@ fn typed_edge_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Option<TypedEd
             .ok()
             .and_then(|p| serde_json::from_str(&p).ok())
             .unwrap_or_else(|| serde_json::json!({})),
+        seq: r.get(6).unwrap_or(0),
     }))
 }
 

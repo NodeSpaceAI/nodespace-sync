@@ -2312,6 +2312,13 @@ impl PushSweepContext {
                     warn!(error = %e, "membership removal reconcile ({what}) errored — membership sweep skipped this pass");
                 }
             }
+            // The same for the typed edges, before the sweep offers them: a removal made
+            // elsewhere while this device was offline must not be sent back as a new edge.
+            if let Err(e) = self.reconcile_typed_edge_removals(jwt, cancel).await {
+                retry = true;
+                *reconcile_pending = true;
+                warn!(error = %e, "typed edge removal reconcile ({what}) errored — retried on the next pass");
+            }
         }
         // Then converge any secondary memberships the live/event path missed.
         if !*reconcile_pending {
@@ -4994,6 +5001,17 @@ fn owed_removal_disposition(judgement: Option<Judgement>) -> OwedRemoval {
     }
 }
 
+/// What the typed edge removal reconcile did, for the log and the tests.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct TypedEdgeReconcile {
+    /// Edges the workspace no longer holds, taken out of this device.
+    removed_locally: usize,
+    /// Edges taken out of this device that the workspace still held, now deleted there.
+    removed_in_cloud: usize,
+    /// The workspace is not at the level that holds these edges, so nothing was judged.
+    skipped_not_upgraded: bool,
+}
+
 /// What the removal reconcile did, for the log and the tests.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct MemberOfReconcile {
@@ -5007,6 +5025,190 @@ struct MemberOfReconcile {
 }
 
 impl PushSweepContext {
+    /// Converge the removals of typed edges that happened while one side could not hear the
+    /// other (the device was offline, or the live delete failed or was not seen).
+    ///
+    /// A cloud edge delete is a hard delete with no tombstone, so a device that missed the
+    /// live DELETE can only find out by comparing the edges it recorded as synced with the
+    /// workspace's rows, read by id. The base is the `synced` records of the typed edges
+    /// (written by the push and by the pull apply). For each:
+    ///
+    /// - here and in the workspace: nothing to do;
+    /// - gone here, still in the workspace: removed on this device, so it is deleted in the
+    ///   workspace, but never more than [`MAX_INFERRED_CLOUD_REMOVALS`] at once (a restored
+    ///   or rebuilt database looks like a mass removal and the edges are the workspace's);
+    /// - here, gone from the workspace: removed elsewhere, so the local edge is deleted, but
+    ///   only when both nodes are still visible in the workspace (an edge hidden by lost
+    ///   access, or a workspace that was reset, is not a removal);
+    /// - gone from both, or an end that is gone from this device: forgotten.
+    ///
+    /// An edge not in the base (made here and not delivered, or not pulled yet) is never
+    /// touched. A workspace below the edge level holds no typed edges, so it is never read as
+    /// "all removed": the read refuses and nothing is judged.
+    async fn reconcile_typed_edge_removals(
+        &self,
+        jwt: &str,
+        cancel: &CancellationToken,
+    ) -> anyhow::Result<TypedEdgeReconcile> {
+        let mut done = TypedEdgeReconcile::default();
+        if !crate::sync_settings::get_sync_enabled(&self.node_service)
+            .await
+            .map_err(|e| anyhow!(e.to_string()))?
+        {
+            return Ok(done);
+        }
+        // The base is read BEFORE the local edges: an edge the pull applies while this pass
+        // runs is then missing from the base, never recorded-and-not-yet-seen.
+        let base = self
+            .sync_state
+            .lock()
+            .await
+            .typed_edges_in(TypedEdgeState::Synced);
+        if base.is_empty() {
+            return Ok(done);
+        }
+        // (edge, still here)
+        let mut judged: Vec<(nodespace_sync::state::TypedEdge, bool)> = Vec::new();
+        for edge in base {
+            if cancel.is_cancelled() {
+                return Ok(done);
+            }
+            let both_here = {
+                let mut all = true;
+                for end in [&edge.in_node, &edge.out_node] {
+                    if self
+                        .node_service
+                        .get_node(end)
+                        .await
+                        .map_err(|e| anyhow!(e.to_string()))?
+                        .is_none()
+                    {
+                        all = false;
+                    }
+                }
+                all
+            };
+            if !both_here {
+                // An end is gone: its own delete took the edge.
+                self.sync_state.lock().await.forget_typed_edge(&edge.id());
+                continue;
+            }
+            let here = self
+                .node_service
+                .store()
+                .get_relationship_record(&edge.in_node, &edge.out_node, &edge.rel_type)
+                .await
+                .map_err(|e| anyhow!(e.to_string()))?
+                .is_some();
+            judged.push((edge, here));
+        }
+        if judged.is_empty() {
+            return Ok(done);
+        }
+        let asked: Vec<(String, String, String)> = judged
+            .iter()
+            .map(|(e, _)| (e.in_node.clone(), e.out_node.clone(), e.rel_type.clone()))
+            .collect();
+        let in_cloud = match self.writer.typed_edges_present(jwt, &asked).await {
+            Ok(found) => found,
+            Err(e)
+                if matches!(
+                    nodespace_sync::push::postgrest::typed_edge_answer(&e),
+                    Some(nodespace_sync::push::postgrest::EdgeAnswer::NotUpgraded)
+                ) =>
+            {
+                done.skipped_not_upgraded = true;
+                return Ok(done);
+            }
+            // Withheld (a chat's edge) or a refusal never reaches a base record; any other
+            // failure is a fault: nothing is judged from a read that did not finish.
+            Err(e) => return Err(e),
+        };
+        // The base says these were synced, this database no longer has them, the workspace
+        // does: "removed here". A database that lost them without anyone removing them looks
+        // the same: a batch past the limit is not sent, and stays in the base.
+        let inferred = judged
+            .iter()
+            .filter(|(e, here)| !*here && in_cloud.contains_key(&e.id()))
+            .count();
+        let too_many = inferred > MAX_INFERRED_CLOUD_REMOVALS;
+        if too_many {
+            warn!(
+                inferred,
+                limit = MAX_INFERRED_CLOUD_REMOVALS,
+                "typed edge removal reconcile: more edges look removed here than one reconcile may delete in the workspace (a restored or rebuilt database looks like this) — none deleted"
+            );
+        }
+        let state = Some(self.sync_state.clone());
+        for (edge, here) in judged {
+            if cancel.is_cancelled() {
+                break;
+            }
+            let id = edge.id();
+            let there = in_cloud.contains_key(&id);
+            match (here, there) {
+                (true, true) => {}
+                (false, false) => {
+                    nodespace_sync::push::supabase::forget_typed_edge(&state, &id).await
+                }
+                (false, true) if too_many => {}
+                // Removed on this device.
+                (false, true) => match deliver_typed_removal(
+                    &self.writer,
+                    jwt,
+                    &state,
+                    &edge.in_node,
+                    &edge.out_node,
+                    &edge.rel_type,
+                )
+                .await
+                {
+                    Ok(nodespace_sync::push::supabase::TypedRemoval::Removed) => {
+                        done.removed_in_cloud += 1;
+                    }
+                    // Refused (recorded and shown), gone, owed or withheld: settled there.
+                    Ok(_) => {}
+                    Err(e) => {
+                        warn!(kind = %edge.rel_type, error = %e, "typed edge removal reconcile: delete errored — retried next connect")
+                    }
+                },
+                // Removed elsewhere.
+                (true, false) => {
+                    let visible = self
+                        .writer
+                        .count_present(jwt, &[edge.in_node.clone(), edge.out_node.clone()])
+                        .await;
+                    if !matches!(visible, Ok(2)) {
+                        debug!(kind = %edge.rel_type, "typed edge removal reconcile: an end is not visible in the workspace — not treated as a removal");
+                        continue;
+                    }
+                    // Through the sync-tagged service, like the pull apply: the removal is
+                    // the workspace's, so the push must not send it back.
+                    match replicated_apply_service(&self.node_service)
+                        .delete_relationship(&edge.in_node, &edge.rel_type, &edge.out_node)
+                        .await
+                    {
+                        Ok(()) => {
+                            nodespace_sync::push::supabase::forget_typed_edge(&state, &id).await;
+                            done.removed_locally += 1;
+                        }
+                        Err(e) => {
+                            warn!(kind = %edge.rel_type, error = %e, "typed edge removal reconcile: local removal errored — retried next connect")
+                        }
+                    }
+                }
+            }
+        }
+        if done.removed_locally + done.removed_in_cloud > 0 {
+            info!(
+                removed_locally = done.removed_locally,
+                removed_in_cloud = done.removed_in_cloud,
+                "typed edge removal reconcile: complete"
+            );
+        }
+        Ok(done)
+    }
+
     /// Converge the collection removals that happened while one side could not hear
     /// the other (the device was offline, or the live delete failed).
     ///
@@ -7206,6 +7408,314 @@ mod tests {
         );
         cancel.cancel();
         let _ = run.await;
+    }
+
+    /// The cloud, for the typed edge removal reconcile: what the workspace holds of the
+    /// `blocks` edge (`holds`), whether the two nodes are visible, and what a delete answers.
+    fn reconcile_cloud(holds: bool, visible: usize) -> Arc<CloudScript> {
+        Arc::new(
+            move |method, path| match (method, path.split('?').next().unwrap_or("")) {
+                ("GET", "/rest/v1/relationships") if holds => (
+                    200,
+                    format!(
+                        r#"[{{"id":"{}","sync_seq":5}}]"#,
+                        nodespace_sync::push::supabase::edge_id(TYPED_A, TYPED_B, "blocks")
+                    ),
+                ),
+                ("GET", "/rest/v1/relationships") => (200, "[]".to_string()),
+                ("GET", "/rest/v1/nodes") => (200, format!(r#"[{{"count":{visible}}}]"#)),
+                ("DELETE", _) => (200, r#"[{"id":"x"}]"#.to_string()),
+                _ => (200, "[]".to_string()),
+            },
+        )
+    }
+
+    async fn synced_blocks_edge(
+        dir: &std::path::Path,
+        base: &str,
+        keep_local: bool,
+    ) -> (
+        PushSweepContext,
+        Arc<Mutex<SyncStateManager>>,
+        Arc<NodeService>,
+    ) {
+        let ns = tasks_with_blocks_edge(dir).await;
+        let (ctx, state) = scripted_sweep_ctx(base, ns.clone(), dir.join("state.json"));
+        at_edge_level(&ctx);
+        state.lock().await.set_typed_edge(
+            &nodespace_sync::state::TypedEdge::new(
+                TYPED_A,
+                TYPED_B,
+                "blocks",
+                TypedEdgeState::Synced,
+            )
+            .with_seq(5),
+        );
+        if !keep_local {
+            ns.delete_relationship(TYPED_A, "blocks", TYPED_B)
+                .await
+                .unwrap();
+        }
+        (ctx, state, ns)
+    }
+
+    async fn blocks_held(ns: &Arc<NodeService>) -> bool {
+        ns.get_related_nodes_with_edges(TYPED_A, "blocks", "out")
+            .await
+            .unwrap()
+            .iter()
+            .any(|(n, _)| n.id == TYPED_B)
+    }
+
+    /// An edge another device removed while this one was offline: recorded as synced, still
+    /// here, gone from the workspace, both nodes visible. It is removed here and forgotten.
+    #[tokio::test]
+    async fn the_reconcile_removes_an_edge_the_workspace_no_longer_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let (base, seen) = spawn_scripted_cloud(reconcile_cloud(false, 2)).await;
+        let (ctx, state, ns) = synced_blocks_edge(dir.path(), &base, true).await;
+        let done = ctx
+            .reconcile_typed_edge_removals("jwt", &CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(done.removed_locally, 1);
+        assert!(!blocks_held(&ns).await);
+        let id = nodespace_sync::push::supabase::edge_id(TYPED_A, TYPED_B, "blocks");
+        assert!(state.lock().await.typed_edge(&id).is_none());
+        assert!(!seen.lock().unwrap().iter().any(|(m, _, _)| m == "DELETE"));
+    }
+
+    /// An edge removed here that the live delete never delivered: still in the workspace, so
+    /// the delete is sent now.
+    #[tokio::test]
+    async fn the_reconcile_deletes_in_the_workspace_an_edge_removed_here() {
+        let dir = tempfile::tempdir().unwrap();
+        let (base, seen) = spawn_scripted_cloud(reconcile_cloud(true, 2)).await;
+        let (ctx, state, _ns) = synced_blocks_edge(dir.path(), &base, false).await;
+        let done = ctx
+            .reconcile_typed_edge_removals("jwt", &CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(done.removed_in_cloud, 1);
+        assert!(seen.lock().unwrap().iter().any(|(m, _, _)| m == "DELETE"));
+        let id = nodespace_sync::push::supabase::edge_id(TYPED_A, TYPED_B, "blocks");
+        assert!(state.lock().await.typed_edge(&id).is_none());
+    }
+
+    /// Held on both sides: nothing happens. Gone from both: forgotten.
+    #[tokio::test]
+    async fn the_reconcile_leaves_agreeing_edges_alone_and_forgets_a_gone_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let (base, seen) = spawn_scripted_cloud(reconcile_cloud(true, 2)).await;
+        let (ctx, _state, ns) = synced_blocks_edge(dir.path(), &base, true).await;
+        let done = ctx
+            .reconcile_typed_edge_removals("jwt", &CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(done, TypedEdgeReconcile::default());
+        assert!(blocks_held(&ns).await);
+        assert!(!seen.lock().unwrap().iter().any(|(m, _, _)| m == "DELETE"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let (base, seen) = spawn_scripted_cloud(reconcile_cloud(false, 2)).await;
+        let (ctx, state, _ns) = synced_blocks_edge(dir.path(), &base, false).await;
+        ctx.reconcile_typed_edge_removals("jwt", &CancellationToken::new())
+            .await
+            .unwrap();
+        let id = nodespace_sync::push::supabase::edge_id(TYPED_A, TYPED_B, "blocks");
+        assert!(state.lock().await.typed_edge(&id).is_none());
+        assert!(!seen.lock().unwrap().iter().any(|(m, _, _)| m == "DELETE"));
+    }
+
+    /// The sweep pass runs the reconcile at connect (`reconcile_pending`), before it offers the
+    /// typed edges: an edge another device removed is not sent back as a new one.
+    #[tokio::test]
+    async fn the_sweep_pass_reconciles_typed_edge_removals_at_connect_before_offering_edges() {
+        let dir = tempfile::tempdir().unwrap();
+        let (base, seen) = spawn_scripted_cloud(reconcile_cloud(false, 2)).await;
+        let (ctx, state, ns) = synced_blocks_edge(dir.path(), &base, true).await;
+        let mut pending = true;
+        ctx.run_pass("jwt", &CancellationToken::new(), "test", &mut pending)
+            .await;
+        assert!(
+            !blocks_held(&ns).await,
+            "removed here, as the workspace removed it"
+        );
+        let id = nodespace_sync::push::supabase::edge_id(TYPED_A, TYPED_B, "blocks");
+        assert!(state.lock().await.typed_edge(&id).is_none());
+        assert!(
+            relationship_posts(&seen.lock().unwrap())
+                .iter()
+                .all(|p| p["relationship_type"] != "blocks"),
+            "and not sent back"
+        );
+    }
+
+    /// An edge hidden by lost access looks removed, but an end is no longer visible: it is not
+    /// treated as a removal and stays.
+    #[tokio::test]
+    async fn the_reconcile_does_not_remove_an_edge_whose_ends_are_not_visible() {
+        let dir = tempfile::tempdir().unwrap();
+        let (base, _seen) = spawn_scripted_cloud(reconcile_cloud(false, 1)).await;
+        let (ctx, state, ns) = synced_blocks_edge(dir.path(), &base, true).await;
+        let done = ctx
+            .reconcile_typed_edge_removals("jwt", &CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(done.removed_locally, 0);
+        assert!(blocks_held(&ns).await);
+        let id = nodespace_sync::push::supabase::edge_id(TYPED_A, TYPED_B, "blocks");
+        assert!(state.lock().await.typed_edge(&id).is_some());
+    }
+
+    /// A workspace that is not at the edge level holds no typed edges; that is not "everything
+    /// was removed". The read refuses, nothing is judged, and nothing is deleted anywhere.
+    #[tokio::test]
+    async fn the_reconcile_does_nothing_against_a_workspace_below_the_edge_level() {
+        let dir = tempfile::tempdir().unwrap();
+        let script: Arc<CloudScript> = Arc::new(|method, path| {
+            if path.contains("typed_wire_level") {
+                (200, "3".to_string())
+            } else if method == "GET" && path.starts_with("/rest/v1/relationships") {
+                (200, "[]".to_string())
+            } else if method == "GET" {
+                (200, r#"[{"count":2}]"#.to_string())
+            } else {
+                (200, r#"[{"id":"x"}]"#.to_string())
+            }
+        });
+        let (base, seen) = spawn_scripted_cloud(script).await;
+        let ns = tasks_with_blocks_edge(dir.path()).await;
+        let (ctx, state) = scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        state
+            .lock()
+            .await
+            .set_typed_edge(&nodespace_sync::state::TypedEdge::new(
+                TYPED_A,
+                TYPED_B,
+                "blocks",
+                TypedEdgeState::Synced,
+            ));
+        let done = ctx
+            .reconcile_typed_edge_removals("jwt", &CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(done.skipped_not_upgraded);
+        assert!(blocks_held(&ns).await);
+        assert!(!seen.lock().unwrap().iter().any(|(m, _, _)| m == "DELETE"));
+    }
+
+    /// A read of the workspace that fails says nothing: no removal is inferred from it.
+    #[tokio::test]
+    async fn the_reconcile_infers_nothing_from_a_failed_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let script: Arc<CloudScript> = Arc::new(|_, _| (503, "down".to_string()));
+        let (base, _seen) = spawn_scripted_cloud(script).await;
+        let (ctx, _state, ns) = synced_blocks_edge(dir.path(), &base, true).await;
+        assert!(ctx
+            .reconcile_typed_edge_removals("jwt", &CancellationToken::new())
+            .await
+            .is_err());
+        assert!(blocks_held(&ns).await);
+    }
+
+    /// More edges look removed here than one reconcile may delete in the workspace (a restored
+    /// or rebuilt database looks like this): none is deleted.
+    #[tokio::test]
+    async fn the_reconcile_deletes_nothing_when_too_many_look_removed_here() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, _) = local_node_with_edits(dir.path(), &[]).await;
+        let script: Arc<CloudScript> = Arc::new(|method, path| {
+            match (method, path.split('?').next().unwrap_or("")) {
+                ("GET", "/rest/v1/relationships") => {
+                    // The workspace holds every edge asked for.
+                    let ids: Vec<String> = (0..=MAX_INFERRED_CLOUD_REMOVALS)
+                        .map(|i| {
+                            format!(
+                                r#"{{"id":"{}","sync_seq":5}}"#,
+                                nodespace_sync::push::supabase::edge_id(
+                                    &format!("00000000-0000-4000-8000-{:012x}", 0xd10000 + i),
+                                    TYPED_B,
+                                    "blocks"
+                                )
+                            )
+                        })
+                        .collect();
+                    (200, format!("[{}]", ids.join(",")))
+                }
+                ("GET", "/rest/v1/nodes") => (200, r#"[{"count":2}]"#.to_string()),
+                ("DELETE", _) => (200, r#"[{"id":"x"}]"#.to_string()),
+                _ => (200, "[]".to_string()),
+            }
+        });
+        let (base, seen) = spawn_scripted_cloud(script).await;
+        let (ctx, state) = scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        at_edge_level(&ctx);
+        ns.create_node(nodespace_core::Node::new_with_id(
+            TYPED_B.into(),
+            "task".into(),
+            "t".into(),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+        for i in 0..=MAX_INFERRED_CLOUD_REMOVALS {
+            let id = format!("00000000-0000-4000-8000-{:012x}", 0xd10000 + i);
+            ns.create_node(nodespace_core::Node::new_with_id(
+                id.clone(),
+                "task".into(),
+                "t".into(),
+                serde_json::json!({}),
+            ))
+            .await
+            .unwrap();
+            state
+                .lock()
+                .await
+                .set_typed_edge(&nodespace_sync::state::TypedEdge::new(
+                    &id,
+                    TYPED_B,
+                    "blocks",
+                    TypedEdgeState::Synced,
+                ));
+        }
+        let done = ctx
+            .reconcile_typed_edge_removals("jwt", &CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(done.removed_in_cloud, 0);
+        assert!(!seen.lock().unwrap().iter().any(|(m, _, _)| m == "DELETE"));
+    }
+
+    /// A removal the workspace refuses in the reconcile is recorded and shown, not lost.
+    #[tokio::test]
+    async fn a_removal_the_workspace_refuses_in_the_reconcile_is_shown() {
+        let dir = tempfile::tempdir().unwrap();
+        let script: Arc<CloudScript> =
+            Arc::new(
+                |method, path| match (method, path.split('?').next().unwrap_or("")) {
+                    ("DELETE", _) => (200, "[]".to_string()),
+                    ("GET", "/rest/v1/relationships") => (
+                        200,
+                        format!(
+                            r#"[{{"id":"{}","sync_seq":5}}]"#,
+                            nodespace_sync::push::supabase::edge_id(TYPED_A, TYPED_B, "blocks")
+                        ),
+                    ),
+                    _ => (200, r#"[{"count":2}]"#.to_string()),
+                },
+            );
+        let (base, _seen) = spawn_scripted_cloud(script).await;
+        let (ctx, state, _ns) = synced_blocks_edge(dir.path(), &base, false).await;
+        ctx.reconcile_typed_edge_removals("jwt", &CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(state
+            .lock()
+            .await
+            .status_notice()
+            .unwrap()
+            .contains("refused the removal"));
     }
 
     /// A removal the live push could not send is sent by the sweep, then forgotten; an edge
