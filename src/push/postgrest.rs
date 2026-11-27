@@ -1621,6 +1621,10 @@ impl PostgrestWriter {
         .await?;
         self.require_level(jwt, crate::typed_wire::EDGE_LEVEL)
             .await?;
+        // A unique violation (`23505`) is an error that is retried by every sweep with no cap
+        // (the upsert merges on the id, so only another unique constraint on the same two ends
+        // can raise one; there is none today). It is rare and loud in the log, so it is not
+        // capped here.
         let edge = &*crate::typed_wire::TypedWire::conform_edge(edge);
         let resp = self
             .auth(
@@ -1673,6 +1677,23 @@ impl PostgrestWriter {
         let rows: Vec<Value> =
             serde_json::from_str(&body).context("decode typed_edge_present response")?;
         Ok(!rows.is_empty())
+    }
+
+    /// Does the local store hold the edge now? `None` for a writer without a local store or an
+    /// unreadable store. Used to tell a removal that was refused from one the person undid
+    /// while it was being delivered.
+    pub(crate) async fn local_edge_exists(
+        &self,
+        in_node: &str,
+        out_node: &str,
+        kind: &str,
+    ) -> Option<bool> {
+        let ns = self.built_in_gate.store()?;
+        ns.store()
+            .get_relationship_record(in_node, out_node, kind)
+            .await
+            .ok()
+            .map(|r| r.is_some())
     }
 
     /// Is an end of the edge a schema node (a relationship declaration is stored as an edge

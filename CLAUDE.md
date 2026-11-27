@@ -148,14 +148,18 @@ singleton never leave the device. An edge is readable when both ends are readabl
   text (`status_notice`: the parked rows' text and the refused edges' text), never retried. An access refusal (the cloud
   checks access before the foreign key, so it counts only once both nodes are known to be there) is shown too and offered
   once more at each connect, because access may have changed. A unique violation is a fault, not "already there". A
-  removal the cloud refused (zero rows deleted, and the row is still readable) is recorded `refused` and shown; the
-  workspace's decision stands and a pull brings the edge back.
+  removal the cloud refused (zero rows deleted, the row is still readable, and the edge was not put back here meanwhile) is
+  recorded `refused` and shown; the workspace's decision stands: a pull that carries the row again brings the edge back, but a row
+  whose `sync_seq` is unchanged is not pulled again, so the edge may stay gone here until it changes. Access refusals are offered
+  again once per connect (from `run`, never from a pass).
 - **Edges this device cannot apply**: a missing end waits (buffer, cursor held, at most `MAX_PENDING_TYPED_EDGES`, past
   which the oldest gives up and is shown). The local store refusing the edge as it stands (a relationship not declared
   here yet, a target of another type) records it `refused` with its properties and the cursor passes it; it is applied
   again by `retry_refused_typed_edges` at session start, on a schema event and on the one-minute tick (a declaration
   arrives with a schema node, in either order). An error that is not an answer about the edge (busy, a failed
-  transaction) holds the cursor and the row is pulled again.
+  transaction) holds the cursor and the row is pulled again, but only up to `MAX_TRANSIENT_ATTEMPTS` times in a row for one edge:
+  core reports every store failure the same way, so a permanent one (a trigger, a CHECK) would otherwise stall the pull for
+  ever. After that the edge is recorded as not applied with a shown notice, the cursor moves on and the tick retries it.
 - **Pull**: `apply_typed_edge` makes the edge through the Sync-tagged service (so nothing is pushed back) and replaces the
   properties of one already held. An edge that beats its endpoint waits in the pending-edge buffer (`PendingEdge::Typed`,
   keyed by kind and ends) and the cursor is held until the node lands.

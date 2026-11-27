@@ -247,6 +247,10 @@ pub struct EdgeCache {
     /// this device pushed. `None` (tests, a cache with no session): the copy keeps the
     /// text this device pushed.
     retained_text: Option<RetainedTextReader>,
+    /// How many times in a row each typed edge (by id) could not be written because the local
+    /// store failed with an error that says nothing about the edge. In memory: a restart starts
+    /// the count again.
+    typed_failures: HashMap<String, u32>,
 }
 
 /// An ephemeral cache with no durable handle, for tests. Judges chats by node type only.
@@ -260,6 +264,7 @@ impl Default for EdgeCache {
             chat_gate: ChatGate::default(),
             pending_mentions: PendingMentions::default(),
             retained_text: None,
+            typed_failures: HashMap::new(),
         }
     }
 }
@@ -297,6 +302,7 @@ impl EdgeCache {
             chat_gate: ChatGate::by_type_only(),
             pending_mentions: PendingMentions::default(),
             retained_text: None,
+            typed_failures: HashMap::new(),
         }
     }
 
@@ -4140,6 +4146,16 @@ fn classify_typed_error(e: &NodeServiceError) -> TypedError {
     }
 }
 
+/// How many times in a row one typed edge may fail with a store error that says nothing about
+/// it (and so holds the pull and is tried again) before it is recorded as not applied.
+const MAX_TRANSIENT_ATTEMPTS: u32 = 5;
+
+#[cfg(test)]
+thread_local! {
+    /// Per test thread: make the next typed-edge writes fail as if the store failed.
+    static INJECT_TYPED_STORE_ERROR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// The longest reason kept for a refused edge (it is shown in the status text).
 const MAX_REFUSAL_REASON: usize = 120;
 
@@ -4174,6 +4190,19 @@ async fn apply_typed_edge(
             .await
             .map(|_| ()),
     };
+    // A test can make the local store fail with an error that says nothing about the edge.
+    #[cfg(test)]
+    let result = if INJECT_TYPED_STORE_ERROR.with(|c| c.get()) {
+        Err(NodeServiceError::QueryFailed(
+            "injected store failure".to_string(),
+        ))
+    } else {
+        result
+    };
+    let edge_id = nodespace_sync::push::supabase::edge_id(in_node, out_node, kind);
+    if !matches!(&result, Err(e) if classify_typed_error(e) == TypedError::Transient) {
+        order_cache.lock().await.typed_failures.remove(&edge_id);
+    }
     match result {
         Ok(()) => {
             record_typed_edge(
@@ -4186,8 +4215,26 @@ async fn apply_typed_edge(
         Err(e) => match classify_typed_error(&e) {
             TypedError::MissingEnd => TypedApply::Waiting,
             TypedError::Transient => {
-                debug!(in_node, out_node, kind, error = %e, "apply: typed edge could not be written now — will be tried again");
-                TypedApply::Transient
+                // Core reports every store failure the same way, so a permanent one (a trigger,
+                // a CHECK on the edge) looks like a busy store. Counted per edge: after
+                // `MAX_TRANSIENT_ATTEMPTS` in a row the edge is recorded as not applied (shown,
+                // retried by the tick) so the cursor moves on instead of stalling for ever.
+                let failures = {
+                    let mut cache = order_cache.lock().await;
+                    let n = cache.typed_failures.entry(edge_id).or_insert(0);
+                    *n += 1;
+                    *n
+                };
+                if failures >= MAX_TRANSIENT_ATTEMPTS {
+                    warn!(in_node, out_node, kind, error = %e, failures, "apply: the local store keeps failing on a typed edge — not applied for now");
+                    TypedApply::Refused(format!(
+                        "{}: the local store kept failing ({e})",
+                        nodespace_sync::state::APPLY_REFUSAL_PREFIX
+                    ))
+                } else {
+                    debug!(in_node, out_node, kind, error = %e, "apply: typed edge could not be written now — will be tried again");
+                    TypedApply::Transient
+                }
             }
             TypedError::Declined => {
                 let mut reason = e.to_string();
@@ -10999,6 +11046,108 @@ mod tests {
         make_node(&ns, TASK_B, "task").await;
         drain_pending_edges(&ns, &pe, &oc, TASK_B).await;
         assert!(held_props(&ns, TASK_A, "blocks", TASK_B).await.is_none());
+    }
+
+    /// Makes the typed-edge writes of this test thread fail as if the local store failed with an
+    /// error that says nothing about the edge, until it is dropped.
+    struct StoreFails;
+    impl StoreFails {
+        fn begin() -> Self {
+            INJECT_TYPED_STORE_ERROR.with(|c| c.set(true));
+            StoreFails
+        }
+    }
+    impl Drop for StoreFails {
+        fn drop(&mut self) {
+            INJECT_TYPED_STORE_ERROR.with(|c| c.set(false));
+        }
+    }
+
+    /// A store error that says nothing about the edge holds the pull (an `Err`, so the cursor
+    /// stays and the row is pulled again) and records nothing: not a refusal, not a notice.
+    #[tokio::test]
+    async fn a_transient_store_error_holds_the_pull_and_records_no_refusal() {
+        let (ns, pe, state, oc, _dir) = typed_env().await;
+        make_node(&ns, TASK_A, "task").await;
+        make_node(&ns, TASK_B, "task").await;
+        let _fails = StoreFails::begin();
+        let result = apply_change(
+            &ns,
+            &pe,
+            &oc,
+            RemoteApply::RelUpsert {
+                rel: typed_row(TASK_A, TASK_B, "blocks", serde_json::json!({})),
+            },
+        )
+        .await;
+        assert!(result.is_err(), "the pull is held");
+        let st = state.lock().await;
+        assert!(st.typed_edge_ids().is_empty(), "no record of any kind");
+        assert!(st.status_notice().is_none());
+    }
+
+    /// One permanent store failure must not stall the pull for ever: after a few in a row the
+    /// edge is recorded as not applied and shown, the cursor moves on, and the retry that runs on
+    /// the tick applies it once the store works.
+    #[tokio::test]
+    async fn an_edge_the_store_keeps_failing_on_is_given_up_shown_and_retried() {
+        let (ns, pe, state, oc, _dir) = typed_env().await;
+        make_node(&ns, TASK_A, "task").await;
+        make_node(&ns, TASK_B, "task").await;
+        let row = || RemoteApply::RelUpsert {
+            rel: typed_row(TASK_A, TASK_B, "blocks", serde_json::json!({})),
+        };
+        {
+            let _fails = StoreFails::begin();
+            for _ in 1..MAX_TRANSIENT_ATTEMPTS {
+                assert!(apply_change(&ns, &pe, &oc, row()).await.is_err());
+            }
+            let last = apply_change(&ns, &pe, &oc, row()).await.unwrap();
+            assert!(last.durable, "the cursor may move on");
+            let st = state.lock().await;
+            let refused = st.typed_edges_in(TypedEdgeState::Refused);
+            assert_eq!(refused.len(), 1);
+            assert!(refused[0].is_apply_refusal());
+            assert!(st.status_notice().unwrap().contains("kept failing"));
+        }
+        assert_eq!(retry_parked_rows(&ns, &pe, &oc).await, 1);
+        assert!(held_props(&ns, TASK_A, "blocks", TASK_B).await.is_some());
+        assert!(state.lock().await.status_notice().is_none());
+        // The count starts again after a success.
+        assert!(oc.lock().await.typed_failures.is_empty());
+    }
+
+    /// The same for an edge that waited for its node: a failing store re-queues it (nothing is
+    /// recorded), and after the same number of attempts it is given up and shown.
+    #[tokio::test]
+    async fn a_buffered_typed_edge_survives_store_errors_and_is_then_given_up() {
+        let (ns, pe, state, oc, _dir) = typed_env().await;
+        make_node(&ns, TASK_A, "task").await;
+        apply_change(
+            &ns,
+            &pe,
+            &oc,
+            RemoteApply::RelUpsert {
+                rel: typed_row(TASK_A, TASK_B, "blocks", serde_json::json!({})),
+            },
+        )
+        .await
+        .unwrap();
+        make_node(&ns, TASK_B, "task").await;
+        let _fails = StoreFails::begin();
+        for attempt in 1..MAX_TRANSIENT_ATTEMPTS {
+            drain_pending_edges(&ns, &pe, &oc, TASK_B).await;
+            assert_eq!(pe.lock().await.len(), 1, "attempt {attempt}: re-queued");
+            assert!(
+                state.lock().await.typed_edge_ids().is_empty(),
+                "attempt {attempt}: nothing recorded"
+            );
+        }
+        drain_pending_edges(&ns, &pe, &oc, TASK_B).await;
+        assert!(pe.lock().await.is_empty(), "given up");
+        let st = state.lock().await;
+        assert_eq!(st.typed_edges_in(TypedEdgeState::Refused).len(), 1);
+        assert!(st.status_notice().unwrap().contains("kept failing"));
     }
 
     /// What a local store error says about a typed edge: a missing end waits, a refusal of the

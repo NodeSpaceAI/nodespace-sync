@@ -2300,12 +2300,6 @@ impl PushSweepContext {
         // unreadable, answer cut short) the membership sweep is skipped, and the retry
         // timer runs the reconcile again instead of waiting for the next connect.
         if *reconcile_pending {
-            // An edge the workspace's access check refused is offered once more at each
-            // connect: access may have been granted since (it is refused again, and shown
-            // again, when it was not).
-            if self.sync_state.lock().await.reopen_access_refusals() > 0 {
-                debug!("typed edge sweep: edges refused by access are offered again");
-            }
             match self.reconcile_member_of_removals(jwt, cancel).await {
                 Ok(done) => {
                     *reconcile_pending = false;
@@ -2387,6 +2381,9 @@ impl PushSweepContext {
         let mut heal_retry_at: Option<tokio::time::Instant>;
         // The connect heal's removal reconcile has not judged yet (see `run_pass`).
         let mut reconcile_pending = true;
+        // Once per connect, before the first pass: never from `run_pass`, which also runs on
+        // every retry-timer pass while `reconcile_pending` stays set.
+        self.offer_access_refused_edges_again().await;
         // Connect-time heal: push anything imported while the socket was down. Runs
         // even when sync is disabled (`push_unsynced_once` gates on `sync_enabled`
         // internally and no-ops); the enable-sync arm below re-runs it once the user
@@ -4384,6 +4381,16 @@ impl PushSweepContext {
 }
 
 impl PushSweepContext {
+    /// An edge the workspace's access check refused is offered once more when the session
+    /// connects: access may have been granted since (it is refused again, and shown again,
+    /// when it was not). Called once from [`Self::run`] and from nowhere else, so a retry
+    /// timer cannot turn it into a loop against the workspace.
+    async fn offer_access_refused_edges_again(&self) {
+        if self.sync_state.lock().await.reopen_access_refusals() > 0 {
+            debug!("typed edge sweep: edges refused by access are offered again");
+        }
+    }
+
     /// The names this database declares as outbound relationships: the kinds a stored edge
     /// of a declared relationship (a task's `tasks` edge from its project, `blocks`, a
     /// relationship a person declared) can carry. Structural and device-only kinds are not
@@ -6845,6 +6852,73 @@ mod tests {
         assert_eq!(relationship_posts(&seen.lock().unwrap()).len(), attempts);
     }
 
+    /// The refused-by-access edges are offered again at connect and only there: a sweep pass
+    /// with `reconcile_pending` set (a retry-timer pass while a reconcile keeps failing, or one
+    /// that found pending member removals) leaves them refused, so nothing loops against the
+    /// workspace.
+    #[tokio::test]
+    async fn access_refused_edges_reopen_at_connect_and_not_on_a_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = tasks_with_blocks_edge(dir.path()).await;
+        let script: Arc<CloudScript> = Arc::new(|_, _| (201, String::new()));
+        let (base, seen) = spawn_scripted_cloud(script).await;
+        let (ctx, state) = scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        at_edge_level(&ctx);
+        let id = nodespace_sync::push::supabase::edge_id(TYPED_A, TYPED_B, "blocks");
+        state
+            .lock()
+            .await
+            .set_typed_edge(&nodespace_sync::state::TypedEdge::refused(
+                TYPED_A,
+                TYPED_B,
+                "blocks",
+                nodespace_sync::state::ACCESS_REFUSAL,
+            ));
+        for _ in 0..2 {
+            let mut pending = true;
+            ctx.run_pass("jwt", &CancellationToken::new(), "timer", &mut pending)
+                .await;
+            assert_eq!(
+                state.lock().await.typed_edge(&id).unwrap().state,
+                TypedEdgeState::Refused,
+                "a pass does not reopen"
+            );
+        }
+        assert!(relationship_posts(&seen.lock().unwrap())
+            .iter()
+            .all(|p| p["relationship_type"] != "blocks"));
+        ctx.offer_access_refused_edges_again().await;
+        assert_eq!(
+            state.lock().await.typed_edge(&id).unwrap().state,
+            TypedEdgeState::Owed
+        );
+        ctx.push_unsynced_typed_edges_once("jwt", &CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(relationship_posts(&seen.lock().unwrap())
+            .iter()
+            .any(|p| p["relationship_type"] == "blocks"));
+    }
+
+    /// The one place the refused-by-access edges are offered again is the start of `run`, once,
+    /// before the connect heal's first pass: a source check, because `run` is the whole session.
+    #[test]
+    fn the_access_refusals_are_reopened_once_by_run_before_the_first_pass() {
+        let src = include_str!("orchestrator.rs");
+        let production = &src[..src.find("#[cfg(test)]\nmod tests").unwrap()];
+        let call = "self.offer_access_refused_edges_again().await";
+        assert_eq!(production.matches(call).count(), 1, "called from one place");
+        let at = production.find(call).unwrap();
+        let init = production
+            .find("let mut reconcile_pending = true;")
+            .unwrap();
+        let first_pass = production.find("\"connect heal\"").unwrap();
+        assert!(
+            init < at && at < first_pass,
+            "inside `run`, before the first pass"
+        );
+    }
+
     /// An edge to a schema node (a relationship declaration is stored that way), or to an AI
     /// chat, is never sent by the sweep, live or swept, and is not left owed for ever.
     #[tokio::test]
@@ -6922,6 +6996,49 @@ mod tests {
                 TYPED_A, "ticket", "blocks"
             ))
             .is_none());
+    }
+
+    /// A person puts the edge back between the workspace's zero-row delete and the read that
+    /// follows: the row the read finds is the new one. Nothing is recorded, least of all a
+    /// refusal over the record of the re-added edge.
+    #[tokio::test]
+    async fn a_re_added_edge_is_not_recorded_as_a_refused_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = tasks_with_blocks_edge(dir.path()).await;
+        let script: Arc<CloudScript> = Arc::new(|method, _| match method {
+            "DELETE" => (200, "[]".to_string()),
+            "GET" => (200, r#"[{"id":"x"}]"#.to_string()),
+            _ => (200, "[]".to_string()),
+        });
+        let (base, _seen) = spawn_scripted_cloud(script).await;
+        let (ctx, state) = scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        at_edge_level(&ctx);
+        let writer = ctx.writer.clone().with_built_in_gate(
+            nodespace_sync::built_in_policy::BuiltInGate::new(ns.clone()),
+        );
+        let id = nodespace_sync::push::supabase::edge_id(TYPED_A, TYPED_B, "blocks");
+        state
+            .lock()
+            .await
+            .set_typed_edge(&nodespace_sync::state::TypedEdge::new(
+                TYPED_A,
+                TYPED_B,
+                "blocks",
+                TypedEdgeState::Synced,
+            ));
+        // The edge exists here (tasks_with_blocks_edge made it): it was put back.
+        let st = Some(state.clone());
+        let got = deliver_typed_removal(&writer, "jwt", &st, TYPED_A, TYPED_B, "blocks")
+            .await
+            .unwrap();
+        assert_eq!(got, nodespace_sync::push::supabase::TypedRemoval::ReAdded);
+        let record = state.lock().await.typed_edge(&id).unwrap();
+        assert_eq!(
+            record.state,
+            TypedEdgeState::Synced,
+            "the record is untouched"
+        );
+        assert!(state.lock().await.status_notice().is_none());
     }
 
     /// A delete the workspace answers with no row deleted is "already gone" or "refused", and

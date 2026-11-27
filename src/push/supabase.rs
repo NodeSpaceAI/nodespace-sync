@@ -528,12 +528,16 @@ pub enum TypedRemoval {
     /// The workspace has no such row (or this person cannot read it): nothing is owed.
     Gone,
     /// The workspace still holds the row and refused the delete (its access check):
-    /// recorded and shown, never retried. The workspace's decision stands, so a later pull
-    /// of the row brings the edge back here.
+    /// recorded and shown, never retried. The workspace's decision stands: the row is still
+    /// there, so a pull that carries it again brings the edge back here (a row whose
+    /// `sync_seq` has not changed is not pulled again, so it may stay gone here until it does).
     Refused,
     /// Not delivered and not final (the workspace is not upgraded, an endpoint question):
     /// recorded as owed, sent again by the sweep.
     Owed,
+    /// The edge exists here again: the person put it back while the delete was being
+    /// delivered. Nothing is recorded (the live create pushes it), least of all a refusal.
+    ReAdded,
     /// Never sent, on purpose (an AI chat's, a built-in item's or a schema node's edge).
     Withheld,
 }
@@ -566,6 +570,11 @@ pub async fn deliver_typed_removal(
             .typed_edge_present(jwt, in_node, out_node, kind)
             .await
         {
+            // The edge was put back between the delete and the read: the row the read found is
+            // the new one, not a refusal.
+            Ok(true) if writer.local_edge_exists(in_node, out_node, kind).await == Some(true) => {
+                Ok(TypedRemoval::ReAdded)
+            }
             Ok(true) => {
                 warn!(
                     kind,
