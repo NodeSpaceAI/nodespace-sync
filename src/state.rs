@@ -965,6 +965,132 @@ impl SyncStateManager {
         }
     }
 
+    // ── Typed edges (every kind other than has_child, member_of and mentions) ──────
+
+    /// Write-through record of one typed edge (see [`TypedEdge`]). Replaces any earlier
+    /// record of the same id.
+    pub fn set_typed_edge(&mut self, edge: &TypedEdge) {
+        if let Err(e) = self.conn.execute(
+            "INSERT INTO typed_edges (edge_id, in_node, out_node, rel_type, state, reason, properties) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
+             ON CONFLICT(edge_id) DO UPDATE SET in_node = excluded.in_node, \
+               out_node = excluded.out_node, rel_type = excluded.rel_type, \
+               state = excluded.state, reason = excluded.reason, \
+               properties = excluded.properties",
+            params![
+                crate::push::supabase::edge_id(&edge.in_node, &edge.out_node, &edge.rel_type),
+                edge.in_node,
+                edge.out_node,
+                edge.rel_type,
+                edge.state.as_str(),
+                edge.reason,
+                edge.properties.to_string()
+            ],
+        ) {
+            tracing::error!(error = %e, "a typed edge record could not be written; it is offered again at the next sweep");
+        }
+    }
+
+    /// Forget the record of the typed edge `edge_id`.
+    pub fn forget_typed_edge(&mut self, edge_id: &str) {
+        if let Err(e) = self.conn.execute(
+            "DELETE FROM typed_edges WHERE edge_id = ?1",
+            params![edge_id],
+        ) {
+            tracing::error!(error = %e, "a typed edge record could not be deleted");
+        }
+    }
+
+    /// The record of the typed edge `edge_id`, if any.
+    pub fn typed_edge(&self, edge_id: &str) -> Option<TypedEdge> {
+        self.conn
+            .query_row(
+                "SELECT in_node, out_node, rel_type, state, reason, properties FROM typed_edges WHERE edge_id = ?1",
+                params![edge_id],
+                typed_edge_from_row,
+            )
+            .ok()
+            .flatten()
+    }
+
+    /// Every recorded typed edge in `state`, in a stable order.
+    pub fn typed_edges_in(&self, state: TypedEdgeState) -> Vec<TypedEdge> {
+        let Ok(mut stmt) = self.conn.prepare(
+            "SELECT in_node, out_node, rel_type, state, reason, properties FROM typed_edges \
+             WHERE state = ?1 ORDER BY in_node, out_node, rel_type",
+        ) else {
+            return Vec::new();
+        };
+        let Ok(rows) = stmt.query_map(params![state.as_str()], typed_edge_from_row) else {
+            return Vec::new();
+        };
+        rows.filter_map(Result::ok).flatten().collect()
+    }
+
+    /// Every recorded typed edge's id, whatever its state.
+    pub fn typed_edge_ids(&self) -> HashSet<String> {
+        let Ok(mut stmt) = self.conn.prepare("SELECT edge_id FROM typed_edges") else {
+            return HashSet::new();
+        };
+        let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) else {
+            return HashSet::new();
+        };
+        rows.filter_map(Result::ok).collect()
+    }
+
+    /// Offer the edges the workspace's access check refused once more (a session start):
+    /// access may have been granted since. Each goes back to `owed`; one refused again is
+    /// recorded and shown again, so nothing retries in a loop.
+    pub fn reopen_access_refusals(&mut self) -> usize {
+        let reopened: Vec<TypedEdge> = self
+            .typed_edges_in(TypedEdgeState::Refused)
+            .into_iter()
+            .filter(|e| e.reason == ACCESS_REFUSAL)
+            .collect();
+        for edge in &reopened {
+            self.set_typed_edge(&TypedEdge::new(
+                &edge.in_node,
+                &edge.out_node,
+                &edge.rel_type,
+                TypedEdgeState::Owed,
+            ));
+        }
+        reopened.len()
+    }
+
+    /// Forget every typed edge record (the workspace's data left this database).
+    pub fn clear_typed_edges(&mut self) {
+        if let Err(e) = self.conn.execute("DELETE FROM typed_edges", []) {
+            tracing::error!(error = %e, "the typed edge records could not be cleared");
+        }
+    }
+
+    /// The text for the status pill while typed edges are refused: how many relationships
+    /// the workspace did not take (or this device could not apply), and why. `None` when
+    /// none is.
+    pub fn refused_edges_summary(&self) -> Option<String> {
+        let refused = self.typed_edges_in(TypedEdgeState::Refused);
+        if refused.is_empty() {
+            return None;
+        }
+        let mut reasons: Vec<String> = refused
+            .iter()
+            .map(|e| format!("{} ({})", e.rel_type, e.reason))
+            .collect();
+        reasons.sort();
+        reasons.dedup();
+        let more = reasons.len().saturating_sub(5);
+        reasons.truncate(5);
+        let mut list = reasons.join(", ");
+        if more > 0 {
+            list.push_str(&format!(" and {more} more"));
+        }
+        Some(format!(
+            "{} relationship(s) between items were not synced: {list}. They stay on the device that made them.",
+            refused.len()
+        ))
+    }
+
     // ── Cursor ────────────────────────────────────────────────────────────────
 
     /// Return the last recorded cloud change-stream cursor, if any.
@@ -1741,6 +1867,15 @@ impl SyncStateManager {
         Some(parts.join(" "))
     }
 
+    /// The one text for the status pill: the parked rows' and the refused edges' notices,
+    /// whichever exist. `None` when there is neither.
+    pub fn status_notice(&self) -> Option<String> {
+        match (self.parked_fields_summary(), self.refused_edges_summary()) {
+            (Some(a), Some(b)) => Some(format!("{a} {b}")),
+            (a, b) => a.or(b),
+        }
+    }
+
     /// How many rows are parked.
     pub fn parked_row_count(&self) -> usize {
         self.parked.len()
@@ -1978,6 +2113,7 @@ impl SyncStateManager {
         self.edge_endpoints.clear();
         self.edges_by_node.clear();
         self.edges_dirty.clear();
+        self.clear_typed_edges();
         // The text this device pushed to the workspace goes with the workspace's data:
         // the person no longer has access to it (the removal wipe saves what the cloud
         // never received separately). Applied by the next `save`.
@@ -3155,6 +3291,15 @@ fn open_node_table(db_path: &Path) -> Result<Connection, anyhow::Error> {
             parent_id TEXT NOT NULL,
             child_id  TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS typed_edges (
+            edge_id   TEXT PRIMARY KEY,
+            in_node   TEXT NOT NULL,
+            out_node  TEXT NOT NULL,
+            rel_type  TEXT NOT NULL,
+            state     TEXT NOT NULL,
+            reason    TEXT NOT NULL DEFAULT '',
+            properties TEXT NOT NULL DEFAULT '{}'
+        );
         CREATE TABLE IF NOT EXISTS synced_ids (
             node_id TEXT PRIMARY KEY
         );
@@ -3263,6 +3408,128 @@ fn index_edges_by_node(
         }
     }
     index
+}
+
+/// Where a typed edge stands with the workspace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TypedEdgeState {
+    /// The workspace holds it (pushed here, or pulled from it): the base a removal is
+    /// judged against and the key an id-only delete resolves through.
+    Synced,
+    /// Made here and not delivered yet (an endpoint not in the workspace, a workspace not
+    /// upgraded, offline): offered again by the sweep.
+    Owed,
+    /// The workspace refused it, or this device could not apply it: final, shown to the
+    /// person, not retried.
+    Refused,
+    /// Taken out here and the delete is not delivered yet: sent again by the sweep, and a
+    /// pull of the same edge is skipped meanwhile (it would undo the removal).
+    RemovalOwed,
+}
+
+impl TypedEdgeState {
+    fn as_str(self) -> &'static str {
+        match self {
+            TypedEdgeState::Synced => "synced",
+            TypedEdgeState::Owed => "owed",
+            TypedEdgeState::Refused => "refused",
+            TypedEdgeState::RemovalOwed => "removal_owed",
+        }
+    }
+
+    fn parse(s: &str) -> Option<Self> {
+        match s {
+            "synced" => Some(TypedEdgeState::Synced),
+            "owed" => Some(TypedEdgeState::Owed),
+            "refused" => Some(TypedEdgeState::Refused),
+            "removal_owed" => Some(TypedEdgeState::RemovalOwed),
+            _ => None,
+        }
+    }
+}
+
+/// An edge of a kind other than `has_child`, `member_of` and `mentions`, as this device
+/// knows it: `in_node` is the source (core's `from_id`), `out_node` the target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypedEdge {
+    pub in_node: String,
+    pub out_node: String,
+    pub rel_type: String,
+    pub state: TypedEdgeState,
+    /// Why it is refused; empty in the other states.
+    pub reason: String,
+    /// The properties the edge carried, kept with an edge this device could not apply so
+    /// that it can be applied again when what it needed (a declaration) arrives.
+    pub properties: serde_json::Value,
+}
+
+/// How the reason of an edge this device could not apply from the workspace starts. Such an
+/// edge is applied again when a schema changes; an edge the workspace refused is not.
+pub const APPLY_REFUSAL_PREFIX: &str = "this device could not apply it";
+/// The reason recorded for an edge the workspace's access check refused: offered once more
+/// at each session start, because access may have changed since.
+pub const ACCESS_REFUSAL: &str = "the workspace refused it, you may not have access to both items";
+/// The reason recorded for a removal the workspace's access check refused.
+pub const REMOVAL_REFUSAL: &str = "the workspace refused the removal, the relationship stays there";
+
+impl TypedEdge {
+    pub fn new(in_node: &str, out_node: &str, rel_type: &str, state: TypedEdgeState) -> Self {
+        Self {
+            in_node: in_node.to_string(),
+            out_node: out_node.to_string(),
+            rel_type: rel_type.to_string(),
+            state,
+            reason: String::new(),
+            properties: serde_json::json!({}),
+        }
+    }
+
+    /// An edge the workspace sent that this device could not apply (yet), with what is
+    /// needed to apply it again.
+    pub fn not_applied(
+        in_node: &str,
+        out_node: &str,
+        rel_type: &str,
+        reason: &str,
+        properties: &serde_json::Value,
+    ) -> Self {
+        Self {
+            properties: properties.clone(),
+            ..Self::refused(in_node, out_node, rel_type, reason)
+        }
+    }
+
+    /// Was this edge refused here at apply (so a schema change may let it apply)?
+    pub fn is_apply_refusal(&self) -> bool {
+        self.state == TypedEdgeState::Refused && self.reason.starts_with(APPLY_REFUSAL_PREFIX)
+    }
+
+    pub fn refused(in_node: &str, out_node: &str, rel_type: &str, reason: &str) -> Self {
+        Self {
+            reason: reason.to_string(),
+            ..Self::new(in_node, out_node, rel_type, TypedEdgeState::Refused)
+        }
+    }
+
+    pub fn id(&self) -> String {
+        crate::push::supabase::edge_id(&self.in_node, &self.out_node, &self.rel_type)
+    }
+}
+
+fn typed_edge_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Option<TypedEdge>> {
+    let state: String = r.get(3)?;
+    Ok(TypedEdgeState::parse(&state).map(|state| TypedEdge {
+        in_node: r.get(0).unwrap_or_default(),
+        out_node: r.get(1).unwrap_or_default(),
+        rel_type: r.get(2).unwrap_or_default(),
+        state,
+        reason: r.get(4).unwrap_or_default(),
+        properties: r
+            .get::<_, String>(5)
+            .ok()
+            .and_then(|p| serde_json::from_str(&p).ok())
+            .unwrap_or_else(|| serde_json::json!({})),
+    }))
 }
 
 /// Read the whole `has_child_edge_endpoints` table into memory (called once at
@@ -3673,6 +3940,55 @@ mod tests {
             SyncStateManager::load(path).unwrap().last_rel_cursor(),
             Some(500)
         );
+    }
+
+    /// An edge the workspace's access check refused is offered again at the next connect and
+    /// no other refusal is.
+    #[test]
+    fn only_access_refusals_are_offered_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut mgr = SyncStateManager::load(dir.path().join("state.json")).unwrap();
+        mgr.set_typed_edge(&TypedEdge::refused("a", "b", "tasks", ACCESS_REFUSAL));
+        mgr.set_typed_edge(&TypedEdge::refused("a", "c", "tasks", "not accepted"));
+        mgr.set_typed_edge(&TypedEdge::refused("a", "d", "tasks", REMOVAL_REFUSAL));
+        assert_eq!(mgr.reopen_access_refusals(), 1);
+        let state_of = |m: &SyncStateManager, to: &str| {
+            m.typed_edge(&crate::push::supabase::edge_id("a", to, "tasks"))
+                .unwrap()
+                .state
+        };
+        assert_eq!(state_of(&mgr, "b"), TypedEdgeState::Owed);
+        assert_eq!(state_of(&mgr, "c"), TypedEdgeState::Refused);
+        assert_eq!(state_of(&mgr, "d"), TypedEdgeState::Refused);
+        assert_eq!(mgr.reopen_access_refusals(), 0);
+    }
+
+    /// A typed edge record survives a restart in its state, is told apart from a delivered
+    /// one, drives the status text only while refused, and goes with the workspace's data.
+    #[test]
+    fn typed_edge_records_persist_and_only_refused_ones_show() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let mut mgr = SyncStateManager::load(path.clone()).unwrap();
+        mgr.set_typed_edge(&TypedEdge::new("a", "b", "blocks", TypedEdgeState::Synced));
+        mgr.set_typed_edge(&TypedEdge::new("a", "c", "blocks", TypedEdgeState::Owed));
+        assert!(mgr.status_notice().is_none());
+        mgr.set_typed_edge(&TypedEdge::refused("a", "d", "tasks", "not accepted"));
+        let notice = mgr.status_notice().unwrap();
+        assert!(notice.contains("tasks (not accepted)"), "{notice}");
+        assert!(notice.contains("1 relationship"), "{notice}");
+        drop(mgr);
+
+        let mut back = SyncStateManager::load(path).unwrap();
+        let id = crate::push::supabase::edge_id("a", "b", "blocks");
+        assert_eq!(back.typed_edge(&id).unwrap().state, TypedEdgeState::Synced);
+        assert_eq!(back.typed_edges_in(TypedEdgeState::Owed).len(), 1);
+        assert_eq!(back.typed_edge_ids().len(), 3);
+        back.forget_typed_edge(&id);
+        assert!(back.typed_edge(&id).is_none());
+        back.reset_workspace_data();
+        assert!(back.typed_edge_ids().is_empty());
+        assert!(back.status_notice().is_none());
     }
 
     /// The by-node index answers the same as a scan would, through every way the recorded

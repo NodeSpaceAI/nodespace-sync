@@ -25,6 +25,12 @@ use tracing::{debug, info};
 /// migration 33's first form, which reads a prefixed owner) nothing is written.
 pub const REQUIRED_LEVEL: i64 = 3;
 
+/// The lowest `typed_wire_level()` at which the cloud takes every kind of relationship
+/// between two nodes (not only `has_child`, `member_of` and `mentions`) and carries the
+/// properties of an edge. Held separately from [`REQUIRED_LEVEL`]: a workspace at level 3
+/// still takes everything else this build writes, and only the other kinds of edge wait.
+pub const EDGE_LEVEL: i64 = 4;
+
 const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// How long an answer is trusted. An older one is asked for again before a row or an edge
@@ -154,9 +160,15 @@ impl TypedWire {
     /// Where the workspace stands: [`Standing::Unknown`] when the answer is missing or
     /// stale, otherwise whether the fresh answer reaches [`REQUIRED_LEVEL`].
     pub fn standing(&self) -> Standing {
+        self.standing_at(REQUIRED_LEVEL)
+    }
+
+    /// [`Self::standing`] against `required` instead of [`REQUIRED_LEVEL`] (the kinds of
+    /// edge that need [`EDGE_LEVEL`]).
+    pub fn standing_at(&self, required: i64) -> Standing {
         if self.answer_is_stale() {
             Standing::Unknown
-        } else if self.level() >= REQUIRED_LEVEL {
+        } else if self.level() >= required {
             Standing::Upgraded
         } else {
             Standing::Behind(self.level())
@@ -299,6 +311,25 @@ pub fn classify(status: u16, body: &str) -> Probe {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// The edge level is above the level every other write needs: a workspace that answers
+    /// the older level is upgraded for rows and behind for the other kinds of edge.
+    #[test]
+    fn the_edge_level_is_asked_separately_from_the_required_level() {
+        let wire = TypedWire::with_level(REQUIRED_LEVEL);
+        assert_eq!(wire.standing(), Standing::Upgraded);
+        assert_eq!(
+            wire.standing_at(EDGE_LEVEL),
+            Standing::Behind(REQUIRED_LEVEL)
+        );
+        wire.set_level(EDGE_LEVEL);
+        assert_eq!(wire.standing_at(EDGE_LEVEL), Standing::Upgraded);
+        assert_eq!(wire.standing(), Standing::Upgraded);
+        assert_eq!(
+            TypedWire::default().standing_at(EDGE_LEVEL),
+            Standing::Unknown
+        );
+    }
 
     #[test]
     fn a_fresh_handle_is_unknown_and_only_the_required_level_is_upgraded() {

@@ -12,6 +12,12 @@ export interface Fact {
   halted: boolean;
   error?: string;
   applied: boolean | null;
+  /** An edge case's expected outcome on the previous release (see {@link Expect}). */
+  expect?: Expect;
+  /** After a person edits both ends on the old device: is the edge still (not) there. */
+  after_edit_applied?: boolean | null;
+  /** What the old device would push of the two ends after that edit. */
+  after_edit_end_props?: unknown;
   parked: number;
   status: string | null;
   fingerprint_equal?: boolean;
@@ -20,6 +26,21 @@ export interface Fact {
   after_edit_push_props?: unknown;
   edit_failed?: string;
   replay_halted: boolean;
+}
+
+/**
+ * What the previous release does with an edge row: `applied` (it makes the edge) or
+ * `ignored_by_old_build` (it does not know the kind and drops it without a park or a status:
+ * the explicit, recorded outcome of a brand-new kind). Anything else is a gate failure, so a
+ * silent drop cannot pass by comparing equal to its baseline.
+ */
+export type Expect = "applied" | "ignored_by_old_build";
+
+/** What the previous release's push path says about an edge case (`COMPAT_PUSH` line). */
+export interface PushFact {
+  case: string;
+  kind: string;
+  builds_a_row: boolean;
 }
 
 export interface SchemaFact {
@@ -35,6 +56,15 @@ export function parseFacts(output: string): Fact[] {
   for (const line of output.split("\n")) {
     const i = line.indexOf("COMPAT {");
     if (i >= 0) facts.push(JSON.parse(line.slice(i + "COMPAT ".length)));
+  }
+  return facts;
+}
+
+export function parsePushFacts(output: string): PushFact[] {
+  const facts: PushFact[] = [];
+  for (const line of output.split("\n")) {
+    const i = line.indexOf("COMPAT_PUSH {");
+    if (i >= 0) facts.push(JSON.parse(line.slice(i + "COMPAT_PUSH ".length)));
   }
   return facts;
 }
@@ -56,7 +86,20 @@ export function violations(next: Fact, base: Fact): string[] {
   if (next.status !== base.status) {
     out.push(`status text changes: ${JSON.stringify(base.status)} -> ${JSON.stringify(next.status)}`);
   }
-  if (base.applied === true && next.applied !== true) out.push("the row is not applied");
+  if (next.kind === "edge") {
+    // An edge is judged against its recorded expectation, not only its baseline: a kind the
+    // old build drops compares equal to a baseline that is also accepted.
+    if (next.expect === "applied" && next.applied !== true) out.push("the edge is not applied (expected: applied)");
+    else if (next.expect === "ignored_by_old_build" && next.applied !== false) {
+      out.push(`the previous release now applies this kind (${next.applied}); record the new outcome as expected`);
+    } else if (next.expect !== "applied" && next.expect !== "ignored_by_old_build") {
+      out.push("the edge case records no expected outcome");
+    }
+    if (next.after_edit_applied !== next.applied) out.push("a local edit on the old device changes whether it holds the edge");
+    if (JSON.stringify(next.after_edit_end_props) !== JSON.stringify(base.after_edit_end_props)) {
+      out.push("what the old device pushes of the two ends after an edit differs from the baseline's");
+    }
+  } else if (base.applied === true && next.applied !== true) out.push("the row is not applied");
   if (base.fingerprint_equal === true && next.fingerprint_equal !== true) {
     out.push("the stored node does not re-fingerprint equal to the row");
   }
@@ -73,7 +116,8 @@ export interface Row {
 }
 
 function describe(f: Fact): string {
-  const parts = [f.applied === null ? "edge accepted" : f.applied ? "applied" : "not applied"];
+  const parts = [f.kind === "edge" ? (f.applied ? "edge made" : "edge dropped without a park or a status") : f.applied === null ? "accepted" : f.applied ? "applied" : "not applied"];
+  if (f.expect) parts.push(`expected: ${f.expect}`);
   parts.push(f.parked === 0 ? "nothing parked" : `${f.parked} parked (${f.status ?? "no status"})`);
   if (f.halted) parts.push(`pull HALTED${f.error ? " (" + f.error + ")" : ""}`);
   if (f.fingerprint_equal !== undefined) parts.push(f.fingerprint_equal ? "fingerprint equal" : "fingerprint DIFFERS");
@@ -84,7 +128,7 @@ function describe(f: Fact): string {
 }
 
 /** Pair every new fact with its baseline and judge it. Fails closed on a missing pair. */
-export function judge(facts: Fact[], expectedCases: string[]): Row[] {
+export function judge(facts: Fact[], expectedCases: string[], pushFacts: PushFact[] | null = null): Row[] {
   const rows: Row[] = [];
   for (const label of expectedCases) {
     for (const per_row of [false, true]) {
@@ -96,6 +140,12 @@ export function judge(facts: Fact[], expectedCases: string[]): Row[] {
         continue;
       }
       const problems = violations(next, base);
+      // The previous release's push path never builds a row for a kind it does not know.
+      const push = pushFacts?.find((f) => f.case === label);
+      if (next.kind === "edge" && pushFacts) {
+        if (!push) problems.push("no result from the previous release's push path");
+        else if (next.expect === "ignored_by_old_build" && push.builds_a_row) problems.push("the previous release would push this kind");
+      }
       rows.push({ label, kind: next.kind, mode, behaviour: describe(next), verdict: problems.length ? "FAIL" : "pass", problems });
     }
   }
@@ -127,7 +177,7 @@ export function failed(rows: Row[], schema: SchemaFact | null, newOpensPrevious:
 // ── Finding the previous release ───────────────────────────────────────────────────────────
 
 export function parseVersion(v: string): number[] | null {
-  const m = /^v?(\d+(?:\.\d+){1,3})$/.exec(v.trim());
+  const m = /^v?(\d+(?:\.\d+){2})$/.exec(v.trim());
   return m ? m[1].split(".").map(Number) : null;
 }
 
@@ -154,6 +204,12 @@ export function previousVersion(published: string[], current: string): string | 
     if (!best || compareVersions(n, best.n) > 0) best = { v: v.replace(/^v/, ""), n };
   }
   return best?.v ?? null;
+}
+
+/** The version in the `[package]` table of a Cargo manifest, or null when it is not a plain x.y.z. */
+export function packageVersion(manifest: string): string | null {
+  const table = /^\[package\]\s*\n((?:(?!\[).*\n?)*)/m.exec(manifest)?.[1] ?? "";
+  return /^version\s*=\s*"(\d+\.\d+\.\d+)"\s*$/m.exec(table)?.[1] ?? null;
 }
 
 /** Append `harness` inside the final closing brace of a Rust source's last `mod tests`. */

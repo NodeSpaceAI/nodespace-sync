@@ -30,10 +30,11 @@ use nodespace_sync::push::postgrest::{
     CheckViolation, FkViolation, PostgrestConfig, PostgrestWriter, WriteOutcome,
 };
 use nodespace_sync::push::supabase::{
-    settle_structure_outcome, LocalParent, PushNode, StructureInput, StructureOutcome,
+    deliver_typed_edge, deliver_typed_removal, settle_structure_outcome, LocalParent, PushNode,
+    StructureInput, StructureOutcome, TypedDelivery,
 };
 use nodespace_sync::push::PUSH_CONCURRENCY;
-use nodespace_sync::state::SyncStateManager;
+use nodespace_sync::state::{SyncStateManager, TypedEdgeState};
 use nodespace_sync::{SupabaseSyncConfig, SupabaseSyncService, SyncStatus};
 use tokio::sync::{broadcast, watch, Mutex, Notify};
 use tokio_util::sync::CancellationToken;
@@ -1820,7 +1821,7 @@ async fn parked_pill_tick(
     cancel: &CancellationToken,
     overlay: &mut Option<(String, SyncStatusEvent)>,
 ) {
-    let summary = state.lock().await.parked_fields_summary();
+    let summary = state.lock().await.status_notice();
     let current = tx.borrow().clone();
     if let Some(event) = parked_pill_step(&current, summary.as_deref(), overlay) {
         publish_if_unchanged(tx, cancel, &current, event);
@@ -2322,12 +2323,20 @@ impl PushSweepContext {
                 }
             }
         }
-        // Last, the mention edges: they name two nodes, so both are written first.
+        // Then the mention edges: they name two nodes, so both are written first.
         match self.push_unsynced_mentions_once(jwt, cancel).await {
             Ok(r) => retry |= r,
             Err(e) => {
                 retry = true;
                 warn!(error = %e, "unsynced mention sweep ({what}) errored — sync unaffected");
+            }
+        }
+        // And every other kind of edge, for the same reason.
+        match self.push_unsynced_typed_edges_once(jwt, cancel).await {
+            Ok(r) => retry |= r,
+            Err(e) => {
+                retry = true;
+                warn!(error = %e, "typed edge sweep ({what}) errored — sync unaffected");
             }
         }
         retry
@@ -2372,6 +2381,9 @@ impl PushSweepContext {
         let mut heal_retry_at: Option<tokio::time::Instant>;
         // The connect heal's removal reconcile has not judged yet (see `run_pass`).
         let mut reconcile_pending = true;
+        // Once per connect, before the first pass: never from `run_pass`, which also runs on
+        // every retry-timer pass while `reconcile_pending` stays set.
+        self.offer_access_refused_edges_again().await;
         // Connect-time heal: push anything imported while the socket was down. Runs
         // even when sync is disabled (`push_unsynced_once` gates on `sync_enabled`
         // internally and no-ops); the enable-sync arm below re-runs it once the user
@@ -4363,6 +4375,229 @@ impl PushSweepContext {
         info!(
             pushed,
             rls_rejected, retry, "unsynced membership sweep: complete"
+        );
+        Ok(retry)
+    }
+}
+
+impl PushSweepContext {
+    /// An edge the workspace's access check refused is offered once more when the session
+    /// connects: access may have been granted since (it is refused again, and shown again,
+    /// when it was not). Called once from [`Self::run`] and from nowhere else, so a retry
+    /// timer cannot turn it into a loop against the workspace.
+    async fn offer_access_refused_edges_again(&self) {
+        if self.sync_state.lock().await.reopen_access_refusals() > 0 {
+            debug!("typed edge sweep: edges refused by access are offered again");
+        }
+    }
+
+    /// The names this database declares as outbound relationships: the kinds a stored edge
+    /// of a declared relationship (a task's `tasks` edge from its project, `blocks`, a
+    /// relationship a person declared) can carry. Structural and device-only kinds are not
+    /// among those offered.
+    async fn declared_edge_kinds(&self) -> anyhow::Result<Vec<String>> {
+        use nodespace_core::models::schema::RelationshipDirection;
+        let mut kinds: Vec<String> = self
+            .node_service
+            .get_all_schemas()
+            .await
+            .map_err(|e| anyhow!(e.to_string()))?
+            .into_iter()
+            .flat_map(|schema| schema.relationships)
+            .filter(|r| r.direction == RelationshipDirection::Out)
+            .map(|r| r.name)
+            .filter(|name| nodespace_sync::typed_edges::is_typed_kind(name))
+            .collect();
+        kinds.sort();
+        kinds.dedup();
+        Ok(kinds)
+    }
+
+    /// One typed edge sweep pass: deliver the edges of every kind other than `has_child`,
+    /// `member_of` and `mentions` that the workspace might be missing, and send the
+    /// removals still owed.
+    ///
+    /// The live push sends an edge as it is made or changed, but an edge made before this
+    /// build existed, one made while the workspace was not upgraded or the device was
+    /// offline, and one whose endpoint was not in the workspace yet are offered here: every
+    /// local edge of a declared relationship that has no record yet, and every edge
+    /// recorded as owed. A recorded edge is never offered again (delivered, or refused:
+    /// the person is told once and it is not retried). An edge that touches an AI chat, a
+    /// built-in item or a schema node (a relationship declaration) is never sent. The
+    /// nodes go first (see [`Self::run_pass`]); an endpoint not in the workspace yet holds
+    /// the edge for the next pass. Returns whether a retry is owed (a fault left work undone).
+    async fn push_unsynced_typed_edges_once(
+        &self,
+        jwt: &str,
+        cancel: &CancellationToken,
+    ) -> anyhow::Result<bool> {
+        if !crate::sync_settings::get_sync_enabled(&self.node_service)
+            .await
+            .map_err(|e| anyhow!(e.to_string()))?
+        {
+            return Ok(false);
+        }
+        let state = Some(self.sync_state.clone());
+        let mut retry = false;
+
+        // Removals made here and not delivered yet go first, so the offer below cannot
+        // put a removed edge back. An edge that exists again is no longer a removal.
+        let removals = self
+            .sync_state
+            .lock()
+            .await
+            .typed_edges_in(TypedEdgeState::RemovalOwed);
+        for edge in removals {
+            if cancel.is_cancelled() {
+                return Ok(false);
+            }
+            let id = edge.id();
+            let back = self
+                .node_service
+                .store()
+                .get_relationship_record(&edge.in_node, &edge.out_node, &edge.rel_type)
+                .await
+                .map_err(|e| anyhow!(e.to_string()))?
+                .is_some();
+            if back {
+                self.sync_state.lock().await.forget_typed_edge(&id);
+                continue;
+            }
+            if let Err(e) = deliver_typed_removal(
+                &self.writer,
+                jwt,
+                &state,
+                &edge.in_node,
+                &edge.out_node,
+                &edge.rel_type,
+            )
+            .await
+            {
+                retry = true;
+                warn!(kind = %edge.rel_type, error = %e, "typed edge sweep: delete errored — retry next sweep");
+            }
+        }
+
+        // The local edges of every declared relationship, between nodes this device holds.
+        let kinds = self.declared_edge_kinds().await?;
+        if kinds.is_empty() {
+            return Ok(retry);
+        }
+        let all = self
+            .node_service
+            .query_nodes(nodespace_sync::built_in_policy::every_local_node())
+            .await
+            .map_err(|e| anyhow!(e.to_string()))?;
+        let types: HashMap<&str, &str> = all
+            .iter()
+            .map(|n| (n.id.as_str(), n.node_type.as_str()))
+            .collect();
+        let ids: Vec<String> = all
+            .iter()
+            .filter(|n| is_migratable_id(&n.id) && n.node_type != "schema")
+            .map(|n| n.id.clone())
+            .collect();
+        let (known, owed) = {
+            let st = self.sync_state.lock().await;
+            (
+                st.typed_edge_ids(),
+                st.typed_edges_in(TypedEdgeState::Owed)
+                    .iter()
+                    .map(|e| e.id())
+                    .collect::<HashSet<String>>(),
+            )
+        };
+        let mut to_push: Vec<(String, String, String)> = Vec::new();
+        for kind in &kinds {
+            let targets = self
+                .node_service
+                .store()
+                .get_edge_targets_by_source(&ids, kind)
+                .await
+                .map_err(|e| anyhow!(e.to_string()))?;
+            for (source, targets) in targets {
+                for target in targets {
+                    let id = nodespace_sync::push::supabase::edge_id(&source, &target, kind);
+                    let ends_here = [&source, &target].iter().all(|end| {
+                        types
+                            .get(end.as_str())
+                            .is_some_and(|t| *t != "schema" && is_migratable_id(end))
+                    });
+                    if ends_here
+                        && nodespace_sync::typed_edges::is_typed_edge(&source, &target, kind)
+                        && (!known.contains(&id) || owed.contains(&id))
+                        && self
+                            .chat_gate
+                            .permits(Subject::Edge {
+                                from: &source,
+                                to: &target,
+                            })
+                            .await
+                    {
+                        to_push.push((source.clone(), target, kind.clone()));
+                    }
+                }
+            }
+        }
+        if to_push.is_empty() {
+            return Ok(retry);
+        }
+        // A stable order, so a pass is the same pass whatever the map order was.
+        to_push.sort();
+        info!(count = to_push.len(), "typed edge sweep: delivering edges");
+        let (mut delivered, mut held, mut refused) = (0usize, 0usize, 0usize);
+        for page in to_push.chunks(PUSH_PAGE_SIZE) {
+            if cancel.is_cancelled() {
+                return Ok(false);
+            }
+            let outcomes: Vec<anyhow::Result<TypedDelivery>> = futures::stream::iter(page.to_vec())
+                .map(|(source, target, kind)| {
+                    let writer = self.writer.clone();
+                    let state = state.clone();
+                    let node_service = self.node_service.clone();
+                    let jwt = jwt.to_string();
+                    async move {
+                        // The properties as they are now, not as they were when the
+                        // edge was first noticed; an edge gone since is not sent.
+                        let Some(record) = node_service
+                            .store()
+                            .get_relationship_record(&source, &target, &kind)
+                            .await
+                            .map_err(|e| anyhow!(e.to_string()))?
+                        else {
+                            return Ok(TypedDelivery::Withheld);
+                        };
+                        deliver_typed_edge(
+                            &writer,
+                            &jwt,
+                            &state,
+                            &source,
+                            &target,
+                            &kind,
+                            &record.properties,
+                        )
+                        .await
+                    }
+                })
+                .buffer_unordered(PUSH_CONCURRENCY)
+                .collect()
+                .await;
+            for outcome in outcomes {
+                match outcome {
+                    Ok(TypedDelivery::Delivered) => delivered += 1,
+                    Ok(TypedDelivery::OwedSoon | TypedDelivery::Owed) => held += 1,
+                    Ok(TypedDelivery::Refused) => refused += 1,
+                    Ok(TypedDelivery::Withheld) => {}
+                    Err(e) => {
+                        retry = true;
+                        warn!(error = %e, "typed edge sweep: push errored — retry next sweep");
+                    }
+                }
+            }
+        }
+        info!(
+            delivered,
+            held, refused, retry, "typed edge sweep: complete"
         );
         Ok(retry)
     }
@@ -6478,6 +6713,530 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(relationship_posts(&seen.lock().unwrap()).len(), 1);
+    }
+
+    const TYPED_A: &str = "00000000-0000-4000-8000-000000d00001";
+    const TYPED_B: &str = "00000000-0000-4000-8000-000000d00002";
+
+    /// Two tasks joined by a `blocks` edge made before this build existed: no event, no record.
+    async fn tasks_with_blocks_edge(dir: &std::path::Path) -> Arc<NodeService> {
+        let (ns, _) = local_node_with_edits(dir, &[]).await;
+        for id in [TYPED_A, TYPED_B] {
+            ns.create_node(nodespace_core::Node::new_with_id(
+                id.into(),
+                "task".into(),
+                "a task".into(),
+                serde_json::json!({}),
+            ))
+            .await
+            .unwrap();
+        }
+        ns.create_relationship(
+            TYPED_A,
+            "blocks",
+            TYPED_B,
+            serde_json::json!({ "why": "api" }),
+        )
+        .await
+        .unwrap();
+        ns
+    }
+
+    fn at_edge_level(ctx: &PushSweepContext) {
+        ctx.writer
+            .typed_wire()
+            .set_level(nodespace_sync::typed_wire::EDGE_LEVEL);
+    }
+
+    /// An edge made before this build existed is sent by the sweep with its properties,
+    /// recorded, and not sent again.
+    #[tokio::test]
+    async fn the_typed_edge_sweep_sends_an_existing_edge_once_with_its_properties() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = tasks_with_blocks_edge(dir.path()).await;
+        let script: Arc<CloudScript> = Arc::new(|_, _| (201, String::new()));
+        let (base, seen) = spawn_scripted_cloud(script).await;
+        let (ctx, state) = scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        at_edge_level(&ctx);
+        let cancel = CancellationToken::new();
+
+        ctx.push_unsynced_typed_edges_once("jwt", &cancel)
+            .await
+            .unwrap();
+
+        let posts = relationship_posts(&seen.lock().unwrap());
+        let blocks: Vec<_> = posts
+            .iter()
+            .filter(|p| p["relationship_type"] == "blocks")
+            .collect();
+        assert_eq!(blocks.len(), 1, "{posts:?}");
+        assert_eq!(blocks[0]["in_node"], TYPED_A);
+        assert_eq!(blocks[0]["out_node"], TYPED_B);
+        assert_eq!(blocks[0]["properties"], serde_json::json!({ "why": "api" }));
+        let id = nodespace_sync::push::supabase::edge_id(TYPED_A, TYPED_B, "blocks");
+        assert_eq!(
+            state.lock().await.typed_edge(&id).unwrap().state,
+            TypedEdgeState::Synced
+        );
+        let before = relationship_posts(&seen.lock().unwrap()).len();
+        ctx.push_unsynced_typed_edges_once("jwt", &cancel)
+            .await
+            .unwrap();
+        assert_eq!(relationship_posts(&seen.lock().unwrap()).len(), before);
+    }
+
+    /// Nothing is sent to a workspace that answers the previous level, and the edge goes
+    /// out on the pass after the workspace is upgraded.
+    #[tokio::test]
+    async fn the_typed_edge_sweep_waits_for_an_upgraded_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = tasks_with_blocks_edge(dir.path()).await;
+        let script: Arc<CloudScript> = Arc::new(|_, path| {
+            if path.contains("typed_wire_level") {
+                (200, "3".to_string())
+            } else {
+                (201, String::new())
+            }
+        });
+        let (base, seen) = spawn_scripted_cloud(script).await;
+        let (ctx, _state) = scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        let cancel = CancellationToken::new();
+        ctx.push_unsynced_typed_edges_once("jwt", &cancel)
+            .await
+            .unwrap();
+        assert!(
+            relationship_posts(&seen.lock().unwrap())
+                .iter()
+                .all(|p| p["relationship_type"] != "blocks"),
+            "an old workspace is sent no typed edge"
+        );
+        at_edge_level(&ctx);
+        ctx.push_unsynced_typed_edges_once("jwt", &cancel)
+            .await
+            .unwrap();
+        assert!(relationship_posts(&seen.lock().unwrap())
+            .iter()
+            .any(|p| p["relationship_type"] == "blocks"));
+    }
+
+    /// An edge the workspace refuses is recorded with its reason, shown, and not offered
+    /// again by the next pass.
+    #[tokio::test]
+    async fn the_typed_edge_sweep_records_a_refusal_and_does_not_retry_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = tasks_with_blocks_edge(dir.path()).await;
+        let script: Arc<CloudScript> = Arc::new(|_, _| {
+            (
+                400,
+                r#"{"code":"23514","message":"violates check constraint"}"#.to_string(),
+            )
+        });
+        let (base, seen) = spawn_scripted_cloud(script).await;
+        let (ctx, state) = scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        at_edge_level(&ctx);
+        let cancel = CancellationToken::new();
+        let retry = ctx
+            .push_unsynced_typed_edges_once("jwt", &cancel)
+            .await
+            .unwrap();
+        assert!(!retry, "a refusal is not a fault");
+        let attempts = relationship_posts(&seen.lock().unwrap()).len();
+        assert!(attempts >= 1);
+        {
+            let st = state.lock().await;
+            assert!(st.status_notice().unwrap().contains("blocks"));
+        }
+        ctx.push_unsynced_typed_edges_once("jwt", &cancel)
+            .await
+            .unwrap();
+        assert_eq!(relationship_posts(&seen.lock().unwrap()).len(), attempts);
+    }
+
+    /// The refused-by-access edges are offered again at connect and only there: a sweep pass
+    /// with `reconcile_pending` set (a retry-timer pass while a reconcile keeps failing, or one
+    /// that found pending member removals) leaves them refused, so nothing loops against the
+    /// workspace.
+    #[tokio::test]
+    async fn access_refused_edges_reopen_at_connect_and_not_on_a_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = tasks_with_blocks_edge(dir.path()).await;
+        let script: Arc<CloudScript> = Arc::new(|_, _| (201, String::new()));
+        let (base, seen) = spawn_scripted_cloud(script).await;
+        let (ctx, state) = scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        at_edge_level(&ctx);
+        let id = nodespace_sync::push::supabase::edge_id(TYPED_A, TYPED_B, "blocks");
+        state
+            .lock()
+            .await
+            .set_typed_edge(&nodespace_sync::state::TypedEdge::refused(
+                TYPED_A,
+                TYPED_B,
+                "blocks",
+                nodespace_sync::state::ACCESS_REFUSAL,
+            ));
+        for _ in 0..2 {
+            let mut pending = true;
+            ctx.run_pass("jwt", &CancellationToken::new(), "timer", &mut pending)
+                .await;
+            assert_eq!(
+                state.lock().await.typed_edge(&id).unwrap().state,
+                TypedEdgeState::Refused,
+                "a pass does not reopen"
+            );
+        }
+        assert!(relationship_posts(&seen.lock().unwrap())
+            .iter()
+            .all(|p| p["relationship_type"] != "blocks"));
+        ctx.offer_access_refused_edges_again().await;
+        assert_eq!(
+            state.lock().await.typed_edge(&id).unwrap().state,
+            TypedEdgeState::Owed
+        );
+        ctx.push_unsynced_typed_edges_once("jwt", &CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(relationship_posts(&seen.lock().unwrap())
+            .iter()
+            .any(|p| p["relationship_type"] == "blocks"));
+    }
+
+    /// The one place the refused-by-access edges are offered again is the start of `run`, once,
+    /// before the connect heal's first pass: a source check, because `run` is the whole session.
+    #[test]
+    fn the_access_refusals_are_reopened_once_by_run_before_the_first_pass() {
+        let src = include_str!("orchestrator.rs");
+        let production = &src[..src.find("#[cfg(test)]\nmod tests").unwrap()];
+        let call = "self.offer_access_refused_edges_again().await";
+        assert_eq!(production.matches(call).count(), 1, "called from one place");
+        let at = production.find(call).unwrap();
+        let init = production
+            .find("let mut reconcile_pending = true;")
+            .unwrap();
+        let first_pass = production.find("\"connect heal\"").unwrap();
+        assert!(
+            init < at && at < first_pass,
+            "inside `run`, before the first pass"
+        );
+    }
+
+    /// An edge to a schema node (a relationship declaration is stored that way), or to an AI
+    /// chat, is never sent by the sweep, live or swept, and is not left owed for ever.
+    #[tokio::test]
+    async fn typed_edges_to_a_schema_node_or_a_chat_are_never_sent_nor_owed() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = tasks_with_blocks_edge(dir.path()).await;
+        let chat = "cccccccc-0000-0000-0000-0000000000a1";
+        ns.create_node(nodespace_core::Node::new_with_id(
+            chat.into(),
+            "ai-chat-native".into(),
+            "A chat".into(),
+            serde_json::json!({ "agent": "nodespace" }),
+        ))
+        .await
+        .unwrap();
+        // A schema a person created is not a built-in item: only its type says it stays here.
+        nodespace_core::schema::handle_create_schema(
+            &ns,
+            serde_json::json!({ "name": "Ticket", "fields": [{ "name": "summary", "type": "text" }] }),
+        )
+        .await
+        .unwrap();
+        for target in ["task", "ticket", chat] {
+            ns.store()
+                .create_generic_relationship(
+                    TYPED_A,
+                    target,
+                    "blocks",
+                    None,
+                    &serde_json::json!({}),
+                )
+                .await
+                .unwrap();
+        }
+        let script: Arc<CloudScript> = Arc::new(|_, _| (201, String::new()));
+        let (base, seen) = spawn_scripted_cloud(script).await;
+        let (ctx, state) = scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        at_edge_level(&ctx);
+        ctx.chat_gate.note_chat(chat);
+        ctx.push_unsynced_typed_edges_once("jwt", &CancellationToken::new())
+            .await
+            .unwrap();
+        let posts = relationship_posts(&seen.lock().unwrap());
+        assert_eq!(posts.len(), 1, "only the task-to-task edge: {posts:?}");
+        assert_eq!(posts[0]["out_node"], TYPED_B);
+        assert!(state
+            .lock()
+            .await
+            .typed_edges_in(TypedEdgeState::Owed)
+            .is_empty());
+
+        // The live path asks the same question of the local store.
+        let writer = ctx.writer.clone().with_built_in_gate(
+            nodespace_sync::built_in_policy::BuiltInGate::new(ns.clone()),
+        );
+        let before = seen.lock().unwrap().len();
+        let st = Some(state.clone());
+        let delivery = nodespace_sync::push::supabase::deliver_typed_edge(
+            &writer,
+            "jwt",
+            &st,
+            TYPED_A,
+            "ticket",
+            "blocks",
+            &serde_json::json!({}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(delivery, TypedDelivery::Withheld);
+        assert_eq!(seen.lock().unwrap().len(), before, "nothing was sent");
+        assert!(state
+            .lock()
+            .await
+            .typed_edge(&nodespace_sync::push::supabase::edge_id(
+                TYPED_A, "ticket", "blocks"
+            ))
+            .is_none());
+    }
+
+    /// A person puts the edge back between the workspace's zero-row delete and the read that
+    /// follows: the row the read finds is the new one. Nothing is recorded, least of all a
+    /// refusal over the record of the re-added edge.
+    #[tokio::test]
+    async fn a_re_added_edge_is_not_recorded_as_a_refused_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = tasks_with_blocks_edge(dir.path()).await;
+        let script: Arc<CloudScript> = Arc::new(|method, _| match method {
+            "DELETE" => (200, "[]".to_string()),
+            "GET" => (200, r#"[{"id":"x"}]"#.to_string()),
+            _ => (200, "[]".to_string()),
+        });
+        let (base, _seen) = spawn_scripted_cloud(script).await;
+        let (ctx, state) = scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        at_edge_level(&ctx);
+        let writer = ctx.writer.clone().with_built_in_gate(
+            nodespace_sync::built_in_policy::BuiltInGate::new(ns.clone()),
+        );
+        let id = nodespace_sync::push::supabase::edge_id(TYPED_A, TYPED_B, "blocks");
+        state
+            .lock()
+            .await
+            .set_typed_edge(&nodespace_sync::state::TypedEdge::new(
+                TYPED_A,
+                TYPED_B,
+                "blocks",
+                TypedEdgeState::Synced,
+            ));
+        // The edge exists here (tasks_with_blocks_edge made it): it was put back.
+        let st = Some(state.clone());
+        let got = deliver_typed_removal(&writer, "jwt", &st, TYPED_A, TYPED_B, "blocks")
+            .await
+            .unwrap();
+        assert_eq!(got, nodespace_sync::push::supabase::TypedRemoval::ReAdded);
+        let record = state.lock().await.typed_edge(&id).unwrap();
+        assert_eq!(
+            record.state,
+            TypedEdgeState::Synced,
+            "the record is untouched"
+        );
+        assert!(state.lock().await.status_notice().is_none());
+    }
+
+    /// A delete the workspace answers with no row deleted is "already gone" or "refused", and
+    /// they are told apart by asking for the row: a refusal is recorded and shown, a gone row
+    /// is forgotten.
+    #[tokio::test]
+    async fn a_typed_delete_that_deleted_nothing_is_gone_or_refused() {
+        for (row_still_there, expected) in [
+            (true, nodespace_sync::push::supabase::TypedRemoval::Refused),
+            (false, nodespace_sync::push::supabase::TypedRemoval::Gone),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (ns, _) = local_node_with_edits(dir.path(), &[]).await;
+            let script: Arc<CloudScript> = Arc::new(move |method, _| match method {
+                "DELETE" => (200, "[]".to_string()),
+                "GET" if row_still_there => (200, r#"[{"id":"x"}]"#.to_string()),
+                _ => (200, "[]".to_string()),
+            });
+            let (base, _seen) = spawn_scripted_cloud(script).await;
+            let (ctx, state) = scripted_sweep_ctx(&base, ns, dir.path().join("state.json"));
+            at_edge_level(&ctx);
+            let st = Some(state.clone());
+            let got = deliver_typed_removal(&ctx.writer, "jwt", &st, TYPED_A, TYPED_B, "blocks")
+                .await
+                .unwrap();
+            assert_eq!(got, expected);
+            let id = nodespace_sync::push::supabase::edge_id(TYPED_A, TYPED_B, "blocks");
+            let guard = state.lock().await;
+            if row_still_there {
+                assert_eq!(
+                    guard.typed_edge(&id).unwrap().state,
+                    TypedEdgeState::Refused
+                );
+                assert!(guard
+                    .status_notice()
+                    .unwrap()
+                    .contains("refused the removal"));
+            } else {
+                assert!(guard.typed_edge(&id).is_none());
+                assert!(guard.status_notice().is_none());
+            }
+        }
+    }
+
+    /// A pulled typed edge and the eviction a pull causes in a one-valued relationship are
+    /// written through the Sync-tagged service, so a push consumer attached to the same
+    /// database sends none of it; a change made by the person afterwards is sent (the consumer
+    /// is alive, so the silence means something).
+    #[tokio::test]
+    async fn a_pulled_typed_edge_and_the_eviction_it_causes_are_not_pushed_back() {
+        use nodespace_sync::built_in_policy::BuiltInGate;
+        use nodespace_sync::push::supabase::{SupabasePushConsumer, SupabasePushConsumerParams};
+        let dir = tempfile::tempdir().unwrap();
+        let ns = tasks_with_blocks_edge(dir.path()).await;
+        let owner_a = "00000000-0000-4000-8000-000000d00011";
+        let owner_b = "00000000-0000-4000-8000-000000d00012";
+        let item = "00000000-0000-4000-8000-000000d00013";
+        for id in [owner_a, owner_b, item] {
+            ns.create_node(nodespace_core::Node::new_with_id(
+                id.into(),
+                "text".into(),
+                "x".into(),
+                serde_json::json!({}),
+            ))
+            .await
+            .unwrap();
+        }
+        // A one-valued relationship: an item has one owner.
+        nodespace_core::schema::handle_update_schema(
+            &ns,
+            serde_json::json!({ "schema_id": "text", "add_relationships": [{
+                "name": "owns", "targetType": "text", "direction": "out",
+                "cardinality": "many", "reverseName": "owned_by", "reverseCardinality": "one" }] }),
+        )
+        .await
+        .unwrap();
+        let script: Arc<CloudScript> = Arc::new(|_, _| (201, String::new()));
+        let (base, seen) = spawn_scripted_cloud(script).await;
+        let (ctx, st) = scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        at_edge_level(&ctx);
+        let rx = ns.subscribe_to_events();
+        let (_token_tx, token_rx) = watch::channel("jwt".to_string());
+        let (_gate_tx, gate_rx) = watch::channel(true);
+        let cancel = CancellationToken::new();
+        let consumer = SupabasePushConsumer::new(SupabasePushConsumerParams {
+            rx,
+            echo: ctx.echo.clone(),
+            cloud_time: ctx.cloud_time.clone(),
+            writer: ctx.writer.clone(),
+            token_rx,
+            sync_enabled_rx: gate_rx,
+            fetch: build_fetch(ns.clone(), String::new(), Some(st.clone())),
+            cancel: cancel.clone(),
+            sync_state: Some(st.clone()),
+            conflicts: None,
+            rls_rejection: None,
+            push_failed: None,
+            built_in_gate: BuiltInGate::new(ns.clone()),
+        });
+        let run = tokio::spawn(consumer.run());
+
+        // Two pulled values of the one-valued relationship: the second evicts the first.
+        let apply_ns = Arc::new(replicated_apply_service(&ns));
+        let pe = Arc::new(Mutex::new(crate::cloud_sync::apply::PendingEdges::default()));
+        let oc: crate::cloud_sync::apply::OrderCache = Arc::new(Mutex::new(
+            crate::cloud_sync::apply::EdgeCache::persistent(&st).await,
+        ));
+        for owner in [owner_a, owner_b] {
+            let rel: nodespace_sync::pull::supabase::SupabaseRelationship =
+                serde_json::from_value(serde_json::json!({
+                    "id": nodespace_sync::push::supabase::edge_id(owner, item, "owns"),
+                    "in_node": owner, "out_node": item, "relationship_type": "owns",
+                    "properties": { "p": 1 }, "sync_seq": 9 }))
+                .unwrap();
+            crate::cloud_sync::apply::apply_change(
+                &apply_ns,
+                &pe,
+                &oc,
+                nodespace_sync::pull::supabase::RemoteApply::RelUpsert { rel: Box::new(rel) },
+            )
+            .await
+            .unwrap();
+        }
+        let held = ns
+            .get_related_nodes_with_edges(owner_b, "owns", "out")
+            .await
+            .unwrap();
+        assert_eq!(held.len(), 1);
+        assert!(
+            ns.get_related_nodes_with_edges(owner_a, "owns", "out")
+                .await
+                .unwrap()
+                .is_empty(),
+            "the first value was evicted"
+        );
+
+        // The person's own change is sent: the consumer is listening.
+        ns.create_relationship(TYPED_A, "relates_to", TYPED_B, serde_json::json!({}))
+            .await
+            .unwrap();
+        for _ in 0..100 {
+            if !relationship_posts(&seen.lock().unwrap()).is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let kinds: Vec<String> = relationship_posts(&seen.lock().unwrap())
+            .iter()
+            .map(|p| p["relationship_type"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(
+            kinds,
+            vec!["relates_to".to_string()],
+            "only the person's edge is pushed"
+        );
+        let deletes = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(m, _, _)| m == "DELETE")
+            .count();
+        assert_eq!(
+            deletes, 0,
+            "the eviction a pull caused is not pushed as a delete"
+        );
+        cancel.cancel();
+        let _ = run.await;
+    }
+
+    /// A removal the live push could not send is sent by the sweep, then forgotten; an edge
+    /// that exists again is no longer a removal.
+    #[tokio::test]
+    async fn the_typed_edge_sweep_sends_an_owed_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, _) = local_node_with_edits(dir.path(), &[]).await;
+        let script: Arc<CloudScript> = Arc::new(|_, _| (200, r#"[{"id":"x"}]"#.to_string()));
+        let (base, seen) = spawn_scripted_cloud(script).await;
+        let (ctx, state) = scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        at_edge_level(&ctx);
+        state
+            .lock()
+            .await
+            .set_typed_edge(&nodespace_sync::state::TypedEdge::new(
+                TYPED_A,
+                TYPED_B,
+                "blocks",
+                TypedEdgeState::RemovalOwed,
+            ));
+        ctx.push_unsynced_typed_edges_once("jwt", &CancellationToken::new())
+            .await
+            .unwrap();
+        let id = nodespace_sync::push::supabase::edge_id(TYPED_A, TYPED_B, "blocks");
+        assert!(seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(m, path, _)| m == "DELETE" && path.contains(&id)));
+        assert!(state.lock().await.typed_edge(&id).is_none());
     }
 
     /// An edge whose endpoint is not in the cloud yet is held, not settled: it goes out

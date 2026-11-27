@@ -28,7 +28,7 @@ import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
-  appendToTestsModule, failed, judge, parseFacts, parseSchemaFact, previousVersion, renderTable,
+  appendToTestsModule, failed, judge, packageVersion, parseFacts, parsePushFacts, parseSchemaFact, previousVersion, renderTable,
 } from "./lib/previous-release";
 
 const args = process.argv.slice(2);
@@ -45,16 +45,15 @@ async function findPrevious(): Promise<{ version: string; ref: string }> {
   const given = opt("--previous");
   if (given) return { version: given, ref: given };
   const cargo = readFileSync(join(root, "app/Cargo.toml"), "utf8");
-  const current = /^version\s*=\s*"([^"]+)"/m.exec(cargo)?.[1];
-  if (!current) throw new Error("no version in app/Cargo.toml");
+  const current = packageVersion(cargo);
+  if (!current) throw new Error("no plain x.y.z version in the [package] table of app/Cargo.toml");
   const listed = await $`gh release list --repo ${releasesRepo} --limit 100 --json tagName --jq '.[].tagName'`.text();
   const version = previousVersion(listed.split("\n").filter(Boolean), current);
   if (!version) throw new Error(`no published release of ${releasesRepo} is at or below ${current}`);
   // The tag, when this repository has one; else the commit that set the version.
-  if ((await $`git -C ${root} rev-parse --verify --quiet v${version}^{commit}`.nothrow().quiet()).exitCode === 0) {
-    return { version, ref: `v${version}` };
-  }
-  const commits = (await $`git -C ${root} log --format=%H -S${`version = "${version}"`} -- app/Cargo.toml`.text()).trim().split("\n");
+  const tagged = await $`git -C ${root} rev-parse --verify --quiet v${version}^{commit}`.nothrow().quiet();
+  if (tagged.exitCode === 0) return { version, ref: tagged.stdout.toString().trim() };
+  const commits = (await $`git -C ${root} log --format=%H -G${`^version[[:space:]]*=[[:space:]]*"${version.replaceAll(".", "\\.")}"$`} -- app/Cargo.toml`.text()).trim().split("\n");
   const ref = commits[commits.length - 1];
   if (!ref) throw new Error(`no commit sets version ${version} in app/Cargo.toml; pass --previous <ref>`);
   return { version, ref };
@@ -68,7 +67,7 @@ let targetDir = resolve(opt("--target-dir") ?? join(root, "target-previous-relea
 if (!existsSync(targetDir) && existsSync(join(root, "target"))) {
   await $`cp -Rc ${join(root, "target")} ${targetDir}`.quiet().nothrow();
 }
-console.error(`previous release ${prev.version} (${prev.ref}); building in ${targetDir}`);
+console.error(`previous release ${prev.version} resolved to commit ${prev.ref}; building in ${targetDir}`);
 await $`git -C ${root} worktree add --detach ${dir} ${prev.ref}`.quiet();
 let output = "";
 let newOpensPrevious: boolean | null = null;
@@ -78,10 +77,19 @@ try {
     writeFileSync(p, appendToTestsModule(readFileSync(p, "utf8"), readFileSync(join(root, "scripts/previous-release-compat", harness), "utf8")));
   };
   edit("nodespaced-sync/src/cloud_sync/apply.rs", "apply_harness.rs");
+  edit("src/push/supabase.rs", "push_harness.rs");
   edit("nodespaced-sync/src/sync_types.rs", "schema_harness.rs");
   const env = { ...(process.env as Record<string, string>), CARGO_TARGET_DIR: targetDir, NEXT_BUILD_ROWS: rows, NEXT_BUILD_SCHEMA: schema, PREVIOUS_RELEASE_SCHEMA_OUT: schemaOut };
   const run = await $`cargo test -p nodespaced-sync --bin nodespaced against_this_release -- --nocapture --test-threads=1`.cwd(dir).env(env).nothrow().quiet();
   output = run.stdout.toString() + run.stderr.toString();
+  // The previous release's push path, in its own crate.
+  const push = await $`cargo test -p nodespace-sync --lib next_build_edges_pushed_by_this_release -- --nocapture --test-threads=1`.cwd(dir).env(env).nothrow().quiet();
+  output += push.stdout.toString() + push.stderr.toString();
+  if (push.exitCode !== 0 && !output.includes("COMPAT_PUSH")) {
+    console.error(output.split("\n").slice(-40).join("\n"));
+    console.error("the previous release's push harness did not build or run");
+    process.exit(2);
+  }
   if (run.exitCode !== 0 && !output.includes("COMPAT")) {
     console.error(output.split("\n").slice(-40).join("\n"));
     console.error("the previous release's harness did not build or run");
@@ -99,7 +107,7 @@ try {
 }
 
 const labels = (JSON.parse(readFileSync(rows, "utf8")) as { label: string }[]).map((c) => c.label);
-const table = judge(parseFacts(output), labels);
+const table = judge(parseFacts(output), labels, parsePushFacts(output));
 const schemaFact = parseSchemaFact(output);
 console.log(renderTable(prev.version, table, schemaFact, newOpensPrevious));
 if (failed(table, schemaFact, newOpensPrevious)) {

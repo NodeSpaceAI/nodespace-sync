@@ -38,7 +38,7 @@ use serde_json::{json, Value};
 use tokio::sync::{broadcast, mpsc, watch, Mutex, Notify};
 
 use crate::error::NodeSyncState;
-use crate::state::SyncStateManager;
+use crate::state::{SyncStateManager, TypedEdge, TypedEdgeState};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
@@ -51,7 +51,7 @@ use crate::echo::{cloud_version_for_echo, EchoGuard};
 use crate::merge::{ContentMerge, StructuralVerdict};
 use crate::push::postgrest::{
     BuiltInNotClassified, BuiltInWithheld, ChatAwaitingTypedWorkspace, ChatNotClassified,
-    ChatWithheld, CloudNodeProbe, FkViolation, InsertNodeOutcome, MemberPermission,
+    ChatWithheld, CloudNodeProbe, EdgeAnswer, FkViolation, InsertNodeOutcome, MemberPermission,
     PostgrestWriter, WriteOutcome, COL_IN_NODE, COL_OUT_NODE,
 };
 
@@ -416,6 +416,207 @@ async fn record_member_of(
     }
 }
 
+/// What delivering one typed edge came to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TypedDelivery {
+    /// The workspace holds it now.
+    Delivered,
+    /// Not delivered and not final, with a reason a retry soon can change (an endpoint is
+    /// not in the workspace yet): recorded as owed, and the retry timer should hear of it.
+    OwedSoon,
+    /// Not delivered and not final, with no reason a retry soon changes (the workspace is
+    /// not upgraded): recorded as owed, offered again by the sweep.
+    Owed,
+    /// The workspace's final refusal: recorded and shown, never retried.
+    Refused,
+    /// Never sent, on purpose (an AI chat's or a built-in item's edge).
+    Withheld,
+}
+
+/// Are both nodes recorded as held by the cloud (pushed by this device or pulled)?
+async fn both_nodes_in_cloud(
+    state: &Option<Arc<Mutex<SyncStateManager>>>,
+    a: &str,
+    b: &str,
+) -> bool {
+    let Some(state) = state else {
+        return false;
+    };
+    let st = state.lock().await;
+    [a, b].into_iter().all(|id| {
+        st.get_node_state(id)
+            .is_some_and(|n| n.last_synced_cloud_version > 0)
+    })
+}
+
+/// Deliver one typed edge: an upsert of the deterministic row with its properties, sent
+/// only to a workspace at [`crate::typed_wire::EDGE_LEVEL`]. The outcome is recorded
+/// durably: delivered (the base a later removal is judged against), owed (an endpoint not
+/// in the cloud yet, a workspace not upgraded, offline: the sweep offers it again), or
+/// refused (the workspace's final answer: shown to the person, never retried). A fault
+/// (offline, a 5xx) is returned after the edge is recorded as owed.
+pub async fn deliver_typed_edge(
+    writer: &PostgrestWriter,
+    jwt: &str,
+    state: &Option<Arc<Mutex<SyncStateManager>>>,
+    in_node: &str,
+    out_node: &str,
+    kind: &str,
+    properties: &Value,
+) -> Result<TypedDelivery> {
+    // A schema node never reaches the workspace, so an edge to one is not owed for ever.
+    if writer.touches_schema_node(in_node, out_node).await {
+        return Ok(TypedDelivery::Withheld);
+    }
+    let edge = crate::typed_edges::edge_row(in_node, out_node, kind, properties);
+    let record = |s: TypedEdgeState| TypedEdge::new(in_node, out_node, kind, s);
+    match writer.upsert_typed_edge(jwt, &edge).await {
+        Ok(WriteOutcome::Applied { .. }) => {
+            debug!(kind, "supabase push: typed edge applied");
+            set_typed_edge(state, record(TypedEdgeState::Synced)).await;
+            Ok(TypedDelivery::Delivered)
+        }
+        // The cloud checks access before the foreign key, so a refusal says nothing until
+        // both nodes are known to be there.
+        Ok(WriteOutcome::NotApplied) => {
+            if both_nodes_in_cloud(state, in_node, out_node).await {
+                warn!(kind, "supabase push: typed edge refused by the workspace");
+                set_typed_edge(
+                    state,
+                    TypedEdge::refused(in_node, out_node, kind, REFUSED_BY_ACCESS),
+                )
+                .await;
+                Ok(TypedDelivery::Refused)
+            } else {
+                set_typed_edge(state, record(TypedEdgeState::Owed)).await;
+                Ok(TypedDelivery::OwedSoon)
+            }
+        }
+        Err(e) => match crate::push::postgrest::typed_edge_answer(&e) {
+            Some(EdgeAnswer::Withheld) => Ok(TypedDelivery::Withheld),
+            Some(EdgeAnswer::Refused(reason)) => {
+                warn!(kind, %reason, "supabase push: typed edge refused by the workspace");
+                set_typed_edge(state, TypedEdge::refused(in_node, out_node, kind, &reason)).await;
+                Ok(TypedDelivery::Refused)
+            }
+            Some(EdgeAnswer::Held) => {
+                debug!(
+                    kind,
+                    "supabase push: typed edge held — an endpoint is not in the cloud yet"
+                );
+                set_typed_edge(state, record(TypedEdgeState::Owed)).await;
+                Ok(TypedDelivery::OwedSoon)
+            }
+            Some(EdgeAnswer::NotUpgraded) => {
+                debug!(kind, "supabase push: typed edge owed — the workspace is not at the level that takes it");
+                set_typed_edge(state, record(TypedEdgeState::Owed)).await;
+                Ok(TypedDelivery::Owed)
+            }
+            None => {
+                set_typed_edge(state, record(TypedEdgeState::Owed)).await;
+                Err(e)
+            }
+        },
+    }
+}
+
+/// What delivering the removal of one typed edge came to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TypedRemoval {
+    /// The workspace deleted the row.
+    Removed,
+    /// The workspace has no such row (or this person cannot read it): nothing is owed.
+    Gone,
+    /// The workspace still holds the row and refused the delete (its access check):
+    /// recorded and shown, never retried. The workspace's decision stands: the row is still
+    /// there, so a pull that carries it again brings the edge back here (a row whose
+    /// `sync_seq` has not changed is not pulled again, so it may stay gone here until it does).
+    Refused,
+    /// Not delivered and not final (the workspace is not upgraded, an endpoint question):
+    /// recorded as owed, sent again by the sweep.
+    Owed,
+    /// The edge exists here again: the person put it back while the delete was being
+    /// delivered. Nothing is recorded (the live create pushes it), least of all a refusal.
+    ReAdded,
+    /// Never sent, on purpose (an AI chat's, a built-in item's or a schema node's edge).
+    Withheld,
+}
+
+/// Take a typed edge out of the workspace. Zero rows deleted is read twice over: the row is
+/// asked for by id, because "already gone" and "the delete was refused" look the same to the
+/// delete and are not the same to the person. A fault (offline, a 5xx, the read failing) is
+/// returned after the removal is recorded as owed.
+pub async fn deliver_typed_removal(
+    writer: &PostgrestWriter,
+    jwt: &str,
+    state: &Option<Arc<Mutex<SyncStateManager>>>,
+    in_node: &str,
+    out_node: &str,
+    kind: &str,
+) -> Result<TypedRemoval> {
+    let id = edge_id(in_node, out_node, kind);
+    let owed = || TypedEdge::new(in_node, out_node, kind, TypedEdgeState::RemovalOwed);
+    if writer.touches_schema_node(in_node, out_node).await {
+        forget_typed_edge(state, &id).await;
+        return Ok(TypedRemoval::Withheld);
+    }
+    match writer.delete_typed_edge(jwt, &id, in_node, out_node).await {
+        Ok(WriteOutcome::Applied { .. }) => {
+            debug!(kind, "supabase push: typed edge deleted");
+            forget_typed_edge(state, &id).await;
+            Ok(TypedRemoval::Removed)
+        }
+        Ok(WriteOutcome::NotApplied) => match writer
+            .typed_edge_present(jwt, in_node, out_node, kind)
+            .await
+        {
+            // The edge was put back between the delete and the read: the row the read found is
+            // the new one, not a refusal.
+            Ok(true) if writer.local_edge_exists(in_node, out_node, kind).await == Some(true) => {
+                Ok(TypedRemoval::ReAdded)
+            }
+            Ok(true) => {
+                warn!(
+                    kind,
+                    "supabase push: the workspace refused the removal of a typed edge"
+                );
+                set_typed_edge(
+                    state,
+                    TypedEdge::refused(in_node, out_node, kind, crate::state::REMOVAL_REFUSAL),
+                )
+                .await;
+                Ok(TypedRemoval::Refused)
+            }
+            Ok(false) => {
+                forget_typed_edge(state, &id).await;
+                Ok(TypedRemoval::Gone)
+            }
+            Err(e) => {
+                set_typed_edge(state, owed()).await;
+                Err(e)
+            }
+        },
+        Err(e) => match crate::push::postgrest::typed_edge_answer(&e) {
+            Some(EdgeAnswer::Withheld) => {
+                forget_typed_edge(state, &id).await;
+                Ok(TypedRemoval::Withheld)
+            }
+            Some(EdgeAnswer::Refused(_)) => {
+                forget_typed_edge(state, &id).await;
+                Ok(TypedRemoval::Gone)
+            }
+            Some(EdgeAnswer::Held | EdgeAnswer::NotUpgraded) => {
+                set_typed_edge(state, owed()).await;
+                Ok(TypedRemoval::Owed)
+            }
+            None => {
+                set_typed_edge(state, owed()).await;
+                Err(e)
+            }
+        },
+    }
+}
+
 /// Remember that the `mentions` edge `source -> target` is in the cloud: the base the
 /// mention sweep judges a local removal against, and what resolves a delete that
 /// carries only the edge id. Held in memory and written with the next state save.
@@ -430,6 +631,23 @@ pub async fn record_mention_edge(
             source,
             target,
         );
+    }
+}
+
+/// The text recorded for an edge the workspace's access check refused.
+pub const REFUSED_BY_ACCESS: &str = crate::state::ACCESS_REFUSAL;
+
+/// Record the state of a typed edge durably (written with the state's next save).
+pub async fn set_typed_edge(state: &Option<Arc<Mutex<SyncStateManager>>>, edge: TypedEdge) {
+    if let Some(state) = state {
+        state.lock().await.set_typed_edge(&edge);
+    }
+}
+
+/// Forget the record of the typed edge `id`.
+pub async fn forget_typed_edge(state: &Option<Arc<Mutex<SyncStateManager>>>, id: &str) {
+    if let Some(state) = state {
+        state.lock().await.forget_typed_edge(id);
     }
 }
 
@@ -3402,8 +3620,11 @@ where
         if rel.relationship_type == "mentions" {
             return self.push_mention_edge(&rel).await;
         }
+        if crate::typed_edges::is_typed_kind(&rel.relationship_type) {
+            return self.push_typed_edge(&rel).await;
+        }
         let Some(edge) = pushable_edge_row(&rel) else {
-            debug!(rel_id = %rel.id, relationship_type = %rel.relationship_type, "supabase push: edge type not pushed (member_of and mentions handled above; custom unsupported)");
+            debug!(rel_id = %rel.id, relationship_type = %rel.relationship_type, "supabase push: edge type not pushed (member_of, mentions and the typed kinds are handled above)");
             return Ok(());
         };
         // No client `id`: the schema default `gen_random_uuid()` assigns it. No
@@ -3438,6 +3659,44 @@ where
         // The membership a root held is taken out by the member_of delete that nesting
         // raises; an unfiled root holds none.
         sent
+    }
+
+    /// Push one typed edge (every kind but `has_child`, `member_of` and `mentions`); see
+    /// [`deliver_typed_edge`].
+    async fn push_typed_edge(&self, rel: &RelationshipEvent) -> Result<()> {
+        let delivery = deliver_typed_edge(
+            &self.writer,
+            &self.token(),
+            &self.sync_state,
+            strip_thing(&rel.from_id),
+            strip_thing(&rel.to_id),
+            &rel.relationship_type,
+            &rel.properties,
+        )
+        .await;
+        match delivery {
+            Ok(TypedDelivery::OwedSoon) => {
+                self.note_push_failed();
+                Ok(())
+            }
+            Ok(_) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Take a typed edge out of the cloud (the edge was removed here); see
+    /// [`deliver_typed_removal`].
+    async fn delete_typed_edge(&self, from_id: &str, to_id: &str, kind: &str) -> Result<()> {
+        deliver_typed_removal(
+            &self.writer,
+            &self.token(),
+            &self.sync_state,
+            strip_thing(from_id),
+            strip_thing(to_id),
+            kind,
+        )
+        .await
+        .map(|_| ())
     }
 
     /// Push one mention edge: an upsert of the deterministic row. An endpoint that is
@@ -3797,10 +4056,15 @@ where
         if relationship_type == "mentions" {
             return self.delete_mention_edge(from_id, to_id).await;
         }
+        if crate::typed_edges::is_typed_kind(relationship_type) {
+            return self
+                .delete_typed_edge(from_id, to_id, relationship_type)
+                .await;
+        }
         if relationship_type != "has_child" {
             debug!(
                 relationship_type,
-                "supabase push: rel delete type not pushed (only has_child, member_of and mentions)"
+                "supabase push: rel delete type not pushed"
             );
             return Ok(());
         }
@@ -4410,14 +4674,35 @@ mod tests {
         F: Fn(String) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<Option<PushNode>>> + Send,
     {
+        test_consumer_at_level(
+            base_url,
+            fetch,
+            sync_state,
+            conflicts,
+            rls_rejection,
+            crate::typed_wire::REQUIRED_LEVEL,
+        )
+    }
+
+    /// [`test_consumer_with_signal`] against a workspace that answers `level`.
+    fn test_consumer_at_level<F, Fut>(
+        base_url: &str,
+        fetch: F,
+        sync_state: Option<Arc<Mutex<SyncStateManager>>>,
+        conflicts: Option<ConflictHandling>,
+        rls_rejection: Option<Arc<Notify>>,
+        level: i64,
+    ) -> SupabasePushConsumer<F, Fut>
+    where
+        F: Fn(String) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<Option<PushNode>>> + Send,
+    {
         let (_event_tx, event_rx) = broadcast::channel::<EventEnvelope>(4);
         let (_token_tx, token_rx) = watch::channel("jwt".to_string());
         let (_gate_tx, gate_rx) = watch::channel(true);
         let writer = PostgrestWriter::new(
             crate::push::postgrest::PostgrestConfig::new(base_url, "anon", "tenant_test")
-                .with_typed_wire(crate::typed_wire::TypedWire::with_level(
-                    crate::typed_wire::REQUIRED_LEVEL,
-                )),
+                .with_typed_wire(crate::typed_wire::TypedWire::with_level(level)),
             Arc::new(EchoGuard::new()),
         );
         SupabasePushConsumer::new(SupabasePushConsumerParams {
@@ -5023,6 +5308,290 @@ mod tests {
         assert!(st
             .edge_endpoints(&edge_id("note-a", "note-b", "mentions"))
             .is_none());
+    }
+
+    fn typed_rel(from: &str, to: &str, ty: &str, props: Value) -> RelationshipEvent {
+        RelationshipEvent {
+            id: "r".into(),
+            from_id: from.into(),
+            to_id: to.into(),
+            relationship_type: ty.into(),
+            properties: props,
+        }
+    }
+
+    async fn typed_state() -> (Arc<Mutex<SyncStateManager>>, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(Mutex::new(
+            SyncStateManager::load(dir.path().join("state.json")).unwrap(),
+        ));
+        (state, dir)
+    }
+
+    /// Every kind of edge between two nodes is sent with its properties and recorded as
+    /// held by the cloud: the assignee and project of a task (`tasks`), decision links,
+    /// `blocks`, `duplicates`, `relates_to` and a relationship a person declared.
+    #[tokio::test]
+    async fn every_kind_of_edge_is_pushed_with_its_properties_and_recorded() {
+        use crate::push::test_server;
+        for kind in [
+            "tasks",
+            "decisions",
+            "blocks",
+            "duplicates",
+            "relates_to",
+            "described_by",
+        ] {
+            let script: Arc<test_server::Script> = Arc::new(|_, path| match path {
+                "/rest/v1/relationships" => (201, String::new()),
+                _ => (500, format!("unexpected request: {path}")),
+            });
+            let (base, _seen, requests) = test_server::spawn_recording(script).await;
+            let (state, _dir) = typed_state().await;
+            let consumer = test_consumer_at_level(
+                &base,
+                no_fetch as fn(String) -> GateFut,
+                Some(state.clone()),
+                None,
+                None,
+                crate::typed_wire::EDGE_LEVEL,
+            );
+            consumer
+                .handle_rel_upsert(
+                    typed_rel("node:a", "node:b", kind, json!({ "since": "2026-11-01" })),
+                    None,
+                )
+                .await
+                .unwrap();
+            let body: Value = {
+                let seen = requests.lock().unwrap();
+                assert_eq!(seen.len(), 1, "{kind}");
+                serde_json::from_str(&seen[0].body).unwrap()
+            };
+            assert_eq!(body["relationship_type"], kind);
+            assert_eq!(body["in_node"], "a");
+            assert_eq!(body["out_node"], "b");
+            assert_eq!(
+                body["properties"],
+                json!({ "since": "2026-11-01" }),
+                "{kind}"
+            );
+            assert_eq!(body["id"], edge_id("a", "b", kind));
+            let record = state
+                .lock()
+                .await
+                .typed_edge(&edge_id("a", "b", kind))
+                .unwrap();
+            assert_eq!(record.state, TypedEdgeState::Synced, "{kind}");
+        }
+    }
+
+    /// An edge that stays on the device never reaches the cloud: the owner's `has_role`
+    /// edge and any edge on the settings singleton.
+    #[tokio::test]
+    async fn a_device_local_typed_edge_is_never_sent() {
+        use crate::push::test_server;
+        let script: Arc<test_server::Script> = Arc::new(|_, _| (500, "unexpected".to_string()));
+        let (base, _seen, requests) = test_server::spawn_recording(script).await;
+        let consumer = test_consumer_at_level(
+            &base,
+            no_fetch as fn(String) -> GateFut,
+            None,
+            None,
+            None,
+            crate::typed_wire::EDGE_LEVEL,
+        );
+        for (from, to, kind) in [
+            (
+                "node:person",
+                "node:database-settings-singleton",
+                "has_role",
+            ),
+            ("node:database-settings-singleton", "node:x", "tasks"),
+            ("node:x", "node:database-settings-singleton", "blocks"),
+        ] {
+            let event = DomainEvent::RelationshipCreated {
+                relationship: typed_rel(from, to, kind, json!({})),
+            };
+            assert!(touches_device_local_state(&event), "{kind}");
+        }
+        consumer
+            .handle_rel_upsert(
+                typed_rel(
+                    "node:person",
+                    "node:database-settings-singleton",
+                    "has_role",
+                    json!({}),
+                ),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(requests.lock().unwrap().is_empty());
+    }
+
+    /// Against a workspace that answers the previous level, a typed edge is not sent and
+    /// is kept as owed (not refused, not forgotten).
+    #[tokio::test]
+    async fn a_typed_edge_for_an_old_workspace_stays_owed_and_unsent() {
+        use crate::push::test_server;
+        let script: Arc<test_server::Script> = Arc::new(|_, path| match path {
+            "/rest/v1/rpc/typed_wire_level" => (200, "3".to_string()),
+            _ => (500, format!("unexpected request: {path}")),
+        });
+        let (base, _seen, requests) = test_server::spawn_recording(script).await;
+        let (state, _dir) = typed_state().await;
+        let consumer = test_consumer_with_state(
+            &base,
+            no_fetch as fn(String) -> GateFut,
+            Some(state.clone()),
+        );
+        consumer
+            .handle_rel_upsert(typed_rel("node:a", "node:b", "tasks", json!({})), None)
+            .await
+            .expect("a workspace that is not upgraded is not an error");
+        let sent: Vec<_> = requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|r| r.head.clone())
+            .collect();
+        assert!(
+            sent.iter().all(|h| !h.contains("/rest/v1/relationships")),
+            "{sent:?}"
+        );
+        let record = state
+            .lock()
+            .await
+            .typed_edge(&edge_id("a", "b", "tasks"))
+            .unwrap();
+        assert_eq!(record.state, TypedEdgeState::Owed);
+    }
+
+    /// An endpoint that is not in the cloud yet holds the edge as owed, with no heal and
+    /// no refusal.
+    #[tokio::test]
+    async fn a_typed_edge_whose_endpoint_is_missing_is_owed() {
+        use crate::push::test_server;
+        let fk = r#"{"code":"23503","details":"Key (out_node)=(b) is not present in table \"nodes\".","message":"violates foreign key constraint \"relationships_out_node_fkey\""}"#;
+        let script: Arc<test_server::Script> = Arc::new(move |_, path| match path {
+            "/rest/v1/relationships" => (409, fk.to_string()),
+            _ => (500, format!("unexpected request: {path}")),
+        });
+        let (base, seen) = test_server::spawn(script).await;
+        let (state, _dir) = typed_state().await;
+        let consumer = test_consumer_at_level(
+            &base,
+            no_fetch as fn(String) -> GateFut,
+            Some(state.clone()),
+            None,
+            None,
+            crate::typed_wire::EDGE_LEVEL,
+        );
+        consumer
+            .handle_rel_upsert(typed_rel("node:a", "node:b", "blocks", json!({})), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            1,
+            "one attempt, no endpoint insert"
+        );
+        let st = state.lock().await;
+        assert_eq!(
+            st.typed_edge(&edge_id("a", "b", "blocks")).unwrap().state,
+            TypedEdgeState::Owed
+        );
+        assert!(st.refused_edges_summary().is_none());
+    }
+
+    /// A refused edge is recorded with the reason and shown in the status text, once, and
+    /// the edge is not owed again.
+    #[tokio::test]
+    async fn a_refused_typed_edge_is_recorded_and_surfaced() {
+        use crate::push::test_server;
+        let check = r#"{"code":"23514","message":"new row violates check constraint \"relationships_relationship_type_check\""}"#;
+        let script: Arc<test_server::Script> = Arc::new(move |_, path| match path {
+            "/rest/v1/relationships" => (400, check.to_string()),
+            _ => (500, format!("unexpected request: {path}")),
+        });
+        let (base, _seen) = test_server::spawn(script).await;
+        let (state, _dir) = typed_state().await;
+        let consumer = test_consumer_at_level(
+            &base,
+            no_fetch as fn(String) -> GateFut,
+            Some(state.clone()),
+            None,
+            None,
+            crate::typed_wire::EDGE_LEVEL,
+        );
+        consumer
+            .handle_rel_upsert(
+                typed_rel("node:a", "node:b", "described_by", json!({})),
+                None,
+            )
+            .await
+            .expect("a refusal is not a fault to retry");
+        let st = state.lock().await;
+        let record = st.typed_edge(&edge_id("a", "b", "described_by")).unwrap();
+        assert_eq!(record.state, TypedEdgeState::Refused);
+        assert!(!record.reason.is_empty());
+        let notice = st.status_notice().unwrap();
+        assert!(notice.contains("described_by"), "{notice}");
+        assert!(notice.contains("not synced"), "{notice}");
+        assert!(st.typed_edges_in(TypedEdgeState::Owed).is_empty());
+    }
+
+    /// A removed typed edge is deleted by its id and its record forgotten; a delete that
+    /// cannot be sent is recorded as owed.
+    #[tokio::test]
+    async fn a_removed_typed_edge_is_deleted_by_id_or_owed() {
+        use crate::push::test_server;
+        let id = edge_id("a", "b", "tasks");
+        let body = format!(r#"[{{"id":"{id}"}}]"#);
+        let up = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let up_srv = up.clone();
+        let script: Arc<test_server::Script> = Arc::new(move |_, path| {
+            if !path.starts_with("/rest/v1/relationships") {
+                (500, format!("unexpected request: {path}"))
+            } else if up_srv.load(std::sync::atomic::Ordering::SeqCst) {
+                (200, body.clone())
+            } else {
+                (503, "down".to_string())
+            }
+        });
+        let (base, _seen, requests) = test_server::spawn_recording(script).await;
+        let (state, _dir) = typed_state().await;
+        state.lock().await.set_typed_edge(&TypedEdge::new(
+            "a",
+            "b",
+            "tasks",
+            TypedEdgeState::Synced,
+        ));
+        let consumer = test_consumer_at_level(
+            &base,
+            no_fetch as fn(String) -> GateFut,
+            Some(state.clone()),
+            None,
+            None,
+            crate::typed_wire::EDGE_LEVEL,
+        );
+        consumer
+            .handle_rel_delete("node:a", "node:b", "tasks", None)
+            .await
+            .unwrap();
+        assert!(requests.lock().unwrap()[0].head.starts_with("DELETE"));
+        assert!(state.lock().await.typed_edge(&id).is_none());
+
+        up.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(consumer
+            .handle_rel_delete("node:a", "node:b", "tasks", None)
+            .await
+            .is_err());
+        assert_eq!(
+            state.lock().await.typed_edge(&id).unwrap().state,
+            TypedEdgeState::RemovalOwed
+        );
     }
 
     /// A removed mention is deleted by the edge id, and the id stops resolving.
