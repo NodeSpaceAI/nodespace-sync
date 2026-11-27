@@ -1621,8 +1621,75 @@ impl PostgrestWriter {
         .await?;
         self.require_level(jwt, crate::typed_wire::EDGE_LEVEL)
             .await?;
-        self.post_relationship(jwt, edge, "return=minimal, resolution=merge-duplicates")
+        let edge = &*crate::typed_wire::TypedWire::conform_edge(edge);
+        let resp = self
+            .auth(
+                self.http
+                    .post(table_url(&self.config.base_url, "relationships")),
+                jwt,
+            )
+            .header("Content-Profile", &self.config.schema)
+            .header("Prefer", "return=minimal, resolution=merge-duplicates")
+            .json(edge)
+            .send()
             .await
+            .context("POST relationships request")?;
+        let status = resp.status().as_u16();
+        let body = resp.text().await.unwrap_or_default();
+        // Not `classify_edge_insert`: that reads a unique violation as "already there", which is
+        // right for a row an upsert would have merged (the primary key). The upsert merges on the
+        // id, so a unique violation here is another constraint on the same two ends and the
+        // properties did not land: an error, never a success.
+        classify_insert(status, &body, 1)
+    }
+
+    /// Does the workspace hold the typed edge (read by id, RLS-gated: an edge this person
+    /// cannot read is absent)? A failed read is an error, never "absent".
+    pub async fn typed_edge_present(
+        &self,
+        jwt: &str,
+        in_node: &str,
+        out_node: &str,
+        kind: &str,
+    ) -> Result<bool> {
+        self.permit_edge(in_node, out_node).await?;
+        let id = crate::push::supabase::edge_id(in_node, out_node, kind);
+        let resp = self
+            .auth(
+                self.http
+                    .get(table_url(&self.config.base_url, "relationships")),
+                jwt,
+            )
+            .query(&[("id", format!("eq.{id}")), ("select", "id".to_string())])
+            .header("Accept-Profile", &self.config.schema)
+            .send()
+            .await
+            .context("typed_edge_present request")?;
+        let status = resp.status().as_u16();
+        let body = resp.text().await.unwrap_or_default();
+        if !(200..300).contains(&status) {
+            bail!("PostgREST typed_edge_present failed: HTTP {status}: {body}");
+        }
+        let rows: Vec<Value> =
+            serde_json::from_str(&body).context("decode typed_edge_present response")?;
+        Ok(!rows.is_empty())
+    }
+
+    /// Is an end of the edge a schema node (a relationship declaration is stored as an edge
+    /// between schema nodes, and schemas stay on the device)? Judged from the local store; an
+    /// unreadable end is not one. Always false for a writer without a local store.
+    pub async fn touches_schema_node(&self, in_node: &str, out_node: &str) -> bool {
+        let Some(ns) = self.built_in_gate.store() else {
+            return false;
+        };
+        for id in [in_node, out_node] {
+            if let Ok(Some(node)) = ns.get_node(id).await {
+                if node.node_type == "schema" {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// UPSERT a relationship edge (`has_child` / `member_of`). `42501` →
@@ -5641,6 +5708,30 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(sent(&requests).len(), 1);
+    }
+
+    /// A unique violation on a typed edge is an error, not "already there": the upsert merges
+    /// on the id, so a 23505 is another constraint on the same two ends and the properties
+    /// did not land.
+    #[tokio::test]
+    async fn a_unique_violation_on_a_typed_edge_is_a_fault_not_a_success() {
+        use crate::push::test_server;
+        let script: Arc<test_server::Script> = Arc::new(|_, _| {
+            (
+                409,
+                r#"{"code":"23505","message":"duplicate key value violates unique constraint"}"#
+                    .to_string(),
+            )
+        });
+        let (base, _seen, _requests) = test_server::spawn_recording(script).await;
+        let writer = writer_with_level(base, crate::typed_wire::EDGE_LEVEL);
+        let edge = crate::typed_edges::edge_row("p1", "t1", "tasks", &json!({ "a": 1 }));
+        let err = writer.upsert_typed_edge("jwt", &edge).await.unwrap_err();
+        assert_eq!(
+            typed_edge_answer(&err),
+            None,
+            "a fault the retry timer hears about: {err:#}"
+        );
     }
 
     /// What the workspace answers to a typed edge decides what is owed and what is shown:

@@ -2534,7 +2534,9 @@ pub async fn retry_parked_rows(
     pending_edges: &Arc<Mutex<PendingEdges>>,
     order_cache: &OrderCache,
 ) -> usize {
-    retry_parked(ns, pending_edges, order_cache, true).await
+    let applied = retry_parked(ns, pending_edges, order_cache, true).await;
+    // A declaration that arrives with the schema node is also what a refused edge waits for.
+    applied + retry_refused_typed_edges(ns, order_cache).await
 }
 
 /// [`retry_parked_rows`] for the tick and a lagged event channel: only entries whose named
@@ -2546,7 +2548,8 @@ pub async fn retry_parked_rows_declared_only(
     pending_edges: &Arc<Mutex<PendingEdges>>,
     order_cache: &OrderCache,
 ) -> usize {
-    retry_parked(ns, pending_edges, order_cache, false).await
+    let applied = retry_parked(ns, pending_edges, order_cache, false).await;
+    applied + retry_refused_typed_edges(ns, order_cache).await
 }
 
 /// The last "N rows are parked" summary logged, so an unchanged one is not logged again.
@@ -3238,28 +3241,36 @@ pub async fn apply_change(
                 // node. Buffered for the landing of the missing node, and the cursor is
                 // held so a restart before then re-pulls it.
                 TypedApply::Waiting => {
-                    buffer_edge(
-                        &mut *pending_edges.lock().await,
+                    buffer_typed_edge(
+                        pending_edges,
+                        order_cache,
                         PendingEdge::Typed {
                             in_node: rel.in_node.clone(),
                             out_node: rel.out_node.clone(),
                             kind: rel.relationship_type.clone(),
                             properties: rel.properties.clone(),
                         },
-                    );
+                    )
+                    .await;
                     return Ok(Applied::no_node(false));
                 }
-                // A final refusal (the relationship is not declared here, the target is
-                // of another type, a cardinality or edge-field rule): the cursor passes it
-                // and the person is told, so it neither wedges the pull nor vanishes.
+                // The local store could not say (it is busy, a transaction failed): not an
+                // answer about the edge. The cursor is held and the row is pulled again.
+                TypedApply::Transient => return Err(()),
+                // The local store refuses the edge as it stands (the relationship is not
+                // declared here yet, the target is of another type, an edge-field rule): the
+                // cursor passes it and the person is told, so it neither wedges the pull nor
+                // vanishes. It is applied again when a schema changes (a declaration that
+                // arrives after the edge), see `retry_refused_typed_edges`.
                 TypedApply::Refused(reason) => {
                     record_typed_edge(
                         order_cache,
-                        TypedEdge::refused(
+                        TypedEdge::not_applied(
                             &rel.in_node,
                             &rel.out_node,
                             &rel.relationship_type,
                             &reason,
+                            &rel.properties,
                         ),
                     )
                     .await;
@@ -4098,8 +4109,35 @@ enum TypedApply {
     Applied,
     /// An endpoint is not on this device yet.
     Waiting,
-    /// The local store refuses the edge for good, with the reason to show.
+    /// The local store refuses the edge as it stands, with the reason to show.
     Refused(String),
+    /// The local store could not answer (busy, a failed transaction): try again.
+    Transient,
+}
+
+/// What a local store error on creating a typed edge says about the edge.
+#[derive(Debug, PartialEq, Eq)]
+enum TypedError {
+    /// An end is not on this device yet.
+    MissingEnd,
+    /// The store refuses the edge as it stands (a rule, a missing declaration): the answer
+    /// may change when a schema does.
+    Declined,
+    /// The store could not answer: says nothing about the edge.
+    Transient,
+}
+
+fn classify_typed_error(e: &NodeServiceError) -> TypedError {
+    if is_node_not_found_error(e) {
+        TypedError::MissingEnd
+    } else if matches!(
+        e,
+        NodeServiceError::InvalidUpdate(_) | NodeServiceError::ValidationFailed(_)
+    ) {
+        TypedError::Declined
+    } else {
+        TypedError::Transient
+    }
 }
 
 /// The longest reason kept for a refused edge (it is shown in the status text).
@@ -4145,16 +4183,127 @@ async fn apply_typed_edge(
             .await;
             TypedApply::Applied
         }
-        Err(e) if is_node_not_found_error(&e) => TypedApply::Waiting,
-        Err(e) => {
-            let mut reason = e.to_string();
-            if reason.len() > MAX_REFUSAL_REASON {
-                reason = reason.chars().take(MAX_REFUSAL_REASON).collect::<String>() + "...";
+        Err(e) => match classify_typed_error(&e) {
+            TypedError::MissingEnd => TypedApply::Waiting,
+            TypedError::Transient => {
+                debug!(in_node, out_node, kind, error = %e, "apply: typed edge could not be written now — will be tried again");
+                TypedApply::Transient
             }
-            warn!(in_node, out_node, kind, reason = %reason, "apply: typed edge refused here — not applied");
-            TypedApply::Refused(format!("this device could not apply it: {reason}"))
+            TypedError::Declined => {
+                let mut reason = e.to_string();
+                if reason.len() > MAX_REFUSAL_REASON {
+                    reason = reason.chars().take(MAX_REFUSAL_REASON).collect::<String>() + "...";
+                }
+                debug!(in_node, out_node, kind, reason = %reason, "apply: typed edge refused here — not applied until a schema changes");
+                TypedApply::Refused(format!(
+                    "{}: {reason}",
+                    nodespace_sync::state::APPLY_REFUSAL_PREFIX
+                ))
+            }
+        },
+    }
+}
+
+/// The most typed edges that wait for an end that has not arrived. Past it the oldest give
+/// up (recorded as not applied, shown in the status text): an end that never arrives (a node
+/// this device is not given) must not hold the pull for ever.
+const MAX_PENDING_TYPED_EDGES: usize = 500;
+
+/// Buffer a typed edge for the landing of an end, within [`MAX_PENDING_TYPED_EDGES`].
+async fn buffer_typed_edge(
+    pending_edges: &Arc<Mutex<PendingEdges>>,
+    order_cache: &OrderCache,
+    edge: PendingEdge,
+) {
+    let mut given_up: Vec<PendingEdge> = Vec::new();
+    {
+        let mut buf = pending_edges.lock().await;
+        buffer_edge(&mut buf, edge);
+        let typed = buf
+            .iter()
+            .filter(|e| matches!(e, PendingEdge::Typed { .. }))
+            .count();
+        let mut excess = typed.saturating_sub(MAX_PENDING_TYPED_EDGES);
+        if excess > 0 {
+            buf.retain(|e| {
+                if excess > 0 && matches!(e, PendingEdge::Typed { .. }) {
+                    excess -= 1;
+                    given_up.push(e.clone());
+                    false
+                } else {
+                    true
+                }
+            });
         }
     }
+    for e in given_up {
+        if let PendingEdge::Typed {
+            in_node,
+            out_node,
+            kind,
+            properties,
+            ..
+        } = e
+        {
+            warn!(kind = %kind, "apply: too many relationships wait for an item that has not arrived — the oldest gives up");
+            record_typed_edge(
+                order_cache,
+                TypedEdge::not_applied(
+                    &in_node,
+                    &out_node,
+                    &kind,
+                    &format!(
+                        "{}: an item it names has not arrived on this device",
+                        nodespace_sync::state::APPLY_REFUSAL_PREFIX
+                    ),
+                    &properties,
+                ),
+            )
+            .await;
+        }
+    }
+}
+
+/// The most refused typed edges applied again in one pass.
+const MAX_REFUSED_TYPED_RETRIES: usize = 500;
+
+/// Apply again the typed edges this device refused at apply (see
+/// [`TypedEdge::is_apply_refusal`]): a schema node arrived (a declaration), an end arrived,
+/// or the session started. An edge that applies is recorded as held and stops being shown;
+/// one refused again keeps its record. Returns how many applied.
+pub async fn retry_refused_typed_edges(ns: &Arc<NodeService>, order_cache: &OrderCache) -> usize {
+    let Some(state) = order_cache.lock().await.durable_handle() else {
+        return 0;
+    };
+    let refused: Vec<TypedEdge> = state
+        .lock()
+        .await
+        .typed_edges_in(TypedEdgeState::Refused)
+        .into_iter()
+        .filter(TypedEdge::is_apply_refusal)
+        .take(MAX_REFUSED_TYPED_RETRIES)
+        .collect();
+    let mut applied = 0;
+    for edge in refused {
+        let id = edge.id();
+        // A newer record (the edge was delivered or removed since) is not this refusal.
+        if state.lock().await.typed_edge(&id).map(|e| e.state) != Some(TypedEdgeState::Refused) {
+            continue;
+        }
+        if let TypedApply::Applied = apply_typed_edge(
+            ns,
+            order_cache,
+            &edge.in_node,
+            &edge.out_node,
+            &edge.rel_type,
+            &edge.properties,
+        )
+        .await
+        {
+            applied += 1;
+        }
+    }
+    applied
 }
 
 /// The workspace no longer holds the typed edge: take it out here and forget it. A copy
@@ -4379,11 +4528,11 @@ async fn drain_pending_edges_for(
                     TypedApply::Applied => {
                         debug!(kind = %kind, "apply: attached buffered typed edge after node landed")
                     }
-                    TypedApply::Waiting => failed.push(edge),
+                    TypedApply::Waiting | TypedApply::Transient => failed.push(edge),
                     TypedApply::Refused(reason) => {
                         record_typed_edge(
                             order_cache,
-                            TypedEdge::refused(in_node, out_node, kind, &reason),
+                            TypedEdge::not_applied(in_node, out_node, kind, &reason, properties),
                         )
                         .await
                     }
@@ -10728,7 +10877,12 @@ mod tests {
             &pe,
             &oc,
             RemoteApply::RelUpsert {
-                rel: typed_row(TASK_A, TASK_B, "described_by", serde_json::json!({})),
+                rel: typed_row(
+                    TASK_A,
+                    TASK_B,
+                    "described_by",
+                    serde_json::json!({ "p": 1 }),
+                ),
             },
         )
         .await
@@ -10742,6 +10896,11 @@ mod tests {
             let notice = st.status_notice().unwrap();
             assert!(notice.contains("described_by"), "{notice}");
         }
+        assert_eq!(
+            retry_parked_rows(&ns, &pe, &oc).await,
+            0,
+            "still undeclared"
+        );
         nodespace_core::schema::handle_update_schema(
             &ns,
             serde_json::json!({ "schema_id": "text", "add_relationships": [{
@@ -10750,21 +10909,9 @@ mod tests {
         )
         .await
         .unwrap();
-        apply_change(
-            &ns,
-            &pe,
-            &oc,
-            RemoteApply::RelUpsert {
-                rel: typed_row(
-                    TASK_A,
-                    TASK_B,
-                    "described_by",
-                    serde_json::json!({ "p": 1 }),
-                ),
-            },
-        )
-        .await
-        .unwrap();
+        // Applied again only when a schema changes: nothing but the retry that production runs
+        // on a schema event (and at session start) re-applies it, with the properties it carried.
+        assert_eq!(retry_parked_rows(&ns, &pe, &oc).await, 1);
         assert_eq!(
             held_props(&ns, TASK_A, "described_by", TASK_B).await,
             Some(serde_json::json!({ "p": 1 }))
@@ -10852,6 +10999,63 @@ mod tests {
         make_node(&ns, TASK_B, "task").await;
         drain_pending_edges(&ns, &pe, &oc, TASK_B).await;
         assert!(held_props(&ns, TASK_A, "blocks", TASK_B).await.is_none());
+    }
+
+    /// What a local store error says about a typed edge: a missing end waits, a refusal of the
+    /// edge as it stands is shown and retried when a schema changes, and anything else (busy,
+    /// a failed transaction) says nothing about the edge and is tried again.
+    #[test]
+    fn a_local_store_error_is_classified_by_what_it_says_about_the_edge() {
+        assert_eq!(
+            classify_typed_error(&NodeServiceError::node_not_found("x")),
+            TypedError::MissingEnd
+        );
+        assert_eq!(
+            classify_typed_error(&NodeServiceError::invalid_update("not declared")),
+            TypedError::Declined
+        );
+        for transient in [
+            NodeServiceError::QueryFailed("database is locked".into()),
+            NodeServiceError::TransactionFailed {
+                context: "busy".into(),
+            },
+        ] {
+            assert_eq!(classify_typed_error(&transient), TypedError::Transient);
+        }
+    }
+
+    /// Past the cap, the typed edges waiting for an end that never arrives give up: the
+    /// oldest is recorded as not applied and shown, and the buffer stays bounded.
+    #[tokio::test]
+    async fn typed_edges_waiting_for_an_end_that_never_arrives_are_bounded_and_shown() {
+        let (ns, pe, state, oc, _dir) = typed_env().await;
+        make_node(&ns, TASK_A, "task").await;
+        for i in 0..=MAX_PENDING_TYPED_EDGES {
+            let target = format!("00000000-0000-4000-8000-{:012x}", 0xe00000 + i);
+            let applied = apply_change(
+                &ns,
+                &pe,
+                &oc,
+                RemoteApply::RelUpsert {
+                    rel: typed_row(TASK_A, &target, "blocks", serde_json::json!({})),
+                },
+            )
+            .await
+            .unwrap();
+            assert!(!applied.durable);
+        }
+        let held = pe
+            .lock()
+            .await
+            .iter()
+            .filter(|e| matches!(e, PendingEdge::Typed { .. }))
+            .count();
+        assert_eq!(held, MAX_PENDING_TYPED_EDGES);
+        let st = state.lock().await;
+        let refused = st.typed_edges_in(TypedEdgeState::Refused);
+        assert_eq!(refused.len(), 1, "the oldest gave up");
+        assert!(refused[0].is_apply_refusal());
+        assert!(st.status_notice().unwrap().contains("has not arrived"));
     }
 
     /// An edge made here and not delivered yet (or removed here and the delete not

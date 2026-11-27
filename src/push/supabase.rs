@@ -464,6 +464,10 @@ pub async fn deliver_typed_edge(
     kind: &str,
     properties: &Value,
 ) -> Result<TypedDelivery> {
+    // A schema node never reaches the workspace, so an edge to one is not owed for ever.
+    if writer.touches_schema_node(in_node, out_node).await {
+        return Ok(TypedDelivery::Withheld);
+    }
     let edge = crate::typed_edges::edge_row(in_node, out_node, kind, properties);
     let record = |s: TypedEdgeState| TypedEdge::new(in_node, out_node, kind, s);
     match writer.upsert_typed_edge(jwt, &edge).await {
@@ -516,6 +520,94 @@ pub async fn deliver_typed_edge(
     }
 }
 
+/// What delivering the removal of one typed edge came to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TypedRemoval {
+    /// The workspace deleted the row.
+    Removed,
+    /// The workspace has no such row (or this person cannot read it): nothing is owed.
+    Gone,
+    /// The workspace still holds the row and refused the delete (its access check):
+    /// recorded and shown, never retried. The workspace's decision stands, so a later pull
+    /// of the row brings the edge back here.
+    Refused,
+    /// Not delivered and not final (the workspace is not upgraded, an endpoint question):
+    /// recorded as owed, sent again by the sweep.
+    Owed,
+    /// Never sent, on purpose (an AI chat's, a built-in item's or a schema node's edge).
+    Withheld,
+}
+
+/// Take a typed edge out of the workspace. Zero rows deleted is read twice over: the row is
+/// asked for by id, because "already gone" and "the delete was refused" look the same to the
+/// delete and are not the same to the person. A fault (offline, a 5xx, the read failing) is
+/// returned after the removal is recorded as owed.
+pub async fn deliver_typed_removal(
+    writer: &PostgrestWriter,
+    jwt: &str,
+    state: &Option<Arc<Mutex<SyncStateManager>>>,
+    in_node: &str,
+    out_node: &str,
+    kind: &str,
+) -> Result<TypedRemoval> {
+    let id = edge_id(in_node, out_node, kind);
+    let owed = || TypedEdge::new(in_node, out_node, kind, TypedEdgeState::RemovalOwed);
+    if writer.touches_schema_node(in_node, out_node).await {
+        forget_typed_edge(state, &id).await;
+        return Ok(TypedRemoval::Withheld);
+    }
+    match writer.delete_typed_edge(jwt, &id, in_node, out_node).await {
+        Ok(WriteOutcome::Applied { .. }) => {
+            debug!(kind, "supabase push: typed edge deleted");
+            forget_typed_edge(state, &id).await;
+            Ok(TypedRemoval::Removed)
+        }
+        Ok(WriteOutcome::NotApplied) => match writer
+            .typed_edge_present(jwt, in_node, out_node, kind)
+            .await
+        {
+            Ok(true) => {
+                warn!(
+                    kind,
+                    "supabase push: the workspace refused the removal of a typed edge"
+                );
+                set_typed_edge(
+                    state,
+                    TypedEdge::refused(in_node, out_node, kind, crate::state::REMOVAL_REFUSAL),
+                )
+                .await;
+                Ok(TypedRemoval::Refused)
+            }
+            Ok(false) => {
+                forget_typed_edge(state, &id).await;
+                Ok(TypedRemoval::Gone)
+            }
+            Err(e) => {
+                set_typed_edge(state, owed()).await;
+                Err(e)
+            }
+        },
+        Err(e) => match crate::push::postgrest::typed_edge_answer(&e) {
+            Some(EdgeAnswer::Withheld) => {
+                forget_typed_edge(state, &id).await;
+                Ok(TypedRemoval::Withheld)
+            }
+            Some(EdgeAnswer::Refused(_)) => {
+                forget_typed_edge(state, &id).await;
+                Ok(TypedRemoval::Gone)
+            }
+            Some(EdgeAnswer::Held | EdgeAnswer::NotUpgraded) => {
+                set_typed_edge(state, owed()).await;
+                Ok(TypedRemoval::Owed)
+            }
+            None => {
+                set_typed_edge(state, owed()).await;
+                Err(e)
+            }
+        },
+    }
+}
+
 /// Remember that the `mentions` edge `source -> target` is in the cloud: the base the
 /// mention sweep judges a local removal against, and what resolves a delete that
 /// carries only the edge id. Held in memory and written with the next state save.
@@ -534,8 +626,7 @@ pub async fn record_mention_edge(
 }
 
 /// The text recorded for an edge the workspace's access check refused.
-pub const REFUSED_BY_ACCESS: &str =
-    "the workspace refused it, you may not have access to both items";
+pub const REFUSED_BY_ACCESS: &str = crate::state::ACCESS_REFUSAL;
 
 /// Record the state of a typed edge durably (written with the state's next save).
 pub async fn set_typed_edge(state: &Option<Arc<Mutex<SyncStateManager>>>, edge: TypedEdge) {
@@ -3584,50 +3675,19 @@ where
         }
     }
 
-    /// Take a typed edge out of the cloud (the edge was removed here). Delivered or already
-    /// gone: the record is forgotten. Not delivered (offline, a 5xx, a workspace not
-    /// upgraded): the removal is recorded as owed and the sweep sends it again.
+    /// Take a typed edge out of the cloud (the edge was removed here); see
+    /// [`deliver_typed_removal`].
     async fn delete_typed_edge(&self, from_id: &str, to_id: &str, kind: &str) -> Result<()> {
-        let in_node = strip_thing(from_id);
-        let out_node = strip_thing(to_id);
-        let id = edge_id(in_node, out_node, kind);
-        let outcome = self
-            .writer
-            .delete_typed_edge(&self.token(), &id, in_node, out_node)
-            .await;
-        match outcome {
-            Ok(outcome) => {
-                debug!(
-                    kind,
-                    removed = matches!(outcome, WriteOutcome::Applied { .. }),
-                    "supabase push: typed edge delete"
-                );
-                forget_typed_edge(&self.sync_state, &id).await;
-                Ok(())
-            }
-            Err(e) => match crate::push::postgrest::typed_edge_answer(&e) {
-                Some(EdgeAnswer::Withheld) | Some(EdgeAnswer::Refused(_)) => {
-                    forget_typed_edge(&self.sync_state, &id).await;
-                    Ok(())
-                }
-                Some(EdgeAnswer::Held) | Some(EdgeAnswer::NotUpgraded) => {
-                    set_typed_edge(
-                        &self.sync_state,
-                        TypedEdge::new(in_node, out_node, kind, TypedEdgeState::RemovalOwed),
-                    )
-                    .await;
-                    Ok(())
-                }
-                None => {
-                    set_typed_edge(
-                        &self.sync_state,
-                        TypedEdge::new(in_node, out_node, kind, TypedEdgeState::RemovalOwed),
-                    )
-                    .await;
-                    Err(e)
-                }
-            },
-        }
+        deliver_typed_removal(
+            &self.writer,
+            &self.token(),
+            &self.sync_state,
+            strip_thing(from_id),
+            strip_thing(to_id),
+            kind,
+        )
+        .await
+        .map(|_| ())
     }
 
     /// Push one mention edge: an upsert of the deterministic row. An endpoint that is

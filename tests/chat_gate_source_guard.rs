@@ -244,6 +244,8 @@ const WRITER_NON_REQUEST_METHODS: &[&str] = &[
     "built_in_gate",
     "typed_wire",
     "exists_locally",
+    // Reads the local store only: nothing is sent.
+    "touches_schema_node",
 ];
 
 /// Names a type of the local store shares with the writer (`NodeService::delete_node`...).
