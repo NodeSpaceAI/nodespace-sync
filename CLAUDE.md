@@ -165,6 +165,19 @@ singleton never leave the device. An edge is readable when both ends are readabl
   keyed by kind and ends) and the cursor is held until the node lands.
 - **Deletes**: a local removal is sent by id (live path), or recorded `removal_owed` and sent by the sweep. A cloud removal
   (realtime, with the full row or the id only) removes the local edge and its record.
+- **Removals while a device was offline** (`reconcile_typed_edge_removals`, run at connect before the sweep offers edges, like
+  `reconcile_member_of_removals`): a cloud edge delete is a hard delete with no tombstone, so the device compares its `synced`
+  records with the workspace's rows read by id. Here and there: nothing. Gone here, still there: removed on this device, deleted
+  in the workspace (never more than `MAX_INFERRED_CLOUD_REMOVALS` at once; a refused delete is recorded and shown). Here, gone
+  there: removed elsewhere, deleted here, but only when both nodes are still visible in the workspace. A workspace below the edge
+  level refuses the read, so nothing is judged (an empty answer is never read as "all removed"). A failed read judges nothing.
+- **One-valued relationships** (`cardinality: one` forward, or `reverse_cardinality: one` such as a task's assignee or project):
+  two devices may set different values, and the workspace then holds both rows. Every device keeps the row with the highest
+  `sync_seq` (recorded with each edge: read back from the upsert on a push, carried by the row on a pull), so they converge
+  whatever order the rows arrive in. A value made here and not delivered yet will be sent after, so it wins over a pulled row. Core
+  evicts the replaced value through the Sync-tagged service, so nothing is pushed back, and the evicted edge's record is
+  forgotten so the reconcile does not read it as removed here. Competing sources for a reverse-one relationship are those of the
+  same node type (a project and a person both declare `tasks`).
 
 ### Which local database a bind uses
 

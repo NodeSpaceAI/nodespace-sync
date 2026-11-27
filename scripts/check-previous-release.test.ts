@@ -35,7 +35,7 @@ describe("violations", () => {
 });
 
 describe("edge cases", () => {
-  const edge = (over: Partial<Fact> = {}): Fact => fact({ kind: "edge", expect: "ignored_by_old_build", applied: false, fingerprint_equal: undefined, after_edit_applied: false, after_edit_end_props: [{}, {}], ...over });
+  const edge = (over: Partial<Fact> = {}): Fact => fact({ kind: "edge", expect: "ignored_by_old_build", applied: false, fingerprint_equal: undefined, after_edit_applied: false, after_edit_end_props: [{}, {}], expect_remove: "removed", delete_halted: false, after_delete_held: false, delete_by_id_halted: false, after_delete_by_id_held: false, status_after_delete: null, ...over });
   const base = (over: Partial<Fact> = {}): Fact => edge({ variant: "baseline", expect: "applied", applied: true, after_edit_applied: true, ...over });
   test("a kind the old build drops passes only when it is recorded as ignored", () => {
     expect(violations(edge(), base())).toEqual([]);
@@ -59,6 +59,24 @@ describe("edge cases", () => {
     expect(judge(facts, ["k"], [{ case: "k", kind: "tasks", builds_a_row: false }]).every((r) => r.verdict === "pass")).toBe(true);
     expect(judge(facts, ["k"], [{ case: "k", kind: "tasks", builds_a_row: true }]).some((r) => r.verdict === "FAIL")).toBe(true);
     expect(judge(facts, ["k"], []).some((r) => r.verdict === "FAIL")).toBe(true);
+  });
+  test("a removal that halts, changes the status, or leaves the edge held fails; a mention is expected to stay", () => {
+    expect(violations(edge({ delete_halted: true }), base()).join("|")).toContain("halts");
+    expect(violations(edge({ delete_by_id_halted: true }), base()).join("|")).toContain("halts");
+    expect(violations(edge({ status_after_delete: "Waiting for fields: x" }), base()).join("|")).toContain("status text");
+    expect(violations(edge({ after_delete_held: true }), base()).join("|")).toContain("expected removed");
+    expect(violations(edge({ after_delete_by_id_held: true }), base()).join("|")).toContain("expected removed");
+    expect(violations(edge({ expect_remove: undefined }), base()).join("|")).toContain("removal");
+    const kept = { expect_remove: "kept_by_content" as const, expect: "applied" as const, applied: true, after_edit_applied: true };
+    expect(violations(edge({ ...kept, after_delete_held: true, after_delete_by_id_held: true }), base()).filter((v) => v.includes("removal"))).toEqual([]);
+    expect(violations(edge({ ...kept, after_delete_held: false, after_delete_by_id_held: true }), base()).join("|")).toContain("expected kept");
+  });
+  test("a previous release that would send a created or a removed edge of a new kind fails", () => {
+    const facts = [false, true].flatMap((per_row) => [edge({ case: "k", per_row }), base({ case: "k", per_row })]);
+    const push = (over: object) => [{ case: "k", kind: "tasks", builds_a_row: false, upsert_attempted: false, delete_attempted: false, ...over }];
+    expect(judge(facts, ["k"], push({})).every((r) => r.verdict === "pass")).toBe(true);
+    expect(judge(facts, ["k"], push({ upsert_attempted: true })).some((r) => r.verdict === "FAIL")).toBe(true);
+    expect(judge(facts, ["k"], push({ delete_attempted: true })).some((r) => r.verdict === "FAIL")).toBe(true);
   });
   test("push facts are read out of cargo's noise", () => {
     expect(parsePushFacts('running\nCOMPAT_PUSH {"case":"k","kind":"tasks","builds_a_row":false}\n')).toEqual([{ case: "k", kind: "tasks", builds_a_row: false }]);

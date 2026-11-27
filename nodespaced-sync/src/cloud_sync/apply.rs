@@ -724,6 +724,8 @@ pub enum PendingEdge {
         out_node: String,
         kind: String,
         properties: serde_json::Value,
+        /// The workspace row's `sync_seq`, the order that settles a one-valued relationship.
+        seq: i64,
     },
 }
 
@@ -3239,10 +3241,24 @@ pub async fn apply_change(
                 &rel.out_node,
                 &rel.relationship_type,
                 &rel.properties,
+                rel.sync_seq,
             )
             .await
             {
                 TypedApply::Applied => {}
+                // A newer value of a one-valued relationship is held here: this older row
+                // is settled without effect (the newest wins on every device). Kept, when the
+                // newer value is not delivered yet, in case the workspace refuses it.
+                TypedApply::Superseded { keep } => {
+                    note_superseded(
+                        order_cache,
+                        (&rel.in_node, &rel.out_node, &rel.relationship_type),
+                        &rel.properties,
+                        rel.sync_seq,
+                        keep,
+                    )
+                    .await
+                }
                 // Node and relationship streams are independent: the edge can beat its
                 // node. Buffered for the landing of the missing node, and the cursor is
                 // held so a restart before then re-pulls it.
@@ -3255,6 +3271,7 @@ pub async fn apply_change(
                             out_node: rel.out_node.clone(),
                             kind: rel.relationship_type.clone(),
                             properties: rel.properties.clone(),
+                            seq: rel.sync_seq,
                         },
                     )
                     .await;
@@ -3277,7 +3294,8 @@ pub async fn apply_change(
                             &rel.relationship_type,
                             &reason,
                             &rel.properties,
-                        ),
+                        )
+                        .with_seq(rel.sync_seq),
                     )
                     .await;
                 }
@@ -4115,6 +4133,13 @@ enum TypedApply {
     Applied,
     /// An endpoint is not on this device yet.
     Waiting,
+    /// A one-valued relationship already holds a newer value here (or one made here and not
+    /// delivered yet, which will be newer): the edge is not applied.
+    Superseded {
+        /// The newer value is not delivered yet, so the row may still have to be applied (see
+        /// `retry_refused_typed_edges`); false when the newer value is the workspace's too.
+        keep: bool,
+    },
     /// The local store refuses the edge as it stands, with the reason to show.
     Refused(String),
     /// The local store could not answer (busy, a failed transaction): try again.
@@ -4150,6 +4175,9 @@ fn classify_typed_error(e: &NodeServiceError) -> TypedError {
 /// it (and so holds the pull and is tried again) before it is recorded as not applied.
 const MAX_TRANSIENT_ATTEMPTS: u32 = 5;
 
+/// How many edges' failure counts are kept at once (see [`MAX_TRANSIENT_ATTEMPTS`]).
+const MAX_TRACKED_TRANSIENT_EDGES: usize = 1000;
+
 #[cfg(test)]
 thread_local! {
     /// Per test thread: make the next typed-edge writes fail as if the store failed.
@@ -4171,8 +4199,35 @@ async fn apply_typed_edge(
     out_node: &str,
     kind: &str,
     properties: &serde_json::Value,
+    seq: i64,
 ) -> TypedApply {
     let properties = nodespace_sync::typed_edges::wire_properties(properties);
+    // A one-valued relationship (a task's assignee or project) holds one value. Two devices
+    // may have set different ones, and the workspace then holds both rows: every device keeps
+    // the row with the highest `sync_seq`, so they converge. A value made here and not
+    // delivered yet will be sent after this row and so will be newer.
+    let competitors = one_valued_competitors(ns, in_node, out_node, kind).await;
+    for (other_in, other_out) in &competitors {
+        let id = nodespace_sync::push::supabase::edge_id(other_in, other_out, kind);
+        // (the order of the value held here, whether it is made here and not delivered yet)
+        let (held_seq, undelivered) = match recorded_typed_edge_any(order_cache, &id).await {
+            Some(e) if e.state == TypedEdgeState::Synced && e.seq > 0 => (Some(e.seq), false),
+            // Only a value this device made and has not delivered yet is certain to be newer than
+            // the workspace's row (it is sent after it). A value with no record (made before Sync,
+            // or of a kind nothing has pushed) or one the workspace refused or never ordered is
+            // not: the workspace's row is the authority and replaces it.
+            Some(e) if matches!(e.state, TypedEdgeState::Owed | TypedEdgeState::RemovalOwed) => {
+                (Some(i64::MAX), true)
+            }
+            _ => (None, false),
+        };
+        if held_seq.is_some_and(|held| held > seq) {
+            debug!(kind, in_node, out_node, "apply: a newer value of a one-valued relationship is held here — the older edge is not applied");
+            // Kept only while the newer value is not delivered: if the workspace refuses it (or
+            // it is removed), this row is the value the workspace holds and is applied then.
+            return TypedApply::Superseded { keep: undelivered };
+        }
+    }
     let held = ns
         .store()
         .get_relationship_record(in_node, out_node, kind)
@@ -4193,9 +4248,10 @@ async fn apply_typed_edge(
     // A test can make the local store fail with an error that says nothing about the edge.
     #[cfg(test)]
     let result = if INJECT_TYPED_STORE_ERROR.with(|c| c.get()) {
-        Err(NodeServiceError::QueryFailed(
-            "injected store failure".to_string(),
-        ))
+        Err(NodeServiceError::QueryFailed(format!(
+            "injected store failure {}",
+            "x".repeat(MAX_REFUSAL_REASON * 3)
+        )))
     } else {
         result
     };
@@ -4207,9 +4263,27 @@ async fn apply_typed_edge(
         Ok(()) => {
             record_typed_edge(
                 order_cache,
-                TypedEdge::new(in_node, out_node, kind, TypedEdgeState::Synced),
+                TypedEdge::new(in_node, out_node, kind, TypedEdgeState::Synced).with_seq(seq),
             )
             .await;
+            // Core evicted the values this one replaced (written through the Sync-tagged
+            // service, so nothing is pushed back): their records go with them, or the
+            // removal reconcile would read them as removed here and delete them in the cloud.
+            for (other_in, other_out) in &competitors {
+                let gone = ns
+                    .store()
+                    .get_relationship_record(other_in, other_out, kind)
+                    .await
+                    .map(|r| r.is_none())
+                    .unwrap_or(false);
+                if gone {
+                    forget_typed_edge_record(
+                        order_cache,
+                        &nodespace_sync::push::supabase::edge_id(other_in, other_out, kind),
+                    )
+                    .await;
+                }
+            }
             TypedApply::Applied
         }
         Err(e) => match classify_typed_error(&e) {
@@ -4221,14 +4295,24 @@ async fn apply_typed_edge(
                 // retried by the tick) so the cursor moves on instead of stalling for ever.
                 let failures = {
                     let mut cache = order_cache.lock().await;
+                    // Bounded: an edge that is never seen again leaves its count behind, so a
+                    // table this large is thrown away (the counts only restart).
+                    if cache.typed_failures.len() >= MAX_TRACKED_TRANSIENT_EDGES {
+                        cache.typed_failures.clear();
+                    }
                     let n = cache.typed_failures.entry(edge_id).or_insert(0);
                     *n += 1;
                     *n
                 };
                 if failures >= MAX_TRANSIENT_ATTEMPTS {
                     warn!(in_node, out_node, kind, error = %e, failures, "apply: the local store keeps failing on a typed edge — not applied for now");
+                    let mut reason = e.to_string();
+                    if reason.len() > MAX_REFUSAL_REASON {
+                        reason =
+                            reason.chars().take(MAX_REFUSAL_REASON).collect::<String>() + "...";
+                    }
                     TypedApply::Refused(format!(
-                        "{}: the local store kept failing ({e})",
+                        "{}: the local store kept failing ({reason})",
                         nodespace_sync::state::APPLY_REFUSAL_PREFIX
                     ))
                 } else {
@@ -4311,6 +4395,34 @@ async fn buffer_typed_edge(
     }
 }
 
+/// A workspace row was not applied because a newer value is held here. With `keep` the newer value
+/// is not delivered yet, so the row is recorded (properties and `seq` with it) to be applied if
+/// that value is refused or removed; without it any record of the row is dropped as stale. A row
+/// that already has a record of another kind (it is held, or refused here) is left as it is.
+async fn note_superseded(
+    order_cache: &OrderCache,
+    (in_node, out_node, kind): (&str, &str, &str),
+    properties: &serde_json::Value,
+    seq: i64,
+    keep: bool,
+) {
+    let id = nodespace_sync::push::supabase::edge_id(in_node, out_node, kind);
+    let existing = recorded_typed_edge_any(order_cache, &id).await;
+    match (keep, existing.map(|e| e.state)) {
+        (true, None | Some(TypedEdgeState::Superseded)) => {
+            record_typed_edge(
+                order_cache,
+                TypedEdge::superseded(in_node, out_node, kind, properties, seq),
+            )
+            .await
+        }
+        (false, Some(TypedEdgeState::Superseded)) => {
+            forget_typed_edge_record(order_cache, &id).await
+        }
+        _ => {}
+    }
+}
+
 /// The most refused typed edges applied again in one pass.
 const MAX_REFUSED_TYPED_RETRIES: usize = 500;
 
@@ -4322,35 +4434,126 @@ pub async fn retry_refused_typed_edges(ns: &Arc<NodeService>, order_cache: &Orde
     let Some(state) = order_cache.lock().await.durable_handle() else {
         return 0;
     };
-    let refused: Vec<TypedEdge> = state
-        .lock()
-        .await
-        .typed_edges_in(TypedEdgeState::Refused)
-        .into_iter()
-        .filter(TypedEdge::is_apply_refusal)
-        .take(MAX_REFUSED_TYPED_RETRIES)
-        .collect();
+    let (refused, superseded): (Vec<TypedEdge>, Vec<TypedEdge>) = {
+        let st = state.lock().await;
+        (
+            st.typed_edges_in(TypedEdgeState::Refused)
+                .into_iter()
+                .filter(TypedEdge::is_apply_refusal)
+                .take(MAX_REFUSED_TYPED_RETRIES)
+                .collect(),
+            st.typed_edges_in(TypedEdgeState::Superseded)
+                .into_iter()
+                .take(MAX_REFUSED_TYPED_RETRIES)
+                .collect(),
+        )
+    };
     let mut applied = 0;
-    for edge in refused {
+    for edge in refused.into_iter().chain(superseded) {
         let id = edge.id();
-        // A newer record (the edge was delivered or removed since) is not this refusal.
-        if state.lock().await.typed_edge(&id).map(|e| e.state) != Some(TypedEdgeState::Refused) {
+        // A newer record (the edge was delivered or removed since) is not this one.
+        if state.lock().await.typed_edge(&id).map(|e| e.state) != Some(edge.state) {
             continue;
         }
-        if let TypedApply::Applied = apply_typed_edge(
+        match apply_typed_edge(
             ns,
             order_cache,
             &edge.in_node,
             &edge.out_node,
             &edge.rel_type,
             &edge.properties,
+            edge.seq,
         )
         .await
         {
-            applied += 1;
+            TypedApply::Applied => applied += 1,
+            // A workspace row set aside for a value made here: applied when that value is
+            // refused by the workspace (it then stops blocking the row) or removed, dropped as
+            // stale once the newer value is delivered (the workspace's own order then decides).
+            TypedApply::Superseded { keep } => {
+                note_superseded(
+                    order_cache,
+                    (&edge.in_node, &edge.out_node, &edge.rel_type),
+                    &edge.properties,
+                    edge.seq,
+                    keep,
+                )
+                .await
+            }
+            _ => {}
         }
     }
     applied
+}
+
+/// The edges this device holds that compete with `in_node -[kind]-> out_node` for a
+/// one-valued relationship: another target of the same source when the declaration holds
+/// one target per source (`cardinality: one`), another source of the same type for the same
+/// target when it holds one source per target (`reverse_cardinality: one`, a task's single
+/// assignee or project). Empty for a many-valued relationship.
+async fn one_valued_competitors(
+    ns: &Arc<NodeService>,
+    in_node: &str,
+    out_node: &str,
+    kind: &str,
+) -> Vec<(String, String)> {
+    use nodespace_core::models::schema::{RelationshipCardinality, RelationshipDirection};
+    let Ok(schemas) = ns.get_all_schemas().await else {
+        return Vec::new();
+    };
+    let (mut forward, mut reverse) = (false, false);
+    for relationship in schemas.iter().flat_map(|s| s.relationships.iter()) {
+        if relationship.name == kind && relationship.direction == RelationshipDirection::Out {
+            forward |= relationship.cardinality == RelationshipCardinality::One;
+            reverse |= relationship.reverse_cardinality == RelationshipCardinality::One;
+        }
+    }
+    let mut competitors = Vec::new();
+    if forward {
+        if let Ok(targets) = ns
+            .store()
+            .get_edge_targets_by_source(&[in_node.to_string()], kind)
+            .await
+        {
+            for target in targets.into_values().flatten().filter(|t| t != out_node) {
+                competitors.push((in_node.to_string(), target));
+            }
+        }
+    }
+    if reverse {
+        let source_type = ns
+            .get_node(in_node)
+            .await
+            .ok()
+            .flatten()
+            .map(|n| n.node_type);
+        if let Ok(sources) = ns
+            .store()
+            .get_edge_sources_by_target(&[out_node.to_string()], kind)
+            .await
+        {
+            for source in sources.into_values().flatten().filter(|s| s != in_node) {
+                let same_type = ns
+                    .get_node(&source)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|n| n.node_type)
+                    == source_type;
+                if same_type {
+                    competitors.push((source, out_node.to_string()));
+                }
+            }
+        }
+    }
+    competitors
+}
+
+/// The recorded typed edge `id` in any state.
+async fn recorded_typed_edge_any(order_cache: &OrderCache, id: &str) -> Option<TypedEdge> {
+    let durable = order_cache.lock().await.durable_handle()?;
+    let edge = durable.lock().await.typed_edge(id);
+    edge
 }
 
 /// The workspace no longer holds the typed edge: take it out here and forget it. A copy
@@ -4562,6 +4765,7 @@ async fn drain_pending_edges_for(
                 out_node,
                 kind,
                 properties,
+                seq,
             } => {
                 if typed_edge_is_ours(
                     order_cache,
@@ -4571,9 +4775,21 @@ async fn drain_pending_edges_for(
                 {
                     continue;
                 }
-                match apply_typed_edge(ns, order_cache, in_node, out_node, kind, properties).await {
+                match apply_typed_edge(ns, order_cache, in_node, out_node, kind, properties, *seq)
+                    .await
+                {
                     TypedApply::Applied => {
                         debug!(kind = %kind, "apply: attached buffered typed edge after node landed")
+                    }
+                    TypedApply::Superseded { keep } => {
+                        note_superseded(
+                            order_cache,
+                            (in_node, out_node, kind),
+                            properties,
+                            *seq,
+                            keep,
+                        )
+                        .await
                     }
                     TypedApply::Waiting | TypedApply::Transient => failed.push(edge),
                     TypedApply::Refused(reason) => {
@@ -11117,6 +11333,54 @@ mod tests {
         assert!(oc.lock().await.typed_failures.is_empty());
     }
 
+    /// The reason shown for an edge the store keeps failing on is cut to the length every other
+    /// reason is, and the table of failure counts stays bounded.
+    #[tokio::test]
+    async fn the_give_up_reason_is_truncated_and_the_failure_counts_are_bounded() {
+        let (ns, pe, state, oc, _dir) = typed_env().await;
+        make_node(&ns, TASK_A, "task").await;
+        make_node(&ns, TASK_B, "task").await;
+        let _fails = StoreFails::begin();
+        for _ in 0..MAX_TRANSIENT_ATTEMPTS {
+            let _ = apply_change(
+                &ns,
+                &pe,
+                &oc,
+                RemoteApply::RelUpsert {
+                    rel: typed_row(TASK_A, TASK_B, "blocks", serde_json::json!({})),
+                },
+            )
+            .await;
+        }
+        let refused = state.lock().await.typed_edges_in(TypedEdgeState::Refused);
+        assert_eq!(refused.len(), 1);
+        let limit = nodespace_sync::state::APPLY_REFUSAL_PREFIX.len()
+            + ": the local store kept failing ()".len()
+            + MAX_REFUSAL_REASON
+            + "...".len();
+        assert!(
+            refused[0].reason.len() <= limit,
+            "{}",
+            refused[0].reason.len()
+        );
+        assert!(refused[0].reason.ends_with("...)"));
+
+        // Edges that are never seen again must not leave their counts behind for ever.
+        for i in 0..=MAX_TRACKED_TRANSIENT_EDGES {
+            let target = format!("00000000-0000-4000-8000-{:012x}", 0xf00000 + i);
+            let _ = apply_change(
+                &ns,
+                &pe,
+                &oc,
+                RemoteApply::RelUpsert {
+                    rel: typed_row(TASK_A, &target, "blocks", serde_json::json!({})),
+                },
+            )
+            .await;
+        }
+        assert!(oc.lock().await.typed_failures.len() <= MAX_TRACKED_TRANSIENT_EDGES);
+    }
+
     /// The same for an edge that waited for its node: a failing store re-queues it (nothing is
     /// recorded), and after the same number of attempts it is given up and shown.
     #[tokio::test]
@@ -11148,6 +11412,318 @@ mod tests {
         let st = state.lock().await;
         assert_eq!(st.typed_edges_in(TypedEdgeState::Refused).len(), 1);
         assert!(st.status_notice().unwrap().contains("kept failing"));
+    }
+
+    fn typed_row_seq(
+        from: &str,
+        to: &str,
+        kind: &str,
+        seq: i64,
+    ) -> Box<nodespace_sync::pull::supabase::SupabaseRelationship> {
+        Box::new(
+            serde_json::from_value(serde_json::json!({
+                "id": nodespace_sync::push::supabase::edge_id(from, to, kind),
+                "in_node": from, "out_node": to, "relationship_type": kind,
+                "properties": {}, "sync_seq": seq,
+            }))
+            .unwrap(),
+        )
+    }
+
+    const OWNER_A: &str = "00000000-0000-4000-8000-000000c10001";
+    const OWNER_B: &str = "00000000-0000-4000-8000-000000c10002";
+    const OWNED: &str = "00000000-0000-4000-8000-000000c10003";
+
+    /// Three notes and two one-valued relationships: `owns` (an item has one owner, reverse
+    /// cardinality one) and `assigned` (an owner has one item, forward cardinality one).
+    async fn one_valued_env() -> (
+        Arc<NodeService>,
+        Arc<Mutex<PendingEdges>>,
+        Arc<Mutex<SyncStateManager>>,
+        OrderCache,
+        tempfile::TempDir,
+    ) {
+        let (ns, pe, state, oc, dir) = typed_env().await;
+        for id in [OWNER_A, OWNER_B, OWNED] {
+            make_node(&ns, id, "text").await;
+        }
+        for (name, forward, reverse) in [("owns", "many", "one"), ("assigned", "one", "many")] {
+            nodespace_core::schema::handle_update_schema(
+                &ns,
+                serde_json::json!({ "schema_id": "text", "add_relationships": [{
+                    "name": name, "targetType": "text", "direction": "out",
+                    "cardinality": forward, "reverseName": format!("{name}_rev"),
+                    "reverseCardinality": reverse }] }),
+            )
+            .await
+            .unwrap();
+        }
+        (ns, pe, state, oc, dir)
+    }
+
+    async fn owners_of(ns: &Arc<NodeService>, kind: &str) -> Vec<String> {
+        let mut held = Vec::new();
+        for owner in [OWNER_A, OWNER_B] {
+            if held_props(ns, owner, kind, OWNED).await.is_some() {
+                held.push(owner.to_string());
+            }
+        }
+        held
+    }
+
+    /// Two devices set different owners; the workspace holds both rows. Whatever order they
+    /// reach this device in, the row with the higher `sync_seq` is the one held: every device
+    /// converges on the newest.
+    #[tokio::test]
+    async fn two_values_of_a_one_valued_relationship_converge_on_the_newest_in_any_order() {
+        for older_first in [true, false] {
+            let (ns, pe, state, oc, _dir) = one_valued_env().await;
+            let rows = [
+                typed_row_seq(OWNER_A, OWNED, "owns", 5),
+                typed_row_seq(OWNER_B, OWNED, "owns", 9),
+            ];
+            let order: Vec<usize> = if older_first { vec![0, 1] } else { vec![1, 0] };
+            for i in order {
+                let applied = apply_change(
+                    &ns,
+                    &pe,
+                    &oc,
+                    RemoteApply::RelUpsert {
+                        rel: rows[i].clone(),
+                    },
+                )
+                .await
+                .unwrap();
+                assert!(applied.durable);
+            }
+            assert_eq!(
+                owners_of(&ns, "owns").await,
+                vec![OWNER_B.to_string()],
+                "older_first={older_first}"
+            );
+            // The row that lost is not recorded as held, so no reconcile reads it as removed here.
+            let st = state.lock().await;
+            let lost = nodespace_sync::push::supabase::edge_id(OWNER_A, OWNED, "owns");
+            assert!(st.typed_edge(&lost).is_none(), "older_first={older_first}");
+            let won = nodespace_sync::push::supabase::edge_id(OWNER_B, OWNED, "owns");
+            assert_eq!(st.typed_edge(&won).unwrap().seq, 9);
+        }
+    }
+
+    /// The same for a relationship that holds one target per source.
+    #[tokio::test]
+    async fn a_forward_one_valued_relationship_keeps_the_newest_target() {
+        let (ns, pe, _state, oc, _dir) = one_valued_env().await;
+        for (target, seq) in [(OWNER_B, 9), (OWNED, 5)] {
+            apply_change(
+                &ns,
+                &pe,
+                &oc,
+                RemoteApply::RelUpsert {
+                    rel: typed_row_seq(OWNER_A, target, "assigned", seq),
+                },
+            )
+            .await
+            .unwrap();
+        }
+        assert!(held_props(&ns, OWNER_A, "assigned", OWNER_B)
+            .await
+            .is_some());
+        assert!(held_props(&ns, OWNER_A, "assigned", OWNED).await.is_none());
+    }
+
+    /// A value made here and not delivered yet will be sent after the workspace's row, so it
+    /// is the newer one: the pulled row does not replace it.
+    #[tokio::test]
+    async fn a_value_made_here_and_not_delivered_wins_over_a_pulled_row() {
+        let (ns, pe, state, oc, _dir) = one_valued_env().await;
+        ns.create_relationship(OWNER_A, "owns", OWNED, serde_json::json!({}))
+            .await
+            .unwrap();
+        state.lock().await.set_typed_edge(&TypedEdge::new(
+            OWNER_A,
+            OWNED,
+            "owns",
+            TypedEdgeState::Owed,
+        ));
+        let applied = apply_change(
+            &ns,
+            &pe,
+            &oc,
+            RemoteApply::RelUpsert {
+                rel: typed_row_seq(OWNER_B, OWNED, "owns", 99),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(applied.durable);
+        assert_eq!(owners_of(&ns, "owns").await, vec![OWNER_A.to_string()]);
+    }
+
+    /// A local edge with no record (made before Sync, or of a kind nothing has pushed) is not
+    /// known to be newer than anything: the workspace's row replaces it, it does not block it.
+    #[tokio::test]
+    async fn a_local_edge_with_no_record_does_not_block_the_workspace_value() {
+        let (ns, pe, _state, oc, _dir) = one_valued_env().await;
+        ns.create_relationship(OWNER_A, "owns", OWNED, serde_json::json!({}))
+            .await
+            .unwrap();
+        apply_change(
+            &ns,
+            &pe,
+            &oc,
+            RemoteApply::RelUpsert {
+                rel: typed_row_seq(OWNER_B, OWNED, "owns", 3),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(owners_of(&ns, "owns").await, vec![OWNER_B.to_string()]);
+    }
+
+    /// The workspace row set aside for a value made here is not lost for good: when the
+    /// workspace refuses that value, the row is applied (the refused value is evicted and the
+    /// workspace's value stands); when the value is delivered instead, the stale row is dropped.
+    #[tokio::test]
+    async fn a_superseded_row_is_applied_when_the_local_value_is_refused_and_dropped_when_delivered(
+    ) {
+        for delivered in [false, true] {
+            let (ns, pe, state, oc, _dir) = one_valued_env().await;
+            ns.create_relationship(OWNER_A, "owns", OWNED, serde_json::json!({ "mine": 1 }))
+                .await
+                .unwrap();
+            state.lock().await.set_typed_edge(&TypedEdge::new(
+                OWNER_A,
+                OWNED,
+                "owns",
+                TypedEdgeState::Owed,
+            ));
+            let mut row = typed_row_seq(OWNER_B, OWNED, "owns", 99);
+            row.properties = serde_json::json!({ "theirs": 1 });
+            let applied = apply_change(&ns, &pe, &oc, RemoteApply::RelUpsert { rel: row })
+                .await
+                .unwrap();
+            assert!(applied.durable);
+            assert_eq!(owners_of(&ns, "owns").await, vec![OWNER_A.to_string()]);
+            let theirs = nodespace_sync::push::supabase::edge_id(OWNER_B, OWNED, "owns");
+            assert_eq!(
+                state.lock().await.typed_edge(&theirs).unwrap().state,
+                TypedEdgeState::Superseded,
+                "kept while the local value is undelivered"
+            );
+            // Nothing changes while the local value is still owed.
+            assert_eq!(retry_parked_rows(&ns, &pe, &oc).await, 0);
+            assert_eq!(owners_of(&ns, "owns").await, vec![OWNER_A.to_string()]);
+
+            if delivered {
+                state.lock().await.set_typed_edge(
+                    &TypedEdge::new(OWNER_A, OWNED, "owns", TypedEdgeState::Synced).with_seq(120),
+                );
+                assert_eq!(retry_parked_rows(&ns, &pe, &oc).await, 0);
+                assert_eq!(owners_of(&ns, "owns").await, vec![OWNER_A.to_string()]);
+                assert!(
+                    state.lock().await.typed_edge(&theirs).is_none(),
+                    "stale, dropped"
+                );
+            } else {
+                state.lock().await.set_typed_edge(&TypedEdge::refused(
+                    OWNER_A,
+                    OWNED,
+                    "owns",
+                    nodespace_sync::state::ACCESS_REFUSAL,
+                ));
+                assert_eq!(retry_parked_rows(&ns, &pe, &oc).await, 1);
+                assert_eq!(owners_of(&ns, "owns").await, vec![OWNER_B.to_string()]);
+                assert_eq!(
+                    held_props(&ns, OWNER_B, "owns", OWNED).await,
+                    Some(serde_json::json!({ "theirs": 1 }))
+                );
+                let st = state.lock().await;
+                assert_eq!(
+                    st.typed_edge(&theirs).unwrap().state,
+                    TypedEdgeState::Synced
+                );
+            }
+        }
+    }
+
+    /// A project and a person both declare `tasks` with one source per target: a project's row
+    /// never evicts a person's assignee row (and the other way round); only a source of the same
+    /// type competes.
+    #[tokio::test]
+    async fn only_a_source_of_the_same_type_competes_for_a_reverse_one_relationship() {
+        let (ns, pe, _state, oc, _dir) = typed_env().await;
+        let person_a = "00000000-0000-4000-8000-000000c20001";
+        let person_b = "00000000-0000-4000-8000-000000c20002";
+        let project = "00000000-0000-4000-8000-000000c20003";
+        let task = "00000000-0000-4000-8000-000000c20004";
+        for id in [person_a, person_b] {
+            ns.create_node(Node::new_with_id(
+                id.into(),
+                "person".into(),
+                String::new(),
+                serde_json::json!({ "person": { "first_name": "Ada" } }),
+            ))
+            .await
+            .unwrap();
+        }
+        make_node(&ns, project, "project").await;
+        make_node(&ns, task, "task").await;
+        // The project's row has the highest order: it must not block the newer person's row.
+        for (from, seq) in [(person_a, 5), (project, 50), (person_b, 9)] {
+            apply_change(
+                &ns,
+                &pe,
+                &oc,
+                RemoteApply::RelUpsert {
+                    rel: typed_row_seq(from, task, "tasks", seq),
+                },
+            )
+            .await
+            .unwrap();
+            if from == project {
+                assert!(
+                    held_props(&ns, person_a, "tasks", task).await.is_some(),
+                    "the project did not evict the assignee"
+                );
+            }
+        }
+        assert!(
+            held_props(&ns, project, "tasks", task).await.is_some(),
+            "the project stays"
+        );
+        assert!(
+            held_props(&ns, person_b, "tasks", task).await.is_some(),
+            "the newer person is the assignee"
+        );
+        assert!(
+            held_props(&ns, person_a, "tasks", task).await.is_none(),
+            "the older person was replaced"
+        );
+    }
+
+    /// A many-valued relationship is not touched by any of this.
+    #[tokio::test]
+    async fn a_many_valued_relationship_keeps_every_value() {
+        let (ns, pe, _state, oc, _dir) = one_valued_env().await;
+        make_node(&ns, TASK_A, "task").await;
+        make_node(&ns, TASK_B, "task").await;
+        let third = "00000000-0000-4000-8000-000000c10004";
+        make_node(&ns, third, "task").await;
+        for (to, seq) in [(TASK_B, 9), (third, 5)] {
+            apply_change(
+                &ns,
+                &pe,
+                &oc,
+                RemoteApply::RelUpsert {
+                    rel: typed_row_seq(TASK_A, to, "blocks", seq),
+                },
+            )
+            .await
+            .unwrap();
+        }
+        assert!(held_props(&ns, TASK_A, "blocks", TASK_B).await.is_some());
+        assert!(held_props(&ns, TASK_A, "blocks", third).await.is_some());
     }
 
     /// What a local store error says about a typed edge: a missing end waits, a refusal of the
@@ -19408,11 +19984,20 @@ mod tests {
         // does not know (dropped without a park or a status). `ends` are the node types of the
         // source and target the harness creates; `source_content` the text of the source, where
         // `{target}` stands for the target's id (the marker a mention is derived from).
+        // The id is the one the writer derives for the kind, so a removal that names only the id
+        // (what realtime delivers) resolves as it does in production.
         let edge_row = |kind: &str, props: serde_json::Value| {
+            let (a, b) = (
+                "00000000-0000-4000-8000-0000000f0001",
+                "00000000-0000-4000-8000-0000000f0002",
+            );
+            let id = if kind == "member_of" {
+                nodespace_sync::push::postgrest::member_of_edge_id(a, b)
+            } else {
+                nodespace_sync::push::supabase::edge_id(a, b, kind)
+            };
             serde_json::json!({
-                "id": "00000000-0000-4000-8000-0000000e0001",
-                "in_node": "00000000-0000-4000-8000-0000000f0001",
-                "out_node": "00000000-0000-4000-8000-0000000f0002",
+                "id": id, "in_node": a, "out_node": b,
                 "relationship_type": kind, "properties": props, "sync_seq": 20 })
         };
         let edge_case = |label: &str,
@@ -19423,8 +20008,15 @@ mod tests {
                          expect: &str,
                          ends: (&str, &str),
                          source_content: Option<&str>| {
+            // A mention stays when its source's text still holds the marker; every other kind is
+            // removed (or was never held) when the workspace removes it.
+            let expect_remove = if kind == "mentions" {
+                "kept_by_content"
+            } else {
+                "removed"
+            };
             let mut case = serde_json::json!({ "label": label, "kind": "edge",
-                "expect": expect, "in_type": ends.0, "out_type": ends.1,
+                "expect": expect, "expect_remove": expect_remove, "in_type": ends.0, "out_type": ends.1,
                 "declare_text_peerfield_first": false,
                 "row": edge_row(kind, props), "baseline_row": edge_row(base_kind, base) });
             if let Some(content) = source_content {
