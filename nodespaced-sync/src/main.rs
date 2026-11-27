@@ -417,6 +417,18 @@ fn is_unix_socket(path: &std::path::Path) -> bool {
     }
 }
 
+/// Removes the socket file after a stop, so the next start does not meet it. Only a
+/// Unix socket is removed (never a regular file at the configured path); a missing
+/// file is fine.
+fn remove_socket_after_stop(path: &std::path::Path) {
+    if !is_unix_socket(path) {
+        return;
+    }
+    if let Err(e) = std::fs::remove_file(path) {
+        warn!(sock = %path.display(), error = %e, "could not remove the socket after the stop");
+    }
+}
+
 /// Create a directory (and any missing parents) owner-only from the instant it
 /// exists. `create_dir_all` applies the ambient umask to a default `0o777`, so a
 /// create-then-`chmod` leaves the directory group/other-traversable in between —
@@ -503,6 +515,11 @@ fn main() -> Result<()> {
     }
     if raw_args.iter().any(|a| a == "--version") {
         println!("{}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+
+    if launch::help_requested(&raw_args) {
+        print!("{}", launch::usage());
         return Ok(());
     }
 
@@ -1263,13 +1280,10 @@ async fn run(
     )
     .await;
 
-    // Don't unlink the socket on shutdown. The inode lingers but the
-    // next startup's bind-time check (`is_unix_socket` → remove)
-    // cleans it up. Removing here would race a supervisor restart
-    // that brings up a new daemon between our `serve_with_…`
-    // returning and this line firing: the new daemon's
-    // `UnixListener::bind` would succeed, then we'd unlink its
-    // socket out from under it.
+    // Remove the socket file this run bound. `main` still holds the single-instance
+    // lock (it drops it after `run` returns), and a successor daemon waits for that
+    // lock before it binds, so this cannot unlink a socket a new daemon just bound.
+    remove_socket_after_stop(&socket_path);
 
     info!("nodespaced: shutdown complete");
     Ok(())
@@ -1827,6 +1841,25 @@ mod tests {
     // that mutates it re-modes every file and directory every *other* test creates
     // while it is in flight — a narrowed umask strips the execute bit off their
     // fresh temp directories and they fail with a bogus `Permission denied`.
+    #[test]
+    fn a_stop_removes_a_socket_file_and_nothing_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("s.sock");
+        drop(std::os::unix::net::UnixListener::bind(&sock).unwrap());
+        assert!(sock.exists());
+        remove_socket_after_stop(&sock);
+        assert!(!sock.exists(), "the socket file must be removed");
+
+        // Already gone: fine.
+        remove_socket_after_stop(&sock);
+
+        // A regular file at the path is never deleted.
+        let file = dir.path().join("f.sock");
+        std::fs::write(&file, b"keep").unwrap();
+        remove_socket_after_stop(&file);
+        assert_eq!(std::fs::read(&file).unwrap(), b"keep");
+    }
+
     #[tokio::test]
     async fn bind_uds_owner_only_forces_socket_to_0o600() {
         let dir = tempfile::tempdir().unwrap();

@@ -32,7 +32,6 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Result};
 
-#[cfg(any(test, not(debug_assertions)))]
 pub use nodespace_proto::socket::TRAY_FLAG;
 
 /// The environment variable that overrides the socket, on every side.
@@ -53,6 +52,35 @@ pub fn first_unrecognized_arg(args: &[String]) -> Option<&str> {
         .skip(1)
         .map(String::as_str)
         .find(|a| !nodespace_daemon::LAUNCHER_ARGS.contains(a))
+}
+
+/// Flags that print [`usage`] and exit. Answered before the arguments are parsed, so
+/// they work in every build flavour (a release daemon accepts no other flag).
+pub const HELP_FLAGS: &[&str] = &["--help", "-h"];
+
+/// Whether the launch asked for the usage text.
+pub fn help_requested(args: &[String]) -> bool {
+    args.iter()
+        .skip(1)
+        .any(|a| HELP_FLAGS.contains(&a.as_str()))
+}
+
+/// What a launch may pass, printed for a help flag.
+pub fn usage() -> String {
+    format!(
+        "Usage: nodespaced [{TRAY_FLAG}]\n\
+         \n\
+         The NodeSpace Sync daemon. Runs headless until it is stopped by a signal.\n\
+         \n\
+         Options:\n\
+         \x20 {TRAY_FLAG:<13}Show the tray icon and run its event loop on the main thread\n\
+         \x20 {:<13}Print the edition and exit\n\
+         \x20 {:<13}Print the version and exit\n\
+         \x20 {:<13}Print this help and exit\n",
+        "--edition",
+        "--version",
+        HELP_FLAGS.join(", ")
+    )
 }
 
 /// Whether the launch asked for the tray.
@@ -123,6 +151,27 @@ mod tests {
         assert_eq!(first_unrecognized_arg(&args), None);
         assert!(tray_requested(&args));
         assert_eq!(launcher, [TRAY_FLAG]);
+    }
+
+    #[test]
+    fn a_help_flag_asks_for_the_usage_and_names_every_accepted_flag() {
+        for flag in HELP_FLAGS {
+            assert!(help_requested(&argv(&[flag])), "{flag}");
+            assert!(help_requested(&argv(&[TRAY_FLAG, flag])), "{flag}");
+        }
+        assert!(!help_requested(&argv(&[])));
+        assert!(!help_requested(&argv(&[TRAY_FLAG])));
+        // argv[0] is the program, never a flag.
+        assert!(!help_requested(&["--help".to_string()]));
+        let usage = usage();
+        for flag in nodespace_daemon::LAUNCHER_ARGS.iter().chain(&[
+            "--edition",
+            "--version",
+            "--help",
+            "-h",
+        ]) {
+            assert!(usage.contains(flag), "usage must list {flag}: {usage}");
+        }
     }
 
     #[test]
