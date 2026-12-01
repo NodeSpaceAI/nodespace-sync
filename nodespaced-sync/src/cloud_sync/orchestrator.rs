@@ -2463,6 +2463,11 @@ impl PushSweepContext {
                     // whatever the push side owes goes now, spaced
                     // from the previous pass so a flapping socket cannot spin it.
                     immediate = true;
+                    // The channels were re-joined after a break, and a hard delete leaves
+                    // no row for the replay to return: a removal made elsewhere while this
+                    // device was away is found only by the removal reconcile, so it judges
+                    // again, as it does at connect (before the pass offers anything).
+                    reconcile_pending = true;
                     // Not a fresh start: while passes keep failing a flapping socket
                     // must not hold the schedule at its first step. A spent schedule
                     // starts over, since this signal is itself the reason to try.
@@ -7833,6 +7838,129 @@ mod tests {
                 .all(|p| p["relationship_type"] != "blocks"),
             "and not sent back"
         );
+    }
+
+    /// The reported bug: a device that loses its realtime connection while another device removes
+    /// a typed edge keeps the edge, because the removal reconcile ran only at connect. Once the
+    /// channels are re-joined (`recovered`) it judges again: the removed edge goes, and an edge
+    /// not delivered yet or refused by the workspace stays though the workspace lacks both.
+    #[tokio::test]
+    async fn a_typed_edge_removed_while_the_channels_were_down_is_removed_when_they_rejoin() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        const TYPED_C: &str = "00000000-0000-4000-8000-000000d00003";
+        const TYPED_D: &str = "00000000-0000-4000-8000-000000d00004";
+        let dir = tempfile::tempdir().unwrap();
+        let ns = tasks_with_blocks_edge(dir.path()).await;
+        for id in [TYPED_C, TYPED_D] {
+            ns.create_node(nodespace_core::Node::new_with_id(
+                id.into(),
+                "task".into(),
+                "a task".into(),
+                serde_json::json!({}),
+            ))
+            .await
+            .unwrap();
+            ns.create_relationship(TYPED_A, "blocks", id, serde_json::json!({}))
+                .await
+                .unwrap();
+        }
+        // The workspace holds the edge until the other device removes it; it accepts no new
+        // edge, so what is owed stays owed.
+        let holds = Arc::new(AtomicBool::new(true));
+        let script: Arc<CloudScript> = {
+            let holds = holds.clone();
+            Arc::new(
+                move |method, path| match (method, path.split('?').next().unwrap_or("")) {
+                    ("GET", "/rest/v1/relationships") if holds.load(Ordering::SeqCst) => {
+                        (200, cloud_row(TYPED_A, TYPED_B, "blocks", 5))
+                    }
+                    ("GET", "/rest/v1/nodes") => (200, r#"[{"count":2}]"#.to_string()),
+                    ("POST", "/rest/v1/relationships") => (503, "down".to_string()),
+                    _ => (200, "[]".to_string()),
+                },
+            )
+        };
+        let (base, _seen) = spawn_scripted_cloud(script).await;
+        let (ctx, state) = scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        at_edge_level(&ctx);
+        mark_seeded_roots_synced(&ns, &state).await;
+        {
+            let mut st = state.lock().await;
+            st.set_typed_edge(
+                &nodespace_sync::state::TypedEdge::new(
+                    TYPED_A,
+                    TYPED_B,
+                    "blocks",
+                    TypedEdgeState::Synced,
+                )
+                .with_seq(5),
+            );
+            st.set_typed_edge(&nodespace_sync::state::TypedEdge::new(
+                TYPED_A,
+                TYPED_C,
+                "blocks",
+                TypedEdgeState::Owed,
+            ));
+            st.set_typed_edge(&nodespace_sync::state::TypedEdge::refused(
+                TYPED_A,
+                TYPED_D,
+                "blocks",
+                "not accepted",
+            ));
+        }
+        let recovered = Arc::new(Notify::new());
+        let (_token_tx, token_rx) = watch::channel("jwt".to_string());
+        let events = ns.subscribe_to_events();
+        let (_enable_tx, enable_rx) = watch::channel(0u64);
+        let cancel = CancellationToken::new();
+        let signals = PushRetrySignals {
+            push_failed: Arc::new(Notify::new()),
+            recovered: recovered.clone(),
+            base: Duration::from_secs(3600),
+            min_spacing: Duration::ZERO,
+        };
+        let task = {
+            let cancel = cancel.clone();
+            tokio::spawn(async move { ctx.run(token_rx, events, enable_rx, signals, cancel).await })
+        };
+        // The connect heal's reconcile finds the workspace holding the edge.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(blocks_held(&ns).await);
+
+        // The other device removes it while this one is away; the channels re-join.
+        holds.store(false, Ordering::SeqCst);
+        recovered.notify_one();
+        let id = nodespace_sync::push::supabase::edge_id(TYPED_A, TYPED_B, "blocks");
+        for _ in 0..1000 {
+            if state.lock().await.typed_edge(&id).is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!blocks_held(&ns).await, "removed here after the re-join");
+        assert!(state.lock().await.typed_edge(&id).is_none());
+        for (to, want) in [
+            (TYPED_C, TypedEdgeState::Owed),
+            (TYPED_D, TypedEdgeState::Refused),
+        ] {
+            let got = ns
+                .get_related_nodes_with_edges(TYPED_A, "blocks", "out")
+                .await
+                .unwrap()
+                .iter()
+                .any(|(n, _)| n.id == to);
+            assert!(got, "{want:?} edge kept");
+            let rec = state
+                .lock()
+                .await
+                .typed_edge(&nodespace_sync::push::supabase::edge_id(
+                    TYPED_A, to, "blocks",
+                ))
+                .unwrap();
+            assert_eq!(rec.state, want);
+        }
+        cancel.cancel();
+        let _ = task.await;
     }
 
     /// An edge hidden by lost access looks removed, but an end is no longer visible: it is not
