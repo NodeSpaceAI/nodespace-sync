@@ -790,7 +790,11 @@ pub(super) async fn apply_gained_row(
             Ok(a) if a.converged => match (a.local_version, cloud_v) {
                 (Some(v), Some(cv)) => Some((v.max(0) as u64, cv, true)),
                 // Own echo: the gate matched local version == cloud version.
-                (None, Some(cv)) => Some((cv, cv, false)),
+                (None, Some(cv)) => match a.held_version {
+                    // The row already held the cloud's content at its own, lower version.
+                    Some(held) => Some((held.max(0) as u64, cv, false)),
+                    None => Some((cv, cv, false)),
+                },
                 _ => None,
             },
             _ => None,
@@ -3934,6 +3938,65 @@ mod tests {
         )
         .await;
 
+        assert_eq!(
+            children_of(&ns, REPLAY_PARENT).await,
+            vec![REPLAY_SIBLING.to_string(), REPLAY_CHILD.to_string()]
+        );
+        assert!(live.pending_edges.lock().await.is_empty());
+    }
+
+    /// The edge replay reaches an edge whose child the cloud does not give this cycle (not
+    /// readable yet, or late): the replay must not fail or drop the edge. It waits in the
+    /// buffer with both ends, the edge cursor stays below it, and the edge attaches when
+    /// the child lands afterwards.
+    #[tokio::test]
+    async fn a_replay_keeps_an_edge_whose_child_is_missing_and_attaches_it_when_it_lands() {
+        let (ns, sync_state, config, _dir, _requests) =
+            replay_fixture("[]".into(), "[]".into(), parent_edge_row()).await;
+        let live = LiveEdges::empty();
+        let (tx, _rx) = watch::channel(String::new());
+
+        run_reconnect_replay(
+            &config,
+            "jwt",
+            &ns,
+            &sync_state,
+            CycleToken::mint(),
+            &tx,
+            &live,
+        )
+        .await;
+
+        assert_eq!(
+            children_of(&ns, REPLAY_PARENT).await,
+            vec![REPLAY_SIBLING.to_string()],
+            "the child is not here, so the edge is not applied"
+        );
+        {
+            let buf = live.pending_edges.lock().await;
+            assert_eq!(buf.len(), 1, "the edge waits, it is not dropped");
+            assert!(matches!(
+                &buf[0],
+                super::super::apply::PendingEdge::HasChild { child, parent, .. }
+                    if child == REPLAY_CHILD && parent == REPLAY_PARENT
+            ));
+            assert_eq!(buf.dropped(), 0);
+        }
+        assert_ne!(
+            sync_state.lock().await.last_rel_cursor(),
+            Some(9),
+            "the edge cursor does not pass an edge that has not applied"
+        );
+
+        // The child lands afterwards (the live stream): the waiting edge attaches.
+        super::super::apply::apply_change(
+            &ns,
+            &live.pending_edges,
+            &live.order_cache,
+            child_upsert(),
+        )
+        .await
+        .unwrap();
         assert_eq!(
             children_of(&ns, REPLAY_PARENT).await,
             vec![REPLAY_SIBLING.to_string(), REPLAY_CHILD.to_string()]

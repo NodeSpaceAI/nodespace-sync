@@ -885,6 +885,16 @@ impl std::ops::DerefMut for PendingEdges {
     }
 }
 
+/// Log an edge pushed out of a full buffer, naming both of its ends: it is dropped, and
+/// the log is the only trace of which link it was.
+fn warn_edge_dropped(edge: &PendingEdge) {
+    let (kind, from, to) = edge.link_key();
+    warn!(
+        cap = MAX_PENDING_EDGES,
+        kind, from, to, "apply: pending-edge buffer full — dropped the oldest orphan edge"
+    );
+}
+
 /// Put `edge` into the buffer. The same link is held once: a catch-up that pulls an
 /// edge again (its cursor is held while the edge cannot apply) replaces the entry
 /// instead of adding another, so repeated catch-ups never grow the buffer.
@@ -892,12 +902,9 @@ fn buffer_edge(buf: &mut PendingEdges, edge: PendingEdge) {
     // One pass, no allocation: this runs once per buffered edge, under the buffer lock.
     buf.retain(|held| held.link_key() != edge.link_key());
     if buf.len() >= MAX_PENDING_EDGES {
-        buf.edges.remove(0);
+        let gone = buf.edges.remove(0);
         buf.dropped += 1;
-        warn!(
-            cap = MAX_PENDING_EDGES,
-            "apply: pending-edge buffer full — dropped the oldest orphan"
-        );
+        warn_edge_dropped(&gone);
     }
     buf.push(edge);
 }
@@ -946,14 +953,14 @@ fn buffer_edges(buf: &mut PendingEdges, edges: Vec<PendingEdge>, replace: bool) 
         // Drop the oldest rather than grow without bound — their nodes have
         // almost certainly never coming (inaccessible/deleted).
         let from_buf = excess.min(buf.len());
-        buf.drain(..from_buf);
-        fresh.drain(..(excess - from_buf));
+        let gone: Vec<PendingEdge> = buf
+            .drain(..from_buf)
+            .chain(fresh.drain(..(excess - from_buf)))
+            .collect();
         buf.dropped += excess as u64;
-        warn!(
-            cap = MAX_PENDING_EDGES,
-            dropped = excess,
-            "apply: pending-edge buffer full — dropped the oldest orphans"
-        );
+        for edge in &gone {
+            warn_edge_dropped(edge);
+        }
     }
     buf.extend(fresh);
 }
@@ -2176,6 +2183,10 @@ pub struct Applied {
     /// node ([`SyncStateManager::hold_tombstone`]) so every catch-up tries the removal
     /// again. Only a tombstone sets it.
     pub held_tombstone: bool,
+    /// The local version of a node row the replay left as it was because the row already
+    /// held everything the cloud row carried ([`UpsertApplied::Unchanged`]). `None` for
+    /// every other change. `converged` is `true` with it.
+    pub held_version: Option<i64>,
     /// The row was refused by core for a key this device does not declare and set aside in
     /// the sync state (see [`park_refused_row`]); it is settled for the cursor but not applied.
     pub parked: bool,
@@ -2189,6 +2200,7 @@ impl Applied {
             local_version: None,
             converged: false,
             held_tombstone: false,
+            held_version: None,
             parked: false,
         }
     }
@@ -2463,7 +2475,13 @@ fn mark_pulled_row(
             Some(local_v) => {
                 st.mark_synced_landed(id, synced_mark_version(local_v, cloud_version), local_v)
             }
-            None => st.mark_synced_echo(id, cloud_version, cloud_version),
+            None => match applied.held_version {
+                Some(held) => {
+                    let held = held.max(0) as u64;
+                    st.mark_synced_echo(id, synced_mark_version(held, cloud_version), held)
+                }
+                None => st.mark_synced_echo(id, cloud_version, cloud_version),
+            },
         }
         if let Some(fingerprint) = content {
             st.record_synced_content(id, fingerprint, cloud_version);
@@ -2838,6 +2856,8 @@ pub async fn apply_change(
     // Only a node upsert whose content the local row now holds sets this — see
     // `Applied::converged`.
     let mut converged = false;
+    // Set when the upsert found the local row already holding the cloud row's content.
+    let mut held_version = None;
     match change {
         RemoteApply::NodeUpsert { node } => {
             // Tombstone (ADR-042): a soft-deleted cloud row arrives here as
@@ -2912,6 +2932,12 @@ pub async fn apply_change(
                 // honest to record synced, and doing so is what stops the sweep
                 // re-uploading the tenant on every reconnect.
                 Ok(UpsertApplied::AlreadyConverged) => converged = true,
+                // Nothing written because the row already holds the cloud content at its
+                // own version: converged, and the mark is made at that local version.
+                Ok(UpsertApplied::Unchanged(version)) => {
+                    converged = true;
+                    held_version = Some(version);
+                }
                 // Nothing written and the local row kept its own content: recording
                 // a sync mark here would claim a descent this device never had.
                 Ok(UpsertApplied::LocalRetained) => {
@@ -3326,6 +3352,7 @@ pub async fn apply_change(
         local_version,
         converged,
         held_tombstone: false,
+        held_version,
         parked: false,
     })
 }
@@ -4886,6 +4913,18 @@ fn classify_cloud_upsert(
     }
 }
 
+/// Whether `local` already holds everything a pulled upsert of `cloud` would write: the
+/// type, text, lifecycle state and the properties that replicate, compared as the digest
+/// of a row as it is pushed (the wire form of a node's properties is not the stored one,
+/// and a device-only property is not part of what the cloud holds). `cloud` carries the
+/// properties as they would be written, with the local row's device-only values kept.
+fn holds_cloud_content(local: &nodespace_core::Node, cloud: &nodespace_core::Node) -> bool {
+    nodespace_sync::merge::same_content(
+        &nodespace_sync::merge::fingerprint_of_node(local),
+        &nodespace_sync::merge::fingerprint_of_node(cloud),
+    )
+}
+
 /// What [`apply_node_upsert`] did with one cloud row.
 ///
 /// Three states, not two, because "nothing was written" splits into a row that
@@ -4901,6 +4940,11 @@ pub enum UpsertApplied {
     AlreadyConverged,
     /// Nothing was written: the local row kept its own, divergent content.
     LocalRetained,
+    /// Nothing was written: the cloud row is newer than the local one (a higher version or
+    /// a later time) but carries exactly what the local row already holds. Carries the
+    /// local version the row keeps, so a write made with a version read before the replay
+    /// still succeeds and the sync mark is recorded in local version space.
+    Unchanged(i64),
 }
 
 /// Apply a node Upsert with a single retry on the narrow race between `get_node`
@@ -5213,6 +5257,18 @@ async fn apply_node_upsert_inner(
                     if !force && base.is_some_and(|b| b.local_edit_survives(&existing, core)) {
                         debug!(node_id = %id, local_v = existing.version, cloud_v = cloud_version, "apply: skip (the cloud row holds only the content last synced; the local row's edit stays and is pushed by the sweep)");
                         return Ok(UpsertApplied::LocalRetained);
+                    }
+                    // A newer cloud row that carries what the local row already holds is
+                    // not a change: writing it would only raise the version and the
+                    // modified time, and fail a write made with the version read before.
+                    if !force
+                        && holds_cloud_content(
+                            &existing,
+                            &reconciled_node(Some(&existing.properties)),
+                        )
+                    {
+                        debug!(node_id = %id, local_v = existing.version, cloud_v = cloud_version, "apply: skip (the local row already holds this cloud row's content)");
+                        return Ok(UpsertApplied::Unchanged(existing.version));
                     }
                 }
                 UpsertGate::LocalRetained if lifecycle_only => {
@@ -5908,6 +5964,7 @@ pub async fn apply_node_upserts_batched(
                         core.modified_at,
                     )
                 };
+                let gate_applies = gate == UpsertGate::Apply;
                 match gate {
                     UpsertGate::Apply => {
                         // The cloud row is only the synced content with a newer
@@ -5965,6 +6022,11 @@ pub async fn apply_node_upserts_batched(
                         Some(&ex.properties),
                         chain.as_ref(),
                     );
+                }
+                // A newer cloud row carrying what the local row already holds writes
+                // nothing (see `apply_node_upsert_inner`).
+                if gate_applies && holds_cloud_content(ex, &core) {
+                    continue;
                 }
                 let title =
                     derive_content_title(ns, &core.node_type, &id, &core.content, false).await;
@@ -17803,6 +17865,67 @@ mod tests {
         );
     }
 
+    /// An edge pushed out of a full buffer is logged with both of its ends, on either way
+    /// in (one edge, or a batch).
+    #[test]
+    fn an_edge_dropped_from_a_full_buffer_is_logged_with_both_ends() {
+        #[derive(Clone, Default)]
+        struct LogBuf(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for LogBuf {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuf {
+            type Writer = LogBuf;
+            fn make_writer(&'a self) -> LogBuf {
+                self.clone()
+            }
+        }
+        crate::test_log::keep_every_callsite_enabled();
+        let logs = LogBuf::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(logs.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let mut buf = PendingEdges::default();
+        buf.extend(
+            (0..MAX_PENDING_EDGES).map(|i| has_child_edge(&format!("child-{i}"), "parent-x", None)),
+        );
+        // One edge in: the oldest, child-0, goes.
+        buffer_edge(&mut buf, has_child_edge("late-1", EDGE_A, None));
+        // A batch in: child-1 and child-2 go.
+        buffer_edges(
+            &mut buf,
+            vec![
+                has_child_edge("late-2", EDGE_A, None),
+                has_child_edge("late-3", EDGE_A, None),
+            ],
+            true,
+        );
+
+        let text = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        for child in ["child-0", "child-1", "child-2"] {
+            let line = text
+                .lines()
+                .find(|l| {
+                    l.contains(&format!("to={child}")) || l.contains(&format!("to=\"{child}\""))
+                })
+                .unwrap_or_else(|| panic!("no log line names the dropped edge {child}: {text}"));
+            assert!(
+                line.contains("parent-x"),
+                "the line names the parent too: {line}"
+            );
+        }
+    }
+
     /// A batch larger than the cap keeps its newest entries and the buffer stays within it.
     #[test]
     fn a_batch_larger_than_the_cap_keeps_the_newest() {
@@ -20129,5 +20252,149 @@ mod tests {
             rendered,
             "the fixture of the rows this build sends is stale (UPDATE_FIXTURE=1 rewrites it)"
         );
+    }
+
+    // ── A replay of content the device already holds changes nothing ────────────
+
+    const HELD: &str = "00000000-0000-4000-8000-000000d00001";
+
+    /// A local row at version 1 whose text equals what the cloud holds at version 3 (one
+    /// cloud write that coalesced several edits, or a reconnect after a reset of the
+    /// counter): replaying it must leave the version and modified time as they were.
+    #[tokio::test]
+    async fn a_replayed_row_with_the_content_the_device_holds_keeps_its_version() {
+        let (apply, _dir) = daemon_apply(0).await;
+        seed_local(&apply.ns, HELD, "same text", 1).await;
+        let before = apply.ns.get_node(HELD).await.unwrap().unwrap();
+
+        let landed = apply
+            .apply(upsert_active(
+                HELD,
+                3,
+                "same text",
+                "2099-01-01T00:00:00Z",
+                9,
+            ))
+            .await
+            .unwrap();
+
+        let after = apply.ns.get_node(HELD).await.unwrap().unwrap();
+        assert_eq!(after.version, before.version, "the version must not move");
+        assert_eq!(
+            after.modified_at, before.modified_at,
+            "the modified time must not move"
+        );
+        assert_eq!(landed, None, "nothing was written, so nothing is echoed");
+    }
+
+    /// The same replay through the batched page path the reconnect catch-up uses.
+    #[tokio::test]
+    async fn a_replayed_page_with_the_content_the_device_holds_keeps_its_version() {
+        let (apply, _dir) = daemon_apply(0).await;
+        seed_local(&apply.ns, HELD, "same text", 1).await;
+        let before = apply.ns.get_node(HELD).await.unwrap().unwrap();
+        let page = vec![upsert_active(
+            HELD,
+            3,
+            "same text",
+            "2099-01-01T00:00:00Z",
+            9,
+        )];
+        let pe = Arc::new(Mutex::new(PendingEdges::default()));
+
+        let out = apply_node_upserts_batched(&apply.ns, &pe, &apply.order_cache, &page).await;
+
+        assert!(!out.halted);
+        let after = apply.ns.get_node(HELD).await.unwrap().unwrap();
+        assert_eq!(after.version, before.version, "the version must not move");
+        assert_eq!(after.modified_at, before.modified_at);
+    }
+
+    /// A write made with the version read before the reconnect still succeeds when the
+    /// replay found nothing changed.
+    #[tokio::test]
+    async fn a_write_with_a_version_read_before_a_replay_succeeds_when_nothing_changed() {
+        let (apply, _dir) = daemon_apply(0).await;
+        seed_local(&apply.ns, HELD, "same text", 1).await;
+        let read_before = apply.ns.get_node(HELD).await.unwrap().unwrap().version;
+
+        apply
+            .apply(upsert_active(
+                HELD,
+                3,
+                "same text",
+                "2099-01-01T00:00:00Z",
+                9,
+            ))
+            .await
+            .unwrap();
+
+        apply
+            .ns
+            .update_node(
+                HELD,
+                read_before,
+                NodeUpdate {
+                    content: Some("edited after the reconnect".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("the version read before the replay must still be current");
+    }
+
+    /// The sweep mark of a row left as it was is in local version space: the person's next
+    /// edit is still seen as unsynced and pushed.
+    #[tokio::test]
+    async fn a_row_left_as_it_was_by_a_replay_does_not_hide_the_next_local_edit() {
+        let (apply, _dir) = daemon_apply(0).await;
+        seed_local(&apply.ns, HELD, "same text", 1).await;
+
+        apply
+            .apply(upsert_active(
+                HELD,
+                3,
+                "same text",
+                "2099-01-01T00:00:00Z",
+                9,
+            ))
+            .await
+            .unwrap();
+        apply
+            .ns
+            .update_node(
+                HELD,
+                1,
+                NodeUpdate {
+                    content: Some("typed after the replay".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let st = apply.sync_state.lock().await;
+        let local = HashMap::from([(HELD.to_string(), 2u64)]);
+        assert_eq!(
+            st.find_unsynced_nodes(&local),
+            vec![HELD.to_string()],
+            "the edit made after the replay is still owed to the cloud"
+        );
+    }
+
+    /// A newer cloud row whose content differs is still written.
+    #[tokio::test]
+    async fn a_replayed_row_with_other_content_is_still_written() {
+        let (apply, _dir) = daemon_apply(0).await;
+        seed_local(&apply.ns, HELD, "old text", 1).await;
+
+        apply
+            .apply(upsert(HELD, 3, "new text", "2099-01-01T00:00:00Z", 9))
+            .await
+            .unwrap();
+
+        let after = apply.ns.get_node(HELD).await.unwrap().unwrap();
+        assert_eq!(after.content, "new text");
+        assert_eq!(after.version, 2);
     }
 }
