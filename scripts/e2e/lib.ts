@@ -61,7 +61,11 @@ export class Client {
     });
   }
   // `database`: route a node call to that registry database (core's x-ns-database-id header); without it the daemon serves its default database.
+  // The registry database node calls are routed to when a step names none. A bind that creates a database (every bind but the
+  // owner's first) does not make it the daemon's default, so without this a member's node calls would read the unbound default database.
+  defaultDb?: string;
   call<T = any>(svc: "sync" | "node", method: string, request: object = {}, database?: string): Promise<T> {
+    database ??= svc === "node" ? this.defaultDb : undefined;
     const md = new grpc.Metadata(); if (database) md.set("x-ns-database-id", database);
     return new Promise((res, rej) => (this as any)[svc][method](request, md, (e: any, r: T) => (e ? rej(Object.assign(new Error(`${method}: ${e.code} ${e.details}`), { grpc: e })) : res(r))));
   }
@@ -73,6 +77,7 @@ export class Client {
 // ---- daemon process ----
 export class Daemon {
   proc: any; client!: Client; home: string; sock: string; urlFile: string; log: string;
+  autoBind = true; bindPrompts: any[] = [];
   statuses: any[] = []; conflicts: any[] = []; stopWatch: (() => void)[] = [];
   constructor(public name: string, public syncRepo: string, public bin: string) {
     this.home = `${E2E}/h-${name}`; this.sock = `${E2E}/s-${name}.sock`; this.urlFile = `${E2E}/open-${name}.url`; this.log = `${E2E}/log/daemon-${name}.log`;
@@ -92,7 +97,15 @@ export class Daemon {
     await until(`daemon ${this.name} socket`, async () => existsSync(this.sock), 60000);
     this.client = new Client(this.sock, this.syncRepo);
     await until(`daemon ${this.name} gRPC`, () => this.client.call("node", "GetDaemonVersion"), 30000);
-    this.stopWatch.push(this.client.watch("WatchSyncStatus", (e) => this.statuses.push({ ...e, at: Date.now() })));
+    this.stopWatch.push(this.client.watch("WatchSyncStatus", (e) => {
+      this.statuses.push({ ...e, at: Date.now() });
+      // The bind choice (ADR-106) comes after the browser sign-in and before anything is bound. Unless a step wants to see the prompt
+      // (`autoBind = false`), answer it as the earlier flow behaved: the owner's first bind uses the database it has, every other bind starts fresh.
+      if (this.autoBind && e.state === "AWAITING_BIND_CHOICE") {
+        this.bindPrompts.push(e.bindChoice);
+        this.client.call("sync", "ConfirmBind", { choice: e.bindChoice?.ownerFirstBind ? "BIND_CHOICE_USE_CURRENT" : "BIND_CHOICE_START_FRESH" }).catch(() => {});
+      }
+    }));
     if (this.client.sync.WatchConflicts) this.stopWatch.push(this.client.watch("WatchConflicts", (e) => this.conflicts.push(e))); // absent before the conflict-journal PR
   }
   async stop() { if (!this.proc) return; this.stopWatch.forEach((f) => f()); this.stopWatch = []; this.proc?.kill(); await this.proc?.exited; this.proc = null; this.statuses = []; this.mark = 0; }
@@ -107,7 +120,12 @@ export class Daemon {
     await this.client.call("sync", "InitiateOAuth", { userHint: user.email });
     const url = (await until("browser URL from the daemon", async () => existsSync(this.urlFile) && readFileSync(this.urlFile, "utf8").trim())) as string;
     rmSync(this.urlFile, { force: true });
-    return await browse(url, { workspace, origin: env("WORKER_ORIGIN") });
+    const result = await browse(url, { workspace, origin: env("WORKER_ORIGIN") });
+    if (!this.client.defaultDb) { // route this device's node calls to the database the sign-in bound (the bind answer may still be in flight)
+      const row = await until("the bound database", async () => ((await this.client.call("sync", "ListWorkspaces")).workspaces as any[]).find((w) => w.databaseId && w.active), 30000).catch(() => null);
+      if (row) this.client.defaultDb = row.databaseId;
+    }
+    return result;
   }
 }
 

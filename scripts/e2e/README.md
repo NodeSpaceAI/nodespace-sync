@@ -26,7 +26,54 @@ scripts/e2e/run.sh scenario <sync-repo-dir> <path-to-nodespaced>
 scripts/e2e/run.sh down
 ```
 
-The rig needs no local patches against current main of the sync and cloud repos. Exit code of `scenario`: 0 all steps PASS, 1 any FAIL, 3 no FAIL but at least one BLOCKED (a step needing work that is not in the build under test; the detail names it).
+Exit code of `scenario`: 0 all steps PASS, 1 any FAIL, 3 no FAIL but at least one BLOCKED (a step needing work that is not in the build under test; the detail names it).
+
+## Running it on its own port base (no sign-in, no secret)
+
+```
+export E2E_PORT_BASE=55400 CLOUD_REPO=<detached worktree of the cloud repo at origin/main>
+export CARGO_TARGET_DIR=<a target dir that already holds debug builds>   # one cargo job at a time; a debug nodespaced is ~160 MB
+cargo build -p nodespaced-sync --bin nodespaced
+scripts/e2e/run.sh up
+scripts/e2e/run.sh edges "$PWD" "$CARGO_TARGET_DIR/debug/nodespaced"     # about 2.5 minutes
+scripts/e2e/run.sh down
+```
+
+`wrangler` is found in the cached `npx` copy or on PATH (`WRANGLER=` overrides). `E2E_PORT_BASE` and `CLOUD_REPO` must be set for every
+command: with the defaults the rig takes ports 55300-55305 and writes the Worker's local config into `~/nodespace/cloud`.
+
+### Typed edges and restricted collections (`edges.ts`)
+
+`run.sh edges` provisions its own fresh workspace, starts the owner O and a member M and runs:
+
+- `a`: a project to task edge and a task `blocks` task edge are removed on O while M is cut off (`/__e2e/partition`, 60 s, past M's live
+  connection). After M's connection returns both edges are gone on M, the nodes stay, and nothing offers them back to the cloud. Fails on a
+  build that does not rerun the removal reconcile when the realtime channels re-join.
+- `b`: 20 edges created back to back (30 to 40 ms) all reach the cloud and M.
+- `c`: restricted collection, current behaviour: what M held before it was excluded stays on M, and the cloud (real row-level security,
+  read as M's session) shows M neither that content nor anything filed afterwards. When the board decides that exclusion wipes the content,
+  this is the step to flip.
+- `cx`: notes created in the restricted collection after M was excluded. The daemon sends the node unfiled and files it in a second
+  write, so the note is briefly readable by everyone and M receives it in between (current behaviour; the step fails the day none arrives,
+  to be flipped to "none arrives").
+- `d`: M's typed edge to a note inside the restricted collection is refused by the cloud, the refusal is shown on M's status text, and it
+  is not retried more than once; M's own filing into the collection is accepted by the device and is not in the cloud (see below).
+
+`E2E_ONLY=0,1,2,a` runs the setup (0 to 2) and the listed steps only.
+
+### What the fake cloud cannot show
+
+Supabase's own Realtime (replication lag, rate limits, authorization of channels), real token rotation and the keychain are stand-ins or
+absent. Row-level security is the cloud repo's real policies on real Postgres, but a partition is a clean cut of REST and the socket, not
+a stopped process. `d` does not prove how a refused membership edge is shown to the person: the device accepts the local filing and only
+the typed-edge refusal produces a notice.
+
+### State of the older `scenario.ts`
+
+Against current main it brings up and passes its provisioning, sign-in and first-sync steps, but later steps are stale and fail or block
+on changed behaviour (the bind choice before every bind, the first-sync prompt now counting the owner's built-in content, a member's new
+empty database, a removed member who can no longer be added again by `AddPerson`, wire level 4). `lib.ts` answers the bind choice
+(`Daemon.autoBind`) and routes a device's node calls to the database its sign-in bound (`Client.defaultDb`).
 
 ## Known limits of the rig
 
