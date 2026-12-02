@@ -5989,8 +5989,17 @@ fn build_fetch(
             // ran, so it takes the UPDATE path and was never inserted — the
             // conflict path re-inserts it atomically with member_of, and needs the
             // collection to do so.
+            //
+            // The collection is the one the note is filed into HERE, read from the local
+            // memberships, not only the workspace's configured landing collection: a note
+            // created inside a collection reaches the cloud filed in it, in the one atomic
+            // insert. Sent unfiled and filed by a later `member_of` write, a note of a
+            // restricted collection is visible to every member in between, including one
+            // the collection excludes. A read that fails is an error (the push is offered
+            // again), never a guess that sends the note unfiled.
             let collection_id =
-                nodespace_sync::push::named_collection(Some(&collection)).map(str::to_string);
+                nodespace_sync::push::resolve_landing_collection(&ns, &node_id, &collection)
+                    .await?;
             // Local parent (its has_child parent), for structural-conflict
             // detection AND, on a resolved structural win, the move repair
             // (`repush_parent_move`). `LocalParent::from_lookup` keeps a failed
@@ -10560,6 +10569,40 @@ mod tests {
         let fetch = build_fetch(ns, "c-own".to_string(), None);
         let push = fetch(id).await.unwrap().expect("node exists");
         assert_eq!(push.collection_id.as_deref(), Some("c-own"));
+    }
+
+    /// A note filed into a collection here goes to the cloud filed in it, in the one atomic
+    /// insert: the resolver names the note's own collection, so no unfiled copy is ever visible
+    /// to a member the collection excludes. The configured collection is kept when the note is
+    /// filed there, and used when the note is filed nowhere.
+    #[tokio::test]
+    async fn the_push_resolver_files_a_note_into_its_own_collection() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, id) = local_node_with_edits(dir.path(), &[]).await;
+        let coll = ns
+            .create_node(nodespace_core::Node::new(
+                "collection".into(),
+                "Restricted".into(),
+                serde_json::json!({}),
+            ))
+            .await
+            .unwrap();
+        ns.store()
+            .add_to_collection(&id, &coll, &serde_json::json!({}))
+            .await
+            .unwrap();
+
+        let fetch = build_fetch(ns.clone(), String::new(), None);
+        let push = fetch(id.clone()).await.unwrap().expect("node exists");
+        assert_eq!(push.collection_id.as_deref(), Some(coll.as_str()));
+
+        // the configured collection wins only when the note is filed there too
+        let fetch = build_fetch(ns.clone(), "c-other".to_string(), None);
+        let push = fetch(id.clone()).await.unwrap().expect("node exists");
+        assert_eq!(push.collection_id.as_deref(), Some(coll.as_str()));
+        let fetch = build_fetch(ns, coll.clone(), None);
+        let push = fetch(id).await.unwrap().expect("node exists");
+        assert_eq!(push.collection_id.as_deref(), Some(coll.as_str()));
     }
 
     /// A field a user-defined type declares localOnly never reaches the push row the live
