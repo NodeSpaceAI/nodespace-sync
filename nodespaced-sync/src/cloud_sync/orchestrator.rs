@@ -5933,23 +5933,6 @@ async fn settle_typed_wire(
     typed_wire.record(&probe, &config.schema);
 }
 
-/// The collection a first push files a note into: the configured landing collection when
-/// the note is filed there, else the first (by id) collection it is filed into here, else
-/// the configured one, else none (unfiled). The retired default collection never counts.
-fn landing_collection(configured: &str, mut filed: Vec<String>) -> Option<String> {
-    use nodespace_sync::push::named_collection;
-    filed.retain(|c| named_collection(Some(c)).is_some());
-    filed.sort();
-    let configured = named_collection(Some(configured));
-    match configured {
-        Some(c) if filed.iter().any(|f| f == c) => Some(c.to_string()),
-        _ => filed
-            .into_iter()
-            .next()
-            .or_else(|| configured.map(str::to_string)),
-    }
-}
-
 /// Push-side resolver: `node_id` → cloud-row payload. First push (version 1) has
 /// no expected cloud version ⇒ atomic node+`member_of` into the collection. The
 /// row carries the columns the tenant `nodes` table has, including
@@ -6014,12 +5997,9 @@ fn build_fetch(
             // restricted collection is visible to every member in between, including one
             // the collection excludes. A read that fails is an error (the push is offered
             // again), never a guess that sends the note unfiled.
-            let filed = ns
-                .store()
-                .get_node_memberships(&node_id)
-                .await
-                .map_err(|e| anyhow!("memberships of {node_id}: {e}"))?;
-            let collection_id = landing_collection(&collection, filed);
+            let collection_id =
+                nodespace_sync::push::resolve_landing_collection(&ns, &node_id, &collection)
+                    .await?;
             // Local parent (its has_child parent), for structural-conflict
             // detection AND, on a resolved structural win, the move repair
             // (`repush_parent_move`). `LocalParent::from_lookup` keeps a failed
@@ -10623,26 +10603,6 @@ mod tests {
         let fetch = build_fetch(ns, coll.clone(), None);
         let push = fetch(id).await.unwrap().expect("node exists");
         assert_eq!(push.collection_id.as_deref(), Some(coll.as_str()));
-    }
-
-    #[test]
-    fn landing_collection_prefers_the_configured_one_it_is_filed_in() {
-        let legacy = nodespace_sync::push::LEGACY_DEFAULT_COLLECTION_ID.to_string();
-        assert_eq!(landing_collection("", vec![]), None);
-        assert_eq!(landing_collection("c", vec![]).as_deref(), Some("c"));
-        assert_eq!(
-            landing_collection("", vec!["b".into(), "a".into()]).as_deref(),
-            Some("a")
-        );
-        assert_eq!(
-            landing_collection("b", vec!["b".into(), "a".into()]).as_deref(),
-            Some("b")
-        );
-        assert_eq!(
-            landing_collection("z", vec!["b".into(), "a".into()]).as_deref(),
-            Some("a")
-        );
-        assert_eq!(landing_collection("", vec![legacy]), None);
     }
 
     /// A field a user-defined type declares localOnly never reaches the push row the live

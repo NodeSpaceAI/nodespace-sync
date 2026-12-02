@@ -57,6 +57,8 @@ variable that is mandatory. `E2E_PORT_BASE` (default 55300-55305) is needed only
 - `cx`: notes created in the restricted collection after M was excluded. None reaches M and M's session reads no edge row naming one (real
   row-level security). The daemon files a new root in the same insert that creates it; sent unfiled and filed by a second write, the note was
   readable by every member in between and M received it.
+- `cxs`: the same through the sweep: O is cut off (`/__e2e/partition`), creates notes in the restricted collection, and the connect-time
+  sweep pushes them when it is back. None reaches M. Fails on a build whose sweep sends the note unfiled.
 - `cxc`: child notes written under such a note. Current behaviour, a gap: a child goes in as a plain row and its parent edge is a second
   write, so M receives it in between (the edge and the row are hidden from M once the edge is there). Closing it needs an atomic
   child insert in the cloud; the step fails the day none arrives, to be flipped.

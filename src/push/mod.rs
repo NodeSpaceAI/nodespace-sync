@@ -45,6 +45,44 @@ pub fn named_collection(collection: Option<&str>) -> Option<&str> {
     }
 }
 
+/// The collection a first push files a root into: the configured landing collection when
+/// the note is filed there, else the first (by id) collection it is filed into on this
+/// device, else the configured one, else none (unfiled). The retired default never counts.
+///
+/// "First by id" is not "most restrictive": this device cannot tell which of a note's
+/// collections is restricted. A note filed in an open collection B and a restricted
+/// collection A (B < A) goes in filed only into B, and an excluded member of A can read it
+/// until A's own edge lands (the secondary membership is written afterwards). Closing that
+/// needs the cloud's insert to take every collection, which it does not today.
+pub fn landing_collection(configured: &str, mut filed: Vec<String>) -> Option<String> {
+    filed.retain(|c| named_collection(Some(c)).is_some());
+    filed.sort();
+    let configured = named_collection(Some(configured));
+    match configured {
+        Some(c) if filed.iter().any(|f| f == c) => Some(c.to_string()),
+        _ => filed
+            .into_iter()
+            .next()
+            .or_else(|| configured.map(str::to_string)),
+    }
+}
+
+/// [`landing_collection`] for a node, from its local memberships. The one resolution every
+/// first push uses (the live push and the sweep). A failed read is an error, so the push is
+/// offered again: it is never read as "filed nowhere", which would send the note unfiled.
+pub async fn resolve_landing_collection(
+    ns: &nodespace_core::NodeService,
+    node_id: &str,
+    configured: &str,
+) -> anyhow::Result<Option<String>> {
+    let filed = ns
+        .store()
+        .get_node_memberships(node_id)
+        .await
+        .map_err(|e| anyhow::anyhow!("memberships of {node_id}: {e}"))?;
+    Ok(landing_collection(configured, filed))
+}
+
 pub use postgrest::{InsertNodeOutcome, PostgrestConfig, PostgrestWriter, WriteOutcome};
 pub use supabase::{PushNode, SupabasePushConsumer};
 

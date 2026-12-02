@@ -125,8 +125,18 @@ pub async fn push_node(
     // parent is inserted without a membership edge and nests through its has_child
     // edge, pushed afterwards. A failed parent lookup is an error, retried later.
     let parent = LocalParent::from_lookup(ns.get_parent(&node.id).await.map(|p| p.map(|n| n.id)));
+    // The collection the note is filed into on this device, so the insert files it in the
+    // same transaction: sent unfiled and filed by a later write, a note of a restricted
+    // collection is readable by an excluded member in between.
+    let landing = crate::push::resolve_landing_collection(ns, &node.id, collection).await?;
     match writer
-        .insert_new_node(jwt, &node_row(node), collection, node.version, &parent)
+        .insert_new_node(
+            jwt,
+            &node_row(node),
+            landing.as_deref().unwrap_or_default(),
+            node.version,
+            &parent,
+        )
         .await
     {
         Ok(InsertNodeOutcome::Inserted { .. }) => Ok(NodePushOutcome::Pushed),
@@ -1771,5 +1781,183 @@ mod tests {
             "{built_in} must not appear in any request"
         );
         assert!(sent.iter().any(|r| r.body.contains(own.as_str())));
+    }
+
+    /// A local note filed in a collection, a configured landing collection, a scripted cloud.
+    async fn filed_note_and_cloud(
+        script: std::sync::Arc<crate::push::test_server::Script>,
+    ) -> (
+        tempfile::TempDir,
+        NodeService,
+        Node,
+        String,
+        PostgrestWriter,
+        std::sync::Arc<std::sync::Mutex<Vec<crate::push::test_server::Recorded>>>,
+    ) {
+        use crate::push::postgrest::PostgrestConfig;
+        use nodespace_core::SqliteStore;
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Arc::new(
+            SqliteStore::new(dir.path().join("db"))
+                .await
+                .map_err(|e| e.to_string())
+                .unwrap(),
+        );
+        let ns = NodeService::new(&mut store)
+            .await
+            .map_err(|e| e.to_string())
+            .unwrap();
+        let coll = ns
+            .create_node(Node::new(
+                "collection".into(),
+                "Restricted".into(),
+                json!({}),
+            ))
+            .await
+            .unwrap();
+        let id = ns
+            .create_node(Node::new("text".into(), "filed".into(), json!({})))
+            .await
+            .unwrap();
+        ns.store()
+            .add_to_collection(&id, &coll, &json!({}))
+            .await
+            .unwrap();
+        let node = ns.get_node(&id).await.unwrap().unwrap();
+        let (base, _seen, requests) = crate::push::test_server::spawn_recording(script).await;
+        let writer = PostgrestWriter::new(
+            PostgrestConfig::new(base, "anon", "tenant_test").with_typed_wire(
+                crate::typed_wire::TypedWire::with_level(crate::typed_wire::REQUIRED_LEVEL),
+            ),
+            Arc::new(crate::echo::EchoGuard::new()),
+        );
+        (dir, ns, node, coll, writer, requests)
+    }
+
+    /// The sweep files a note in the collection it is filed in on this device, in the one
+    /// insert that creates it (never unfiled, whatever the configured collection is).
+    #[tokio::test]
+    async fn the_sweep_files_a_note_into_its_own_collection() {
+        use crate::push::test_server;
+        use std::sync::Arc;
+
+        let script: Arc<test_server::Script> = Arc::new(|_, path| match path {
+            "/rest/v1/rpc/insert_node_with_member_of" => (201, String::new()),
+            _ => (500, format!("unexpected request: {path}")),
+        });
+        let (_dir, ns, node, coll, writer, requests) = filed_note_and_cloud(script).await;
+
+        for configured in ["", crate::push::LEGACY_DEFAULT_COLLECTION_ID, "c-other"] {
+            let out = push_node(&ns, &writer, "jwt", &node, configured)
+                .await
+                .unwrap();
+            assert!(matches!(out, NodePushOutcome::Pushed), "{out:?}");
+        }
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        for r in requests.iter() {
+            let body: Value = serde_json::from_str(&r.body).unwrap();
+            assert_eq!(body["p_collection_id"], json!(coll), "{body}");
+        }
+    }
+
+    /// The collection row is not in the cloud yet: the insert is refused on the foreign key,
+    /// the push fails (so the sweep offers it again, backed off) and the note is NOT sent
+    /// unfiled. Each call makes exactly one request, and once the collection has arrived the
+    /// retry files the note.
+    #[tokio::test]
+    async fn a_collection_not_yet_in_the_cloud_fails_the_push_and_is_retried_filed() {
+        use crate::push::test_server;
+        use std::sync::Arc;
+
+        const FK: &str = r#"{"code":"23503","details":"Key (in_node)=(x) is not present in table \"nodes\".","hint":null,"message":"insert or update on table \"relationships\" violates foreign key constraint \"relationships_in_node_fkey\""}"#;
+        let script: Arc<test_server::Script> = Arc::new(|nth, path| match path {
+            "/rest/v1/rpc/insert_node_with_member_of" if nth == 1 => (409, FK.to_string()),
+            "/rest/v1/rpc/insert_node_with_member_of" => (201, String::new()),
+            _ => (500, format!("unexpected request: {path}")),
+        });
+        let (_dir, ns, node, coll, writer, requests) = filed_note_and_cloud(script).await;
+
+        let first = push_node(&ns, &writer, "jwt", &node, "").await;
+        assert!(
+            first.is_err(),
+            "the push fails and is offered again: {first:?}"
+        );
+        assert_eq!(
+            requests.lock().unwrap().len(),
+            1,
+            "one request, no unfiled fallback"
+        );
+
+        let second = push_node(&ns, &writer, "jwt", &node, "").await.unwrap();
+        assert!(matches!(second, NodePushOutcome::Pushed), "{second:?}");
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        for r in requests.iter() {
+            let body: Value = serde_json::from_str(&r.body).unwrap();
+            assert_eq!(
+                body["p_collection_id"],
+                json!(coll),
+                "every attempt names the collection"
+            );
+        }
+    }
+
+    /// A pusher who may not write the named collection gets the database's access refusal
+    /// (42501 with the access_refused hint) and the node is not uploaded: `RlsRejected`, which
+    /// the push treats like any refused insert (kept at the first refusal, dropped and
+    /// journaled with cause rls when it repeats). Before the note was sent unfiled into the
+    /// open and only its membership was refused.
+    #[tokio::test]
+    async fn a_note_in_a_collection_the_pusher_cannot_write_is_refused_not_sent_unfiled() {
+        use crate::push::test_server;
+        use std::sync::Arc;
+
+        let script: Arc<test_server::Script> = Arc::new(|_, path| {
+            match path {
+            "/rest/v1/rpc/insert_node_with_member_of" => (
+                403,
+                r#"{"code":"42501","message":"not authorized to add nodes to collection x","details":null,"hint":"access_refused"}"#.to_string(),
+            ),
+            _ => (500, format!("unexpected request: {path}")),
+        }
+        });
+        let (_dir, ns, node, _coll, writer, requests) = filed_note_and_cloud(script).await;
+
+        let out = push_node(&ns, &writer, "jwt", &node, "").await.unwrap();
+        assert!(matches!(out, NodePushOutcome::RlsRejected), "{out:?}");
+        assert_eq!(
+            requests.lock().unwrap().len(),
+            1,
+            "no second, unfiled attempt"
+        );
+    }
+
+    #[test]
+    fn landing_collection_prefers_the_configured_one_it_is_filed_in() {
+        use crate::push::landing_collection;
+        let legacy = crate::push::LEGACY_DEFAULT_COLLECTION_ID.to_string();
+        assert_eq!(landing_collection("", vec![]), None);
+        assert_eq!(landing_collection("c", vec![]).as_deref(), Some("c"));
+        assert_eq!(
+            landing_collection("", vec!["b".into(), "a".into()]).as_deref(),
+            Some("a")
+        );
+        assert_eq!(
+            landing_collection("b", vec!["b".into(), "a".into()]).as_deref(),
+            Some("b")
+        );
+        assert_eq!(
+            landing_collection("z", vec!["b".into(), "a".into()]).as_deref(),
+            Some("a")
+        );
+        assert_eq!(landing_collection("", vec![legacy]), None);
+        // first by id is not most restrictive: an open "a" and a restricted "b" file into "a"
+        assert_eq!(
+            landing_collection("", vec!["b".into(), "a".into()]).as_deref(),
+            Some("a")
+        );
     }
 }
