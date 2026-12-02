@@ -17954,8 +17954,8 @@ mod tests {
         );
     }
 
-    /// An edge pushed out of a full buffer is logged with both of its ends, on either way
-    /// in (one edge, or a batch).
+    /// Edges pushed out of a full buffer are logged with both of their ends, on either way
+    /// in (one edge, or a batch), one warning per call.
     #[test]
     fn an_edge_dropped_from_a_full_buffer_is_logged_with_both_ends() {
         #[derive(Clone, Default)]
@@ -18000,14 +18000,17 @@ mod tests {
             true,
         );
 
+        // One warning for the single edge, one summary for the batch (not a line per edge),
+        // and the dropped links are still named, both ends.
         let text = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        let warns: Vec<&str> = text.lines().filter(|l| l.contains("WARN")).collect();
+        assert_eq!(warns.len(), 2, "one warning per call: {text}");
+        assert!(warns[1].contains("count=2"), "the batch is counted: {text}");
         for child in ["child-0", "child-1", "child-2"] {
-            let line = text
-                .lines()
-                .find(|l| {
-                    l.contains(&format!("to={child}")) || l.contains(&format!("to=\"{child}\""))
-                })
-                .unwrap_or_else(|| panic!("no log line names the dropped edge {child}: {text}"));
+            let line = warns
+                .iter()
+                .find(|l| l.contains(&format!("->{child}")))
+                .unwrap_or_else(|| panic!("no warning names the dropped edge {child}: {text}"));
             assert!(
                 line.contains("parent-x"),
                 "the line names the parent too: {line}"
