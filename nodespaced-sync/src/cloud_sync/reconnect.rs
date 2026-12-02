@@ -4012,6 +4012,232 @@ mod tests {
         }
     }
 
+    const TYPED_SRC: &str = "00000000-0000-4000-8000-0000000000e1";
+    const TYPED_DST: &str = "00000000-0000-4000-8000-0000000000e2";
+
+    fn typed_edge_rows() -> String {
+        format!(
+            r#"[{{"id":"{}","in_node":"{TYPED_SRC}","out_node":"{TYPED_DST}","relationship_type":"blocks","properties":{{"why":"x"}},"sync_seq":9,"created_at":"2026-01-01T00:00:00Z"}}]"#,
+            nodespace_sync::push::supabase::edge_id(TYPED_SRC, TYPED_DST, "blocks")
+        )
+    }
+
+    fn task_row(id: &str) -> String {
+        format!(
+            r#"[{{"id":"{id}","node_type":"task","content":"a task","properties":{{}},"version":1,"modified_at":"2026-01-01T00:00:00Z","sync_seq":5,"is_deleted":false}}]"#
+        )
+    }
+
+    fn task_upsert(id: &str) -> RemoteApply {
+        let nodes: Vec<nodespace_sync::pull::supabase::SupabaseNode> =
+            serde_json::from_str(&task_row(id)).unwrap();
+        RemoteApply::NodeUpsert {
+            node: Box::new(nodes.into_iter().next().unwrap()),
+        }
+    }
+
+    async fn make_task(ns: &Arc<NodeService>, id: &str) {
+        ns.create_node(Node::new_with_id(
+            id.into(),
+            "task".into(),
+            "a task".into(),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+    }
+
+    async fn blocks_edge_held(ns: &Arc<NodeService>) -> Option<serde_json::Value> {
+        ns.get_related_nodes_with_edges(TYPED_SRC, "blocks", "out")
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|(n, _)| n.id == TYPED_DST)
+            .map(|(_, props)| props)
+    }
+
+    /// The edge replay reaches a typed edge (`blocks`) whose source or target this device
+    /// does not hold and the cloud does not give this cycle. The replay must not fail, drop
+    /// the edge or show it as refused: it waits in the buffer, the edge cursor stays below
+    /// it, and it applies, with its properties, when the missing node lands afterwards.
+    #[tokio::test]
+    async fn a_replay_keeps_a_typed_edge_whose_end_is_missing_and_applies_it_when_it_lands() {
+        for missing in [TYPED_DST, TYPED_SRC] {
+            let (ns, sync_state, config, _dir, _requests) =
+                replay_fixture("[]".into(), "[]".into(), typed_edge_rows()).await;
+            let present = if missing == TYPED_DST {
+                TYPED_SRC
+            } else {
+                TYPED_DST
+            };
+            make_task(&ns, present).await;
+            let live = LiveEdges::empty();
+            let (tx, _rx) = watch::channel(String::new());
+            run_reconnect_replay(
+                &config,
+                "jwt",
+                &ns,
+                &sync_state,
+                CycleToken::mint(),
+                &tx,
+                &live,
+            )
+            .await;
+
+            assert!(blocks_edge_held(&ns).await.is_none(), "{missing}");
+            {
+                let buf = live.pending_edges.lock().await;
+                assert_eq!(buf.len(), 1, "the edge waits, it is not dropped");
+                assert!(matches!(
+                    &buf[0],
+                    super::super::apply::PendingEdge::Typed { in_node, out_node, kind, .. }
+                        if in_node == TYPED_SRC && out_node == TYPED_DST && kind == "blocks"
+                ));
+                assert_eq!(buf.dropped(), 0);
+            }
+            {
+                let st = sync_state.lock().await;
+                assert_ne!(
+                    st.last_rel_cursor(),
+                    Some(9),
+                    "the cursor does not pass an edge that has not applied"
+                );
+                assert!(st.status_notice().is_none(), "waiting is not a refusal");
+            }
+
+            // The missing end lands (the live stream): the waiting edge applies.
+            super::super::apply::apply_change(
+                &ns,
+                &live.pending_edges,
+                &live.order_cache,
+                task_upsert(missing),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                blocks_edge_held(&ns).await,
+                Some(serde_json::json!({ "why": "x" })),
+                "{missing}"
+            );
+            assert!(live.pending_edges.lock().await.is_empty());
+
+            // The next cycle finds it applied and releases the cursor.
+            run_reconnect_replay(
+                &config,
+                "jwt",
+                &ns,
+                &sync_state,
+                CycleToken::mint(),
+                &tx,
+                &live,
+            )
+            .await;
+            assert_eq!(sync_state.lock().await.last_rel_cursor(), Some(9));
+        }
+    }
+
+    /// The same edge when the cloud does give the missing end by id: the replay fetches it
+    /// and the edge applies in the same cycle, releasing the cursor.
+    #[tokio::test]
+    async fn a_replay_fetches_the_end_a_buffered_typed_edge_waits_for() {
+        let (ns, sync_state, config, _dir, requests) =
+            replay_fixture("[]".into(), task_row(TYPED_DST), typed_edge_rows()).await;
+        make_task(&ns, TYPED_SRC).await;
+        sync_state.lock().await.set_rel_cursor(1);
+        let live = LiveEdges::empty();
+        let (tx, _rx) = watch::channel(String::new());
+        run_reconnect_replay(
+            &config,
+            "jwt",
+            &ns,
+            &sync_state,
+            CycleToken::mint(),
+            &tx,
+            &live,
+        )
+        .await;
+        assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(blocks_edge_held(&ns).await.is_some());
+        assert!(live.pending_edges.lock().await.is_empty());
+        assert_eq!(sync_state.lock().await.last_rel_cursor(), Some(9));
+    }
+
+    /// The buffer is memory only; what survives a restart is the held edge cursor. A new
+    /// session (an empty buffer, the same state file) replays the row again, buffers it
+    /// again and applies it when the end arrives.
+    #[tokio::test]
+    async fn a_typed_edge_waiting_for_its_end_is_rebuilt_by_the_replay_after_a_restart() {
+        let (ns, sync_state, config, _dir, _requests) =
+            replay_fixture("[]".into(), "[]".into(), typed_edge_rows()).await;
+        make_task(&ns, TYPED_SRC).await;
+        let (tx, _rx) = watch::channel(String::new());
+        run_reconnect_replay(
+            &config,
+            "jwt",
+            &ns,
+            &sync_state,
+            CycleToken::mint(),
+            &tx,
+            &LiveEdges::empty(),
+        )
+        .await;
+        assert_ne!(sync_state.lock().await.last_rel_cursor(), Some(9));
+
+        // Restart: the state is reloaded from its file, the buffer is gone, and the cloud
+        // now gives the target.
+        sync_state.lock().await.save().unwrap();
+        let path = _dir.path().join("state.json");
+        let sync_state = Arc::new(Mutex::new(SyncStateManager::load(path).unwrap()));
+        let (cloud, _requests) =
+            spawn_replay_cloud("[]".into(), task_row(TYPED_DST), typed_edge_rows()).await;
+        let config = crate::cloud_sync::subtree_gate::test_support::test_config(cloud);
+        let live = LiveEdges::empty();
+        assert!(live.pending_edges.lock().await.is_empty());
+        run_reconnect_replay(
+            &config,
+            "jwt",
+            &ns,
+            &sync_state,
+            CycleToken::mint(),
+            &tx,
+            &live,
+        )
+        .await;
+        assert!(blocks_edge_held(&ns).await.is_some());
+        assert_eq!(sync_state.lock().await.last_rel_cursor(), Some(9));
+    }
+
+    /// An end that never arrives does not loop: every cycle re-reads the row but the buffer
+    /// keeps the one entry, the node is asked for once (not every cycle), and nothing is
+    /// written.
+    #[tokio::test]
+    async fn a_typed_edge_whose_end_never_arrives_is_buffered_once_and_the_end_asked_for_once() {
+        let (ns, sync_state, config, _dir, requests) =
+            replay_fixture("[]".into(), "[]".into(), typed_edge_rows()).await;
+        make_task(&ns, TYPED_SRC).await;
+        let live = LiveEdges::empty();
+        let (tx, _rx) = watch::channel(String::new());
+        for _ in 0..3 {
+            run_reconnect_replay(
+                &config,
+                "jwt",
+                &ns,
+                &sync_state,
+                CycleToken::mint(),
+                &tx,
+                &live,
+            )
+            .await;
+        }
+        assert_eq!(live.pending_edges.lock().await.len(), 1);
+        assert_eq!(
+            requests.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "an end the cloud did not give is not asked for every cycle"
+        );
+        assert!(blocks_edge_held(&ns).await.is_none());
+    }
+
     /// A note deleted here whose delete has not reached the cloud yet, then named by a
     /// buffered link: the by-id fetch must not bring the cloud's live copy back.
     #[tokio::test]

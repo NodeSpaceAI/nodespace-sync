@@ -5580,6 +5580,83 @@ mod tests {
         assert!(st.typed_edges_in(TypedEdgeState::Owed).is_empty());
     }
 
+    const RLS_DENIED: &str = r#"{"code":"42501","message":"new row violates row-level security policy for table \"relationships\""}"#;
+
+    /// The workspace's access check refuses a typed edge (a member who may not write into a
+    /// restricted collection, a person who cannot reach one of the two items) once both
+    /// nodes are known to be there: one attempt, a record that carries the access reason, a
+    /// notice in the status text, nothing owed, and no fault for the retry timer.
+    #[tokio::test]
+    async fn an_edge_the_workspaces_access_check_refuses_is_shown_and_not_retried() {
+        use crate::push::test_server;
+        let script: Arc<test_server::Script> = Arc::new(|_, path| match path {
+            "/rest/v1/relationships" => (403, RLS_DENIED.to_string()),
+            _ => (500, format!("unexpected request: {path}")),
+        });
+        let (base, seen) = test_server::spawn(script).await;
+        let (state, _dir) = typed_state().await;
+        {
+            let mut st = state.lock().await;
+            st.mark_synced("a", 1);
+            st.mark_synced("b", 1);
+        }
+        let consumer = test_consumer_at_level(
+            &base,
+            no_fetch as fn(String) -> GateFut,
+            Some(state.clone()),
+            None,
+            None,
+            crate::typed_wire::EDGE_LEVEL,
+        );
+        consumer
+            .handle_rel_upsert(typed_rel("node:a", "node:b", "blocks", json!({})), None)
+            .await
+            .expect("a refusal is not a fault to retry");
+        assert_eq!(seen.lock().unwrap().len(), 1, "one attempt");
+        let st = state.lock().await;
+        let record = st.typed_edge(&edge_id("a", "b", "blocks")).unwrap();
+        assert_eq!(record.state, TypedEdgeState::Refused);
+        assert_eq!(record.reason, crate::state::ACCESS_REFUSAL);
+        assert!(st.typed_edges_in(TypedEdgeState::Owed).is_empty());
+        let notice = st.status_notice().unwrap();
+        assert!(
+            notice.contains("blocks") && notice.contains("not synced"),
+            "{notice}"
+        );
+    }
+
+    /// The same refusal while an endpoint is not known to be in the workspace says nothing
+    /// (the access check runs before the foreign key): the edge stays owed, is not shown as
+    /// refused, and the retry timer hears of it.
+    #[tokio::test]
+    async fn an_access_refusal_before_the_nodes_are_in_the_workspace_keeps_the_edge_owed() {
+        use crate::push::test_server;
+        let script: Arc<test_server::Script> = Arc::new(|_, path| match path {
+            "/rest/v1/relationships" => (403, RLS_DENIED.to_string()),
+            _ => (500, format!("unexpected request: {path}")),
+        });
+        let (base, _seen) = test_server::spawn(script).await;
+        let (state, _dir) = typed_state().await;
+        let consumer = test_consumer_at_level(
+            &base,
+            no_fetch as fn(String) -> GateFut,
+            Some(state.clone()),
+            None,
+            None,
+            crate::typed_wire::EDGE_LEVEL,
+        );
+        consumer
+            .handle_rel_upsert(typed_rel("node:a", "node:b", "blocks", json!({})), None)
+            .await
+            .unwrap();
+        let st = state.lock().await;
+        assert_eq!(
+            st.typed_edge(&edge_id("a", "b", "blocks")).unwrap().state,
+            TypedEdgeState::Owed
+        );
+        assert!(st.refused_edges_summary().is_none());
+    }
+
     /// A removed typed edge is deleted by its id and its record forgotten; a delete that
     /// cannot be sent is recorded as owed.
     #[tokio::test]
