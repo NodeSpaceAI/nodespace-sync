@@ -2466,7 +2466,7 @@ impl PushSweepContext {
                     // The channels were re-joined after a break, and a hard delete leaves
                     // no row for the replay to return: a removal made elsewhere while this
                     // device was away is found only by the removal reconcile, so it judges
-                    // again, as it does at connect (before the pass offers anything).
+                    // again, as it does at connect (before the pass offers any edge).
                     reconcile_pending = true;
                     // Not a fresh start: while passes keep failing a flapping socket
                     // must not hold the schedule at its first step. A spent schedule

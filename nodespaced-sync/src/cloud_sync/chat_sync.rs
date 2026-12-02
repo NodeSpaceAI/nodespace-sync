@@ -787,13 +787,20 @@ pub(super) async fn apply_chat_rows(
         let result = apply_change(ns, &pending_edges, &order_cache, change)
             .await
             .map_err(|()| anyhow!("applying chat row {id} failed"))?;
-        if let (Some((sid, cloud_v)), true, Some(local_v)) =
-            (synced, result.converged, result.local_version)
-        {
-            sync_state.lock().await.mark_synced(
-                &sid,
-                nodespace_sync::pull::supabase::synced_mark_version(local_v.max(0) as u64, cloud_v),
-            );
+        if let (Some((sid, cloud_v)), true) = (synced, result.converged) {
+            // A row written here is marked at the version it landed at; a row that
+            // already held the cloud's content is marked at its own version, so an
+            // unchanged chat row is not taken for never synced and pushed back.
+            let local_v = result.local_version.or(result.held_version);
+            if let Some(local_v) = local_v {
+                sync_state.lock().await.mark_synced(
+                    &sid,
+                    nodespace_sync::pull::supabase::synced_mark_version(
+                        local_v.max(0) as u64,
+                        cloud_v,
+                    ),
+                );
+            }
         }
         applied += 1;
     }
@@ -1913,6 +1920,46 @@ mod tests {
         let cell = f.task.gate.setting();
         assert!(cell.is_received(one) && cell.is_received(two));
         assert!(!cell.record_created_here(one));
+    }
+
+    /// A chat row the cloud sends that the local row already holds (at a lower version of
+    /// its own) writes nothing, and is still marked synced at the local version, so the
+    /// sweep does not take it for never synced and push it back.
+    #[tokio::test]
+    async fn a_chat_row_left_as_it_was_is_marked_synced_at_its_own_version() {
+        let f = fixture(cloud_with_pref("[]")).await;
+        f.task.sync_state.lock().await.set_sync_ai_chats(true);
+        let local = f.task.local.get_node(CHAT).await.unwrap().unwrap();
+        let row = RemoteApply::NodeUpsert {
+            node: Box::new(
+                serde_json::from_value(serde_json::json!({
+                    "id": CHAT, "node_type": local.node_type, "content": local.content,
+                    "properties": local.properties, "version": local.version + 4,
+                    "modified_at": "2099-01-01T00:00:00Z", "sync_seq": 7,
+                    "is_deleted": false
+                }))
+                .unwrap(),
+            ),
+        };
+        let rows = nodespace_sync::chat_sync::ChatRows {
+            nodes: vec![row],
+            rels: vec![],
+        };
+        apply_chat_rows(&f.task.local, &f.task.sync_state, &f.task.gate, rows)
+            .await
+            .unwrap();
+        let after = f.task.local.get_node(CHAT).await.unwrap().unwrap();
+        assert_eq!(after.version, local.version, "nothing was written");
+        let versions = std::collections::HashMap::from([(CHAT.to_string(), local.version as u64)]);
+        assert!(
+            !f.task
+                .sync_state
+                .lock()
+                .await
+                .find_unsynced_nodes(&versions)
+                .contains(&CHAT.to_string()),
+            "the unchanged chat row carries a sync mark"
+        );
     }
 
     /// With chat sync off nothing is fetched and the sweep is not kicked.
