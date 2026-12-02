@@ -7094,6 +7094,49 @@ mod tests {
         assert_eq!(relationship_posts(&seen.lock().unwrap()).len(), attempts);
     }
 
+    /// An edge the workspace's access check refuses (a 403 from its row-level security) is
+    /// recorded with the access reason and shown, and the next pass does not offer it again.
+    #[tokio::test]
+    async fn the_typed_edge_sweep_records_an_access_refusal_and_does_not_retry_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = tasks_with_blocks_edge(dir.path()).await;
+        let script: Arc<CloudScript> = Arc::new(|_, _| {
+            (
+                403,
+                r#"{"code":"42501","message":"new row violates row-level security policy"}"#
+                    .to_string(),
+            )
+        });
+        let (base, seen) = spawn_scripted_cloud(script).await;
+        let (ctx, state) = scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        at_edge_level(&ctx);
+        {
+            let mut st = state.lock().await;
+            st.mark_synced(TYPED_A, 1);
+            st.mark_synced(TYPED_B, 1);
+        }
+        let cancel = CancellationToken::new();
+        let retry = ctx
+            .push_unsynced_typed_edges_once("jwt", &cancel)
+            .await
+            .unwrap();
+        assert!(!retry, "a refusal is not a fault");
+        let attempts = relationship_posts(&seen.lock().unwrap()).len();
+        assert!(attempts >= 1);
+        let id = nodespace_sync::push::supabase::edge_id(TYPED_A, TYPED_B, "blocks");
+        {
+            let st = state.lock().await;
+            let record = st.typed_edge(&id).unwrap();
+            assert_eq!(record.state, TypedEdgeState::Refused);
+            assert_eq!(record.reason, nodespace_sync::state::ACCESS_REFUSAL);
+            assert!(st.status_notice().unwrap().contains("blocks"));
+        }
+        ctx.push_unsynced_typed_edges_once("jwt", &cancel)
+            .await
+            .unwrap();
+        assert_eq!(relationship_posts(&seen.lock().unwrap()).len(), attempts);
+    }
+
     /// The refused-by-access edges are offered again at connect and only there: a sweep pass
     /// with `reconcile_pending` set (a retry-timer pass while a reconcile keeps failing, or one
     /// that found pending member removals) leaves them refused, so nothing loops against the
