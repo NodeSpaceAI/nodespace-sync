@@ -14,7 +14,11 @@ export WRANGLER_SEND_METRICS=false
 if [ ! -f "$W/build/worker/shim.mjs" ]; then
   (cd "$W" && CARGO_TARGET_DIR=$E2E/wtarget worker-build --release)
 fi
+if [ -f "$W/.dev.vars" ] && ! grep -q '^# e2e-rig generated' "$W/.dev.vars"; then
+  echo "refusing to overwrite $W/.dev.vars: it was not written by the rig (CLOUD_REPO must be a detached worktree, not your own checkout)" >&2; exit 1
+fi
 cat > "$W/.dev.vars" <<VARS
+# e2e-rig generated
 SUPABASE_URL = "$SUPA_URL"
 SUPABASE_ANON_KEY = "$ANON_KEY"
 SUPABASE_PROJECT_REF = "e2eprojectref"
