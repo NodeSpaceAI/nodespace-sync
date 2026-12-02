@@ -31,8 +31,13 @@ alter default privileges for role postgres in schema public grant all on sequenc
 alter role authenticator set pgrst.db_schemas = 'public';
 alter role authenticator set pgrst.db_anon_role = 'anon';
 grant usage on schema public to anon, authenticated;
+-- stand-in for pg_cron (a scratch server lacks it): provisioning schedules the deleted-text sweep and verify-tenant checks the job
+create schema cron;
+create table cron.job(jobid serial, jobname text);
+create function cron.schedule(text, text, text) returns bigint language sql as 'insert into cron.job(jobname) values ($1) returning jobid::bigint';
+create function cron.unschedule(text) returns boolean language sql as 'delete from cron.job where jobname = $1 returning true';
 SQL
-for f in $(ls "$CLOUD_REPO"/db/global/*.sql | grep -v -- '-test\.sql$' | sort); do
+for f in $(ls "$CLOUD_REPO"/db/global/*.sql | grep -v -E -- '-(test|rollback)\.sql$' | sort); do
   echo "loading $(basename "$f")"; psqlc -d postgres -f "$f" > "$E2E/log/dbload.log" 2>&1 || { cat "$E2E/log/dbload.log"; exit 1; }
 done
 echo "db up on 127.0.0.1:$PGPORT"
