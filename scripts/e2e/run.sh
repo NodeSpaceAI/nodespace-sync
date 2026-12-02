@@ -19,7 +19,7 @@
 # The daemon runs with an isolated HOME/NODESPACE_HOME, no model file, a PATH whose `open` only records the sign-in URL
 # (so no browser starts) and the sign-in "browser" is scripted (browser.ts). Known rig limits are listed in README.md.
 set -uo pipefail
-HERE=$(cd "$(dirname "$0")" && pwd); . "$HERE/env.sh"
+HERE=$(cd "$(dirname "$0")" && pwd); . "$HERE/env.sh" || exit 1
 mkdir -p "$E2E/log" "$E2E/drv"
 pidf() { echo "$E2E/pids/$1"; }
 start_bg() { mkdir -p "$E2E/pids"; name=$1; shift; ( "$@" > "$E2E/log/$name.log" 2>&1 & echo $! > "$(pidf "$name")" ); }
@@ -31,6 +31,10 @@ case "${1:-}" in
     sed -e "s/127\.0\.0\.1:55300\//127.0.0.1:$PGPORT\//" -e "s/^server-port = 55301\$/server-port = $REST_PORT/" "$HERE/postgrest.conf" > "$E2E/postgrest.conf"
     start_bg postgrest postgrest "$E2E/postgrest.conf"
     start_bg supa env SUPA_PORT=$SUPA_PORT REST_PORT=$REST_PORT PGPORT=$PGPORT JWT_SECRET=$JWT_SECRET bun "$HERE/fake-supabase.ts"
+    # refuse before backgrounding: a stale .dev.vars the rig did not write must stop `up` at once, not after a 600 s wait
+    if [ -f "$CLOUD_REPO/cloud-worker/.dev.vars" ] && ! grep -q '^# e2e-rig generated' "$CLOUD_REPO/cloud-worker/.dev.vars"; then
+      echo "refusing: $CLOUD_REPO/cloud-worker/.dev.vars was not written by the rig. Delete the stale file (or use a fresh detached worktree as CLOUD_REPO) and run again." >&2; exit 1
+    fi
     start_bg worker "$HERE/worker-up.sh"
     for i in $(seq 1 600); do curl -sf "$WORKER_ORIGIN/healthz" >/dev/null && break; sleep 1; done
     curl -sf "$WORKER_ORIGIN/healthz" >/dev/null && echo "rig is up: Worker $WORKER_ORIGIN, Supabase $SUPA_URL, Postgres 127.0.0.1:$PGPORT" || { echo "Worker did not come up; see $E2E/log/worker.log"; exit 1; }

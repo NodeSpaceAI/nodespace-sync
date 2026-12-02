@@ -39,8 +39,9 @@ scripts/e2e/run.sh edges "$PWD" "$CARGO_TARGET_DIR/debug/nodespaced"     # about
 scripts/e2e/run.sh down
 ```
 
-`wrangler` is found in the cached `npx` copy or on PATH (`WRANGLER=` overrides). `E2E_PORT_BASE` and `CLOUD_REPO` must be set for every
-command: with the defaults the rig takes ports 55300-55305 and writes the Worker's local config into `~/nodespace/cloud`.
+`wrangler` is found in the cached `npx` copy or on PATH (`WRANGLER=` overrides). `CLOUD_REPO` is required by every command (there is no default
+checkout: the Worker's local config is written into that worktree, so it must be a detached worktree and never your own checkout); it is the only
+variable that is mandatory. `E2E_PORT_BASE` (default 55300-55305) is needed only when a second rig runs, and then for every command of that rig.
 
 ### Typed edges and restricted collections (`edges.ts`)
 
@@ -53,9 +54,9 @@ command: with the defaults the rig takes ports 55300-55305 and writes the Worker
 - `c`: restricted collection, current behaviour: what M held before it was excluded stays on M, and the cloud (real row-level security,
   read as M's session) shows M neither that content nor anything filed afterwards. When the board decides that exclusion wipes the content,
   this is the step to flip.
-- `cx`: notes created in the restricted collection after M was excluded. The daemon sends the node unfiled and files it in a second
-  write, so the note is briefly readable by everyone and M receives it in between (current behaviour; the step fails the day none arrives,
-  to be flipped to "none arrives").
+- `cx`: notes (and child notes under them) created in the restricted collection after M was excluded. None reaches M and M's session
+  reads no edge row naming one (real row-level security). The daemon files a new root in the same insert that creates it; sent unfiled
+  and filed by a second write, the note was readable by every member in between and M received it.
 - `d`: M's typed edge to a note inside the restricted collection is refused by the cloud, the refusal is shown on M's status text, and it
   is not retried more than once; M's own filing into the collection is accepted by the device and is not in the cloud (see below).
 

@@ -6,8 +6,8 @@
 //   b  20 edges created back to back reach the other device
 //   c  restricted collection: what M held before it was excluded stays on M and the cloud shows M nothing of the collection (CURRENT
 //      BEHAVIOUR, pinned on purpose: when the board decides to wipe on exclusion, this step is the one to flip)
-//   cx notes created in the restricted collection after M was excluded: the daemon sends the note unfiled and files it a moment later,
-//      so M can receive it in between (CURRENT BEHAVIOUR, a gap to close: this step then flips to "none arrives")
+//   cx notes (and child notes) created in the restricted collection after M was excluded never reach M, and no edge row naming one is
+//      readable as M: the daemon files a new root in the one insert that creates it (a first push names the collection the note is filed in)
 //   d  an edge M pushes into / onto a restricted collection it is no longer a member of is refused and the refusal is shown
 // Exit code: 0 all steps PASS, 1 any FAIL, 3 no FAIL but a BLOCKED step. E2E_ONLY=0,1,2,a runs only the listed steps
 // (0 to 2 are the setup); E2E_STOP_AFTER=<id> stops after one.
@@ -129,17 +129,32 @@ await step("c", "restricted collection, CURRENT BEHAVIOUR (to be decided by the 
   return `cloud RLS hides both notes from M; M keeps "${kept.content}" (the open question); control note arrived`;
 });
 
-await step("cx", "notes O creates in the restricted collection after M was excluded: CURRENT BEHAVIOUR, some reach M in the moment between the unfiled insert and the filing (flip to 'none arrives' once the daemon files in one write)", "sync", async () => {
+await step("cx", "notes O creates in the restricted collection after M was excluded never reach M (the daemon files each note in the one insert that creates it), and no edge row naming one is readable by M", "sync", async () => {
   if (!coll) throw new Blocked("step c did not set up the restricted collection", "sync");
-  const N = 5, ids: string[] = [];
+  const N = 5, ids: string[] = [], kids: string[] = [];
   for (let i = 0; i < N; i++) ids.push(await create(dO, "text", `created in the restricted collection after the exclusion ${i}`, coll));
-  await until("every membership in the cloud", async () => Number((await q(`select count(*)::int n from ${SCHEMA}.relationships where relationship_type = 'member_of' and in_node = $1 and out_node in (${ids.map((i) => `'${i}'`).join(",")})`, [coll]))[0].n) === N, 60000);
+  // nested content: a child written under a note of the restricted collection (its parent edge is its only filing)
+  for (let i = 0; i < 3; i++) kids.push((await dO.client.call("node", "CreateNode", { nodeType: "text", content: `child of a restricted note ${i}`, parentId: ids[i] })).nodeId as string);
+  const control = await create(dO, "text", "control after the restricted notes: unfiled, open to everyone");
+  const list = (xs: string[]) => xs.map((i) => `'${i}'`).join(",");
+  await until("every membership and every parent edge in the cloud", async () =>
+    Number((await q(`select count(*)::int n from ${SCHEMA}.relationships where relationship_type = 'member_of' and in_node = $1 and out_node in (${list(ids)})`, [coll]))[0].n) === N &&
+    Number((await q(`select count(*)::int n from ${SCHEMA}.relationships where relationship_type = 'has_child' and out_node in (${list(kids)})`))[0].n) === kids.length, 60000);
+  await until("M receives the control note (sync is alive)", async () => has(dM, control), 90000);
   await sleep(20000);
-  const arrived = (await Promise.all(ids.map((i) => has(dM, i)))).filter(Boolean).length;
-  const readable = (await Promise.all(ids.map((i) => mCanRead(i)))).filter(Boolean).length;
-  if (readable) throw new Error(`the cloud lets M read ${readable} of the filed notes`);
-  if (arrived === 0) throw new Error("none of the notes reached M: the gap is closed, so flip this step to assert that none arrives");
-  return `${arrived} of ${N} reached M before they were filed (cloud RLS hides all ${N} from M afterwards)`;
+  const all = [...ids, ...kids];
+  const arrived = (await Promise.all(all.map((i) => has(dM, i)))).filter(Boolean).length;
+  const readable = (await Promise.all(all.map((i) => mCanRead(i)))).filter(Boolean).length;
+  // every edge row naming one of the notes, read as M's session (real row-level security)
+  const edgesSeen = await pg.begin(async (tx: any) => {
+    await tx.unsafe(`set local role authenticated`);
+    await tx.unsafe(`select set_config('request.jwt.claims', $1, true)`, [JSON.stringify({ sub: M.id, role: "authenticated" })]);
+    return Number((await tx.unsafe(`select count(*)::int n from ${SCHEMA}.relationships where in_node in (${list(all)}) or out_node in (${list(all)})`))[0].n);
+  });
+  if (readable) throw new Error(`the cloud lets M read ${readable} of the ${all.length} filed notes`);
+  if (edgesSeen) throw new Error(`M's session reads ${edgesSeen} edge rows that name a restricted note`);
+  if (arrived) throw new Error(`${arrived} of ${all.length} notes (${N} roots, ${kids.length} children) created in the restricted collection after M was excluded reached M`);
+  return `none of ${N} notes and ${kids.length} child notes reached M; M's session reads no edge row naming them; the control note arrived`;
 });
 
 await step("d", "M's edge into the restricted collection and M's edge to a note inside it are refused by the cloud and the refusal is shown on M", "cloud+sync", async () => {
