@@ -4217,6 +4217,59 @@ mod tests {
         );
     }
 
+    /// A gained row whose content the local row already holds, at a lower version than the
+    /// cloud's, writes nothing; the mark is made at the local version, so the person's
+    /// next edit is still seen as unsynced and pushed.
+    #[tokio::test]
+    async fn a_gained_row_left_as_it_was_does_not_hide_the_next_local_edit() {
+        let (ns, sync_state, _config, _dir, _requests) =
+            replay_fixture("[]".into(), "[]".into(), "[]".into()).await;
+        let mut node = Node::new_with_id(
+            REPLAY_CHILD.into(),
+            "text".into(),
+            "same text".into(),
+            serde_json::json!({}),
+        );
+        node.version = 1;
+        ns.create_node(node).await.unwrap();
+        let RemoteApply::NodeUpsert { node: mut row } = child_upsert() else {
+            unreachable!()
+        };
+        row.content = "same text".into();
+        row.version = 3;
+        row.properties = serde_json::json!({ "text": {} });
+        row.modified_at = "2099-01-01T00:00:00Z".parse().unwrap();
+        let live = LiveEdges::empty();
+        assert!(
+            apply_gained_row(
+                &ns,
+                &sync_state,
+                &live.pending_edges,
+                &live.order_cache,
+                &RemoteApply::NodeUpsert { node: row }
+            )
+            .await
+        );
+        assert_eq!(ns.get_node(REPLAY_CHILD).await.unwrap().unwrap().version, 1);
+
+        ns.update_node(
+            REPLAY_CHILD,
+            1,
+            nodespace_core::NodeUpdate {
+                content: Some("typed after the replay".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let local = std::collections::HashMap::from([(REPLAY_CHILD.to_string(), 2u64)]);
+        assert_eq!(
+            sync_state.lock().await.find_unsynced_nodes(&local),
+            vec![REPLAY_CHILD.to_string()],
+            "the edit made after the replay is still owed to the cloud"
+        );
+    }
+
     fn parent_edge_row() -> String {
         format!(
             r#"[{{"id":"{}","in_node":"{REPLAY_PARENT}","out_node":"{REPLAY_CHILD}","relationship_type":"has_child","properties":{{"order":2.0}},"sync_seq":9,"created_at":"2026-01-01T00:00:00Z"}}]"#,

@@ -863,6 +863,7 @@ async fn purge_buffered_member_of_by_id(pending_edges: &Arc<Mutex<PendingEdges>>
 pub struct PendingEdges {
     edges: Vec<PendingEdge>,
     dropped: u64,
+    drop_report: DropReport,
 }
 
 impl PendingEdges {
@@ -885,14 +886,75 @@ impl std::ops::DerefMut for PendingEdges {
     }
 }
 
-/// Log an edge pushed out of a full buffer, naming both of its ends: it is dropped, and
-/// the log is the only trace of which link it was.
-fn warn_edge_dropped(edge: &PendingEdge) {
-    let (kind, from, to) = edge.link_key();
-    warn!(
-        cap = MAX_PENDING_EDGES,
-        kind, from, to, "apply: pending-edge buffer full — dropped the oldest orphan edge"
-    );
+/// How many dropped links a drop summary names; the rest are only counted.
+const DROP_SAMPLE: usize = 5;
+
+/// The shortest time between two drop summaries from one-edge calls.
+const DROP_REPORT_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// What an overflowing buffer has dropped and not yet reported: a cold sweep that
+/// overflows the cap drops edge after edge, and one warning line each would bury the
+/// log. Drops are counted and a bounded sample of the links is kept, and a summary
+/// (count plus sample) is given instead; the first drop is reported at once.
+#[derive(Default)]
+struct DropReport {
+    unreported: u64,
+    sample: Vec<String>,
+    last: Option<std::time::Instant>,
+}
+
+impl DropReport {
+    /// Count `gone`. Returns the summary to log when one is due: always when `force`,
+    /// otherwise for the first drop and then at most once per [`DROP_REPORT_EVERY`].
+    fn note(
+        &mut self,
+        gone: &[PendingEdge],
+        now: std::time::Instant,
+        force: bool,
+    ) -> Option<(u64, Vec<String>)> {
+        self.unreported += gone.len() as u64;
+        for edge in gone {
+            if self.sample.len() >= DROP_SAMPLE {
+                break;
+            }
+            let (kind, from, to) = edge.link_key();
+            self.sample.push(format!("{kind}:{from}->{to}"));
+        }
+        let due = force
+            || self
+                .last
+                .is_none_or(|last| now.duration_since(last) >= DROP_REPORT_EVERY);
+        if !due || self.unreported == 0 {
+            return None;
+        }
+        self.last = Some(now);
+        Some((
+            std::mem::take(&mut self.unreported),
+            std::mem::take(&mut self.sample),
+        ))
+    }
+}
+
+/// Log edges pushed out of a full buffer: they are dropped, and the log is the only
+/// trace of which links they were. One warning with the count and a bounded sample;
+/// each edge is named at debug level.
+fn warn_edges_dropped(buf: &mut PendingEdges, gone: &[PendingEdge], force: bool) {
+    for edge in gone {
+        let (kind, from, to) = edge.link_key();
+        debug!(
+            kind,
+            from, to, "apply: pending-edge buffer full — dropped an orphan edge"
+        );
+    }
+    if let Some((count, sample)) = buf.drop_report.note(gone, std::time::Instant::now(), force) {
+        warn!(
+            cap = MAX_PENDING_EDGES,
+            count,
+            total_dropped = buf.dropped,
+            sample = ?sample,
+            "apply: pending-edge buffer full — dropped the oldest orphan edges (sample names the links)"
+        );
+    }
 }
 
 /// Put `edge` into the buffer. The same link is held once: a catch-up that pulls an
@@ -904,7 +966,7 @@ fn buffer_edge(buf: &mut PendingEdges, edge: PendingEdge) {
     if buf.len() >= MAX_PENDING_EDGES {
         let gone = buf.edges.remove(0);
         buf.dropped += 1;
-        warn_edge_dropped(&gone);
+        warn_edges_dropped(buf, std::slice::from_ref(&gone), false);
     }
     buf.push(edge);
 }
@@ -958,9 +1020,7 @@ fn buffer_edges(buf: &mut PendingEdges, edges: Vec<PendingEdge>, replace: bool) 
             .chain(fresh.drain(..(excess - from_buf)))
             .collect();
         buf.dropped += excess as u64;
-        for edge in &gone {
-            warn_edge_dropped(edge);
-        }
+        warn_edges_dropped(buf, &gone, true);
     }
     buf.extend(fresh);
 }
@@ -17839,6 +17899,35 @@ mod tests {
             &buf[0],
             PendingEdge::HasChild { edge_at: Some(t), .. } if t.to_rfc3339().starts_with("2099")
         ));
+    }
+
+    /// A flood of drops gives one summary (count plus a bounded sample), not a line per
+    /// edge, and nothing counted is lost: what a throttled call holds back is in the next
+    /// summary.
+    #[test]
+    fn a_flood_of_dropped_edges_is_summarised_with_a_bounded_sample() {
+        use std::time::Instant;
+        let edge = |n: usize| has_child_edge(&format!("c{n}"), EDGE_A, None);
+        let mut report = DropReport::default();
+        let t0 = Instant::now();
+        // The first drop is reported at once.
+        let (count, sample) = report.note(&[edge(0)], t0, false).expect("first drop");
+        assert_eq!((count, sample.len()), (1, 1));
+        // Drops inside the interval are held, not reported.
+        for n in 1..=20 {
+            assert!(report.note(&[edge(n)], t0, false).is_none());
+        }
+        // The next summary has every one of them counted and a bounded sample.
+        let later = t0 + DROP_REPORT_EVERY;
+        let (count, sample) = report.note(&[edge(21)], later, false).expect("due");
+        assert_eq!(count, 21);
+        assert_eq!(sample.len(), DROP_SAMPLE);
+        // A forced call (one batch) always gives exactly one summary for the whole batch.
+        let batch: Vec<_> = (0..100).map(edge).collect();
+        let (count, sample) = report.note(&batch, later, true).expect("forced");
+        assert_eq!((count, sample.len()), (100, DROP_SAMPLE));
+        // Nothing left over.
+        assert!(report.note(&[], later + DROP_REPORT_EVERY, false).is_none());
     }
 
     /// At the cap the oldest entries go, in one step, and the newest are kept.
