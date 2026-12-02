@@ -35,7 +35,7 @@ export E2E_PORT_BASE=55400 CLOUD_REPO=<detached worktree of the cloud repo at or
 export CARGO_TARGET_DIR=<a target dir that already holds debug builds>   # one cargo job at a time; a debug nodespaced is ~160 MB
 cargo build -p nodespaced-sync --bin nodespaced
 scripts/e2e/run.sh up
-scripts/e2e/run.sh edges "$PWD" "$CARGO_TARGET_DIR/debug/nodespaced"     # about 2.5 minutes
+scripts/e2e/run.sh edges "$PWD" "$CARGO_TARGET_DIR/debug/nodespaced"     # about 3.5 minutes
 scripts/e2e/run.sh down
 ```
 
@@ -85,7 +85,7 @@ empty database, a removed member who can no longer be added again by `AddPerson`
 - Two devices are told apart by a `dev` claim in the anon key each daemon is started with, so one device can be cut off or
   delayed independently (`/__e2e/partition`, `/__e2e/delay`).
 
-- Ports: six from `E2E_PORT_BASE` (default 55300-55305) under `$E2E` (default `/private/tmp/e2e`). A second rig on the same machine takes its own `E2E`, `E2E_PORT_BASE` and `CLOUD_REPO` worktree (the Worker writes its local config into that worktree). `up` fetches `@grpc/grpc-js` from the npm registry once; wrangler telemetry is disabled.
+- Ports: six from `E2E_PORT_BASE` (default 55300-55305) under `$E2E` (default `/private/tmp/e2e`). A second rig on the same machine takes its own `E2E`, `E2E_PORT_BASE` and `CLOUD_REPO` worktree (the Worker writes its local config into that worktree). `up` runs `bun add` for `@grpc/grpc-js` from the npm registry on first use; wrangler telemetry is disabled.
 - Step 5 only proves the confirmation gate for the nodes the database already holds at bind time; BLOCKED means a step timed out on a capability a named PR adds, so read the detail before trusting it.
 - `E2E_TENANT` (the full schema name, default `tenant_wsa`, as `/provision` takes it) and `DAEMON_RUST_LOG` override the workspace and the daemon log filter. `provision.sh <tenant_schema> <owner_uuid> [display_name]` applies the display name as the schema comment, like `/provision`'s `display_name`.
 
