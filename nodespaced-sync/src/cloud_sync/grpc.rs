@@ -3121,6 +3121,79 @@ mod tests {
         );
     }
 
+    /// A debug daemon started with `NODESPACED_SYNC_SESSION_DIR` keeps its session
+    /// across a restart without the keychain: a refresh persists the rotated token
+    /// to the file, and the next process (a new service and a new factory over the
+    /// same directory) loads it through the exact expression `main` uses to resume
+    /// ("resuming persisted Sync session") and seeds it into the token bus.
+    #[cfg(all(debug_assertions, unix))]
+    #[tokio::test]
+    async fn file_backed_session_survives_a_daemon_restart_and_is_resumed() {
+        use crate::auth::keychain::FileStoreFactory;
+
+        let auth = crate::auth::fake_worker::FakeWorker::start().await;
+        let (svc, dir) = svc_for_auth_at(&auth, "http://127.0.0.1:1", "tenant_demo").await;
+        let sessions_dir = tempfile::tempdir().unwrap();
+        let sessions = sessions_dir.path().to_path_buf();
+        let svc =
+            svc.with_secret_stores(Arc::new(FileStoreFactory::new(sessions.join("s")).unwrap()));
+        svc.token_store
+            .set(TokenEntry {
+                access_token: "old".into(),
+                refresh_token: Some("rt-old".into()),
+                expires_at: Utc::now() + ChronoDuration::seconds(10),
+            })
+            .await;
+        svc.trigger_sync(Request::new(TriggerSyncRequest {}))
+            .await
+            .expect("refresh succeeds");
+        assert!(sessions
+            .join("s")
+            .join(format!("session-tenant_demo-{}.json", svc.config.user_id))
+            .is_file());
+
+        // A new process: new service, new factory, same directory, empty token bus.
+        let next = restart_svc(&svc, dir.path())
+            .await
+            .with_secret_stores(Arc::new(FileStoreFactory::new(sessions.join("s")).unwrap()));
+        assert!(next.token_store.current().await.is_none());
+        // The resume expression from main.rs.
+        let sess = crate::auth::session::load(
+            &*next.secret_stores().store_for(&next.config.schema),
+            &next.config.user_id,
+        )
+        .expect("the persisted session is found after the restart");
+        super::super::seed_resumed_session(&next.handles(), sess).await;
+        let entry = next.token_store.current().await.expect("token seeded");
+        assert_eq!(entry.refresh_token.as_deref(), Some("refreshed-rt"));
+    }
+
+    /// Sign-out deletes the session file of a file-backed daemon, so nothing is
+    /// left for a restart to resume.
+    #[cfg(all(debug_assertions, unix))]
+    #[tokio::test]
+    async fn sign_out_deletes_the_file_backed_session() {
+        use crate::auth::keychain::FileStoreFactory;
+
+        let (svc, _dir) = make_test_svc().await;
+        let sessions = tempfile::tempdir().unwrap();
+        let svc = svc.with_secret_stores(Arc::new(
+            FileStoreFactory::new(sessions.path().join("s")).unwrap(),
+        ));
+        let boot = svc.secrets.store_for(&svc.config.schema);
+        crate::auth::session::save(&*boot, &svc.config.user_id, "rt").unwrap();
+        let file = sessions.path().join("s").join(format!(
+            "session-{}-{}.json",
+            svc.config.schema, svc.config.user_id
+        ));
+        assert!(file.is_file(), "precondition: the session file exists");
+
+        svc.do_sign_out().await;
+
+        assert!(!file.exists(), "sign-out removes the session file");
+        assert!(crate::auth::session::load(&*boot, &svc.config.user_id).is_none());
+    }
+
     /// Security regression: sign-out must destroy the persisted session of EVERY
     /// registered database, not just the boot one.
     ///
