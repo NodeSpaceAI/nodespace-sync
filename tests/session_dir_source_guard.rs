@@ -233,13 +233,7 @@ fn the_file_store_types_are_compiled_out_of_release_builds() {
             .find(item)
             .unwrap_or_else(|| panic!("{item} is missing; update this guard with the rename"));
         assert!(
-            gated(
-                &code[..at]
-                    .rsplit(['}', ';'])
-                    .next()
-                    .unwrap_or("")
-                    .to_string()
-            ),
+            gated(code[..at].rsplit(['}', ';']).next().unwrap_or("")),
             "{item} must carry #[cfg(debug_assertions)]"
         );
     }
