@@ -125,12 +125,19 @@ impl SecretStore for KeychainStore {
 /// File name: `session-<schema>-<account>.json`. The schema is a Postgres
 /// identifier (`[A-Za-z0-9_]`, no `-`), so the first `-` after `session-` always
 /// ends it and two (schema, account) pairs never map to one file; every other
-/// character is refused rather than rewritten.
+/// character is refused rather than rewritten. An upper-case letter is written as
+/// `+` followed by its lower-case form (`+` is not an accepted character), so names
+/// that differ only in case stay distinct files on a case-insensitive filesystem.
 ///
 /// Writes go to a sibling temp file created with mode `0600` at creation (never
-/// widened and narrowed afterwards) and are renamed over the target, so a reader
-/// sees the old or the new file, never a partial one. The directory is created
-/// `0700`, and an existing directory that is group- or world-accessible is refused.
+/// widened and narrowed afterwards) and are renamed over the target, then the
+/// directory is fsynced, so a reader sees the old or the new file, never a partial
+/// one, and a completed write survives a crash. A temp file left behind by a crash
+/// (named `.session-tmp-<schema>-<account>~<pid>~<n>`) is deleted by the next write
+/// or delete for the same schema and account once its writer is gone.
+///
+/// The directory is created `0700`. An existing directory is refused when it is a
+/// symlink, is not owned by the effective user, or is group- or world-accessible.
 ///
 /// Honest limit: any process of the same macOS user can read these files. The
 /// keychain does not give that away; this store trades it for restartable dev
@@ -154,18 +161,31 @@ impl FileStoreFactory {
             "session directory must be an absolute path: {}",
             dir.display()
         );
-        if !dir.exists() {
+        if std::fs::symlink_metadata(&dir).is_err() {
             std::fs::DirBuilder::new()
                 .recursive(true)
                 .mode(0o700)
                 .create(&dir)
                 .with_context(|| format!("create session directory {}", dir.display()))?;
         }
-        let meta = std::fs::metadata(&dir)
+        // `symlink_metadata`: a symlink at the directory path is refused, not followed.
+        let meta = std::fs::symlink_metadata(&dir)
             .with_context(|| format!("inspect session directory {}", dir.display()))?;
+        anyhow::ensure!(
+            !meta.file_type().is_symlink(),
+            "session directory {} is a symlink; point the variable at the real directory",
+            dir.display()
+        );
         anyhow::ensure!(
             meta.is_dir(),
             "session path is not a directory: {}",
+            dir.display()
+        );
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let euid = unsafe { libc::geteuid() };
+        anyhow::ensure!(
+            std::os::unix::fs::MetadataExt::uid(&meta) == euid,
+            "session directory {} is not owned by the current user",
             dir.display()
         );
         anyhow::ensure!(
@@ -244,7 +264,14 @@ struct FileStore {
 
 #[cfg(debug_assertions)]
 impl FileStore {
+    /// `session-<schema>-<account>.json` with upper-case letters escaped (see
+    /// [`FileStoreFactory`]), or an error for any character not accepted.
     fn path(&self, account: &str) -> Result<std::path::PathBuf> {
+        let (schema, account) = self.encoded(account)?;
+        Ok(self.dir.join(format!("session-{schema}-{account}.json")))
+    }
+
+    fn encoded(&self, account: &str) -> Result<(String, String)> {
         let schema_ok = !self.schema.is_empty()
             && self
                 .schema
@@ -258,11 +285,97 @@ impl FileStore {
             schema_ok && account_ok,
             "tenant schema or account has characters the file session store does not accept"
         );
-        Ok(self
-            .dir
-            .join(format!("session-{}-{account}.json", self.schema)))
+        Ok((escape_case(&self.schema), escape_case(account)))
+    }
+
+    /// `.session-tmp-<schema>-<account>~` : every temp file of this schema and
+    /// account starts with this, and `~` is not an accepted account character, so
+    /// no other account's temp file does.
+    fn temp_prefix(&self, account: &str) -> Result<String> {
+        let (schema, account) = self.encoded(account)?;
+        Ok(format!(".session-tmp-{schema}-{account}~"))
+    }
+
+    /// Delete leftover temp files of this schema and account whose writer is gone.
+    /// Only a name of exactly `<prefix><pid>~<n>` in the store's own directory is
+    /// touched. Callers hold `SET_LOCK`, so no temp file of this process is in flight.
+    #[cfg(unix)]
+    fn sweep_temp_files(&self, account: &str) -> Result<()> {
+        let prefix = self.temp_prefix(account)?;
+        let entries = match std::fs::read_dir(&self.dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(anyhow::Error::new(e).context("list session directory")),
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(rest) = name.to_str().and_then(|n| n.strip_prefix(&prefix)) else {
+                continue;
+            };
+            let Some((pid, seq)) = rest.split_once('~') else {
+                continue;
+            };
+            let (Ok(pid), true) = (
+                pid.parse::<u32>(),
+                !seq.is_empty() && seq.bytes().all(|b| b.is_ascii_digit()),
+            ) else {
+                continue;
+            };
+            // Only a regular file (never a symlink or directory) is removed.
+            let is_file = entry.file_type().is_ok_and(|t| t.is_file());
+            if is_file && (pid == std::process::id() || !process_is_alive(pid)) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+        Ok(())
     }
 }
+
+/// Upper-case ASCII letter `X` becomes `+x`; everything else is unchanged.
+#[cfg(debug_assertions)]
+fn escape_case(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if c.is_ascii_uppercase() {
+            out.push('+');
+            out.push(c.to_ascii_lowercase());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// True when `pid` names a live process (or one this user may not signal).
+#[cfg(all(debug_assertions, unix))]
+fn process_is_alive(pid: u32) -> bool {
+    let Ok(pid) = libc::pid_t::try_from(pid) else {
+        return true; // not a real pid: leave the file alone
+    };
+    // SAFETY: signal 0 only checks that the process exists.
+    let rc = unsafe { libc::kill(pid, 0) };
+    rc == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+}
+
+/// fsync a directory so a rename inside it is durable.
+#[cfg(all(debug_assertions, unix))]
+fn sync_dir(dir: &std::path::Path) -> Result<()> {
+    #[cfg(test)]
+    DIR_SYNCS.with(|c| c.set(c.get() + 1));
+    std::fs::File::open(dir)
+        .and_then(|d| d.sync_all())
+        .with_context(|| format!("sync session directory {}", dir.display()))
+}
+
+#[cfg(all(test, debug_assertions, unix))]
+thread_local! {
+    static DIR_SYNCS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Serializes writes and deletes within the process, so the temp-file sweep never
+/// removes a temp file another thread is still writing.
+#[cfg(all(debug_assertions, unix))]
+static SET_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(debug_assertions)]
 impl SecretStore for FileStore {
@@ -275,8 +388,11 @@ impl SecretStore for FileStore {
         static SEQ: AtomicU64 = AtomicU64::new(0);
 
         let path = self.path(account)?;
+        let _guard = SET_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        self.sweep_temp_files(account)?;
         let tmp = self.dir.join(format!(
-            ".session-tmp-{}-{}",
+            "{}{}~{}",
+            self.temp_prefix(account)?,
             std::process::id(),
             SEQ.fetch_add(1, Ordering::Relaxed)
         ));
@@ -295,8 +411,9 @@ impl SecretStore for FileStore {
         })();
         if written.is_err() {
             let _ = std::fs::remove_file(&tmp);
+            return written;
         }
-        written
+        sync_dir(&self.dir)
     }
 
     #[cfg(not(unix))]
@@ -319,6 +436,11 @@ impl SecretStore for FileStore {
 
     fn delete(&self, account: &str) -> Result<()> {
         let path = self.path(account)?;
+        #[cfg(unix)]
+        {
+            let _guard = SET_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = self.sweep_temp_files(account); // best effort; the delete itself still runs
+        }
         match std::fs::remove_file(&path) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -729,6 +851,139 @@ mod file_store_tests {
             crate::auth::session::load(&*s, "u1").is_none(),
             "unreadable"
         );
+    }
+
+    fn names(dir: &std::path::Path) -> Vec<String> {
+        let mut v: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        v.sort();
+        v
+    }
+
+    /// A pid that is not a live process: spawn a child and reap it.
+    fn dead_pid() -> u32 {
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let pid = child.id();
+        child.wait().unwrap();
+        pid
+    }
+
+    #[test]
+    fn file_store_syncs_the_directory_after_the_rename() {
+        let root = tempfile::tempdir().unwrap();
+        let (f, _dir) = factory(&root);
+        let before = DIR_SYNCS.with(|c| c.get());
+        f.store_for("tenant_acme").set("u1", "s").unwrap();
+        assert_eq!(DIR_SYNCS.with(|c| c.get()), before + 1);
+    }
+
+    #[test]
+    fn file_store_sweeps_leftover_temp_files_of_its_own_schema_and_account_only() {
+        let root = tempfile::tempdir().unwrap();
+        let (f, dir) = factory(&root);
+        let dead = dead_pid();
+        let live = std::process::id();
+        let mine_dead = format!(".session-tmp-tenant_acme-u1~{dead}~0");
+        let mine_own = format!(".session-tmp-tenant_acme-u1~{live}~77");
+        // Not this store's pattern: another account (also one whose name extends
+        // this one), another schema, a live foreign writer, a malformed name, an
+        // unrelated file, and a directory with a matching name.
+        let keep = [
+            format!(".session-tmp-tenant_acme-u2~{dead}~0"),
+            format!(".session-tmp-tenant_acme-u1-x~{dead}~0"),
+            format!(".session-tmp-tenant_other-u1~{dead}~0"),
+            ".session-tmp-tenant_acme-u1~notapid~0".to_string(),
+            format!(".session-tmp-tenant_acme-u1~{dead}"),
+            format!(".session-tmp-tenant_acme-u1~{dead}~"),
+            "notes.txt".to_string(),
+            "session-tenant_acme-u2.json".to_string(),
+        ];
+        for n in [&mine_dead, &mine_own].into_iter().chain(keep.iter()) {
+            std::fs::write(dir.join(n), "leftover").unwrap();
+        }
+        let dir_named = format!(".session-tmp-tenant_acme-u1~{dead}~9");
+        std::fs::create_dir(dir.join(&dir_named)).unwrap();
+        // A parent process is alive and not us: its temp file must survive.
+        let foreign_live = format!(".session-tmp-tenant_acme-u1~{}~5", unsafe {
+            libc::getppid()
+        });
+        std::fs::write(dir.join(&foreign_live), "inflight").unwrap();
+
+        f.store_for("tenant_acme").set("u1", "s").unwrap();
+
+        let left = names(&dir);
+        assert!(!left.contains(&mine_dead), "dead writer's temp file swept");
+        assert!(!left.contains(&mine_own), "own stale temp file swept");
+        for k in keep.iter().chain([&dir_named, &foreign_live]) {
+            assert!(left.contains(k), "{k} must not be touched: {left:?}");
+        }
+        assert!(left.contains(&"session-tenant_acme-u1.json".to_string()));
+
+        // delete sweeps too.
+        let again = format!(".session-tmp-tenant_acme-u1~{dead}~1");
+        std::fs::write(dir.join(&again), "leftover").unwrap();
+        f.store_for("tenant_acme").delete("u1").unwrap();
+        assert!(!names(&dir).contains(&again));
+    }
+
+    #[test]
+    fn file_store_keeps_names_that_differ_only_in_case_in_separate_files() {
+        let root = tempfile::tempdir().unwrap();
+        let (f, dir) = factory(&root);
+        let s = f.store_for("tenant_acme");
+        s.set("User1", "upper").unwrap();
+        s.set("user1", "lower").unwrap();
+        f.store_for("Tenant_acme")
+            .set("user1", "schema-upper")
+            .unwrap();
+        assert_eq!(s.get("User1").unwrap().as_deref(), Some("upper"));
+        assert_eq!(s.get("user1").unwrap().as_deref(), Some("lower"));
+        assert_eq!(
+            f.store_for("Tenant_acme").get("user1").unwrap().as_deref(),
+            Some("schema-upper")
+        );
+        // Distinct names even when compared case-insensitively.
+        let lowered: std::collections::HashSet<_> =
+            names(&dir).iter().map(|n| n.to_lowercase()).collect();
+        assert_eq!(lowered.len(), 3, "{:?}", names(&dir));
+        // The `+` escape cannot be spelled by a caller.
+        assert!(s.set("+user1", "x").is_err());
+    }
+
+    #[test]
+    fn file_store_refuses_a_symlinked_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let real = root.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let link = root.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let err = FileStoreFactory::new(&link)
+            .err()
+            .expect("refused")
+            .to_string();
+        assert!(err.contains("symlink"), "{err}");
+        assert!(FileStoreFactory::new(&real).is_ok());
+        // A dangling symlink is refused, not created through.
+        let dangling = root.path().join("dangling");
+        std::os::unix::fs::symlink(root.path().join("nowhere"), &dangling).unwrap();
+        assert!(FileStoreFactory::new(&dangling).is_err());
+        assert!(!root.path().join("nowhere").exists());
+    }
+
+    #[test]
+    fn file_store_refuses_a_directory_owned_by_another_user() {
+        // `/` is owned by root; skip only when the tests themselves run as root.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let err = FileStoreFactory::new("/")
+            .err()
+            .expect("refused")
+            .to_string();
+        assert!(err.contains("not owned by the current user"), "{err}");
     }
 
     #[test]
