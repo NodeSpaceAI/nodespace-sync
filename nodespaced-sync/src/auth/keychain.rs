@@ -114,6 +114,219 @@ impl SecretStore for KeychainStore {
     }
 }
 
+/// A debug-build-only session store: one `0600` file per (tenant schema, account)
+/// under one directory, for a dev daemon whose Sync session must survive restarts
+/// without the OS keychain.
+///
+/// This type does not exist in release builds (`cfg(debug_assertions)`), so no
+/// plaintext refresh token can ship. The daemon selects it only when
+/// `NODESPACED_SYNC_SESSION_DIR` is set (see `cloud_sync::secret_stores_for_build`).
+///
+/// File name: `session-<schema>-<account>.json`. The schema is a Postgres
+/// identifier (`[A-Za-z0-9_]`, no `-`), so the first `-` after `session-` always
+/// ends it and two (schema, account) pairs never map to one file; every other
+/// character is refused rather than rewritten.
+///
+/// Writes go to a sibling temp file created with mode `0600` at creation (never
+/// widened and narrowed afterwards) and are renamed over the target, so a reader
+/// sees the old or the new file, never a partial one. The directory is created
+/// `0700`, and an existing directory that is group- or world-accessible is refused.
+///
+/// Honest limit: any process of the same macOS user can read these files. The
+/// keychain does not give that away; this store trades it for restartable dev
+/// daemons.
+#[cfg(debug_assertions)]
+pub struct FileStoreFactory {
+    dir: std::path::PathBuf,
+}
+
+#[cfg(debug_assertions)]
+impl FileStoreFactory {
+    /// Validate `dir` (absolute; created `0700` if absent; not group/world
+    /// accessible if present) and build the factory.
+    #[cfg(unix)]
+    pub fn new(dir: impl Into<std::path::PathBuf>) -> Result<Self> {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+        let dir = dir.into();
+        anyhow::ensure!(
+            dir.is_absolute(),
+            "session directory must be an absolute path: {}",
+            dir.display()
+        );
+        if !dir.exists() {
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&dir)
+                .with_context(|| format!("create session directory {}", dir.display()))?;
+        }
+        let meta = std::fs::metadata(&dir)
+            .with_context(|| format!("inspect session directory {}", dir.display()))?;
+        anyhow::ensure!(
+            meta.is_dir(),
+            "session path is not a directory: {}",
+            dir.display()
+        );
+        anyhow::ensure!(
+            meta.permissions().mode() & 0o077 == 0,
+            "session directory {} is accessible to group or others; it must be mode 0700",
+            dir.display()
+        );
+        Ok(Self { dir })
+    }
+
+    #[cfg(not(unix))]
+    pub fn new(_dir: impl Into<std::path::PathBuf>) -> Result<Self> {
+        anyhow::bail!("the file session store needs Unix file modes")
+    }
+}
+
+#[cfg(debug_assertions)]
+impl SecretStoreFactory for FileStoreFactory {
+    fn store_for(&self, tenant_schema: &str) -> Arc<dyn SecretStore> {
+        Arc::new(FileStore {
+            dir: self.dir.clone(),
+            schema: tenant_schema.to_string(),
+        })
+    }
+}
+
+/// Stands in for [`FileStoreFactory`] when the configured directory was refused:
+/// every read and write fails (a read is then "no session", a write is logged by
+/// its caller), so a refused directory never falls back to the real keychain.
+#[cfg(debug_assertions)]
+pub struct RefusedFileStoreFactory {
+    reason: String,
+}
+
+#[cfg(debug_assertions)]
+impl RefusedFileStoreFactory {
+    pub fn new(reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+        }
+    }
+}
+
+#[cfg(debug_assertions)]
+impl SecretStoreFactory for RefusedFileStoreFactory {
+    fn store_for(&self, _tenant_schema: &str) -> Arc<dyn SecretStore> {
+        Arc::new(RefusedFileStore {
+            reason: self.reason.clone(),
+        })
+    }
+}
+
+#[cfg(debug_assertions)]
+struct RefusedFileStore {
+    reason: String,
+}
+
+#[cfg(debug_assertions)]
+impl SecretStore for RefusedFileStore {
+    fn set(&self, _account: &str, _secret: &str) -> Result<()> {
+        anyhow::bail!("file session store refused: {}", self.reason)
+    }
+    fn get(&self, _account: &str) -> Result<Option<String>> {
+        anyhow::bail!("file session store refused: {}", self.reason)
+    }
+    fn delete(&self, _account: &str) -> Result<()> {
+        anyhow::bail!("file session store refused: {}", self.reason)
+    }
+}
+
+#[cfg(debug_assertions)]
+struct FileStore {
+    dir: std::path::PathBuf,
+    schema: String,
+}
+
+#[cfg(debug_assertions)]
+impl FileStore {
+    fn path(&self, account: &str) -> Result<std::path::PathBuf> {
+        let schema_ok = !self.schema.is_empty()
+            && self
+                .schema
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_');
+        let account_ok = !account.is_empty()
+            && account
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'));
+        anyhow::ensure!(
+            schema_ok && account_ok,
+            "tenant schema or account has characters the file session store does not accept"
+        );
+        Ok(self
+            .dir
+            .join(format!("session-{}-{account}.json", self.schema)))
+    }
+}
+
+#[cfg(debug_assertions)]
+impl SecretStore for FileStore {
+    #[cfg(unix)]
+    fn set(&self, account: &str, secret: &str) -> Result<()> {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+
+        let path = self.path(account)?;
+        let tmp = self.dir.join(format!(
+            ".session-tmp-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let written = (|| -> Result<()> {
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp)
+                .with_context(|| format!("create temp session file in {}", self.dir.display()))?;
+            file.write_all(secret.as_bytes())
+                .context("write session file")?;
+            file.sync_all().context("sync session file")?;
+            std::fs::rename(&tmp, &path)
+                .with_context(|| format!("replace session file {}", path.display()))
+        })();
+        if written.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        written
+    }
+
+    #[cfg(not(unix))]
+    fn set(&self, _account: &str, _secret: &str) -> Result<()> {
+        anyhow::bail!("the file session store needs Unix file modes")
+    }
+
+    fn get(&self, account: &str) -> Result<Option<String>> {
+        let path = self.path(account)?;
+        match std::fs::read_to_string(&path) {
+            Ok(text) => Ok(Some(text)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => {
+                // Path only, never contents; the caller treats this as no session.
+                tracing::warn!(path = %path.display(), error = %e, "session file unreadable");
+                Err(anyhow::Error::new(e).context("read session file"))
+            }
+        }
+    }
+
+    fn delete(&self, account: &str) -> Result<()> {
+        let path = self.path(account)?;
+        match std::fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(anyhow::Error::new(e).context("delete session file")),
+        }
+    }
+}
+
 /// In-memory store for tests — never touches the real keychain.
 #[cfg(test)]
 #[derive(Default)]
@@ -305,5 +518,226 @@ mod tests {
             .get("u1")
             .unwrap()
             .is_none());
+    }
+}
+
+#[cfg(all(test, debug_assertions, unix))]
+mod file_store_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn mode(p: &std::path::Path) -> u32 {
+        std::fs::metadata(p).unwrap().permissions().mode() & 0o777
+    }
+
+    fn factory(root: &tempfile::TempDir) -> (FileStoreFactory, std::path::PathBuf) {
+        let dir = root.path().join("sessions");
+        (FileStoreFactory::new(&dir).unwrap(), dir)
+    }
+
+    #[test]
+    fn file_store_round_trips_overwrites_and_reads_absent_as_none() {
+        let root = tempfile::tempdir().unwrap();
+        let (f, dir) = factory(&root);
+        let s = f.store_for("tenant_acme");
+        assert!(s.get("u1").unwrap().is_none(), "absent");
+        s.set("u1", "secret-a").unwrap();
+        assert_eq!(s.get("u1").unwrap().as_deref(), Some("secret-a"));
+        s.set("u1", "secret-b").unwrap();
+        assert_eq!(s.get("u1").unwrap().as_deref(), Some("secret-b"));
+        assert!(dir.join("session-tenant_acme-u1.json").is_file());
+        // A factory over the same directory (a restart) sees the same item.
+        let again = FileStoreFactory::new(&dir).unwrap();
+        assert_eq!(
+            again.store_for("tenant_acme").get("u1").unwrap().as_deref(),
+            Some("secret-b")
+        );
+    }
+
+    #[test]
+    fn file_store_separates_tenants_and_accounts() {
+        let root = tempfile::tempdir().unwrap();
+        let (f, _dir) = factory(&root);
+        f.store_for("tenant_a").set("u-1", "a1").unwrap();
+        f.store_for("tenant_b").set("u-1", "b1").unwrap();
+        f.store_for("tenant_a").set("u-2", "a2").unwrap();
+        assert_eq!(
+            f.store_for("tenant_a").get("u-1").unwrap().as_deref(),
+            Some("a1")
+        );
+        assert_eq!(
+            f.store_for("tenant_b").get("u-1").unwrap().as_deref(),
+            Some("b1")
+        );
+        assert_eq!(
+            f.store_for("tenant_a").get("u-2").unwrap().as_deref(),
+            Some("a2")
+        );
+        f.store_for("tenant_a").delete("u-1").unwrap();
+        assert!(f.store_for("tenant_a").get("u-1").unwrap().is_none());
+        assert_eq!(
+            f.store_for("tenant_b").get("u-1").unwrap().as_deref(),
+            Some("b1")
+        );
+    }
+
+    #[test]
+    fn file_store_refuses_names_that_could_escape_or_collide() {
+        let root = tempfile::tempdir().unwrap();
+        let (f, dir) = factory(&root);
+        assert!(f.store_for("tenant_a").set("../evil", "x").is_err());
+        assert!(f.store_for("tenant_a").set("a/b", "x").is_err());
+        assert!(
+            f.store_for("tenant-a").set("u", "x").is_err(),
+            "dash in schema"
+        );
+        assert!(f.store_for("").set("u", "x").is_err());
+        assert!(f.store_for("tenant_a").set("", "x").is_err());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        assert!(!root.path().join("evil").exists());
+    }
+
+    #[test]
+    fn file_store_creates_file_0600_in_a_0700_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let (f, dir) = factory(&root);
+        f.store_for("tenant_acme").set("u1", "s").unwrap();
+        assert_eq!(mode(&dir), 0o700);
+        assert_eq!(mode(&dir.join("session-tenant_acme-u1.json")), 0o600);
+        // A rewrite keeps the mode too.
+        f.store_for("tenant_acme").set("u1", "s2").unwrap();
+        assert_eq!(mode(&dir.join("session-tenant_acme-u1.json")), 0o600);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn file_store_dir_is_0700_even_under_a_permissive_umask() {
+        let root = tempfile::tempdir().unwrap();
+        // Created nested: both new levels must be 0700, whatever the umask.
+        let dir = root.path().join("a").join("b");
+        let old = unsafe { libc::umask(0o000) };
+        let made = FileStoreFactory::new(&dir);
+        unsafe { libc::umask(old) };
+        made.unwrap();
+        assert_eq!(mode(&dir), 0o700);
+    }
+
+    #[test]
+    fn file_store_refuses_relative_and_group_or_world_accessible_directories() {
+        assert!(FileStoreFactory::new("relative/sessions").is_err());
+        assert!(FileStoreFactory::new("").is_err());
+        let root = tempfile::tempdir().unwrap();
+        for bad in [0o750, 0o705, 0o755, 0o770, 0o777] {
+            let dir = root.path().join(format!("d{bad:o}"));
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(bad)).unwrap();
+            assert!(
+                FileStoreFactory::new(&dir).is_err(),
+                "{bad:o} must be refused"
+            );
+        }
+        let ok = root.path().join("ok");
+        std::fs::create_dir(&ok).unwrap();
+        std::fs::set_permissions(&ok, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(FileStoreFactory::new(&ok).is_ok());
+        let file = root.path().join("a-file");
+        std::fs::write(&file, "x").unwrap();
+        assert!(
+            FileStoreFactory::new(&file).is_err(),
+            "a file is not a directory"
+        );
+    }
+
+    #[test]
+    fn file_store_replace_is_atomic_and_leaves_no_temp_file() {
+        let root = tempfile::tempdir().unwrap();
+        let (f, dir) = factory(&root);
+        let s = f.store_for("tenant_acme");
+        s.set("u1", "first").unwrap();
+        let target = dir.join("session-tenant_acme-u1.json");
+        let inode_before =
+            std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(&target).unwrap());
+        // Hold the old file open: an in-place truncate would change what it reads.
+        let mut held = std::fs::File::open(&target).unwrap();
+        s.set("u1", "second-longer-value").unwrap();
+        let mut old = String::new();
+        std::io::Read::read_to_string(&mut held, &mut old).unwrap();
+        assert_eq!(
+            old, "first",
+            "the replaced file is a new file, not a rewrite"
+        );
+        let inode_after = std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(&target).unwrap());
+        assert_ne!(inode_before, inode_after);
+        assert_eq!(s.get("u1").unwrap().as_deref(), Some("second-longer-value"));
+        let names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["session-tenant_acme-u1.json"], "no temp file left");
+    }
+
+    #[test]
+    fn file_store_failed_write_leaves_the_old_value_and_no_temp_file() {
+        let root = tempfile::tempdir().unwrap();
+        let (f, dir) = factory(&root);
+        let s = f.store_for("tenant_acme");
+        s.set("u1", "keep").unwrap();
+        // Make the rename fail: the target path becomes a non-empty directory.
+        std::fs::remove_file(dir.join("session-tenant_acme-u1.json")).unwrap();
+        std::fs::create_dir(dir.join("session-tenant_acme-u1.json")).unwrap();
+        std::fs::write(dir.join("session-tenant_acme-u1.json").join("x"), "x").unwrap();
+        assert!(s.set("u1", "new").is_err());
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(".session-tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+
+    #[test]
+    fn file_store_delete_removes_the_file_and_is_idempotent() {
+        let root = tempfile::tempdir().unwrap();
+        let (f, dir) = factory(&root);
+        let s = f.store_for("tenant_acme");
+        s.set("u1", "s").unwrap();
+        s.delete("u1").unwrap();
+        assert!(!dir.join("session-tenant_acme-u1.json").exists());
+        s.delete("u1").unwrap();
+        assert!(s.get("u1").unwrap().is_none());
+    }
+
+    #[test]
+    fn a_corrupt_or_unreadable_session_file_is_no_session() {
+        let root = tempfile::tempdir().unwrap();
+        let (f, dir) = factory(&root);
+        let s = f.store_for("tenant_acme");
+        let path = dir.join("session-tenant_acme-u1.json");
+        std::fs::write(&path, "{ not json").unwrap();
+        assert!(crate::auth::session::load(&*s, "u1").is_none(), "corrupt");
+        std::fs::write(&path, [0xff, 0xfe, 0x00]).unwrap();
+        assert!(crate::auth::session::load(&*s, "u1").is_none(), "not utf-8");
+        std::fs::write(&path, "{}").unwrap();
+        assert!(
+            crate::auth::session::load(&*s, "u1").is_none(),
+            "wrong shape"
+        );
+        // A directory where the file should be: unreadable, still no session.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(
+            crate::auth::session::load(&*s, "u1").is_none(),
+            "unreadable"
+        );
+    }
+
+    #[test]
+    fn a_refused_directory_never_yields_a_session_or_a_write() {
+        let f = RefusedFileStoreFactory::new("bad dir");
+        let s = f.store_for("tenant_acme");
+        assert!(s.set("u1", "x").is_err());
+        assert!(s.get("u1").is_err());
+        assert!(s.delete("u1").is_err());
+        assert!(crate::auth::session::load(&*s, "u1").is_none());
     }
 }

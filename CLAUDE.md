@@ -557,6 +557,25 @@ only the app crate waits for `.core/`. The canary runs `cargo check`, not clippy
 Verify a tree is gated by watching for the `▶ cargo test --workspace` and `▶ cargo clippy` lines on push, or by
 running `bun run hooks:install`, which reports the wiring it found.
 
+### Dev-only: file-backed Sync session (`NODESPACED_SYNC_SESSION_DIR`)
+
+A **debug** `nodespaced-sync` keeps its Sync session across restarts without the OS keychain when
+`NODESPACED_SYNC_SESSION_DIR` is set to an absolute directory. The session then lives in
+`<dir>/session-<tenant schema>-<account>.json` (mode `0600`, written to a temp file and renamed;
+the directory is created `0700`). Sign-out deletes the file; a corrupt or unreadable file counts as
+no session. This lets a dev or rig daemon sign in once and resume on every restart
+(`resuming persisted Sync session` in its log).
+
+- Debug builds only. The file store does not exist in release builds and nothing in them reads the
+  variable (`tests/session_dir_source_guard.rs` fails if a read escapes `cfg(debug_assertions)`).
+  Release builds use the keychain exactly as before.
+- Use one directory per daemon home. A directory that is not absolute, or that is group- or
+  world-accessible, is refused: the daemon then saves and resumes no session, and does not fall back to
+  the keychain.
+- Honest caveat: any process of the same macOS user can read these files, which the keychain would not
+  allow. The boundary is discipline: never `cat` or copy a session file, never log its contents, never
+  move one between machines, and delete the directory when the test identity is no longer needed.
+
 ### Code Quality
 
 - Follow Rust formatting standards (`rustfmt`)

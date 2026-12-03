@@ -67,6 +67,8 @@ use tokio::sync::{broadcast, watch, Mutex};
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
+#[cfg(debug_assertions)]
+use crate::auth::keychain::{FileStoreFactory, RefusedFileStoreFactory};
 use crate::auth::keychain::{KeychainStoreFactory, SecretStoreFactory};
 use crate::auth::{
     refresh_if_due, AuthState, RefreshConfig, RefreshGate, RefreshOutcome, TokenEntry, TokenStore,
@@ -668,6 +670,38 @@ pub struct LocalState {
     pub state_root: PathBuf,
 }
 
+/// The secret stores a real daemon uses: the OS keychain.
+///
+/// Debug builds only: when `NODESPACED_SYNC_SESSION_DIR` is set, sessions live in
+/// `0600` files under that directory instead (see `FileStoreFactory`), so a dev
+/// daemon keeps its session across restarts without touching the keychain. A
+/// directory the file store refuses yields a store that fails every operation
+/// (logged), never a silent fall back to the keychain. Release builds do not read
+/// the variable at all.
+fn secret_stores_for_build() -> Arc<dyn SecretStoreFactory> {
+    #[cfg(debug_assertions)]
+    {
+        if let Some(dir) = std::env::var_os("NODESPACED_SYNC_SESSION_DIR") {
+            return file_secret_stores(dir.into());
+        }
+    }
+    Arc::new(KeychainStoreFactory)
+}
+
+#[cfg(debug_assertions)]
+fn file_secret_stores(dir: PathBuf) -> Arc<dyn SecretStoreFactory> {
+    match FileStoreFactory::new(&dir) {
+        Ok(factory) => {
+            info!(dir = %dir.display(), "Sync session stored in files (debug build), not the keychain");
+            Arc::new(factory)
+        }
+        Err(e) => {
+            warn!(error = %format!("{e:#}"), "NODESPACED_SYNC_SESSION_DIR refused; no Sync session will be saved or resumed");
+            Arc::new(RefusedFileStoreFactory::new(format!("{e:#}")))
+        }
+    }
+}
+
 impl CloudSyncSvc {
     pub fn new(
         config: SyncConfig,
@@ -738,7 +772,7 @@ impl CloudSyncSvc {
             states,
             active: Arc::new(Mutex::new(None)),
             tenant_ledger,
-            secrets: Arc::new(KeychainStoreFactory),
+            secrets: secret_stores_for_build(),
             state_root,
             transition_lock: Arc::new(Mutex::new(())),
             first_sync,
@@ -1826,6 +1860,30 @@ impl CloudSyncSvc {
 
 #[cfg(test)]
 mod tests {
+    /// A directory the file store refuses never falls back to the keychain: the
+    /// selected store fails every operation, so nothing is saved and nothing resumes.
+    #[cfg(all(debug_assertions, unix))]
+    #[test]
+    fn a_refused_session_dir_selects_a_store_that_fails_not_the_keychain() {
+        let stores = file_secret_stores(PathBuf::from("relative/dir"));
+        let store = stores.store_for("tenant_acme");
+        assert!(store.set("u1", "x").is_err());
+        assert!(store.get("u1").is_err());
+        assert!(crate::auth::session::load(&*store, "u1").is_none());
+    }
+
+    /// A usable directory selects the file store: a session written through the
+    /// factory lands in `<dir>/session-<schema>-<account>.json`.
+    #[cfg(all(debug_assertions, unix))]
+    #[test]
+    fn a_usable_session_dir_selects_the_file_store() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("sessions");
+        let stores = file_secret_stores(dir.clone());
+        stores.store_for("tenant_acme").set("u1", "x").unwrap();
+        assert!(dir.join("session-tenant_acme-u1.json").is_file());
+    }
+
     fn cfg_with(url: &str, key: &str, host: &str) -> SyncConfig {
         SyncConfig {
             base_url: url.into(),
