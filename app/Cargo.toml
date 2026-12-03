@@ -2,7 +2,7 @@
 name = "nodespace-sync-app"
 # The Sync release version: scripts/gen-sync-tauri-conf.ts writes it into the generated
 # tauri.conf.json, so this is the one place it is set.
-version = "0.1.13"
+version = "0.1.14"
 edition = "2021"
 description = "NodeSpace Sync desktop app: core's app library plus the Sync plugin and daemon profile"
 publish = false
