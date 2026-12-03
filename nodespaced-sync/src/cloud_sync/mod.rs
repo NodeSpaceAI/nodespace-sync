@@ -681,11 +681,21 @@ pub struct LocalState {
 fn secret_stores_for_build() -> Arc<dyn SecretStoreFactory> {
     #[cfg(debug_assertions)]
     {
-        if let Some(dir) = std::env::var_os("NODESPACED_SYNC_SESSION_DIR") {
-            return file_secret_stores(dir.into());
+        if let Some(stores) = session_dir_stores(|name| std::env::var_os(name)) {
+            return stores;
         }
     }
     Arc::new(KeychainStoreFactory)
+}
+
+/// The file-backed stores chosen by the session-directory variable, read through
+/// `lookup` (the real call site passes `std::env::var_os`), or `None` when the
+/// variable is not set and the keychain applies.
+#[cfg(debug_assertions)]
+fn session_dir_stores(
+    lookup: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Option<Arc<dyn SecretStoreFactory>> {
+    lookup("NODESPACED_SYNC_SESSION_DIR").map(|dir| file_secret_stores(dir.into()))
 }
 
 #[cfg(debug_assertions)]
@@ -1882,6 +1892,31 @@ mod tests {
         let stores = file_secret_stores(dir.clone());
         stores.store_for("tenant_acme").set("u1", "x").unwrap();
         assert!(dir.join("session-tenant_acme-u1.json").is_file());
+    }
+
+    /// The variable's exact name drives the selection: a lookup that answers only
+    /// to it selects the file store in that directory; a lookup that does not
+    /// answer to it (unset, or a misspelt name) selects nothing, i.e. the keychain.
+    #[cfg(all(debug_assertions, unix))]
+    #[test]
+    fn the_session_dir_variable_name_selects_the_file_store() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("sessions");
+        let answer = dir.clone().into_os_string();
+        let stores = session_dir_stores(|name| {
+            (name == "NODESPACED_SYNC_SESSION_DIR").then(|| answer.clone())
+        })
+        .expect("the variable selects the file store");
+        stores.store_for("tenant_acme").set("u1", "x").unwrap();
+        assert!(dir.join("session-tenant_acme-u1.json").is_file());
+
+        let seen = std::cell::RefCell::new(Vec::new());
+        let none = session_dir_stores(|name| {
+            seen.borrow_mut().push(name.to_string());
+            None
+        });
+        assert!(none.is_none(), "unset variable selects the keychain");
+        assert_eq!(*seen.borrow(), ["NODESPACED_SYNC_SESSION_DIR"]);
     }
 
     fn cfg_with(url: &str, key: &str, host: &str) -> SyncConfig {

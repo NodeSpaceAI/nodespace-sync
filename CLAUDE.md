@@ -571,7 +571,10 @@ no session. This lets a dev or rig daemon sign in once and resume on every resta
   Release builds use the keychain exactly as before.
 - Use one directory per daemon home. A directory that is not absolute, or that is group- or
   world-accessible, is refused: the daemon then saves and resumes no session, and does not fall back to
-  the keychain.
+  the keychain. A directory that is a symlink, or is not owned by the current user, is refused too.
+- Only the Sync session uses the file store. The user-credential secret set/delete command path
+  (`SecretServiceImpl::keychain_with_presence`) is separate and still uses the real OS keychain when
+  the variable is set.
 - Honest caveat: any process of the same macOS user can read these files, which the keychain would not
   allow. The boundary is discipline: never `cat` or copy a session file, never log its contents, never
   move one between machines, and delete the directory when the test identity is no longer needed.

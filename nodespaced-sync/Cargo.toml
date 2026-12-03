@@ -90,6 +90,10 @@ keyring = { version = "3", features = ["apple-native"] }
 # (src/service_log.rs).
 libc = "0.2"
 
+# Effective uid for the file session store's directory-owner check.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [target.'cfg(target_os = "windows")'.dependencies]
 keyring = { version = "3", features = ["windows-native"] }
 
