@@ -9,6 +9,8 @@
 #                                the idle-restart check (restart.ts): a restart of a synced, idle device pushes and journals nothing
 #   scripts/e2e/run.sh edges <sync-repo> <nodespaced-binary>
 #                                typed edges and restricted collections across two devices (edges.ts)
+#   scripts/e2e/run.sh rules <sync-repo> <nodespaced-binary>
+#                                the project-before-start play and the property-removal pull on two devices (rules.ts)
 #   scripts/e2e/run.sh down      stop everything started here and delete the scratch databases ($E2E/pg, homes, sockets); keeps $E2E/log
 #
 # Needs: Postgres 16 (brew postgresql@16), PostgREST (brew install postgrest), bun, node + a cached wrangler (npx wrangler),
@@ -52,6 +54,11 @@ case "${1:-}" in
     # typed edges and restricted collections across two devices (edges.ts); provisions its own workspace, so run `down` and `up` first only if scenario.ts ran
     shift; export SUPA_URL ANON_KEY WORKER_ORIGIN PGPORT JWT_SECRET
     cd "$HERE" && exec bun edges.ts "$@"
+    ;;
+  rules)
+    # the software-project start rule and the removal of a dropped property across two devices (rules.ts); provisions its own workspace
+    shift; export SUPA_URL ANON_KEY WORKER_ORIGIN PGPORT JWT_SECRET
+    cd "$HERE" && exec bun rules.ts "$@"
     ;;
   down)
     # daemons started by scenario.ts (identified by their scratch socket under $E2E)

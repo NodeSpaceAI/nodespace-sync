@@ -67,6 +67,30 @@ variable that is mandatory. `E2E_PORT_BASE` (default 55300-55305) is needed only
 
 `E2E_ONLY=0,1,2,a` runs the setup (0 to 2) and the listed steps only.
 
+### Start rule and property removal (`rules.ts`)
+
+`run.sh rules` provisions its own fresh workspace, starts the owner O and a member M and runs (about 5 minutes):
+
+- `p0` to `p3`, core's play `reject-starting-an-issue-without-a-software-project`: an issue with no software project whose parent task has none is
+  refused when set to `in_progress` on O and on M (gRPC 9; the text names the rule and says the issue is not linked to a software project) and keeps
+  its status; a plain project linked to it (the link has reached M) does not satisfy the rule; after a software project is linked on O and the link
+  has reached M, starting the issue on M is accepted and `in_progress` reaches O and the cloud.
+- `r1`, a property (a task's `priority`) removed on O with core's `UpdateNode.unset_properties` is removed in the cloud and on M, which held it, was synced
+  and had not edited the node; nothing is journaled or notified and the key does not come back within 20 s (a time-box).
+- `r2a`, `r2c`, `r2b`: M edits the node while cut off (`/__e2e/partition`) and O removes the property meanwhile. Which row wins is decided by the
+  versions first and by time only on a version tie (`classify_cloud_upsert` in the daemon): M's version is 2 after its offline edit (it was synced at 1).
+  Behind the cloud row, M always loses, whatever the wall time; level with it, the later `modified_at` wins; ahead of it, M keeps its row.
+  - `r2a`: cloud version 2 against M's 2 (a tie), the cloud row is the later write. It applies, the removal reaches M, and M's edit is saved (not live):
+    a `superseded_edit` journal record (cause `occ`) with M's text and the removed value, a `WatchConflicts` notice, an entry in `ListSavedCopies`.
+  - `r2c`: cloud version 4 (O removed the property and edited twice more) against M's 2, although M's edit is the latest write in time. The cloud row
+    applies and M's edit is saved the same way.
+  - `r2b`, KNOWN GAP pinned on purpose: cloud version 2 against M's 2 (a tie) but M's edit is the later write, so M's row is kept and the sweep rebases it
+    onto the cloud row (cloud version 3), which writes the removed property back to the cloud and O. The removal is lost and nothing is journaled on M or
+    O. The step fails the day that changes, to be flipped.
+
+`RULES_MUTATE=link-before-refusal|plain-is-software|skip-link|no-unset` makes one guarded thing absent; the step guarding it must then fail.
+`E2E_ONLY=0,1,2,p1` runs the listed steps (0 to 2 are the setup).
+
 ### What the fake cloud cannot show
 
 Supabase's own Realtime (replication lag, rate limits, authorization of channels), real token rotation and the keychain are stand-ins or
