@@ -6102,6 +6102,9 @@ pub async fn apply_node_upserts_batched(
                         node_type: Some(core.node_type),
                         title: Some(title),
                         lifecycle_status: Some(core.lifecycle_status),
+                        // A pull removes no property here yet; removing a property that a
+                        // cloud row dropped is tracked separately (a6dcb2dc).
+                        unset_properties: Vec::new(),
                     },
                 ));
             }
