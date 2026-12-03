@@ -4973,6 +4973,171 @@ fn classify_cloud_upsert(
     }
 }
 
+/// The property keys a pulled cloud row removes from the local row it is applied to: the
+/// keys the local row would push that the cloud row (as it will be written, device-only
+/// values carried forward) does not hold.
+///
+/// What core enforces: an unset names a BARE field and removes it from EVERY non-`_` type
+/// bucket of the node, after the cloud properties are merged in. So:
+///
+/// - A key the cloud row holds in any bucket is never named, or the value just written would
+///   be deleted. This check is by bare name across buckets, so a stale local `task.status`
+///   survives when the cloud row holds `other.status` (kept, never lost).
+/// - Only what the push would send is a candidate (`node_row`: device-only values, retired
+///   marks, prefixed state, stored declarations and `_` keys are not the cloud's to remove).
+/// - Because core removes by bare name, a key that ALSO exists in a bucket the push strips
+///   (a device-only field in another bucket sharing the name) is skipped, so the removal
+///   cannot take a device-only value with it.
+/// - Sync's own state field and a schema node are never touched, a cloud row whose
+///   properties are not an object removes nothing, and nothing is removed while the local
+///   or cloud type's localOnly chain is unresolved (which keys are device-only is then not
+///   known, and the push view would not strip them).
+fn keys_dropped_by_cloud_row(
+    local: &nodespace_core::Node,
+    cloud_node_type: &str,
+    cloud_properties: &serde_json::Value,
+    chain_resolved: bool,
+) -> Vec<String> {
+    use nodespace_core::models::CoreNodeType;
+    if !chain_resolved
+        || !nodespace_sync::local_only::chain_known(&local.node_type)
+        || CoreNodeType::Schema.is_exactly(&local.node_type)
+        || CoreNodeType::Schema.is_exactly(cloud_node_type)
+        || nodespace_sync::device_local::is_settings_node(&local.id)
+    {
+        return Vec::new();
+    }
+    let Some(cloud_buckets) = cloud_properties.as_object() else {
+        return Vec::new();
+    };
+    let buckets =
+        |v: &serde_json::Value| -> Vec<(String, serde_json::Map<String, serde_json::Value>)> {
+            v.as_object()
+                .map(|o| {
+                    o.iter()
+                        .filter(|(name, _)| !name.starts_with('_'))
+                        .filter_map(|(name, b)| b.as_object().map(|b| (name.clone(), b.clone())))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+    let held_by_cloud: HashSet<&str> = cloud_buckets
+        .iter()
+        .filter(|(name, _)| !name.starts_with('_'))
+        .filter_map(|(_, b)| b.as_object())
+        .flat_map(|b| b.keys().map(String::as_str))
+        .collect();
+    let pushed = nodespace_sync::migration::push::node_row(local);
+    let local_pushed = pushed
+        .get("properties")
+        .cloned()
+        .unwrap_or(serde_json::Value::Null);
+    let pushed_buckets = buckets(&local_pushed);
+    // Names the push strips somewhere: core would remove them there too.
+    let stripped: HashSet<String> = buckets(&local.properties)
+        .into_iter()
+        .flat_map(|(bucket, fields)| {
+            let sent = pushed_buckets
+                .iter()
+                .find(|(name, _)| *name == bucket)
+                .map(|(_, f)| f.clone())
+                .unwrap_or_default();
+            fields
+                .into_iter()
+                .map(|(k, _)| k)
+                .filter(move |k| !sent.contains_key(k))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let mut keys: Vec<String> = pushed_buckets
+        .into_iter()
+        .flat_map(|(bucket, fields)| {
+            fields
+                .into_iter()
+                .map(|(k, _)| k)
+                .filter(move |k| !nodespace_sync::node_kinds::is_sync_state_key(&bucket, k))
+                .collect::<Vec<_>>()
+        })
+        .filter(|k| {
+            !k.is_empty()
+                && !k.starts_with('_')
+                && !held_by_cloud.contains(k.as_str())
+                && !stripped.contains(k)
+        })
+        .collect();
+    keys.sort();
+    keys.dedup();
+    keys
+}
+
+/// What a pulled row removes from the local row `local`, with the local values made
+/// recoverable first: unless the row is still exactly what was last synced (nothing of the
+/// person's to lose), the local row is journaled BEFORE anything is written, so a crash
+/// cannot lose the removed values. If the journal cannot take the record, nothing is
+/// unset and the row applies without the removal.
+fn unset_for_pull(
+    local: &nodespace_core::Node,
+    base: Option<&SyncedBase>,
+    cloud: &nodespace_core::Node,
+    reconciled_properties: &serde_json::Value,
+    chain_resolved: bool,
+    already_journaled: bool,
+) -> Vec<String> {
+    let keys = keys_dropped_by_cloud_row(
+        local,
+        &cloud.node_type,
+        reconciled_properties,
+        chain_resolved,
+    );
+    // A forced apply is a conflict already decided: its caller journaled the loser.
+    if keys.is_empty()
+        || already_journaled
+        || base.is_some_and(|b| b.is_held_by(local))
+        || local_row_unchanged_since_cloud(local)
+    {
+        return keys;
+    }
+    let recorded = record_superseded_edit(superseded_local_edit(
+        local,
+        ConflictCause::Occ,
+        cloud.version,
+        cloud.modified_at,
+    ));
+    if recorded {
+        keys
+    } else {
+        warn!(node_id = %local.id, "apply: the journal could not take the local properties a pulled row removes — applying the row without removing them");
+        Vec::new()
+    }
+}
+
+/// A short name for an error's kind, for a log line: the error's own text can carry a
+/// property value, so it is never logged.
+fn error_kind(e: &NodeServiceError) -> &'static str {
+    match e {
+        NodeServiceError::ValidationFailed(_) => "validation_failed",
+        NodeServiceError::InvalidUpdate(_) => "invalid_update",
+        NodeServiceError::PlayValidationFailed { .. } => "play_validation_failed",
+        _ => "other",
+    }
+}
+
+/// Whether a write that unsets keys failed in a way dropping the unset can cure: a field the
+/// schema requires cannot be removed, and must not wedge the pull of its row. Core does not
+/// tell an unset-specific refusal from any other validation failure, so every validation
+/// refusal is retried once without the unset (the retry fails the same way when the cause was
+/// something else, and that error is then returned). A key kept this way stays on the device
+/// and the sweep may push it back to the cloud, which restores the property the other device
+/// removed; the row itself is never stuck.
+fn is_unset_refusal(e: &NodeServiceError) -> bool {
+    matches!(
+        e,
+        NodeServiceError::ValidationFailed(_)
+            | NodeServiceError::InvalidUpdate(_)
+            | NodeServiceError::PlayValidationFailed { .. }
+    )
+}
+
 /// Whether `local` already holds everything a pulled upsert of `cloud` would write: the
 /// type, text, lifecycle state and the properties that replicate, compared as the digest
 /// of a row as it is pushed (the wire form of a node's properties is not the stored one,
@@ -5195,6 +5360,8 @@ async fn apply_node_upsert_inner(
     // forward so a pulled edit to a synced field can't clobber them.
     // `existing_props` = the local node's current properties, if it exists.
     let lo_chain = local_only_chain(ns, &core.node_type).await;
+    let chain_resolved =
+        nodespace_sync::local_only::is_core_type(&core.node_type) || lo_chain.is_some();
     let reconciled_props = |existing_props: Option<&serde_json::Value>| {
         let mut p = core.properties.clone();
         nodespace_sync::local_only::reconcile_for_pull_with_chain(
@@ -5208,11 +5375,12 @@ async fn apply_node_upsert_inner(
     // The row is applied as it came: the wire holds a person as `person` and a collection as
     // `collection`, with Sync's state under its bare field.
     let existing_node = ns.get_node(id).await.ok().flatten();
-    let update = |existing_props: Option<&serde_json::Value>| NodeUpdate {
+    let update = |existing_props: Option<&serde_json::Value>, unset: Vec<String>| NodeUpdate {
         content: Some(core.content.clone()),
         properties: Some(reconciled_props(existing_props)),
         node_type: Some(core.node_type.clone()),
         lifecycle_status: Some(core.lifecycle_status.clone()),
+        unset_properties: unset,
         ..Default::default()
     };
     let reconciled_node = |existing_props: Option<&serde_json::Value>| {
@@ -5220,7 +5388,7 @@ async fn apply_node_upsert_inner(
         n.properties = reconciled_props(existing_props);
         n
     };
-    let write_update = |ver: i64, existing_props: Option<serde_json::Value>| {
+    let write_update = |ver: i64, existing: nodespace_core::Node| {
         let update = &update;
         async move {
             // A pulled write to a seeded root is the workspace's copy landing, not an edit
@@ -5230,19 +5398,39 @@ async fn apply_node_upsert_inner(
             // updates as pending forever. The batched write does not stamp, and has no
             // version check, so the version is compared right before it: an edit typed
             // since the row was read is kept (the caller leaves the row alone).
-            let seeded_root = existing_props
-                .as_ref()
-                .and_then(|p| p.get(nodespace_sync::local_only::SEED_KEY))
+            let seeded_root = existing
+                .properties
+                .get(nodespace_sync::local_only::SEED_KEY)
                 .is_some_and(serde_json::Value::is_object);
-            if seeded_root {
-                seeded_root_write(ns, id, ver, update(existing_props.as_ref())).await
-            } else {
-                ns.maintaining_system_fields(ns.update_node(
-                    id,
-                    ver,
-                    update(existing_props.as_ref()),
-                ))
-                .await
+            let unset = unset_for_pull(
+                &existing,
+                base,
+                core,
+                &reconciled_props(Some(&existing.properties)),
+                chain_resolved,
+                force,
+            );
+            let write = |unset: Vec<String>| async {
+                if seeded_root {
+                    seeded_root_write(ns, id, ver, update(Some(&existing.properties), unset)).await
+                } else {
+                    ns.maintaining_system_fields(ns.update_node(
+                        id,
+                        ver,
+                        update(Some(&existing.properties), unset),
+                    ))
+                    .await
+                }
+            };
+            let had_unset = !unset.is_empty();
+            match write(unset).await {
+                // A field the schema requires cannot be removed: the rest of the row still
+                // applies, and the key stays.
+                Err(e) if had_unset && is_unset_refusal(&e) => {
+                    warn!(node_id = %id, kind = error_kind(&e), "apply: the write that removes dropped properties was refused — applying the row without removing them");
+                    write(Vec::new()).await
+                }
+                other => other,
             }
         }
     };
@@ -5369,7 +5557,7 @@ async fn apply_node_upsert_inner(
             // The store bumps the row to `existing.version + 1` — NOT to
             // `cloud_version`, which can be several ahead when one cloud write
             // coalesced several edits. Report what the row actually holds.
-            match write_update(existing.version, Some(existing.properties.clone())).await {
+            match write_update(existing.version, existing.clone()).await {
                 Ok(updated) => landed = updated.version,
                 Err(e) if is_node_not_found_error(&e) => {
                     write_create(Some(existing.properties.clone())).await?;
@@ -6073,7 +6261,7 @@ pub async fn apply_node_upserts_batched(
                 // sets it (a child re-derives to `None`, clearing a stale title).
                 // Reconcile localOnly on the way in (ADR-061 §6/§7): drop foreign
                 // localOnly, preserve this device's own values (see reconcile_for_pull).
-                {
+                let chain_resolved = {
                     let nt = core.node_type.clone();
                     let chain = local_only_chain(ns, &nt).await;
                     nodespace_sync::local_only::reconcile_for_pull_with_chain(
@@ -6082,12 +6270,21 @@ pub async fn apply_node_upserts_batched(
                         Some(&ex.properties),
                         chain.as_ref(),
                     );
-                }
+                    nodespace_sync::local_only::is_core_type(&nt) || chain.is_some()
+                };
                 // A newer cloud row carrying what the local row already holds writes
                 // nothing (see `apply_node_upsert_inner`).
                 if gate_applies && holds_cloud_content(ex, &core) {
                     continue;
                 }
+                let unset = unset_for_pull(
+                    ex,
+                    bases.get(&id),
+                    &core,
+                    &core.properties,
+                    chain_resolved,
+                    false,
+                );
                 let title =
                     derive_content_title(ns, &core.node_type, &id, &core.content, false).await;
                 mention_targets.push((id.clone(), core.content.clone()));
@@ -6102,9 +6299,8 @@ pub async fn apply_node_upserts_batched(
                         node_type: Some(core.node_type),
                         title: Some(title),
                         lifecycle_status: Some(core.lifecycle_status),
-                        // A pull removes no property here yet; removing a property that a
-                        // cloud row dropped is tracked separately (a6dcb2dc).
-                        unset_properties: Vec::new(),
+                        // A property the cloud row dropped leaves this device too.
+                        unset_properties: unset,
                     },
                 ));
             }
@@ -18188,10 +18384,9 @@ mod tests {
     }
 
     /// A person type with a field of the user's named `auth_status`: a pulled row carries its
-    /// value in, and a later pulled row that does not mention the key leaves the local value
-    /// alone (core merges a property write into the stored properties).
+    /// value in, and a later pulled row that no longer holds the key removes it, as for any field.
     #[tokio::test]
-    async fn a_users_own_auth_status_field_on_a_person_survives_pulls() {
+    async fn a_users_own_auth_status_field_on_a_person_travels_with_pulls() {
         let (ns, _dir) = bound_ns().await;
         nodespace_core::schema::handle_update_schema(
             &ns,
@@ -18222,7 +18417,7 @@ mod tests {
             .unwrap();
         let n = ns.get_node(&id).await.unwrap().unwrap();
         assert_eq!(n.properties["person"]["auth_status"], "theirs");
-        // A later row that does not mention the key does not erase it.
+        // A later row that no longer holds the key removes it, as for any other field.
         let without: nodespace_sync::pull::supabase::SupabaseNode =
             serde_json::from_value(serde_json::json!({
                 "id": id, "node_type": "person", "content": "", "version": 10,
@@ -18234,7 +18429,7 @@ mod tests {
             .unwrap();
         let n = ns.get_node(&id).await.unwrap().unwrap();
         assert_eq!(n.properties["person"]["first_name"], "Renamed");
-        assert_eq!(n.properties["person"]["auth_status"], "theirs");
+        assert!(n.properties["person"].get("auth_status").is_none());
     }
 
     /// The database as a bound one is: Sync's `system` field is declared.
@@ -20491,5 +20686,459 @@ mod tests {
         let after = apply.ns.get_node(HELD).await.unwrap().unwrap();
         assert_eq!(after.content, "new text");
         assert_eq!(after.version, 2);
+    }
+
+    // ---- a property the cloud row dropped leaves the device that held it ----
+
+    const DROP: &str = "00000000-0000-4000-8000-000000d00001";
+
+    async fn seed_task(ns: &Arc<NodeService>, props: serde_json::Value) -> Node {
+        ns.create_node(Node::new_with_id(
+            DROP.into(),
+            "task".into(),
+            "a task".into(),
+            props,
+        ))
+        .await
+        .unwrap();
+        ns.get_node(DROP).await.unwrap().unwrap()
+    }
+
+    fn cloud_task(local: &Node, props: serde_json::Value) -> Node {
+        Node {
+            content: "a task, edited elsewhere".into(),
+            version: local.version + 1,
+            modified_at: ts("2099-01-01T00:00:00Z"),
+            properties: props,
+            ..local.clone()
+        }
+    }
+
+    fn task_bucket(node: &Node) -> serde_json::Map<String, serde_json::Value> {
+        node.properties
+            .get("task")
+            .and_then(|b| b.as_object())
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    async fn apply_one(ns: &Arc<NodeService>, cloud: &Node, batched: bool) {
+        if batched {
+            let pe = Arc::new(Mutex::new(PendingEdges::default()));
+            let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
+            let page = vec![RemoteApply::NodeUpsert {
+                node: Box::new(
+                    serde_json::from_value(serde_json::json!({
+                        "id": cloud.id,
+                        "node_type": cloud.node_type,
+                        "properties": cloud.properties,
+                        "content": cloud.content,
+                        "version": cloud.version,
+                        "modified_at": cloud.modified_at.to_rfc3339(),
+                        "sync_seq": 7,
+                    }))
+                    .unwrap(),
+                ),
+            }];
+            let out = apply_node_upserts_batched(ns, &pe, &oc, &page).await;
+            assert!(!out.halted);
+        } else {
+            let applied = apply_node_upsert(ns, &cloud.id, cloud, cloud.version, None)
+                .await
+                .unwrap();
+            assert!(matches!(applied, UpsertApplied::Written(_)), "{applied:?}");
+        }
+    }
+
+    async fn a_dropped_property_is_removed(batched: bool) {
+        let (ns, _dir) = test_ns().await;
+        let local = seed_task(
+            &ns,
+            serde_json::json!({"status": "in_progress", "priority": "high"}),
+        )
+        .await;
+        assert!(task_bucket(&local).contains_key("priority"));
+        let cloud = cloud_task(&local, serde_json::json!({"task": {"status": "done"}}));
+        apply_one(&ns, &cloud, batched).await;
+        let after = ns.get_node(DROP).await.unwrap().unwrap();
+        assert_eq!(after.content, "a task, edited elsewhere");
+        let bucket = task_bucket(&after);
+        assert_eq!(bucket.get("status"), Some(&serde_json::json!("done")));
+        assert!(
+            !bucket.contains_key("priority"),
+            "the property the cloud row dropped is still here: {bucket:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_batched_pull_removes_a_property_the_cloud_row_dropped() {
+        a_dropped_property_is_removed(true).await;
+    }
+
+    #[tokio::test]
+    async fn the_single_row_pull_removes_a_property_the_cloud_row_dropped() {
+        a_dropped_property_is_removed(false).await;
+    }
+
+    async fn a_held_property_is_kept(batched: bool) {
+        let (ns, _dir) = test_ns().await;
+        let local = seed_task(
+            &ns,
+            serde_json::json!({"status": "in_progress", "priority": "high"}),
+        )
+        .await;
+        // The cloud row holds both keys (one changed).
+        let cloud = cloud_task(
+            &local,
+            serde_json::json!({"task": {"status": "done", "priority": "high"}}),
+        );
+        apply_one(&ns, &cloud, batched).await;
+        let bucket = task_bucket(&ns.get_node(DROP).await.unwrap().unwrap());
+        assert_eq!(bucket.get("status"), Some(&serde_json::json!("done")));
+        assert_eq!(bucket.get("priority"), Some(&serde_json::json!("high")));
+    }
+
+    #[tokio::test]
+    async fn the_batched_pull_keeps_properties_the_cloud_row_holds() {
+        a_held_property_is_kept(true).await;
+    }
+
+    #[tokio::test]
+    async fn the_single_row_pull_keeps_properties_the_cloud_row_holds() {
+        a_held_property_is_kept(false).await;
+    }
+
+    /// The removal is a Sync-tagged write, so the push side sees nothing to send back, and
+    /// the node afterwards fingerprints equal to the cloud row.
+    async fn a_removal_is_not_pushed_back(batched: bool) {
+        let (ns, _dir) = test_ns().await;
+        let local = seed_task(
+            &ns,
+            serde_json::json!({"status": "in_progress", "priority": "high"}),
+        )
+        .await;
+        let mut events = ns.subscribe_to_events();
+        let cloud = cloud_task(&local, serde_json::json!({"task": {"status": "done"}}));
+        apply_one(&ns, &cloud, batched).await;
+        let mut seen = 0;
+        while let Ok(envelope) = events.try_recv() {
+            seen += 1;
+            assert!(
+                nodespace_sync::echo::EchoGuard::is_own_event(
+                    envelope.metadata.source_client_id.as_deref()
+                ),
+                "an event of the pulled write is not tagged as Sync's own"
+            );
+        }
+        assert!(seen > 0, "the pull wrote nothing");
+        let after = ns.get_node(DROP).await.unwrap().unwrap();
+        assert!(!task_bucket(&after).contains_key("priority"));
+        assert!(
+            holds_cloud_content(&after, &cloud),
+            "the row still differs from the cloud row, so a sweep would push it back"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_batched_removal_is_tagged_and_converged() {
+        a_removal_is_not_pushed_back(true).await;
+    }
+
+    #[tokio::test]
+    async fn the_single_row_removal_is_tagged_and_converged() {
+        a_removal_is_not_pushed_back(false).await;
+    }
+
+    fn node_of(node_type: &str, props: serde_json::Value) -> Node {
+        Node::new_with_id(DROP.into(), node_type.into(), "x".into(), props)
+    }
+
+    #[test]
+    fn dropped_keys_skip_bookkeeping_state_and_what_the_cloud_holds_elsewhere() {
+        // `_`-prefixed keys and Sync's own state field are never the cloud's to remove.
+        let local = node_of(
+            "collection",
+            serde_json::json!({
+                "_seed": {"config_version": "a"},
+                "collection": {"owner_person_id": "p1", "note": "n", "moved": 1},
+                "other": {"label": "l"}
+            }),
+        );
+        // `moved` is held by the cloud in another bucket: unsetting it would delete that value.
+        let cloud = serde_json::json!({"collection": {}, "other": {"moved": 2}});
+        let keys = keys_dropped_by_cloud_row(&local, "collection", &cloud, true);
+        assert_eq!(keys, vec!["label".to_string(), "note".to_string()]);
+    }
+
+    #[test]
+    fn nothing_is_dropped_from_a_schema_or_by_a_cloud_row_without_properties() {
+        let schema = node_of("schema", serde_json::json!({"fields": {"a": 1}}));
+        assert!(
+            keys_dropped_by_cloud_row(&schema, "schema", &serde_json::json!({}), true).is_empty()
+        );
+        let task = node_of("task", serde_json::json!({"task": {"status": "open"}}));
+        assert!(
+            keys_dropped_by_cloud_row(&task, "task", &serde_json::Value::Null, true).is_empty()
+        );
+    }
+
+    // ---- the removal is journaled first, and fails closed ----
+
+    fn cloud_task_ahead(local: &Node, by: i64, props: serde_json::Value) -> Node {
+        Node {
+            version: local.version + by,
+            ..cloud_task(local, props)
+        }
+    }
+
+    /// A property added here and not pushed is journaled before a newer cloud row removes it.
+    async fn an_unpushed_property_is_journaled_then_removed(batched: bool, ahead_by: i64) {
+        let (ns, dir) = test_ns().await;
+        let local = seed_task(
+            &ns,
+            serde_json::json!({"status": "in_progress", "priority": "high"}),
+        )
+        .await;
+        let journal = fresh_journal(&dir);
+        let cloud = cloud_task_ahead(
+            &local,
+            ahead_by,
+            serde_json::json!({"task": {"status": "done"}}),
+        );
+        with_task_journal(journal.clone(), apply_one(&ns, &cloud, batched)).await;
+        let after = ns.get_node(DROP).await.unwrap().unwrap();
+        assert!(!task_bucket(&after).contains_key("priority"));
+        let held = journal.read_all();
+        assert_eq!(held.len(), 1, "{held:?}");
+        assert_eq!(held[0].node_id, DROP);
+        assert_eq!(
+            held[0].losing_properties.as_ref().unwrap()["task"]["priority"],
+            "high",
+            "the removed value is in the journal"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_batched_pull_journals_an_unpushed_property_before_removing_it() {
+        an_unpushed_property_is_journaled_then_removed(true, 1).await;
+    }
+
+    #[tokio::test]
+    async fn the_single_row_pull_journals_an_unpushed_property_before_removing_it() {
+        an_unpushed_property_is_journaled_then_removed(false, 1).await;
+    }
+
+    #[tokio::test]
+    async fn the_batched_pull_journals_a_removal_by_a_row_several_versions_ahead() {
+        an_unpushed_property_is_journaled_then_removed(true, 5).await;
+    }
+
+    #[tokio::test]
+    async fn the_single_row_pull_journals_a_removal_by_a_row_several_versions_ahead() {
+        an_unpushed_property_is_journaled_then_removed(false, 5).await;
+    }
+
+    /// A journal that cannot take the record: the property stays, the rest of the row lands.
+    async fn a_journal_failure_leaves_the_property_in_place(batched: bool) {
+        let (ns, dir) = test_ns().await;
+        let local = seed_task(
+            &ns,
+            serde_json::json!({"status": "in_progress", "priority": "high"}),
+        )
+        .await;
+        let cloud = cloud_task(&local, serde_json::json!({"task": {"status": "done"}}));
+        with_task_journal(broken_journal(dir.path()), apply_one(&ns, &cloud, batched)).await;
+        let after = ns.get_node(DROP).await.unwrap().unwrap();
+        let bucket = task_bucket(&after);
+        assert_eq!(bucket.get("status"), Some(&serde_json::json!("done")));
+        assert_eq!(bucket.get("priority"), Some(&serde_json::json!("high")));
+    }
+
+    #[tokio::test]
+    async fn the_batched_pull_keeps_the_property_when_the_journal_cannot_take_it() {
+        a_journal_failure_leaves_the_property_in_place(true).await;
+    }
+
+    #[tokio::test]
+    async fn the_single_row_pull_keeps_the_property_when_the_journal_cannot_take_it() {
+        a_journal_failure_leaves_the_property_in_place(false).await;
+    }
+
+    /// A row still exactly as last synced has nothing of the person's to lose: removed, no record.
+    #[tokio::test]
+    async fn a_row_held_as_synced_loses_its_property_without_a_journal_record() {
+        let (ns, dir) = test_ns().await;
+        let local = seed_task(
+            &ns,
+            serde_json::json!({"status": "in_progress", "priority": "high"}),
+        )
+        .await;
+        let base = base_of(&nodespace_sync::merge::fingerprint_of_node(&local), 1);
+        let journal = fresh_journal(&dir);
+        let cloud = cloud_task(&local, serde_json::json!({"task": {"status": "done"}}));
+        with_task_journal(journal.clone(), async {
+            apply_node_upsert(&ns, DROP, &cloud, cloud.version, Some(&base))
+                .await
+                .unwrap()
+        })
+        .await;
+        let after = ns.get_node(DROP).await.unwrap().unwrap();
+        assert!(!task_bucket(&after).contains_key("priority"));
+        assert!(journal.read_all().is_empty());
+    }
+
+    // ---- localOnly fields of a non-core type, and the chain ----
+
+    async fn local_only_type(ns: &Arc<NodeService>, ty: &str) {
+        nodespace_core::schema::handle_create_schema(
+            ns,
+            serde_json::json!({
+                "name": ty,
+                "fields": [
+                    { "name": "note", "type": "text" },
+                    { "name": "scratch", "type": "text", "localOnly": true }
+                ]
+            }),
+        )
+        .await
+        .unwrap();
+    }
+
+    async fn a_device_only_field_of_a_user_type_stays(batched: bool, ty: &str) {
+        let (ns, _dir) = test_ns().await;
+        local_only_type(&ns, ty).await;
+        nodespace_sync::local_only::remember_chain(ty, None);
+        let id = "00000000-0000-4000-8000-000000d00002";
+        ns.create_node(Node::new_with_id(
+            id.into(),
+            ty.into(),
+            "x".into(),
+            serde_json::json!({ ty: { "note": "n", "scratch": "/home/me/key" } }),
+        ))
+        .await
+        .unwrap();
+        let local = ns.get_node(id).await.unwrap().unwrap();
+        let cloud = Node {
+            content: "x, edited elsewhere".into(),
+            version: local.version + 1,
+            modified_at: ts("2099-01-01T00:00:00Z"),
+            properties: serde_json::json!({ ty: {} }),
+            ..local.clone()
+        };
+        apply_one(&ns, &cloud, batched).await;
+        let after = ns.get_node(id).await.unwrap().unwrap();
+        assert_eq!(after.content, "x, edited elsewhere");
+        let bucket = after.properties[ty].as_object().unwrap().clone();
+        assert!(
+            !bucket.contains_key("note"),
+            "the dropped synced field is removed: {bucket:?}"
+        );
+        assert_eq!(
+            bucket.get("scratch"),
+            Some(&serde_json::json!("/home/me/key")),
+            "the device-only value is kept"
+        );
+        nodespace_sync::local_only::remember_chain(ty, None);
+    }
+
+    #[tokio::test]
+    async fn the_batched_pull_keeps_a_device_only_field_of_a_user_type() {
+        a_device_only_field_of_a_user_type_stays(true, "ltype-batched").await;
+    }
+
+    #[tokio::test]
+    async fn the_single_row_pull_keeps_a_device_only_field_of_a_user_type() {
+        a_device_only_field_of_a_user_type_stays(false, "ltype-single").await;
+    }
+
+    #[test]
+    fn nothing_is_dropped_while_a_types_local_only_chain_is_unresolved() {
+        let ty = "ltype-unresolved";
+        let local = Node::new_with_id(
+            DROP.into(),
+            ty.into(),
+            "x".into(),
+            serde_json::json!({ ty: { "note": "n", "scratch": "/home/me/key" } }),
+        );
+        let cloud = serde_json::json!({ ty: {} });
+        nodespace_sync::local_only::remember_chain(ty, None);
+        // The local type's chain is not known to the row builders.
+        assert!(keys_dropped_by_cloud_row(&local, ty, &cloud, true).is_empty());
+        // The chain is known locally but the cloud type's did not resolve.
+        nodespace_sync::local_only::remember_chain(
+            ty,
+            Some(nodespace_sync::local_only::resolved_chain(
+                &[],
+                &HashMap::new(),
+                vec![ty.to_string()],
+            )),
+        );
+        assert!(keys_dropped_by_cloud_row(&local, ty, &cloud, false).is_empty());
+        // Resolved on both sides: the keys go.
+        assert_eq!(
+            keys_dropped_by_cloud_row(&local, ty, &cloud, true),
+            vec!["note".to_string(), "scratch".to_string()]
+        );
+        nodespace_sync::local_only::remember_chain(ty, None);
+    }
+
+    /// Core removes a bare name from every bucket, so a key the push strips in one bucket
+    /// (a dead person `auth_status`, `bound`) is a reason to leave the same name alone in
+    /// another bucket, or the removal would take the device-only value with it.
+    #[test]
+    fn a_name_the_push_strips_in_another_bucket_is_not_removed() {
+        let local = node_of(
+            "person",
+            serde_json::json!({
+                "person": { "auth_status": "bound", "first_name": "Ada" },
+                "other": { "auth_status": "x" }
+            }),
+        );
+        let cloud = serde_json::json!({ "person": {}, "other": {} });
+        assert_eq!(
+            keys_dropped_by_cloud_row(&local, "person", &cloud, true),
+            vec!["first_name".to_string()]
+        );
+    }
+
+    // ---- exclusions at the apply level ----
+
+    /// `_` keys (`_declares`, `_seed`) are bookkeeping: a pull never removes them, and a
+    /// seeded root (written through the batched update) loses only its dropped property.
+    #[tokio::test]
+    async fn a_seeded_root_loses_a_dropped_property_and_keeps_its_bookkeeping() {
+        let (ns, _dir) = test_ns().await;
+        let local = seed_task(
+            &ns,
+            serde_json::json!({
+                "status": "in_progress",
+                "priority": "high",
+                "_seed": {"config_version": "mine"},
+                "_declares": {"fields": []}
+            }),
+        )
+        .await;
+        let cloud = cloud_task(&local, serde_json::json!({"task": {"status": "done"}}));
+        apply_one(&ns, &cloud, false).await;
+        let after = ns.get_node(DROP).await.unwrap().unwrap();
+        assert!(!task_bucket(&after).contains_key("priority"));
+        assert_eq!(after.properties["_seed"]["config_version"], "mine");
+    }
+
+    /// The settings node and the state it holds (`sync_enabled`, `auth_status`,
+    /// `bound_tenant_*`, `db_stamp`, `db_generation`) never lose a key to a pull. The apply
+    /// paths skip the node before this point (`a_batched_replay_skips_the_settings_node_and_applies_the_rest`
+    /// and its single-row twin), and the removal names nothing for it either.
+    #[test]
+    fn nothing_is_dropped_from_the_settings_node() {
+        let mut local = node_of(
+            "database-settings",
+            serde_json::json!({ "database-settings": {
+                "sync_enabled": true, "auth_status": "bound", "bound_tenant_schema": "t",
+                "bound_tenant_collection": "c", "db_stamp": "s", "db_generation": 2 } }),
+        );
+        local.id = nodespace_sync::device_local::SETTINGS_NODE_ID.to_string();
+        let cloud = serde_json::json!({ "database-settings": {} });
+        assert!(keys_dropped_by_cloud_row(&local, &local.node_type, &cloud, true).is_empty());
     }
 }
