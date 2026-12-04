@@ -1576,6 +1576,7 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
                 poisoned: poisoned_pushes.clone(),
                 swept_memberships: Default::default(),
                 swept_mentions: Default::default(),
+                edge_retry: Default::default(),
                 settled_at_local_version: Default::default(),
                 conflicts: Some(conflicts.clone()),
                 chat_gate: chat_gate.clone(),
@@ -2058,6 +2059,11 @@ struct PushSweepContext {
     /// answered with a final refusal), so steady-state passes send nothing. An edge
     /// whose endpoint is not in the cloud yet is not settled and is offered again.
     swept_mentions: Arc<Mutex<HashSet<String>>>,
+    /// Parents whose edge push failed for a reason a new try can change (a lock timeout,
+    /// an outage). Their children's edges are sent again on the next pass even though
+    /// the nodes are synced and so no longer candidates; a parent leaves the set when
+    /// its edges land (logged) or the cloud answers with a final refusal.
+    edge_retry: Arc<Mutex<HashSet<String>>>,
     /// Node ids this connection has already settled, mapped to the LOCAL version
     /// they held at that decision — the reconcile either wrote them, yielded them
     /// to the cloud, or found nothing it could act on.
@@ -3044,7 +3050,8 @@ impl PushSweepContext {
                     .is_none_or(|settled_at| local_versions.get(id).is_some_and(|v| v > settled_at))
         });
         let skipped_settled = before_settled - unsynced.len();
-        if unsynced.is_empty() {
+        // Edges that failed on an earlier pass still wait to be sent, whatever the nodes say.
+        if unsynced.is_empty() && self.edge_retry.lock().await.is_empty() {
             if skipped_poisoned > 0 || skipped_settled > 0 {
                 debug!(
                     skipped_poisoned,
@@ -3444,7 +3451,7 @@ impl PushSweepContext {
         // cloud permanently refused, never gets a row, so its children's edges can
         // only fail and be retried for ever: leave them out. A parent that is simply
         // already in the cloud (synced earlier) is not a candidate here and stays.
-        let edge_parents: Vec<String> = {
+        let mut edge_parents: Vec<String> = {
             let poisoned = self.poisoned.lock().await;
             let st = self.sync_state.lock().await;
             edge_parents
@@ -3459,6 +3466,26 @@ impl PushSweepContext {
                 })
                 .collect()
         };
+        // Parents whose edge push failed on an earlier pass are tried again: their nodes
+        // are synced by now, so nothing above names them. One no longer held here has
+        // nothing left to send.
+        {
+            let mut retrying = self.edge_retry.lock().await;
+            let mut gone = Vec::new();
+            for parent in retrying.iter() {
+                if edge_parents.contains(parent) {
+                    continue;
+                }
+                match self.node_service.get_node(parent).await {
+                    Ok(Some(_)) => edge_parents.push(parent.clone()),
+                    Ok(None) => gone.push(parent.clone()),
+                    Err(_) => {}
+                }
+            }
+            for parent in gone {
+                retrying.remove(&parent);
+            }
+        }
         // Nodes a pull landed over local changes (a move not yet pushed) are flagged so
         // this sweep visits them; the edge pass below settles their parent edge, then
         // the flag goes. A node with no parent has no edge to settle.
@@ -3525,6 +3552,9 @@ impl PushSweepContext {
                 match r {
                     Ok(n) => {
                         edges += n;
+                        if self.edge_retry.lock().await.remove(&parent) {
+                            info!(parent = %parent, edges = n, "unsynced push sweep: edge landed after retry");
+                        }
                         if let Some(children) = pending_by_parent.get(&parent) {
                             let settled = self
                                 .cloud_parent_is(jwt, children, Some(parent.as_str()))
@@ -3538,11 +3568,13 @@ impl PushSweepContext {
                     // cannot change that. The parent's own landing pushes its edges,
                     // so this is not a reason to keep the sweep retrying.
                     Err(e) if e.downcast_ref::<FkViolation>().is_some() => {
+                        self.edge_retry.lock().await.remove(&parent);
                         warn!(parent = %parent, error = %e, "unsynced push sweep: edge push refused, the parent is not in the cloud; not retried")
                     }
                     Err(e) => {
                         retry = true;
-                        warn!(parent = %parent, error = %e, "unsynced push sweep: edge push errored")
+                        self.edge_retry.lock().await.insert(parent.clone());
+                        warn!(parent = %parent, error = %format!("{e:#}"), "unsynced push sweep: edge push errored — sent again on the next pass")
                     }
                 }
             }
@@ -6687,6 +6719,7 @@ mod tests {
             poisoned: Arc::new(Mutex::new(HashMap::new())),
             swept_memberships: Default::default(),
             swept_mentions: Default::default(),
+            edge_retry: Default::default(),
             settled_at_local_version: Default::default(),
             conflicts: None,
             chat_gate: ChatGate::by_type_only(),
@@ -9345,6 +9378,97 @@ mod tests {
         assert!(!retry, "a foreign-key refusal is not retried by the sweep");
     }
 
+    /// A lock timeout on the edge insert (PostgreSQL 55P03, answered as HTTP 500) is
+    /// retried: the next pass sends the edge again, and the log says it landed after
+    /// the retry.
+    #[tokio::test]
+    async fn push_sweep_retries_an_edge_that_hit_a_lock_timeout_and_logs_when_it_lands() {
+        #[derive(Clone, Default)]
+        struct LogBuf(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for LogBuf {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuf {
+            type Writer = LogBuf;
+            fn make_writer(&'a self) -> LogBuf {
+                self.clone()
+            }
+        }
+        crate::test_log::keep_every_callsite_enabled();
+        let logs = LogBuf::default();
+        let _guard = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_writer(logs.clone())
+                .with_ansi(false)
+                .with_max_level(tracing::Level::INFO)
+                .finish(),
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, _own) = local_node_with_edits(dir.path(), &[]).await;
+        let create =
+            |parent: Option<String>, content: &str| nodespace_core::services::CreateNodeParams {
+                id: None,
+                node_type: "text".into(),
+                content: content.into(),
+                parent_id: parent,
+                position: nodespace_core::services::InsertPositionOwned::End,
+                properties: serde_json::json!({}),
+                lifecycle_status: None,
+            };
+        let parent = ns
+            .create_node_with_parent(create(None, "parent"))
+            .await
+            .unwrap();
+        ns.create_node_with_parent(create(Some(parent.clone()), "child"))
+            .await
+            .unwrap();
+
+        let edge_posts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = edge_posts.clone();
+        let script: Arc<CloudScript> = Arc::new(move |method, path| match method {
+            "POST" if path.starts_with("/rest/v1/relationships") => {
+                if counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                    (
+                        500,
+                        r#"{"code":"55P03","message":"canceling statement due to lock timeout"}"#
+                            .to_string(),
+                    )
+                } else {
+                    (201, String::new())
+                }
+            }
+            "POST" => (201, String::new()),
+            _ => (200, "[]".to_string()),
+        });
+        let (base, _seen) = spawn_scripted_cloud(script).await;
+        let (ctx, _sync_state) =
+            scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        let cancel = CancellationToken::new();
+
+        let retry = ctx.push_unsynced_once("jwt", &cancel).await.unwrap();
+        assert!(retry, "a lock timeout asks for another pass");
+        let after_first = edge_posts.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(after_first, 1, "the edge was sent once and refused");
+
+        ctx.push_unsynced_once("jwt", &cancel).await.unwrap();
+        assert!(
+            edge_posts.load(std::sync::atomic::Ordering::SeqCst) > after_first,
+            "the retry pass sends the edge again"
+        );
+        let text = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            text.contains("landed after retry") && text.contains(&parent),
+            "the log says the edge landed after retry: {text}"
+        );
+    }
+
     /// Cloud body for a `23503` on the edge's parent endpoint.
     const FK_IN_NODE: &str = r#"{"code":"23503","details":"Key (in_node)=(x) is not present in table \"nodes\".","message":"insert or update on table \"relationships\" violates foreign key constraint \"relationships_in_node_fkey\""}"#;
 
@@ -9476,6 +9600,7 @@ mod tests {
             poisoned: Arc::new(Mutex::new(HashMap::new())),
             swept_memberships: Default::default(),
             swept_mentions: Default::default(),
+            edge_retry: Default::default(),
             settled_at_local_version: Default::default(),
             conflicts: None,
             chat_gate: ChatGate::by_type_only(),
@@ -11265,6 +11390,7 @@ mod tests {
             poisoned: Arc::new(Mutex::new(HashMap::new())),
             swept_memberships: Default::default(),
             swept_mentions: Default::default(),
+            edge_retry: Default::default(),
             settled_at_local_version: Default::default(),
             conflicts: None,
             chat_gate: ChatGate::by_type_only(),
@@ -11419,6 +11545,7 @@ mod tests {
             poisoned: Arc::new(Mutex::new(HashMap::new())),
             swept_memberships: Default::default(),
             swept_mentions: Default::default(),
+            edge_retry: Default::default(),
             settled_at_local_version: Default::default(),
             conflicts: None,
             chat_gate: ChatGate::by_type_only(),
@@ -14524,6 +14651,7 @@ mod tests {
             poisoned: Arc::new(Mutex::new(HashMap::new())),
             swept_memberships: Default::default(),
             swept_mentions: Default::default(),
+            edge_retry: Default::default(),
             settled_at_local_version: Default::default(),
             conflicts: None,
             chat_gate: ChatGate::by_type_only(),
@@ -15267,6 +15395,7 @@ mod tests {
             poisoned: Arc::new(Mutex::new(HashMap::new())),
             swept_memberships: Default::default(),
             swept_mentions: Default::default(),
+            edge_retry: Default::default(),
             settled_at_local_version: Default::default(),
             conflicts: None,
             chat_gate: ChatGate::by_type_only(),

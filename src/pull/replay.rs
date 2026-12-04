@@ -424,7 +424,12 @@ pub async fn replay_relationships_since(
             .context("replay GET relationships")?;
         let status = resp.status().as_u16();
         let headers = resp.headers().clone();
-        let body = resp.text().await.unwrap_or_default();
+        // A body that cannot be read to its end is a transport fault, not an empty
+        // batch: say so, so it is told apart from a body that does not decode.
+        let body = resp
+            .text()
+            .await
+            .context("read replay relationships batch body")?;
         if !(200..300).contains(&status) {
             return Err(http_error(
                 "PostgREST relationship replay failed",
@@ -654,6 +659,57 @@ mod tests {
             err.to_string()
                 .starts_with("PostgREST replay probe failed: HTTP 429: slow"),
             "{err}"
+        );
+    }
+
+    /// A server that answers the max-`sync_seq` probe correctly and then promises a
+    /// longer relationships body than it sends before closing the connection.
+    async fn serve_truncated_relationships() -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let resp = if req.contains("limit=1") {
+                        let body = r#"[{"sync_seq":5}]"#;
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    } else {
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 500\r\nConnection: close\r\n\r\n[{\"id\":\"a\""
+                            .to_string()
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn a_truncated_relationships_body_names_the_read_failure_not_a_decode_error() {
+        let url = serve_truncated_relationships().await;
+        let http = reqwest::Client::new();
+        let err = replay_relationships_since(&http, &url, "anon", "tenant", "jwt", Some(0))
+            .await
+            .unwrap_err();
+        let full = format!("{err:#}");
+        assert!(
+            full.contains("read replay relationships batch body"),
+            "{full}"
+        );
+        assert!(
+            !full.contains("decode replay relationships batch"),
+            "{full}"
         );
     }
 
