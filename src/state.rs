@@ -391,6 +391,14 @@ pub enum LostDeletesRefused {
     },
 }
 
+/// How long the cloud has refused the device's sign-in as expired, and what happens next.
+#[derive(Debug, Clone, Copy)]
+pub struct SignInExpiry {
+    since: Instant,
+    /// The refresh token is gone: only the person signing in again ends it.
+    needs_sign_in: bool,
+}
+
 /// A catch-up request the cloud failed to answer (a throttle, an outage, a timeout, an unreadable answer).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CloudRefusal {
@@ -542,6 +550,9 @@ pub struct SyncStateManager {
     /// The cloud answered a request with "JWT expired" since the sign-in refresh last
     /// looked. In-memory only; read by the in-session refresh.
     jwt_expired_reported: bool,
+    /// The sign-in has been refused as expired since this instant, and whether the device
+    /// can renew it itself. Cleared when a refresh succeeds. In-memory only.
+    sign_in_expiry: Option<SignInExpiry>,
     /// Generation of the failed-apply floor, bumped on EVERY recorded failure — not
     /// only one that lowers the floor. A catch-up that started before a failure was
     /// recorded may have taken its replay snapshot before that row was even
@@ -683,6 +694,7 @@ impl SyncStateManager {
             failed_live_apply_floor: None,
             cloud_refusal: None,
             jwt_expired_reported: false,
+            sign_in_expiry: None,
             failed_live_apply_generation: 0,
             chat_setting: {
                 // Unread until the cloud row is read (fail-closed): the cached value in
@@ -1316,8 +1328,59 @@ impl SyncStateManager {
     }
 
     /// Remember that the cloud refused a request because the access token expired.
-    pub fn note_jwt_expired(&mut self) {
+    /// Returns whether this starts an expiry (false when one is already recorded), so the
+    /// caller logs it once.
+    pub fn note_jwt_expired(&mut self) -> bool {
         self.jwt_expired_reported = true;
+        if self.sign_in_expiry.is_some() {
+            return false;
+        }
+        self.sign_in_expiry = Some(SignInExpiry {
+            since: Instant::now(),
+            needs_sign_in: false,
+        });
+        true
+    }
+
+    /// The expired sign-in was renewed: ends the expiry and returns how long it lasted
+    /// (`None` when none was recorded).
+    pub fn note_sign_in_renewed(&mut self) -> Option<Duration> {
+        self.sign_in_expiry.take().map(|e| e.since.elapsed())
+    }
+
+    /// The expired sign-in cannot be renewed by the device: the person must sign in again.
+    pub fn note_sign_in_needs_person(&mut self) {
+        if let Some(e) = self.sign_in_expiry.as_mut() {
+            e.needs_sign_in = true;
+        }
+    }
+
+    /// Changes this device still owes the cloud that the state tracks: deletes and
+    /// membership removals not yet sent, and events the push consumer has not handled.
+    pub fn waiting_changes(&self) -> usize {
+        self.state.pending_deletes.len()
+            + self.state.pending_member_removals.len()
+            + self
+                .intake_pending
+                .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The text for the status pill while the sign-in is refused as expired: the reason,
+    /// whether the device is renewing it, and how many changes wait. `None` when it is not.
+    pub fn sign_in_expired_summary(&self) -> Option<String> {
+        let expiry = self.sign_in_expiry?;
+        let next = if expiry.needs_sign_in {
+            "Sign in again to continue."
+        } else {
+            "This device is refreshing it."
+        };
+        let waiting = match self.waiting_changes() {
+            0 => String::new(),
+            n => format!(" {n} change(s) are waiting to be sent."),
+        };
+        Some(format!(
+            "Your sync sign-in has expired, so nothing is sent or received. {next}{waiting}"
+        ))
     }
 
     /// Whether the cloud has said the access token expired since the last
@@ -1897,6 +1960,7 @@ impl SyncStateManager {
     /// whichever exist. `None` when there is neither.
     pub fn status_notice(&self) -> Option<String> {
         let parts: Vec<String> = [
+            self.sign_in_expired_summary(),
             self.parked_fields_summary(),
             self.refused_edges_summary(),
             self.held_typed_removals_summary(),
@@ -5401,6 +5465,21 @@ mod tests {
     /// `find_unsynced_nodes` walks the local node snapshot, and a deleted node is
     /// not in it. So it has to be idempotent (a delete retried over several passes
     /// is queued once) and it has to survive the process that failed to send it.
+    #[test]
+    fn an_expired_sign_in_starts_once_ends_with_its_length_and_shows_in_the_notice() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut mgr = SyncStateManager::load(dir.path().join("state.json")).unwrap();
+        mgr.mark_pending_delete("n1");
+        assert!(mgr.sign_in_expired_summary().is_none());
+        assert!(mgr.note_jwt_expired());
+        assert!(!mgr.note_jwt_expired(), "already recorded");
+        let notice = mgr.status_notice().unwrap();
+        assert!(notice.contains("1 change(s) are waiting"), "{notice}");
+        assert!(mgr.note_sign_in_renewed().is_some());
+        assert!(mgr.note_sign_in_renewed().is_none());
+        assert!(mgr.status_notice().is_none());
+    }
+
     #[test]
     fn pending_deletes_are_deduped_cleared_and_persisted() {
         let dir = tempfile::tempdir().unwrap();

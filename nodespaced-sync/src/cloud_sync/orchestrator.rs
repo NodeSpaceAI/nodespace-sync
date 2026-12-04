@@ -559,6 +559,11 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
                 // The rotated refresh token was saved by the refresh itself.
                 Ok(RefreshOutcome::Refreshed | RefreshOutcome::Skipped) => {}
                 Ok(RefreshOutcome::ReauthRequired) => {
+                    {
+                        let mut st = handles.sync_state.lock().await;
+                        st.take_jwt_expired();
+                        st.note_sign_in_needs_person();
+                    }
                     awaiting_sign_in =
                         end_rejected_session(&handles, &config, &status_tx, &cancel).await;
                     wait_or_cancel(&cancel, backoff).await;
@@ -3267,8 +3272,9 @@ impl PushSweepContext {
                     }
                     Err(e) => {
                         retry = true;
-                        warn!(node = %id, error = %e, "unsynced push sweep: node push errored — retry next sweep");
-                        super::note_if_jwt_expired(&self.sync_state, &format!("{e:#}")).await;
+                        if !super::note_if_jwt_expired(&self.sync_state, &format!("{e:#}")).await {
+                            warn!(node = %id, error = %e, "unsynced push sweep: node push errored — retry next sweep");
+                        }
                     }
                 }
             }
@@ -5925,6 +5931,7 @@ async fn run_in_session_token_refresh(
             Ok(RefreshOutcome::Refreshed) => {
                 // A refusal seen while this refresh ran was of the token it replaced.
                 handles.sync_state.lock().await.take_jwt_expired();
+                super::note_sign_in_renewed(&handles.sync_state).await;
                 // The rotated refresh token was saved by the refresh itself.
                 match handles.current_token().await {
                     Some(entry) => {
@@ -5952,7 +5959,11 @@ async fn run_in_session_token_refresh(
             // session as expired. Nothing awaits between the stop and the return: the
             // answer is in place before the loop's teardown aborts this task.
             Ok(RefreshOutcome::ReauthRequired) => {
-                handles.sync_state.lock().await.take_jwt_expired();
+                {
+                    let mut st = handles.sync_state.lock().await;
+                    st.take_jwt_expired();
+                    st.note_sign_in_needs_person();
+                }
                 warn!(
                     "in-session refresh: session can no longer be refreshed (refresh token \
                      dead or absent) — stopping the live session"

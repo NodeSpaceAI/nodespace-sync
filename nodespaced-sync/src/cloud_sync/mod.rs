@@ -950,10 +950,32 @@ pub struct OrchestratorHandles {
 
 /// Record on `sync_state` that the cloud refused a request because the access token
 /// expired, when `failure` (a rendered error) says so. The in-session refresh reads
-/// the record and refreshes once.
-pub(crate) async fn note_if_jwt_expired(sync_state: &Mutex<SyncStateManager>, failure: &str) {
-    if nodespace_sync::auth::says_jwt_expired(failure) {
-        sync_state.lock().await.note_jwt_expired();
+/// the record and refreshes once. The expiry is logged once, when it starts; returns
+/// whether `failure` was one, so the caller does not repeat the refusal in the log.
+pub(crate) async fn note_if_jwt_expired(
+    sync_state: &Mutex<SyncStateManager>,
+    failure: &str,
+) -> bool {
+    if !nodespace_sync::auth::says_jwt_expired(failure) {
+        return false;
+    }
+    if sync_state.lock().await.note_jwt_expired() {
+        tracing::warn!(
+            "sign-in expired: the cloud refused a request (HTTP 401, JWT expired); nothing is \
+             sent or received until the sign-in is refreshed. Not repeated until it recovers"
+        );
+    }
+    true
+}
+
+/// The refresh renewed the sign-in: ends the recorded expiry and logs, once, how long it
+/// lasted.
+pub(crate) async fn note_sign_in_renewed(sync_state: &Mutex<SyncStateManager>) {
+    if let Some(lasted) = sync_state.lock().await.note_sign_in_renewed() {
+        tracing::info!(
+            lasted_secs = lasted.as_secs(),
+            "sign-in expired earlier and has been refreshed"
+        );
     }
 }
 
@@ -2484,5 +2506,91 @@ mod tests {
             "{message}"
         );
         assert!(message.contains("SSH"), "{message}");
+    }
+
+    /// Log lines captured from the thread running the test.
+    #[derive(Clone, Default)]
+    struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Captured {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Captured {
+        type Writer = Captured;
+        fn make_writer(&'a self) -> Captured {
+            self.clone()
+        }
+    }
+
+    /// A device whose access token expired: the status says so and that it is refreshing,
+    /// with the count of waiting changes; the log has one line when the expiry starts and
+    /// one when it ends, with how long it lasted, however many requests were refused in
+    /// between; recovery resets it so a later expiry is logged again.
+    #[tokio::test]
+    async fn an_expired_sign_in_is_in_the_status_and_logged_once_each_way() {
+        let refusal = r#"the cloud refused the preference (HTTP 401): {"code":"PGRST303","message":"JWT expired"}"#;
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = SyncStateManager::load(dir.path().join("state.json")).unwrap();
+        st.mark_pending_delete("a");
+        st.mark_pending_delete("b");
+        let state = Mutex::new(st);
+
+        // Scoped subscribers of tests running in parallel can make a callsite miss a line,
+        // so a run whose log came out short is repeated (the state checks never are).
+        let mut text = String::new();
+        for _ in 0..5 {
+            let log = Captured::default();
+            let _guard = tracing::subscriber::set_default(
+                tracing_subscriber::fmt()
+                    .with_writer(log.clone())
+                    .with_ansi(false)
+                    .finish(),
+            );
+            tracing::callsite::rebuild_interest_cache();
+            for _ in 0..50 {
+                assert!(note_if_jwt_expired(&state, refusal).await);
+            }
+            assert!(!note_if_jwt_expired(&state, "HTTP 503: unavailable").await);
+            let notice = state.lock().await.status_notice().unwrap();
+            assert!(notice.contains("sign-in has expired"), "{notice}");
+            assert!(notice.contains("refreshing"), "{notice}");
+            assert!(notice.contains("2 change(s) are waiting"), "{notice}");
+
+            note_sign_in_renewed(&state).await;
+            note_sign_in_renewed(&state).await;
+            assert!(state.lock().await.status_notice().is_none());
+            assert!(note_if_jwt_expired(&state, refusal).await, "logged again");
+            note_sign_in_renewed(&state).await;
+
+            text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+            if text.matches("sign-in expired").count() == 4 {
+                break;
+            }
+        }
+        let started = text.matches("sign-in expired: the cloud refused").count();
+        let ended = text
+            .matches("sign-in expired earlier and has been refreshed")
+            .count();
+        assert_eq!((started, ended), (2, 2), "{text}");
+        assert!(text.contains("lasted_secs=0"), "{text}");
+    }
+
+    /// When the refresh token is gone too, the status asks the person to sign in again.
+    #[tokio::test]
+    async fn an_expired_sign_in_that_cannot_refresh_asks_for_a_new_sign_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Mutex::new(SyncStateManager::load(dir.path().join("state.json")).unwrap());
+        note_if_jwt_expired(&state, "HTTP 401: PGRST303").await;
+        state.lock().await.note_sign_in_needs_person();
+        let notice = state.lock().await.status_notice().unwrap();
+        assert!(notice.contains("Sign in again"), "{notice}");
+        assert!(!notice.contains("refreshing"), "{notice}");
     }
 }

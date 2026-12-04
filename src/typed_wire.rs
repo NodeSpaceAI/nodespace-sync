@@ -75,6 +75,8 @@ struct Inner {
     answered_at: Mutex<Option<Instant>>,
     /// When a probe was last made because a write found the answer stale ([`REPROBE_GAP`]).
     last_reprobe: Mutex<Option<Instant>>,
+    /// The last probe was refused because the access token expired; cleared by any answer.
+    sign_in_expired: AtomicBool,
     /// Held while a writer asks the workspace again, so writers that find the answer stale
     /// at the same moment wait for that one answer instead of failing or asking too.
     probe_turn: tokio::sync::Mutex<()>,
@@ -87,6 +89,7 @@ impl Default for Inner {
             notice_given: AtomicBool::new(false),
             answered_at: Mutex::new(None),
             last_reprobe: Mutex::new(None),
+            sign_in_expired: AtomicBool::new(false),
             probe_turn: tokio::sync::Mutex::new(()),
         }
     }
@@ -112,7 +115,13 @@ impl TypedWire {
         self.0.level.load(Ordering::SeqCst)
     }
 
+    /// Did the last probe fail because the cloud said the access token expired?
+    pub fn sign_in_expired(&self) -> bool {
+        self.0.sign_in_expired.load(Ordering::SeqCst)
+    }
+
     pub fn set_level(&self, level: i64) {
+        self.0.sign_in_expired.store(false, Ordering::SeqCst);
         self.0.level.store(level, Ordering::SeqCst);
         if let Ok(mut at) = self.0.answered_at.lock() {
             *at = Some(Instant::now());
@@ -199,6 +208,9 @@ impl TypedWire {
                 self.log_behind(schema, None);
             }
             Probe::Unreachable(why) => {
+                self.0
+                    .sign_in_expired
+                    .store(crate::auth::says_jwt_expired(why), Ordering::SeqCst);
                 debug!(schema, error = %why, "typed-wire probe: the workspace could not be asked; keeping the last answer");
             }
         }

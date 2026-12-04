@@ -672,6 +672,8 @@ impl std::error::Error for ChatAwaitingTypedWorkspace {}
 pub struct WorkspaceNotUpgraded {
     /// The level the workspace last answered; `None` when it could not be asked.
     pub level: Option<i64>,
+    /// It could not be asked because the cloud refused the access token as expired.
+    pub sign_in_expired: bool,
 }
 
 impl std::fmt::Display for WorkspaceNotUpgraded {
@@ -680,6 +682,13 @@ impl std::fmt::Display for WorkspaceNotUpgraded {
             Some(_) => write!(
                 f,
                 "This workspace has not been upgraded for this version of Sync"
+            ),
+            // The wording carries the status and code so the expiry is recognised from the
+            // rendered error wherever it is logged (see `auth::says_jwt_expired`).
+            None if self.sign_in_expired => write!(
+                f,
+                "This device's sign-in has expired (HTTP 401, JWT expired), so this workspace's \
+                 version could not be checked and nothing is written to it for now"
             ),
             None => write!(
                 f,
@@ -926,6 +935,7 @@ impl PostgrestWriter {
             Standing::Upgraded => Some(Ok(())),
             Standing::Behind(level) => Some(Err(anyhow::Error::new(WorkspaceNotUpgraded {
                 level: Some(level),
+                sign_in_expired: false,
             }))),
             Standing::Unknown => None,
         };
@@ -939,7 +949,10 @@ impl PostgrestWriter {
             return decided;
         }
         if !wire.claim_reprobe() {
-            return Err(anyhow::Error::new(WorkspaceNotUpgraded { level: None }));
+            return Err(anyhow::Error::new(WorkspaceNotUpgraded {
+                level: None,
+                sign_in_expired: wire.sign_in_expired(),
+            }));
         }
         let probe = crate::typed_wire::probe(
             &self.config.base_url,
@@ -949,8 +962,12 @@ impl PostgrestWriter {
         )
         .await;
         wire.record(&probe, &self.config.schema);
-        decide(wire.standing_at(required))
-            .unwrap_or_else(|| Err(anyhow::Error::new(WorkspaceNotUpgraded { level: None })))
+        decide(wire.standing_at(required)).unwrap_or_else(|| {
+            Err(anyhow::Error::new(WorkspaceNotUpgraded {
+                level: None,
+                sign_in_expired: wire.sign_in_expired(),
+            }))
+        })
     }
 
     /// `row` with the definitions its custom values depend on (see [`crate::declarations`])
@@ -5825,6 +5842,33 @@ mod tests {
                 "{label}: something other than the probe was sent: {not_probes:?}"
             );
         }
+    }
+
+    /// A device on an expired token cannot ask the workspace its version: the refusal
+    /// names the expired sign-in (not just "could not be checked"), is recognised as one
+    /// wherever it is logged, and a later answer clears the reason.
+    #[tokio::test]
+    async fn a_write_on_an_expired_token_says_the_sign_in_expired() {
+        use crate::push::test_server;
+        let script: Arc<test_server::Script> = Arc::new(|_, path| match path {
+            "/rest/v1/rpc/typed_wire_level" => (
+                401,
+                r#"{"code":"PGRST303","details":null,"hint":null,"message":"JWT expired"}"#
+                    .to_string(),
+            ),
+            _ => (500, format!("unexpected request: {path}")),
+        });
+        let (base, _seen, _requests) = test_server::spawn_recording(script).await;
+        let writer = writer_unanswered(base);
+        let err = writer
+            .ensure_member_of("jwt", "n1", "c1", None)
+            .await
+            .expect_err("an expired token is refused");
+        let refusal = err.downcast_ref::<WorkspaceNotUpgraded>().unwrap();
+        assert!(refusal.sign_in_expired);
+        let text = format!("{err:#}");
+        assert!(text.contains("sign-in has expired"), "{text}");
+        assert!(crate::auth::says_jwt_expired(&text), "{text}");
     }
 
     fn writer_unanswered(base: String) -> PostgrestWriter {
