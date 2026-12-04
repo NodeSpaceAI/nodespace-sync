@@ -948,6 +948,15 @@ pub struct OrchestratorHandles {
     pub service_source: Option<ServiceSource>,
 }
 
+/// Record on `sync_state` that the cloud refused a request because the access token
+/// expired, when `failure` (a rendered error) says so. The in-session refresh reads
+/// the record and refreshes once.
+pub(crate) async fn note_if_jwt_expired(sync_state: &Mutex<SyncStateManager>, failure: &str) {
+    if nodespace_sync::auth::says_jwt_expired(failure) {
+        sync_state.lock().await.note_jwt_expired();
+    }
+}
+
 impl OrchestratorHandles {
     /// Run the session on whichever `NodeService` `db_id` is served by (see
     /// [`ServiceSource`]).
@@ -976,6 +985,40 @@ impl OrchestratorHandles {
         &self,
         user_id: &str,
     ) -> Option<Result<RefreshOutcome, anyhow::Error>> {
+        let config = self.refresh_config(user_id)?;
+        Some(
+            refresh_if_due(
+                &self.token_store,
+                &self.refresh_lock,
+                &self.auth_state_tx,
+                &config,
+            )
+            .await,
+        )
+    }
+
+    /// Refresh now, even when the wall clock says the token is not due: the cloud
+    /// answered a request with "JWT expired". Same handle trio and lock as
+    /// [`Self::refresh_if_due`], so it never races the rotating refresh token.
+    pub async fn refresh_now(
+        &self,
+        user_id: &str,
+    ) -> Option<Result<RefreshOutcome, anyhow::Error>> {
+        let config = self.refresh_config(user_id)?;
+        Some(
+            crate::auth::refresh::refresh_now(
+                &self.token_store,
+                &self.refresh_lock,
+                &self.auth_state_tx,
+                &config,
+            )
+            .await,
+        )
+    }
+
+    /// The refresh settings for `user_id`, or `None` when the Supabase URL or anon key
+    /// is not configured.
+    fn refresh_config(&self, user_id: &str) -> Option<RefreshConfig> {
         if self.supabase_url.is_empty() || self.anon_key.is_empty() {
             return None;
         }
@@ -1002,15 +1045,7 @@ impl OrchestratorHandles {
                     }
                 }));
         }
-        Some(
-            refresh_if_due(
-                &self.token_store,
-                &self.refresh_lock,
-                &self.auth_state_tx,
-                &config,
-            )
-            .await,
-        )
+        Some(config)
     }
 
     /// Persist the current session — the rotating refresh token — to this

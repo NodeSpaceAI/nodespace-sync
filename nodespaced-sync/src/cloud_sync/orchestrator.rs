@@ -2291,6 +2291,7 @@ impl PushSweepContext {
             Err(e) => {
                 retry = true;
                 warn!(error = %e, "unsynced push sweep ({what}) errored — node/edge sync unaffected");
+                super::note_if_jwt_expired(&self.sync_state, &format!("{e:#}")).await;
             }
         }
         // Removals made while one side was offline, BEFORE the membership sweep below:
@@ -3266,7 +3267,8 @@ impl PushSweepContext {
                     }
                     Err(e) => {
                         retry = true;
-                        warn!(node = %id, error = %e, "unsynced push sweep: node push errored — retry next sweep")
+                        warn!(node = %id, error = %e, "unsynced push sweep: node push errored — retry next sweep");
+                        super::note_if_jwt_expired(&self.sync_state, &format!("{e:#}")).await;
                     }
                 }
             }
@@ -5682,6 +5684,14 @@ const WAKE_BEFORE_EXPIRY: ChronoDuration =
 /// Never sleep less than this — guards against a busy loop on an already-expired
 /// or oddly short token.
 const IN_SESSION_MIN_SLEEP: Duration = Duration::from_secs(30);
+/// How often the wait for the next refresh looks at the wall clock again. The wait is
+/// timed on tokio's clock, which does not count the time a Mac spends asleep, so a
+/// token that expired during a sleep is noticed at the next look, not after the
+/// whole scheduled wait.
+const WALL_CLOCK_CHECK_INTERVAL: Duration = Duration::from_secs(30);
+/// Fewest seconds between two refreshes forced by the cloud saying the token expired:
+/// a token the cloud keeps refusing gets one refresh per period, not a refresh loop.
+const FORCED_REFRESH_MIN_SPACING: Duration = Duration::from_secs(120);
 /// Back-off after a transient/debounced refresh failure before retrying.
 const IN_SESSION_ERR_RETRY: Duration = Duration::from_secs(30);
 /// Ceiling on a gate-directed wait (matches the refresh `Retry-After` cap).
@@ -5745,14 +5755,44 @@ enum InSessionRefreshEnd {
     Rejected,
 }
 
+/// Whether the refresh is owed now by something other than the schedule: the wall clock
+/// puts the token inside the refresh window (a wake from sleep), or the cloud refused a
+/// request as expired and no forced refresh went out in the last
+/// [`FORCED_REFRESH_MIN_SPACING`].
+async fn refresh_owed_now(
+    handles: &OrchestratorHandles,
+    last_forced: Option<tokio::time::Instant>,
+) -> bool {
+    if let Some(entry) = handles.current_token().await {
+        if entry.expires_at - WAKE_BEFORE_EXPIRY <= Utc::now() {
+            return true;
+        }
+    }
+    forced_refresh_owed(handles, last_forced).await
+}
+
+/// Whether the cloud has refused a request as expired and the spacing since the last
+/// forced refresh allows another.
+async fn forced_refresh_owed(
+    handles: &OrchestratorHandles,
+    last_forced: Option<tokio::time::Instant>,
+) -> bool {
+    last_forced.is_none_or(|t| t.elapsed() >= FORCED_REFRESH_MIN_SPACING)
+        && handles.sync_state.lock().await.jwt_expired_reported()
+}
+
 /// Wait `dur` for the next refresh, unless the session is cancelled or the token store is
-/// emptied first. `None` when the time came; otherwise how the in-session refresh ends.
+/// emptied first. With `watch_clock`, the wall clock is looked at every
+/// [`WALL_CLOCK_CHECK_INTERVAL`] and the wait ends as soon as [`refresh_owed_now`].
+/// `None` when the time came; otherwise how the in-session refresh ends.
 async fn wait_for_the_refresh(
     handles: &OrchestratorHandles,
     token_tx: &watch::Sender<String>,
     cancel: &CancellationToken,
     stop_session: &CancellationToken,
     dur: Duration,
+    last_forced: Option<tokio::time::Instant>,
+    watch_clock: bool,
 ) -> Option<InSessionRefreshEnd> {
     let due = tokio::time::Instant::now() + dur;
     loop {
@@ -5762,9 +5802,20 @@ async fn wait_for_the_refresh(
         if handles.current_token().await.is_none() {
             return Some(stop_signed_out_session(stop_session));
         }
+        let next_look = if watch_clock {
+            due.min(tokio::time::Instant::now() + WALL_CLOCK_CHECK_INTERVAL)
+        } else {
+            due
+        };
         tokio::select! {
             _ = cancel.cancelled() => return Some(InSessionRefreshEnd::Stopped),
-            _ = tokio::time::sleep_until(due) => return None,
+            _ = tokio::time::sleep_until(next_look) => {
+                if tokio::time::Instant::now() >= due
+                    || (watch_clock && refresh_owed_now(handles, last_forced).await)
+                {
+                    return None;
+                }
+            }
             _ = store_changed => {
                 // A token rotated outside this task (a `TriggerSync` refresh) must
                 // reach the live bus now: the refresh below would find it not due and
@@ -5827,6 +5878,7 @@ async fn run_in_session_token_refresh(
     // pass retries straight away instead of also sleeping the (30s-floored)
     // expiry schedule on top of a `Retry-After`.
     let mut retry_now = false;
+    let mut last_forced: Option<tokio::time::Instant> = None;
     loop {
         // Sleep until shortly before the current token expires.
         let sleep_dur = match handles.current_token().await {
@@ -5835,13 +5887,32 @@ async fn run_in_session_token_refresh(
             None => return stop_signed_out_session(&stop_session),
         };
         retry_now = false;
-        if let Some(end) =
-            wait_for_the_refresh(&handles, &token_tx, &cancel, &stop_session, sleep_dur).await
+        if let Some(end) = wait_for_the_refresh(
+            &handles,
+            &token_tx,
+            &cancel,
+            &stop_session,
+            sleep_dur,
+            last_forced,
+            true,
+        )
+        .await
         {
             return end;
         }
 
-        let Some(result) = handles.refresh_if_due(&user_id).await else {
+        // The cloud refused a request as expired: refresh now, once, whatever the wall
+        // clock says (it may be skewed), through the same gate as the scheduled refresh.
+        let forced = forced_refresh_owed(&handles, last_forced).await;
+        let attempt = if forced {
+            last_forced = Some(tokio::time::Instant::now());
+            handles.sync_state.lock().await.take_jwt_expired();
+            warn!("in-session refresh: the cloud said the access token expired — refreshing now");
+            handles.refresh_now(&user_id).await
+        } else {
+            handles.refresh_if_due(&user_id).await
+        };
+        let Some(result) = attempt else {
             // No Supabase URL or anon key configured — a real Sync config never hits
             // this. Nothing to refresh against, so the access token will expire; log
             // clearly rather than spin the outer loop on silent 401s.
@@ -5853,6 +5924,8 @@ async fn run_in_session_token_refresh(
         };
         match result {
             Ok(RefreshOutcome::Refreshed) => {
+                // A refusal seen while this refresh ran was of the token it replaced.
+                handles.sync_state.lock().await.take_jwt_expired();
                 // The rotated refresh token was saved by the refresh itself.
                 match handles.current_token().await {
                     Some(entry) => {
@@ -5887,14 +5960,27 @@ async fn run_in_session_token_refresh(
                 stop_session.cancel();
                 return InSessionRefreshEnd::Rejected;
             }
-            Err(_) => {
+            Err(e) => {
                 // Transient / debounced. Wait out the gate's retry-at, which
                 // carries a throttled Worker's `Retry-After`; fall back to the
                 // fixed backoff when no delay is recorded.
                 let retry_at = handles.refresh_lock.lock().await.retry_at();
                 let wait = in_session_error_retry_delay(retry_at, Utc::now());
-                if let Some(end) =
-                    wait_for_the_refresh(&handles, &token_tx, &cancel, &stop_session, wait).await
+                warn!(
+                    error = %e,
+                    retry_in_secs = wait.as_secs(),
+                    "in-session refresh: the refresh failed — will try again"
+                );
+                if let Some(end) = wait_for_the_refresh(
+                    &handles,
+                    &token_tx,
+                    &cancel,
+                    &stop_session,
+                    wait,
+                    last_forced,
+                    false,
+                )
+                .await
                 {
                     return end;
                 }
@@ -16323,6 +16409,101 @@ mod tests {
             cancel.cancel();
             assert_eq!(task.await.unwrap(), InSessionRefreshEnd::Stopped, "{case}");
         }
+    }
+
+    /// The Mac sleeps past the token's expiry: tokio's clock stands still while the wall
+    /// clock jumps, so a wait worked out once from the wall clock would run on for most of
+    /// an hour. The wall clock moves here by giving the store a token whose expiry is
+    /// already past, while the timer only advances by half a minute; the refresh must
+    /// go out at the next look at the wall clock.
+    #[tokio::test]
+    async fn a_token_that_expired_while_the_timer_stood_still_is_refreshed_within_a_tick() {
+        let auth = crate::auth::fake_worker::FakeWorker::start().await;
+        let (handles, _dir) = live_session_handles(&auth.url).await;
+        let entry = |expires_in: i64| TokenEntry {
+            access_token: "jwt".into(),
+            refresh_token: Some("rt-live".into()),
+            expires_at: Utc::now() + ChronoDuration::seconds(expires_in),
+        };
+        handles.token_store.set(entry(3600)).await;
+        let (token_tx, _rx) = watch::channel(String::new());
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(run_in_session_token_refresh(
+            handles.clone(),
+            "u1".into(),
+            token_tx,
+            cancel.clone(),
+            CancellationToken::new(),
+        ));
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        handles.token_store.set(entry(-3600)).await;
+        skip_to_the_in_session_refresh().await;
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while auth.refresh_requests().is_empty() {
+            assert!(
+                Instant::now() < deadline,
+                "an expired token is refreshed at the next look at the wall clock"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        cancel.cancel();
+        assert_eq!(task.await.unwrap(), InSessionRefreshEnd::Stopped);
+    }
+
+    /// The cloud answers "JWT expired" for a token the wall clock still calls fresh (a
+    /// skewed clock): the session refreshes once, at the next look, and a cloud that
+    /// keeps saying so does not start a refresh loop.
+    #[tokio::test]
+    async fn a_cloud_answer_that_the_token_expired_refreshes_once_and_never_loops() {
+        let auth = crate::auth::fake_worker::FakeWorker::start().await;
+        let (handles, _dir) = live_session_handles(&auth.url).await;
+        handles
+            .token_store
+            .set(TokenEntry {
+                access_token: "jwt".into(),
+                refresh_token: Some("rt-live".into()),
+                expires_at: Utc::now() + ChronoDuration::seconds(3600),
+            })
+            .await;
+        let (token_tx, _rx) = watch::channel(String::new());
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(run_in_session_token_refresh(
+            handles.clone(),
+            "u1".into(),
+            token_tx,
+            cancel.clone(),
+            CancellationToken::new(),
+        ));
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        skip_to_the_in_session_refresh().await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            auth.refresh_requests().is_empty(),
+            "a fresh token is not refreshed without the cloud saying so"
+        );
+
+        handles.sync_state.lock().await.note_jwt_expired();
+        skip_to_the_in_session_refresh().await;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while auth.refresh_requests().is_empty() {
+            assert!(Instant::now() < deadline, "the refusal makes a refresh");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // The cloud refuses the new token as well, again and again.
+        for _ in 0..3 {
+            handles.sync_state.lock().await.note_jwt_expired();
+            skip_to_the_in_session_refresh().await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        assert_eq!(auth.refresh_requests().len(), 1, "no refresh loop");
+        cancel.cancel();
+        assert_eq!(task.await.unwrap(), InSessionRefreshEnd::Stopped);
     }
 
     #[tokio::test]
