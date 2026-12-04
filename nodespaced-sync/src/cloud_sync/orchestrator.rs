@@ -5906,7 +5906,6 @@ async fn run_in_session_token_refresh(
         let forced = forced_refresh_owed(&handles, last_forced).await;
         let attempt = if forced {
             last_forced = Some(tokio::time::Instant::now());
-            handles.sync_state.lock().await.take_jwt_expired();
             warn!("in-session refresh: the cloud said the access token expired — refreshing now");
             handles.refresh_now(&user_id).await
         } else {
@@ -5953,6 +5952,7 @@ async fn run_in_session_token_refresh(
             // session as expired. Nothing awaits between the stop and the return: the
             // answer is in place before the loop's teardown aborts this task.
             Ok(RefreshOutcome::ReauthRequired) => {
+                handles.sync_state.lock().await.take_jwt_expired();
                 warn!(
                     "in-session refresh: session can no longer be refreshed (refresh token \
                      dead or absent) — stopping the live session"
@@ -16409,6 +16409,40 @@ mod tests {
             cancel.cancel();
             assert_eq!(task.await.unwrap(), InSessionRefreshEnd::Stopped, "{case}");
         }
+    }
+
+    /// The cloud's "JWT expired" is kept while the forced refresh fails transiently, so the
+    /// refresh is tried again; it is dropped once a refresh succeeds.
+    #[tokio::test]
+    async fn the_recorded_expiry_survives_a_failed_forced_refresh() {
+        let auth = crate::auth::fake_worker::FakeWorker::start().await;
+        auth.set_refresh_response("503 Service Unavailable", "{}");
+        let (handles, _dir) = live_session_handles(&auth.url).await;
+        let (token_tx, _rx) = watch::channel(String::new());
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(run_in_session_token_refresh(
+            handles.clone(),
+            "u1".into(),
+            token_tx,
+            cancel.clone(),
+            CancellationToken::new(),
+        ));
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        handles.sync_state.lock().await.note_jwt_expired();
+        skip_to_the_in_session_refresh().await;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while handles.refresh_lock.lock().await.retry_at().is_none() {
+            assert!(Instant::now() < deadline, "the forced refresh is attempted");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            handles.sync_state.lock().await.jwt_expired_reported(),
+            "a refresh that failed does not drop the recorded refusal"
+        );
+        cancel.cancel();
+        assert_eq!(task.await.unwrap(), InSessionRefreshEnd::Stopped);
     }
 
     /// The Mac sleeps past the token's expiry: tokio's clock stands still while the wall

@@ -15,12 +15,11 @@ pub mod supabase;
 pub mod refresh;
 
 /// Does this failure text say the cloud refused the request because the access token
-/// expired (HTTP 401 with PostgREST's `PGRST301` / `PGRST303` or its "JWT expired"
-/// message)? Matched on the rendered error chain: the request layers carry the status
+/// expired (HTTP 401 with PostgREST's `PGRST303` or its "JWT expired" message; `PGRST301`
+/// is a token that is invalid for another reason and does not count)? Matched on the rendered error chain: the request layers carry the status
 /// and body in their messages, not in a typed error.
 pub fn says_jwt_expired(text: &str) -> bool {
-    text.contains("401")
-        && (text.contains("JWT expired") || text.contains("PGRST303") || text.contains("PGRST301"))
+    text.contains("HTTP 401") && (text.contains("JWT expired") || text.contains("PGRST303"))
 }
 
 #[cfg(test)]
@@ -37,5 +36,10 @@ mod expired_tests {
         assert!(!says_jwt_expired(r#"HTTP 403: {"code":"42501"}"#));
         assert!(!says_jwt_expired("HTTP 401: invalid API key"));
         assert!(!says_jwt_expired(r#"HTTP 503: {"message":"JWT expired"}"#));
+        // A token that is invalid for another reason, and a 401 that is not about a token.
+        assert!(!says_jwt_expired(
+            r#"HTTP 401: {"code":"PGRST301","message":"JWSError"}"#
+        ));
+        assert!(!says_jwt_expired("request 4010 failed: HTTP 503"));
     }
 }
