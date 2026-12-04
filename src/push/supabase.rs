@@ -1101,7 +1101,9 @@ async fn drain_pending_deletes_collecting(
                 );
             }
             Err(e) => {
-                warn!(node_id, error = %e, "pending delete retry failed — the outbox keeps it for the next drain");
+                if !crate::auth::is_repeat_of_open_expiry(&format!("{e:#}")) {
+                    warn!(node_id, error = %e, "pending delete retry failed — the outbox keeps it for the next drain");
+                }
                 break;
             }
         }
@@ -2323,7 +2325,9 @@ where
                 }
                 if let Err(e) = self.handle_event(env).await {
                     self.note_push_failed();
-                    error!(error = %e, "supabase push: event handler errored");
+                    if !crate::auth::is_repeat_of_open_expiry(&format!("{e:#}")) {
+                        error!(error = %e, "supabase push: event handler errored");
+                    }
                 }
             }
         }

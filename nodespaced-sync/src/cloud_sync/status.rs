@@ -97,7 +97,9 @@ pub async fn check_workspace_status(config: &SyncConfig, jwt: &str) -> Workspace
             Some(MembershipStatus::Unknown(_)) | None => WorkspaceStatus::Unverified,
         },
         Err(e) => {
-            warn!(error = %e, "workspace status: my_tenant_memberships failed — treating as an outage");
+            if !nodespace_sync::auth::is_repeat_of_open_expiry(&format!("{e:#}")) {
+                warn!(error = %e, "workspace status: my_tenant_memberships failed — treating as an outage");
+            }
             WorkspaceStatus::Unverified
         }
     }

@@ -22,6 +22,114 @@ pub fn says_jwt_expired(text: &str) -> bool {
     text.contains("HTTP 401") && (text.contains("JWT expired") || text.contains("PGRST303"))
 }
 
+/// How often a sign-in that stays expired is summarised in the log instead of repeating
+/// the refusal on every cycle.
+pub const REFUSAL_SUMMARY_EVERY: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// Counts the refusals that repeat while a sign-in expiry is open, so the log carries one
+/// summary per [`REFUSAL_SUMMARY_EVERY`] rather than one line per refusal.
+#[derive(Debug)]
+pub struct RefusalSummary {
+    open: bool,
+    count: u64,
+    window_start: Option<std::time::Instant>,
+}
+
+/// One summary: how many refusals arrived in the window that just ended.
+#[derive(Debug, PartialEq, Eq)]
+pub struct RefusalSummaryLine {
+    pub count: u64,
+    pub window: std::time::Duration,
+}
+
+impl RefusalSummary {
+    pub const fn new() -> Self {
+        Self {
+            open: false,
+            count: 0,
+            window_start: None,
+        }
+    }
+
+    /// An expiry started: repeats are counted from now.
+    pub fn begin(&mut self) {
+        *self = Self::new();
+        self.open = true;
+    }
+
+    /// The expiry ended: nothing is counted or hidden until the next one.
+    pub fn end(&mut self) {
+        *self = Self::new();
+    }
+
+    /// Whether a refusal at `now` is a repeat inside an open expiry (the caller then
+    /// skips its own warning), and the summary line due, if any.
+    pub fn record(&mut self, now: std::time::Instant) -> (bool, Option<RefusalSummaryLine>) {
+        if !self.open {
+            return (false, None);
+        }
+        self.count += 1;
+        let start = *self.window_start.get_or_insert(now);
+        let window = now.saturating_duration_since(start);
+        if window < REFUSAL_SUMMARY_EVERY {
+            return (true, None);
+        }
+        let line = RefusalSummaryLine {
+            count: self.count,
+            window,
+        };
+        self.count = 0;
+        self.window_start = Some(now);
+        (true, Some(line))
+    }
+}
+
+impl Default for RefusalSummary {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+static SIGNED_OUT_REFUSALS: std::sync::Mutex<RefusalSummary> =
+    std::sync::Mutex::new(RefusalSummary::new());
+
+fn signed_out_refusals() -> std::sync::MutexGuard<'static, RefusalSummary> {
+    SIGNED_OUT_REFUSALS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// A sign-in expiry started (the one start line is logged by the caller).
+pub fn begin_signed_out_refusals() {
+    signed_out_refusals().begin();
+}
+
+/// The sign-in expiry ended.
+pub fn end_signed_out_refusals() {
+    signed_out_refusals().end();
+}
+
+/// Whether `failure` is a repeat of the refusal an open sign-in expiry already logged. When
+/// it is, the caller must not log it at warn or error; this logs a counted summary at
+/// most once per [`REFUSAL_SUMMARY_EVERY`]. Any other failure, and any refusal while no
+/// expiry is open, returns `false` and the caller logs as it did before.
+pub fn is_repeat_of_open_expiry(failure: &str) -> bool {
+    if !says_jwt_expired(failure) {
+        return false;
+    }
+    let (repeat, summary) = signed_out_refusals().record(std::time::Instant::now());
+    if let Some(line) = summary {
+        tracing::info!(
+            refusals = line.count,
+            window_secs = line.window.as_secs(),
+            "sign-in still expired: {} refusals in the last {} s",
+            line.count,
+            line.window.as_secs()
+        );
+    }
+    repeat
+}
+
 #[cfg(test)]
 mod expired_tests {
     use super::says_jwt_expired;
@@ -41,5 +149,55 @@ mod expired_tests {
             r#"HTTP 401: {"code":"PGRST301","message":"JWSError"}"#
         ));
         assert!(!says_jwt_expired("request 4010 failed: HTTP 503"));
+    }
+}
+
+#[cfg(test)]
+mod refusal_summary_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn nothing_is_hidden_while_no_expiry_is_open() {
+        let mut s = RefusalSummary::new();
+        assert_eq!(s.record(Instant::now()), (false, None));
+    }
+
+    #[test]
+    fn a_repeat_inside_an_open_expiry_is_hidden_and_summarised_once_per_window() {
+        let t0 = Instant::now();
+        let mut s = RefusalSummary::new();
+        s.begin();
+        assert_eq!(s.record(t0), (true, None));
+        assert_eq!(s.record(t0 + Duration::from_secs(60)), (true, None));
+        assert_eq!(s.record(t0 + Duration::from_secs(299)), (true, None));
+        let (hidden, line) = s.record(t0 + Duration::from_secs(300));
+        assert!(hidden);
+        assert_eq!(
+            line,
+            Some(RefusalSummaryLine {
+                count: 4,
+                window: Duration::from_secs(300)
+            })
+        );
+        // The next window starts over.
+        assert_eq!(s.record(t0 + Duration::from_secs(301)), (true, None));
+    }
+
+    #[test]
+    fn ending_the_expiry_shows_the_next_refusal_again() {
+        let mut s = RefusalSummary::new();
+        s.begin();
+        assert!(s.record(Instant::now()).0);
+        s.end();
+        assert_eq!(s.record(Instant::now()), (false, None));
+    }
+
+    #[test]
+    fn only_an_expiry_refusal_can_be_a_repeat() {
+        // The shared state is process-wide, so this test only checks what does not depend
+        // on whether another test left an expiry open: other failures are never hidden.
+        assert!(!is_repeat_of_open_expiry("HTTP 503: unavailable"));
+        assert!(!is_repeat_of_open_expiry(r#"HTTP 403: {"code":"42501"}"#));
     }
 }
