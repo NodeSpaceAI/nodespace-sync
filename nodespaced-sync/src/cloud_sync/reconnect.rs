@@ -1128,6 +1128,9 @@ pub async fn run_reconnect_replay(
                         // cannot say when such an edge applies, so it keeps the cursor held.
                         let mut deferred_links: Vec<EdgeLink> = Vec::new();
                         let mut gap_unbuffered = false;
+                        // What the per-row pass did with each edge, for the log line below.
+                        let (mut row_applied, mut row_buffered, mut row_failed) =
+                            (0usize, 0usize, 0usize);
                         // Same render-coalescing for the edge sweep — one burst, not
                         // one re-render per edge.
                         let mut rel_batch = ChunkedBatch::new(ns, APPLY_PAGE_SIZE);
@@ -1146,13 +1149,15 @@ pub async fn run_reconnect_replay(
                                 .map(|a| a.durable)
                             {
                                 Ok(true) if !gap => {
+                                    row_applied += 1;
                                     if let Some(s) = seq {
                                         applied_through =
                                             Some(applied_through.map_or(s, |m| m.max(s)));
                                     }
                                 }
-                                Ok(true) => {} // applied, but after a gap — hold the cursor
+                                Ok(true) => row_applied += 1, // applied, but after a gap — hold the cursor
                                 Ok(false) => {
+                                    row_buffered += 1;
                                     gap = true;
                                     match link {
                                         // buffered: its node has not landed
@@ -1162,6 +1167,7 @@ pub async fn run_reconnect_replay(
                                     }
                                 }
                                 Err(()) => {
+                                    row_failed += 1;
                                     gap = true;
                                     gap_unbuffered = true;
                                 }
@@ -1192,6 +1198,9 @@ pub async fn run_reconnect_replay(
                                 edges = rn,
                                 rel_cursor = ?advance,
                                 had_gap = gap,
+                                applied = row_applied,
+                                buffered = row_buffered,
+                                failed = row_failed,
                                 "reconnect replay: relationship reconciliation sweep"
                             );
                         }
@@ -1199,7 +1208,7 @@ pub async fn run_reconnect_replay(
                 }
                 Err(e) => {
                     note_cloud_refusal(sync_state, &e).await;
-                    warn!(error = %e, "reconnect relationship sweep failed — continuing with live sync")
+                    warn!(error = %format!("{e:#}"), "reconnect relationship sweep failed — continuing with live sync")
                 }
             }
             // Edges the sweep could not apply wait in the buffer for a node this device
