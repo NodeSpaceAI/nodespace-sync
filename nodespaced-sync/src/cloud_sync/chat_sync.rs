@@ -285,8 +285,9 @@ impl ChatPolicyTask {
                 }
             }
             Err(e) => {
-                warn!(error = %e, "chat policy: the setting cannot be read; chats stay on the device");
-                super::note_if_jwt_expired(&self.sync_state, &e.to_string()).await;
+                if !super::note_if_jwt_expired(&self.sync_state, &e.to_string()).await {
+                    warn!(error = %e, "chat policy: the setting cannot be read; chats stay on the device");
+                }
                 self.sync_state.lock().await.set_sync_ai_chats_unreadable();
                 Read::Unreadable
             }

@@ -78,6 +78,8 @@ rusqlite = { package = "libsql-rusqlite", version = "0.33" }
 # Paused-clock tests of the five-minute suspended poll.
 tokio = { version = "1", features = ["test-util"] }
 hyper-util = "0.1"
+# Opens one local database first (see `cloud_sync::tests::libsql_first`).
+libsql = { version = "0.6", default-features = false, features = ["core"] }
 
 [build-dependencies]
 tonic-build = "0.12"

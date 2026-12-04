@@ -950,10 +950,56 @@ pub struct OrchestratorHandles {
 
 /// Record on `sync_state` that the cloud refused a request because the access token
 /// expired, when `failure` (a rendered error) says so. The in-session refresh reads
-/// the record and refreshes once.
-pub(crate) async fn note_if_jwt_expired(sync_state: &Mutex<SyncStateManager>, failure: &str) {
-    if nodespace_sync::auth::says_jwt_expired(failure) {
-        sync_state.lock().await.note_jwt_expired();
+/// the record and refreshes once. The expiry is logged once, when it starts; returns
+/// whether `failure` was one, so the caller does not repeat the refusal in the log.
+pub(crate) async fn note_if_jwt_expired(
+    sync_state: &Mutex<SyncStateManager>,
+    failure: &str,
+) -> bool {
+    if !nodespace_sync::auth::says_jwt_expired(failure) {
+        return false;
+    }
+    if sync_state.lock().await.note_jwt_expired() {
+        tracing::warn!(
+            "sign-in expired: the cloud refused a request (HTTP 401, JWT expired); nothing is \
+             sent or received until the sign-in is refreshed. Not repeated until it recovers"
+        );
+    }
+    true
+}
+
+/// Why a recorded sign-in expiry ended.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum ExpiryEnd {
+    Refreshed,
+    SignedInAgain,
+    SignedOut,
+}
+
+/// Ends the recorded expiry and logs, once, how it ended and how long it lasted. Nothing
+/// is logged when none was recorded.
+pub(crate) async fn note_sign_in_expiry_ended(
+    sync_state: &Mutex<SyncStateManager>,
+    how: ExpiryEnd,
+) {
+    if let Some(lasted) = sync_state.lock().await.end_sign_in_expiry() {
+        tracing::info!(
+            lasted_secs = lasted.as_secs(),
+            how = ?how,
+            "sign-in expiry ended"
+        );
+    }
+}
+
+/// The sign-in can no longer be refreshed by the device: logs, once, that the person
+/// must sign in again.
+pub(crate) async fn note_sign_in_needs_person(sync_state: &Mutex<SyncStateManager>) {
+    let mut st = sync_state.lock().await;
+    st.take_jwt_expired();
+    if st.note_sign_in_needs_person() {
+        tracing::warn!(
+            "sign-in expired: it can no longer be refreshed; the person must sign in again"
+        );
     }
 }
 
@@ -2484,5 +2530,152 @@ mod tests {
             "{message}"
         );
         assert!(message.contains("SSH"), "{message}");
+    }
+
+    /// Log lines captured from the thread running the test.
+    #[derive(Clone, Default)]
+    struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Captured {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Captured {
+        type Writer = Captured;
+        fn make_writer(&'a self) -> Captured {
+            self.clone()
+        }
+    }
+
+    /// SQLite can be configured for libsql only before anything else initialises it, and
+    /// opening a state file does that first when it runs first in the process, which makes
+    /// the tests that open a local database through libsql panic. A test that opens a
+    /// state file calls this first.
+    pub(crate) fn libsql_first() {
+        static OPENED: std::sync::Once = std::sync::Once::new();
+        OPENED.call_once(|| {
+            std::thread::spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .unwrap()
+                    .block_on(async {
+                        libsql::Builder::new_local(":memory:")
+                            .build()
+                            .await
+                            .unwrap();
+                    });
+            })
+            .join()
+            .unwrap();
+        });
+    }
+
+    fn state_with_two_removals() -> (tempfile::TempDir, Mutex<SyncStateManager>) {
+        libsql_first();
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = SyncStateManager::load(dir.path().join("state.json")).unwrap();
+        st.mark_pending_delete("a");
+        st.mark_pending_delete("b");
+        (dir, Mutex::new(st))
+    }
+
+    const REFUSAL: &str = r#"the cloud refused the preference (HTTP 401): {"code":"PGRST303","message":"JWT expired"}"#;
+
+    /// A device whose access token expired: the status says so, what happens next and the
+    /// queued removals; the log has one line when the expiry starts and one when it ends,
+    /// with how long it lasted, however many requests were refused in between; a different
+    /// error is not taken for it; recovery resets it so a later expiry is logged again.
+    #[tokio::test]
+    async fn an_expired_sign_in_is_in_the_status_and_logged_once_each_way() {
+        let log = Captured::default();
+        let _guard = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_writer(log.clone())
+                .with_ansi(false)
+                .finish(),
+        );
+        let (_dir, state) = state_with_two_removals();
+
+        for _ in 0..50 {
+            assert!(note_if_jwt_expired(&state, REFUSAL).await);
+        }
+        assert!(
+            !note_if_jwt_expired(&state, "HTTP 503: unavailable").await,
+            "another error is left for the caller to log"
+        );
+        let notice = state.lock().await.status_notice().unwrap();
+        assert!(notice.contains("sign-in has expired"), "{notice}");
+        assert!(notice.contains("not been refreshed yet"), "{notice}");
+        assert!(notice.contains("2 delete(s) and removal(s)"), "{notice}");
+
+        note_sign_in_expiry_ended(&state, ExpiryEnd::Refreshed).await;
+        note_sign_in_expiry_ended(&state, ExpiryEnd::Refreshed).await;
+        assert!(state.lock().await.status_notice().is_none());
+        assert!(
+            note_if_jwt_expired(&state, REFUSAL).await,
+            "a later expiry starts again"
+        );
+
+        let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        let started = text.matches("sign-in expired: the cloud refused").count();
+        let ended = text.matches("sign-in expiry ended").count();
+        assert_eq!((started, ended), (2, 1), "{text}");
+        assert!(text.contains("lasted_secs=0"), "{text}");
+        assert!(text.contains("how=Refreshed"), "{text}");
+    }
+
+    /// Expired, the refresh token gone: the status asks for a new sign-in and the log says so
+    /// once; signing in again ends the expiry with exactly one end line and clears the status.
+    #[tokio::test]
+    async fn signing_in_again_ends_an_expiry_that_needed_the_person() {
+        let log = Captured::default();
+        let _guard = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_writer(log.clone())
+                .with_ansi(false)
+                .finish(),
+        );
+        let (_dir, state) = state_with_two_removals();
+        note_if_jwt_expired(&state, REFUSAL).await;
+        note_sign_in_needs_person(&state).await;
+        note_sign_in_needs_person(&state).await;
+        let notice = state.lock().await.status_notice().unwrap();
+        assert!(notice.contains("Sign in again"), "{notice}");
+        assert!(!notice.contains("refreshing"), "{notice}");
+
+        note_sign_in_expiry_ended(&state, ExpiryEnd::SignedInAgain).await;
+        assert!(state.lock().await.status_notice().is_none());
+        note_sign_in_expiry_ended(&state, ExpiryEnd::SignedInAgain).await;
+
+        let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(text.matches("must sign in again").count(), 1, "{text}");
+        assert_eq!(text.matches("sign-in expiry ended").count(), 1, "{text}");
+        assert!(text.contains("how=SignedInAgain"), "{text}");
+    }
+
+    /// Signing out ends a recorded expiry; with none recorded nothing is logged.
+    #[tokio::test]
+    async fn signing_out_ends_a_recorded_expiry() {
+        let log = Captured::default();
+        let _guard = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_writer(log.clone())
+                .with_ansi(false)
+                .finish(),
+        );
+        let (_dir, state) = state_with_two_removals();
+        note_sign_in_expiry_ended(&state, ExpiryEnd::SignedOut).await;
+        note_if_jwt_expired(&state, REFUSAL).await;
+        note_sign_in_expiry_ended(&state, ExpiryEnd::SignedOut).await;
+        assert!(state.lock().await.status_notice().is_none());
+        let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(text.matches("sign-in expiry ended").count(), 1, "{text}");
+        assert!(text.contains("how=SignedOut"), "{text}");
     }
 }
