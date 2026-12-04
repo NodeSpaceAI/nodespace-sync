@@ -217,6 +217,7 @@ async fn checkpoint_node_cursor(sync_state: &Arc<Mutex<SyncStateManager>>, seq: 
 /// Keep the wait a failed request's cloud asked for, for the task that decides when the
 /// next cycle runs (see `catch_up_backoff`).
 async fn note_cloud_refusal(sync_state: &Arc<Mutex<SyncStateManager>>, err: &anyhow::Error) {
+    super::note_if_jwt_expired(sync_state, &format!("{err:#}")).await;
     sync_state
         .lock()
         .await

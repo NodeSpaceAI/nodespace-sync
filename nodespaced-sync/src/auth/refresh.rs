@@ -230,6 +230,25 @@ pub async fn refresh_if_due(
     do_refresh(tokens, refresh_lock, state_tx, config, entry).await
 }
 
+/// Refresh now, whether or not the wall clock says the token is due: the cloud
+/// refused it as expired, so the clock was wrong (skew) or the token was spent.
+/// Same lock, debounce and rotation handling as [`refresh_if_due`].
+pub async fn refresh_now(
+    tokens: &TokenStore,
+    refresh_lock: &Arc<Mutex<RefreshGate>>,
+    state_tx: &watch::Sender<AuthState>,
+    config: &RefreshConfig,
+) -> Result<RefreshOutcome> {
+    let Some(entry) = tokens.current().await else {
+        debug!("refresh_now: no token — treating as ReauthRequired");
+        let _ = state_tx.send(AuthState::ReauthRequired {
+            reason: ReauthReason::NeverAuthenticated,
+        });
+        return Ok(RefreshOutcome::ReauthRequired);
+    };
+    do_refresh(tokens, refresh_lock, state_tx, config, entry).await
+}
+
 async fn do_refresh(
     tokens: &TokenStore,
     refresh_lock: &Arc<Mutex<RefreshGate>>,

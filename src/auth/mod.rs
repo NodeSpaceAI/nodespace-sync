@@ -13,3 +13,29 @@ pub mod supabase;
 /// JWT-refresh loop (T9): keeps the shared access-token bus fresh past the
 /// ~60-minute access-token lifetime so the pull/push identity never expires.
 pub mod refresh;
+
+/// Does this failure text say the cloud refused the request because the access token
+/// expired (HTTP 401 with PostgREST's `PGRST301` / `PGRST303` or its "JWT expired"
+/// message)? Matched on the rendered error chain: the request layers carry the status
+/// and body in their messages, not in a typed error.
+pub fn says_jwt_expired(text: &str) -> bool {
+    text.contains("401")
+        && (text.contains("JWT expired") || text.contains("PGRST303") || text.contains("PGRST301"))
+}
+
+#[cfg(test)]
+mod expired_tests {
+    use super::says_jwt_expired;
+
+    #[test]
+    fn only_a_401_that_names_an_expired_token_counts() {
+        let expired = r#"HTTP 401: {"code":"PGRST303","message":"JWT expired"}"#;
+        assert!(says_jwt_expired(expired));
+        assert!(says_jwt_expired(&format!(
+            "the cloud refused (HTTP 401): {expired}"
+        )));
+        assert!(!says_jwt_expired(r#"HTTP 403: {"code":"42501"}"#));
+        assert!(!says_jwt_expired("HTTP 401: invalid API key"));
+        assert!(!says_jwt_expired(r#"HTTP 503: {"message":"JWT expired"}"#));
+    }
+}

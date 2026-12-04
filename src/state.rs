@@ -539,6 +539,9 @@ pub struct SyncStateManager {
     /// A catch-up request the cloud refused or that failed, and the wait it asked for
     /// (`Retry-After`) if any, until a catch-up task reads it. In-memory only.
     cloud_refusal: Option<CloudRefusal>,
+    /// The cloud answered a request with "JWT expired" since the sign-in refresh last
+    /// looked. In-memory only; read by the in-session refresh.
+    jwt_expired_reported: bool,
     /// Generation of the failed-apply floor, bumped on EVERY recorded failure — not
     /// only one that lowers the floor. A catch-up that started before a failure was
     /// recorded may have taken its replay snapshot before that row was even
@@ -679,6 +682,7 @@ impl SyncStateManager {
             subscription_covering: false,
             failed_live_apply_floor: None,
             cloud_refusal: None,
+            jwt_expired_reported: false,
             failed_live_apply_generation: 0,
             chat_setting: {
                 // Unread until the cloud row is read (fail-closed): the cached value in
@@ -1309,6 +1313,22 @@ impl SyncStateManager {
         self.cloud_refusal = Some(CloudRefusal {
             retry_after: longest,
         });
+    }
+
+    /// Remember that the cloud refused a request because the access token expired.
+    pub fn note_jwt_expired(&mut self) {
+        self.jwt_expired_reported = true;
+    }
+
+    /// Whether the cloud has said the access token expired since the last
+    /// [`Self::take_jwt_expired`].
+    pub fn jwt_expired_reported(&self) -> bool {
+        self.jwt_expired_reported
+    }
+
+    /// Clear the "JWT expired" report; returns whether there was one.
+    pub fn take_jwt_expired(&mut self) -> bool {
+        std::mem::take(&mut self.jwt_expired_reported)
     }
 
     /// The request failure noted since the last call, if any. A catch-up cycle clears it
