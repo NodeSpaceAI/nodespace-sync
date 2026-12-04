@@ -68,6 +68,22 @@ use super::{OrchestratorHandles, SyncConfig, SYNC_TABLES};
 /// gives a cancellation checkpoint between pages on a large sweep.
 const PUSH_PAGE_SIZE: usize = 500;
 
+/// Failed attempts after which a parent's edge push stops being retried by the sweep. A
+/// later sweep that finds the parent changed, or a change to its edges, queues it again.
+const EDGE_RETRY_MAX_ATTEMPTS: u32 = 10;
+
+/// Counts one more failed attempt for `parent`. Returns whether it is still to be retried;
+/// at [`EDGE_RETRY_MAX_ATTEMPTS`] the entry is removed instead.
+fn note_edge_retry_failure(retrying: &mut HashMap<String, u32>, parent: &str) -> bool {
+    let attempts = retrying.entry(parent.to_string()).or_insert(0);
+    *attempts += 1;
+    if *attempts >= EDGE_RETRY_MAX_ATTEMPTS {
+        retrying.remove(parent);
+        return false;
+    }
+    true
+}
+
 /// After the last local node-create event, wait this long with no further events
 /// before sweeping. A bulk import emits a burst of root NodeCreated events;
 /// debouncing coalesces them into a single sweep once the import settles, instead
@@ -2060,10 +2076,11 @@ struct PushSweepContext {
     /// whose endpoint is not in the cloud yet is not settled and is offered again.
     swept_mentions: Arc<Mutex<HashSet<String>>>,
     /// Parents whose edge push failed for a reason a new try can change (a lock timeout,
-    /// an outage). Their children's edges are sent again on the next pass even though
-    /// the nodes are synced and so no longer candidates; a parent leaves the set when
-    /// its edges land (logged) or the cloud answers with a final refusal.
-    edge_retry: Arc<Mutex<HashSet<String>>>,
+    /// an outage), with the number of failed attempts so far. Their children's edges are
+    /// sent again on the next pass even though the nodes are synced and so no longer
+    /// candidates; a parent leaves the set when its edges land (logged), when the cloud
+    /// answers with a final refusal, or after [`EDGE_RETRY_MAX_ATTEMPTS`] failed attempts.
+    edge_retry: Arc<Mutex<HashMap<String, u32>>>,
     /// Node ids this connection has already settled, mapped to the LOCAL version
     /// they held at that decision — the reconcile either wrote them, yielded them
     /// to the cloud, or found nothing it could act on.
@@ -2312,8 +2329,9 @@ impl PushSweepContext {
             Ok(r) => retry |= r,
             Err(e) => {
                 retry = true;
-                warn!(error = %e, "unsynced push sweep ({what}) errored — node/edge sync unaffected");
-                super::note_if_jwt_expired(&self.sync_state, &format!("{e:#}")).await;
+                if !super::note_if_jwt_expired(&self.sync_state, &format!("{e:#}")).await {
+                    warn!(error = %e, "unsynced push sweep ({what}) errored — node/edge sync unaffected");
+                }
             }
         }
         // Removals made while one side was offline, BEFORE the membership sweep below:
@@ -2332,7 +2350,9 @@ impl PushSweepContext {
                 }
                 Err(e) => {
                     retry = true;
-                    warn!(error = %e, "membership removal reconcile ({what}) errored — membership sweep skipped this pass");
+                    if !super::repeats_open_expiry(&e) {
+                        warn!(error = %e, "membership removal reconcile ({what}) errored — membership sweep skipped this pass");
+                    }
                 }
             }
             // The same for the typed edges, before the sweep offers them: a removal made
@@ -2850,7 +2870,9 @@ impl PushSweepContext {
                 match r {
                     Ok(n) => heal.pushed += n,
                     Err(e) => {
-                        warn!(parent = %parent, error = %e, "parent link heal: edge push errored — retried later");
+                        if !super::repeats_open_expiry(&e) {
+                            warn!(parent = %parent, error = %e, "parent link heal: edge push errored — retried later");
+                        }
                         failed_parents.insert(parent);
                     }
                 }
@@ -3472,7 +3494,7 @@ impl PushSweepContext {
         {
             let mut retrying = self.edge_retry.lock().await;
             let mut gone = Vec::new();
-            for parent in retrying.iter() {
+            for parent in retrying.keys() {
                 if edge_parents.contains(parent) {
                     continue;
                 }
@@ -3552,7 +3574,7 @@ impl PushSweepContext {
                 match r {
                     Ok(n) => {
                         edges += n;
-                        if self.edge_retry.lock().await.remove(&parent) {
+                        if self.edge_retry.lock().await.remove(&parent).is_some() && n > 0 {
                             info!(parent = %parent, edges = n, "unsynced push sweep: edge landed after retry");
                         }
                         if let Some(children) = pending_by_parent.get(&parent) {
@@ -3572,9 +3594,31 @@ impl PushSweepContext {
                         warn!(parent = %parent, error = %e, "unsynced push sweep: edge push refused, the parent is not in the cloud; not retried")
                     }
                     Err(e) => {
-                        retry = true;
-                        self.edge_retry.lock().await.insert(parent.clone());
-                        warn!(parent = %parent, error = %format!("{e:#}"), "unsynced push sweep: edge push errored — sent again on the next pass")
+                        let text = format!("{e:#}");
+                        // A refusal for an expired sign-in says nothing about the edge: it
+                        // does not use up an attempt, and it is logged once per expiry.
+                        let expired = nodespace_sync::auth::says_jwt_expired(&text);
+                        let keep = {
+                            let mut retrying = self.edge_retry.lock().await;
+                            if expired {
+                                retrying.entry(parent.clone()).or_insert(0);
+                                true
+                            } else {
+                                note_edge_retry_failure(&mut retrying, &parent)
+                            }
+                        };
+                        if keep {
+                            retry = true;
+                            if !(expired && super::repeats_open_expiry(&text)) {
+                                warn!(parent = %parent, error = %text, "unsynced push sweep: edge push errored — sent again on the next pass")
+                            }
+                        } else {
+                            warn!(
+                                parent = %parent,
+                                attempts = EDGE_RETRY_MAX_ATTEMPTS,
+                                "unsynced push sweep: edge push failed again and again — no longer retried; a later sweep or a change to the edge sends it again"
+                            )
+                        }
                     }
                 }
             }
@@ -4037,7 +4081,9 @@ impl PushSweepContext {
                 ReconcileOutcome::Deferred
             }
             Err(e) => {
-                warn!(node = %id, error = %e, "unsynced push sweep: reconcile update errored — retry next sweep");
+                if !super::repeats_open_expiry(&e) {
+                    warn!(node = %id, error = %e, "unsynced push sweep: reconcile update errored — retry next sweep");
+                }
                 ReconcileOutcome::Failed
             }
         }
@@ -4424,7 +4470,9 @@ impl PushSweepContext {
                     }
                     Err(e) => {
                         retry = true;
-                        warn!(member = %member, collection = %collection, error = %e, "unsynced membership sweep: push errored — retry next sweep")
+                        if !super::repeats_open_expiry(&e) {
+                            warn!(member = %member, collection = %collection, error = %e, "unsynced membership sweep: push errored — retry next sweep");
+                        }
                     }
                 }
             }
@@ -4653,7 +4701,9 @@ impl PushSweepContext {
                     Ok(TypedDelivery::Withheld) => {}
                     Err(e) => {
                         retry = true;
-                        warn!(error = %e, "typed edge sweep: push errored — retry next sweep");
+                        if !super::repeats_open_expiry(&e) {
+                            warn!(error = %e, "typed edge sweep: push errored — retry next sweep");
+                        }
                     }
                 }
             }
@@ -4843,7 +4893,9 @@ impl PushSweepContext {
                         Some(nodespace_sync::push::postgrest::MentionRefusal::Held) => held += 1,
                         None => {
                             retry = true;
-                            warn!(source = %source, target = %target, error = %e, "unsynced mention sweep: push errored — retry next sweep");
+                            if !super::repeats_open_expiry(&e) {
+                                warn!(source = %source, target = %target, error = %e, "unsynced mention sweep: push errored — retry next sweep");
+                            }
                         }
                     },
                 }
@@ -5417,7 +5469,9 @@ impl PushSweepContext {
                         self.report_refused_removal(jwt, &member, &collection).await
                     }
                     Err(e) => {
-                        warn!(member = %member, collection = %collection, error = %e, "membership removal reconcile: owed delete errored — retried next connect");
+                        if !super::repeats_open_expiry(&e) {
+                            warn!(member = %member, collection = %collection, error = %e, "membership removal reconcile: owed delete errored — retried next connect");
+                        }
                         still_owed.insert((collection, member));
                         continue;
                     }
@@ -5571,7 +5625,9 @@ impl PushSweepContext {
                             self.report_refused_removal(jwt, &member, &collection).await;
                         }
                         Err(e) => {
-                            warn!(member = %member, collection = %collection, error = %e, "membership removal reconcile: delete errored — retried next connect")
+                            if !super::repeats_open_expiry(&e) {
+                                warn!(member = %member, collection = %collection, error = %e, "membership removal reconcile: delete errored — retried next connect");
+                            }
                         }
                     },
                     // Removed elsewhere.
@@ -9467,6 +9523,216 @@ mod tests {
             text.contains("landed after retry") && text.contains(&parent),
             "the log says the edge landed after retry: {text}"
         );
+    }
+
+    #[derive(Clone, Default)]
+    struct CapturedLogs(Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for CapturedLogs {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLogs {
+        type Writer = CapturedLogs;
+        fn make_writer(&'a self) -> CapturedLogs {
+            self.clone()
+        }
+    }
+    impl CapturedLogs {
+        fn text(&self) -> String {
+            String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+        }
+    }
+    /// Capture this thread's log lines (info and above) until the guard drops.
+    fn capture_logs() -> (CapturedLogs, tracing::subscriber::DefaultGuard) {
+        crate::test_log::keep_every_callsite_enabled();
+        let logs = CapturedLogs::default();
+        let guard = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_writer(logs.clone())
+                .with_ansi(false)
+                .with_max_level(tracing::Level::INFO)
+                .finish(),
+        );
+        (logs, guard)
+    }
+
+    /// A retry entry whose parent has no edges to send answers with an empty batch: the
+    /// entry is cleared, and no "landed after retry" line is written for nothing sent.
+    #[tokio::test]
+    async fn an_empty_edge_batch_clears_the_retry_entry_without_a_landed_line() {
+        super::super::tests::libsql_first();
+        let (logs, _guard) = capture_logs();
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, _own) = local_node_with_edits(dir.path(), &[]).await;
+        let parent = ns
+            .create_node_with_parent(nodespace_core::services::CreateNodeParams {
+                id: None,
+                node_type: "text".into(),
+                content: "childless".into(),
+                parent_id: None,
+                position: nodespace_core::services::InsertPositionOwned::End,
+                properties: serde_json::json!({}),
+                lifecycle_status: None,
+            })
+            .await
+            .unwrap();
+        let script: Arc<CloudScript> = Arc::new(|method, _| match method {
+            "POST" => (201, String::new()),
+            _ => (200, "[]".to_string()),
+        });
+        let (base, _seen) = spawn_scripted_cloud(script).await;
+        let (ctx, _sync_state) =
+            scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        ctx.edge_retry.lock().await.insert(parent.clone(), 1);
+
+        ctx.push_unsynced_once("jwt", &CancellationToken::new())
+            .await
+            .unwrap();
+
+        assert!(
+            ctx.edge_retry.lock().await.is_empty(),
+            "the entry is cleared"
+        );
+        assert!(
+            !logs.text().contains("landed after retry"),
+            "nothing was sent, so nothing landed: {}",
+            logs.text()
+        );
+    }
+
+    /// An edge whose push keeps failing leaves the retry set after the bounded number of
+    /// attempts, with one warning; a later edit to it queues it again.
+    #[tokio::test]
+    async fn an_edge_that_keeps_failing_is_dropped_after_the_bound_and_a_fresh_edit_requeues_it() {
+        super::super::tests::libsql_first();
+        let (logs, _guard) = capture_logs();
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, _own) = local_node_with_edits(dir.path(), &[]).await;
+        let create =
+            |parent: Option<String>, content: &str| nodespace_core::services::CreateNodeParams {
+                id: None,
+                node_type: "text".into(),
+                content: content.into(),
+                parent_id: parent,
+                position: nodespace_core::services::InsertPositionOwned::End,
+                properties: serde_json::json!({}),
+                lifecycle_status: None,
+            };
+        let parent = ns
+            .create_node_with_parent(create(None, "parent"))
+            .await
+            .unwrap();
+        ns.create_node_with_parent(create(Some(parent.clone()), "child"))
+            .await
+            .unwrap();
+        let edge_posts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = edge_posts.clone();
+        let script: Arc<CloudScript> = Arc::new(move |method, path| match method {
+            "POST" if path.starts_with("/rest/v1/relationships") => {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                (
+                    500,
+                    r#"{"code":"55P03","message":"canceling statement due to lock timeout"}"#
+                        .to_string(),
+                )
+            }
+            "POST" => (201, String::new()),
+            _ => (200, "[]".to_string()),
+        });
+        let (base, _seen) = spawn_scripted_cloud(script).await;
+        let (ctx, _sync_state) =
+            scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        let cancel = CancellationToken::new();
+
+        for pass in 1..EDGE_RETRY_MAX_ATTEMPTS {
+            let retry = ctx.push_unsynced_once("jwt", &cancel).await.unwrap();
+            assert!(retry, "pass {pass} still asks for another");
+            assert!(ctx.edge_retry.lock().await.contains_key(&parent));
+        }
+        ctx.push_unsynced_once("jwt", &cancel).await.unwrap();
+        assert!(
+            ctx.edge_retry.lock().await.is_empty(),
+            "the entry is dropped at the bound"
+        );
+        let sent = edge_posts.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(sent, EDGE_RETRY_MAX_ATTEMPTS as usize);
+        let dropped = logs.text().matches("no longer retried").count();
+        assert_eq!(dropped, 1, "logged once: {}", logs.text());
+        assert!(logs.text().contains(&parent), "names the parent");
+
+        // Nothing queues it by itself ...
+        ctx.push_unsynced_once("jwt", &cancel).await.unwrap();
+        assert_eq!(edge_posts.load(std::sync::atomic::Ordering::SeqCst), sent);
+        // ... a fresh edit to its edges does.
+        ns.create_node_with_parent(create(Some(parent.clone()), "another child"))
+            .await
+            .unwrap();
+        ctx.push_unsynced_once("jwt", &cancel).await.unwrap();
+        assert!(edge_posts.load(std::sync::atomic::Ordering::SeqCst) > sent);
+        assert_eq!(ctx.edge_retry.lock().await.get(&parent), Some(&1));
+    }
+
+    /// Refusals for an expired sign-in say nothing about the edge: they do not use up its
+    /// attempts, so it is still queued once the sign-in is back.
+    #[tokio::test]
+    async fn expired_sign_in_refusals_do_not_use_up_an_edges_attempts() {
+        super::super::tests::libsql_first();
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, _own) = local_node_with_edits(dir.path(), &[]).await;
+        let create =
+            |parent: Option<String>, content: &str| nodespace_core::services::CreateNodeParams {
+                id: None,
+                node_type: "text".into(),
+                content: content.into(),
+                parent_id: parent,
+                position: nodespace_core::services::InsertPositionOwned::End,
+                properties: serde_json::json!({}),
+                lifecycle_status: None,
+            };
+        let parent = ns
+            .create_node_with_parent(create(None, "parent"))
+            .await
+            .unwrap();
+        ns.create_node_with_parent(create(Some(parent.clone()), "child"))
+            .await
+            .unwrap();
+        let script: Arc<CloudScript> = Arc::new(|method, path| match method {
+            "POST" if path.starts_with("/rest/v1/relationships") => (
+                401,
+                r#"{"code":"PGRST303","message":"JWT expired"}"#.to_string(),
+            ),
+            "POST" => (201, String::new()),
+            _ => (200, "[]".to_string()),
+        });
+        let (base, _seen) = spawn_scripted_cloud(script).await;
+        let (ctx, _sync_state) =
+            scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        let cancel = CancellationToken::new();
+        for _ in 0..(EDGE_RETRY_MAX_ATTEMPTS + 2) {
+            ctx.push_unsynced_once("jwt", &cancel).await.unwrap();
+        }
+        assert_eq!(
+            ctx.edge_retry.lock().await.get(&parent),
+            Some(&0),
+            "kept, with no attempt counted"
+        );
+    }
+
+    #[test]
+    fn the_retry_count_drops_the_entry_at_the_bound_only() {
+        let mut retrying = HashMap::new();
+        for _ in 1..EDGE_RETRY_MAX_ATTEMPTS {
+            assert!(note_edge_retry_failure(&mut retrying, "p"));
+        }
+        assert_eq!(retrying.get("p"), Some(&(EDGE_RETRY_MAX_ATTEMPTS - 1)));
+        assert!(!note_edge_retry_failure(&mut retrying, "p"));
+        assert!(retrying.is_empty());
+        assert!(note_edge_retry_failure(&mut retrying, "p"), "starts over");
     }
 
     /// Cloud body for a `23503` on the edge's parent endpoint.

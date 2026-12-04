@@ -964,8 +964,17 @@ pub(crate) async fn note_if_jwt_expired(
             "sign-in expired: the cloud refused a request (HTTP 401, JWT expired); nothing is \
              sent or received until the sign-in is refreshed. Not repeated until it recovers"
         );
+        nodespace_sync::auth::begin_signed_out_refusals();
+    } else {
+        nodespace_sync::auth::is_repeat_of_open_expiry(failure);
     }
     true
+}
+
+/// Whether `failure` repeats the refusal an open sign-in expiry already logged; the caller
+/// then skips its own warning (see `nodespace_sync::auth::is_repeat_of_open_expiry`).
+pub(crate) fn repeats_open_expiry(failure: &impl std::fmt::Display) -> bool {
+    nodespace_sync::auth::is_repeat_of_open_expiry(&format!("{failure:#}"))
 }
 
 /// Why a recorded sign-in expiry ended.
@@ -983,6 +992,7 @@ pub(crate) async fn note_sign_in_expiry_ended(
     how: ExpiryEnd,
 ) {
     if let Some(lasted) = sync_state.lock().await.end_sign_in_expiry() {
+        nodespace_sync::auth::end_signed_out_refusals();
         tracing::info!(
             lasted_secs = lasted.as_secs(),
             how = ?how,
@@ -2628,6 +2638,8 @@ mod tests {
         assert_eq!((started, ended), (2, 1), "{text}");
         assert!(text.contains("lasted_secs=0"), "{text}");
         assert!(text.contains("how=Refreshed"), "{text}");
+        // The process-wide repeat counter must not stay open for other tests.
+        nodespace_sync::auth::end_signed_out_refusals();
     }
 
     /// Expired, the refresh token gone: the status asks for a new sign-in and the log says so

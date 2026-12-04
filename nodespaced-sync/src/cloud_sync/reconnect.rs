@@ -216,12 +216,24 @@ async fn checkpoint_node_cursor(sync_state: &Arc<Mutex<SyncStateManager>>, seq: 
 
 /// Keep the wait a failed request's cloud asked for, for the task that decides when the
 /// next cycle runs (see `catch_up_backoff`).
-async fn note_cloud_refusal(sync_state: &Arc<Mutex<SyncStateManager>>, err: &anyhow::Error) {
-    super::note_if_jwt_expired(sync_state, &format!("{err:#}")).await;
+///
+/// Returns whether the failure was an expired-token refusal, which the caller does not
+/// log again (the expiry is logged once, when it starts).
+async fn note_cloud_refusal(
+    sync_state: &Arc<Mutex<SyncStateManager>>,
+    err: &anyhow::Error,
+) -> bool {
+    let expired = super::note_if_jwt_expired(sync_state, &format!("{err:#}")).await;
     sync_state
         .lock()
         .await
         .note_cloud_refusal(nodespace_sync::pull::replay::cloud_retry_after(err));
+    expired
+}
+
+/// Whether a failure is a repeat of the sign-in expiry already logged (no warning then).
+fn repeats_open_expiry(err: &anyhow::Error) -> bool {
+    super::repeats_open_expiry(err)
 }
 
 /// One complete reconnect catch-up cycle: cursor replay → membership reconcile →
@@ -1207,8 +1219,9 @@ pub async fn run_reconnect_replay(
                     }
                 }
                 Err(e) => {
-                    note_cloud_refusal(sync_state, &e).await;
-                    warn!(error = %format!("{e:#}"), "reconnect relationship sweep failed — continuing with live sync")
+                    if !note_cloud_refusal(sync_state, &e).await {
+                        warn!(error = %format!("{e:#}"), "reconnect relationship sweep failed — continuing with live sync")
+                    }
                 }
             }
             // Edges the sweep could not apply wait in the buffer for a node this device
@@ -1258,8 +1271,9 @@ pub async fn run_reconnect_replay(
             })
         }
         Err(e) => {
-            note_cloud_refusal(sync_state, &e).await;
-            warn!(error = %e, "reconnect replay failed — continuing with live sync");
+            if !note_cloud_refusal(sync_state, &e).await {
+                warn!(error = %e, "reconnect replay failed — continuing with live sync");
+            }
             None
         }
     }
@@ -1325,8 +1339,9 @@ async fn fetch_nodes_for_buffered_edges(
     {
         Ok(applies) => applies,
         Err(e) => {
-            note_cloud_refusal(sync_state, &e).await;
-            warn!(error = %e, "reconnect replay: could not fetch the nodes the buffered edges wait for — they stay buffered");
+            if !note_cloud_refusal(sync_state, &e).await {
+                warn!(error = %e, "reconnect replay: could not fetch the nodes the buffered edges wait for — they stay buffered");
+            }
             return;
         }
     };
@@ -1486,7 +1501,9 @@ pub async fn reconcile_membership(
     {
         Ok(c) => c,
         Err(e) => {
-            warn!(error = %e, "membership reconcile: fetch failed — keeping known set");
+            if !repeats_open_expiry(&e) {
+                warn!(error = %e, "membership reconcile: fetch failed — keeping known set");
+            }
             return ReconcileWitness { cycle };
         }
     };
@@ -1604,7 +1621,9 @@ pub async fn reconcile_membership(
             // through its parent, which only the probe can tell. Keep every loss
             // until the next clean probe; gains are additive and still apply.
             if sync_state.lock().await.note_collection_probe(true) {
-                warn!(error = %e, "membership reconcile: accessibility probe failed — keeping every loss until the next clean probe");
+                if !repeats_open_expiry(&e) {
+                    warn!(error = %e, "membership reconcile: accessibility probe failed — keeping every loss until the next clean probe");
+                }
             } else {
                 debug!(error = %e, "membership reconcile: accessibility probe still failing — keeping every loss");
             }
@@ -1673,7 +1692,9 @@ pub async fn reconcile_membership(
                     Ok(applies)
                 }
                 Err(e) => {
-                    warn!(error = %e, "membership reconcile: scoped gained node pull failed — full from-0 re-pull");
+                    if !repeats_open_expiry(&e) {
+                        warn!(error = %e, "membership reconcile: scoped gained node pull failed — full from-0 re-pull");
+                    }
                     replay_nodes_since(
                         &http,
                         &config.base_url,
@@ -1806,7 +1827,9 @@ pub async fn reconcile_membership(
                     }
                     Err(e) => {
                         all_applied = false;
-                        warn!(error = %e, "membership reconcile: gained-collection edge replay failed — retrying next reconnect");
+                        if !repeats_open_expiry(&e) {
+                            warn!(error = %e, "membership reconcile: gained-collection edge replay failed — retrying next reconnect");
+                        }
                     }
                 }
 
@@ -1833,7 +1856,9 @@ pub async fn reconcile_membership(
                 }
             }
             Err(e) => {
-                warn!(error = %e, "membership reconcile: gained-collection replay failed — retrying next reconnect")
+                if !repeats_open_expiry(&e) {
+                    warn!(error = %e, "membership reconcile: gained-collection replay failed — retrying next reconnect");
+                }
             }
         }
     }
