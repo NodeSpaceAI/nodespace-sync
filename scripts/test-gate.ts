@@ -28,7 +28,7 @@
 
 import { $ } from "bun";
 import { fileURLToPath } from "url";
-import { IMPORT_CHECK_ARGS, missingPrerequisites, planGate } from "./test-gate-plan";
+import { IMPORT_CHECK_ARGS, gateEnv, missingPrerequisites, planGate } from "./test-gate-plan";
 
 async function run(label: string, cmd: () => Promise<unknown>) {
   console.log(`\n▶ ${label}`);
@@ -45,9 +45,11 @@ async function run(label: string, cmd: () => Promise<unknown>) {
 // `--workspace` covers the `nodespaced-sync` daemon, the app crate and the app plugin, for the tests and for clippy. The app
 // crate needs core's built frontend in `.core/` to compile (see test-gate-plan.ts); without it
 // it is excluded, loudly, and the canary covers it.
+// Every child below runs with the gate's environment (CPU-only embedding model).
+const env = gateEnv(process.env);
 const plan = planGate(missingPrerequisites(fileURLToPath(new URL("..", import.meta.url))));
 if (plan.notice) console.warn(`\n⚠ ${plan.notice}`);
-await run(`bun ${IMPORT_CHECK_ARGS.join(" ")}`, () => $`bun ${IMPORT_CHECK_ARGS}`);
-await run(`cargo ${plan.args.join(" ")}`, () => $`cargo ${plan.args}`);
-await run(`cargo ${plan.clippyArgs.join(" ")}`, () => $`cargo ${plan.clippyArgs}`);
+await run(`bun ${IMPORT_CHECK_ARGS.join(" ")}`, () => $`bun ${IMPORT_CHECK_ARGS}`.env(env));
+await run(`cargo ${plan.args.join(" ")}`, () => $`cargo ${plan.args}`.env(env));
+await run(`cargo ${plan.clippyArgs.join(" ")}`, () => $`cargo ${plan.clippyArgs}`.env(env));
 if (plan.notice) console.warn(`\n⚠ ${plan.notice}`);

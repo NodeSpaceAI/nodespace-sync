@@ -62,3 +62,15 @@ export function planGate(missing: string[]): GatePlan {
 export function missingPrerequisites(root: string, exists: (p: string) => boolean = existsSync): string[] {
   return APP_PREREQUISITES.filter((p) => !exists(join(root, p)));
 }
+
+/**
+ * Environment the gate adds to every child process it starts. Core's switch makes the embedding
+ * model load with an empty device list, so daemon tests never offload it to the GPU. Set
+ * unconditionally: a caller that forgets to export it, or exports another value, still gets CPU.
+ */
+export const GATE_ENV = { NODESPACE_FORCE_CPU: "1" } as const;
+
+/** Pure: `base` with the gate's variables laid over it; nothing else is touched. */
+export function gateEnv(base: Record<string, string | undefined>): Record<string, string | undefined> {
+  return { ...base, ...GATE_ENV };
+}

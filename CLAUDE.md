@@ -529,6 +529,10 @@ There is no CI runner for the Rust tests in this repo, so `.githooks/pre-push` â
 `cargo clippy --workspace --all-targets -- -D warnings` â€” is the only automated gate
 standing between a local change and `main`.
 
+The gate sets `NODESPACE_FORCE_CPU=1` in the environment of every child it starts (`gateEnv` in
+`scripts/test-gate-plan.ts`), unconditionally, so daemon tests load the embedding model on the CPU only
+and never offload it to the GPU.
+
 The gate runs `cargo test --workspace`, except that it excludes the app crate (`nodespace-sync-app`)
 when core's icons and built frontend are missing from `.core/` (`scripts/test-gate-plan.ts` decides;
 without them `tauri::generate_context!()` cannot compile). It prints a `SKIPPED` line naming the

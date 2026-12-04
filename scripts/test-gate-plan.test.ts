@@ -3,7 +3,8 @@ import { tmpdir } from "os";
 import { join, normalize } from "path";
 import { describe, expect, test } from "bun:test";
 import { spawnSync } from "child_process";
-import { IMPORT_CHECK_ARGS, APP_PACKAGE, APP_PREREQUISITES, missingPrerequisites, planGate } from "./test-gate-plan";
+import { $ } from "bun";
+import { IMPORT_CHECK_ARGS, APP_PACKAGE, gateEnv, APP_PREREQUISITES, missingPrerequisites, planGate } from "./test-gate-plan";
 
 describe("planGate", () => {
   test("runs the whole workspace when nothing is missing", () => {
@@ -116,5 +117,27 @@ describe("the frontend import-boundary step", () => {
 
   test("it passes on the real Sync frontend", () => {
     expect(spawnSync("bun", IMPORT_CHECK_ARGS, { cwd: repo }).status).toBe(0);
+  });
+});
+
+describe("the gate's child environment", () => {
+  test("forces CPU over an absent or conflicting value and leaves everything else alone", () => {
+    expect(gateEnv({ PATH: "/bin" })).toEqual({ PATH: "/bin", NODESPACE_FORCE_CPU: "1" });
+    expect(gateEnv({ NODESPACE_FORCE_CPU: "0", HOME: "/h" })).toEqual({ NODESPACE_FORCE_CPU: "1", HOME: "/h" });
+  });
+
+  test("a child started with it sees the variable", async () => {
+    const out = await $`sh -c 'printf %s "$NODESPACE_FORCE_CPU"'`.env(gateEnv({ NODESPACE_FORCE_CPU: "0" })).text();
+    expect(out).toBe("1");
+  });
+
+  test("test-gate.ts starts every child with it", () => {
+    const gate = readFileSync(join(import.meta.dir, "test-gate.ts"), "utf8");
+    const spawns = gate.match(/\$`[^`]*`/g) ?? [];
+    expect(spawns.length).toBe(3);
+    for (const spawn of spawns) {
+      expect(gate).toContain(`${spawn}.env(env)`);
+    }
+    expect(gate).toContain("gateEnv(process.env)");
   });
 });
