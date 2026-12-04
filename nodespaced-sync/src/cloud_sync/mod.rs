@@ -2638,6 +2638,8 @@ mod tests {
         assert_eq!((started, ended), (2, 1), "{text}");
         assert!(text.contains("lasted_secs=0"), "{text}");
         assert!(text.contains("how=Refreshed"), "{text}");
+        // The process-wide repeat counter must not stay open for other tests.
+        nodespace_sync::auth::end_signed_out_refusals();
     }
 
     /// Expired, the refresh token gone: the status asks for a new sign-in and the log says so

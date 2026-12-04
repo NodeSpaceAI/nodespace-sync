@@ -114,10 +114,11 @@ pub fn end_signed_out_refusals() {
 /// most once per [`REFUSAL_SUMMARY_EVERY`]. Any other failure, and any refusal while no
 /// expiry is open, returns `false` and the caller logs as it did before.
 pub fn is_repeat_of_open_expiry(failure: &str) -> bool {
-    if !says_jwt_expired(failure) {
-        return false;
-    }
-    let (repeat, summary) = signed_out_refusals().record(std::time::Instant::now());
+    let (repeat, summary) = repeat_in(
+        &mut signed_out_refusals(),
+        failure,
+        std::time::Instant::now(),
+    );
     if let Some(line) = summary {
         tracing::info!(
             refusals = line.count,
@@ -128,6 +129,19 @@ pub fn is_repeat_of_open_expiry(failure: &str) -> bool {
         );
     }
     repeat
+}
+
+/// The decision of [`is_repeat_of_open_expiry`] on a given state: only a failure that says
+/// the token expired can be a repeat, and only while `summary` has an expiry open.
+fn repeat_in(
+    summary: &mut RefusalSummary,
+    failure: &str,
+    now: std::time::Instant,
+) -> (bool, Option<RefusalSummaryLine>) {
+    if !says_jwt_expired(failure) {
+        return (false, None);
+    }
+    summary.record(now)
 }
 
 #[cfg(test)]
@@ -195,9 +209,35 @@ mod refusal_summary_tests {
 
     #[test]
     fn only_an_expiry_refusal_can_be_a_repeat() {
-        // The shared state is process-wide, so this test only checks what does not depend
-        // on whether another test left an expiry open: other failures are never hidden.
-        assert!(!is_repeat_of_open_expiry("HTTP 503: unavailable"));
-        assert!(!is_repeat_of_open_expiry(r#"HTTP 403: {"code":"42501"}"#));
+        let mut open = RefusalSummary::new();
+        open.begin();
+        let now = Instant::now();
+        for repeat in [
+            r#"HTTP 401: {"code":"PGRST303","message":"JWT expired"}"#,
+            "the cloud refused (HTTP 401): JWT expired",
+            r#"{"code":"PGRST303"} HTTP 401"#,
+        ] {
+            assert!(repeat_in(&mut open, repeat, now).0, "{repeat}");
+        }
+        for other in [
+            "HTTP 500: internal error",
+            "HTTP 401: invalid API key",
+            r#"HTTP 401: {"code":"PGRST301","message":"JWSError"}"#,
+            r#"HTTP 500: {"code":"55P03","message":"canceling statement due to lock timeout"}"#,
+            r#"HTTP 403: {"code":"42501"}"#,
+            r#"HTTP 503: {"message":"JWT expired"}"#,
+        ] {
+            assert!(
+                !repeat_in(&mut open, other, now).0,
+                "an open expiry must not hide: {other}"
+            );
+        }
+        // Hidden ones are not counted either: only the three repeats were.
+        let (_, line) = repeat_in(
+            &mut open,
+            "HTTP 401 JWT expired",
+            now + REFUSAL_SUMMARY_EVERY,
+        );
+        assert_eq!(line.map(|l| l.count), Some(4));
     }
 }
