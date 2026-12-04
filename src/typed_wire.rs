@@ -324,6 +324,25 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// An answer refused as an expired token marks the handle; the next answer of any kind
+    /// clears it, and a refusal for another reason does not set it.
+    #[test]
+    fn the_expired_sign_in_mark_clears_on_a_later_answer() {
+        let wire = TypedWire::default();
+        assert!(!wire.sign_in_expired());
+        wire.record(
+            &classify(401, r#"{"code":"PGRST303","message":"JWT expired"}"#),
+            "t",
+        );
+        assert!(wire.sign_in_expired());
+        wire.record(&classify(503, "unavailable"), "t");
+        assert!(!wire.sign_in_expired(), "another refusal is not an expiry");
+        wire.record(&classify(401, "HTTP 401 JWT expired"), "t");
+        assert!(wire.sign_in_expired());
+        wire.record(&Probe::Level(REQUIRED_LEVEL), "t");
+        assert!(!wire.sign_in_expired());
+    }
+
     /// The edge level is above the level every other write needs: a workspace that answers
     /// the older level is upgraded for rows and behind for the other kinds of edge.
     #[test]

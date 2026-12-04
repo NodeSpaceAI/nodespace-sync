@@ -395,8 +395,21 @@ pub enum LostDeletesRefused {
 #[derive(Debug, Clone, Copy)]
 pub struct SignInExpiry {
     since: Instant,
+    next: SignInNext,
+}
+
+/// What is true of an expired sign-in right now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignInNext {
+    /// The expiry is recorded and no refresh has been attempted yet.
+    Waiting,
+    /// A refresh is running.
+    Refreshing,
+    /// The last refresh failed for a reason that says nothing about the sign-in; it is
+    /// tried again.
+    RetryLater,
     /// The refresh token is gone: only the person signing in again ends it.
-    needs_sign_in: bool,
+    SignInAgain,
 }
 
 /// A catch-up request the cloud failed to answer (a throttle, an outage, a timeout, an unreadable answer).
@@ -1337,49 +1350,69 @@ impl SyncStateManager {
         }
         self.sign_in_expiry = Some(SignInExpiry {
             since: Instant::now(),
-            needs_sign_in: false,
+            next: SignInNext::Waiting,
         });
         true
     }
 
-    /// The expired sign-in was renewed: ends the expiry and returns how long it lasted
-    /// (`None` when none was recorded).
-    pub fn note_sign_in_renewed(&mut self) -> Option<Duration> {
+    /// Ends the recorded expiry (the sign-in was refreshed, the person signed in again or
+    /// signed out) and returns how long it lasted (`None` when none was recorded).
+    pub fn end_sign_in_expiry(&mut self) -> Option<Duration> {
         self.sign_in_expiry.take().map(|e| e.since.elapsed())
     }
 
-    /// The expired sign-in cannot be renewed by the device: the person must sign in again.
-    pub fn note_sign_in_needs_person(&mut self) {
-        if let Some(e) = self.sign_in_expiry.as_mut() {
-            e.needs_sign_in = true;
+    /// What is true of the recorded expiry, if there is one.
+    pub fn sign_in_expiry_next(&self) -> Option<SignInNext> {
+        self.sign_in_expiry.map(|e| e.next)
+    }
+
+    /// Set what is true of the recorded expiry; returns whether it changed (`false` when
+    /// none is recorded or it already was so). A sign-in that must be done again by the
+    /// person is not left by a refresh outcome.
+    pub fn set_sign_in_expiry_next(&mut self, next: SignInNext) -> bool {
+        match self.sign_in_expiry.as_mut() {
+            Some(e) if e.next != next && e.next != SignInNext::SignInAgain => {
+                e.next = next;
+                true
+            }
+            _ => false,
         }
     }
 
-    /// Changes this device still owes the cloud that the state tracks: deletes and
-    /// membership removals not yet sent, and events the push consumer has not handled.
-    pub fn waiting_changes(&self) -> usize {
-        self.state.pending_deletes.len()
-            + self.state.pending_member_removals.len()
-            + self
-                .intake_pending
-                .load(std::sync::atomic::Ordering::SeqCst)
+    /// The expired sign-in cannot be refreshed by the device: the person must sign in
+    /// again. Returns whether this is news (so the caller logs it once).
+    pub fn note_sign_in_needs_person(&mut self) -> bool {
+        match self.sign_in_expiry.as_mut() {
+            Some(e) if e.next != SignInNext::SignInAgain => {
+                e.next = SignInNext::SignInAgain;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Deletes and membership removals this device still owes the cloud. Rows still to be
+    /// pushed are not tracked by the state and are not counted.
+    pub fn queued_removals(&self) -> usize {
+        self.state.pending_deletes.len() + self.state.pending_member_removals.len()
     }
 
     /// The text for the status pill while the sign-in is refused as expired: the reason,
-    /// whether the device is renewing it, and how many changes wait. `None` when it is not.
+    /// what happens next, and how many deletes and removals are queued. `None` when it is
+    /// not expired.
     pub fn sign_in_expired_summary(&self) -> Option<String> {
-        let expiry = self.sign_in_expiry?;
-        let next = if expiry.needs_sign_in {
-            "Sign in again to continue."
-        } else {
-            "This device is refreshing it."
+        let next = match self.sign_in_expiry?.next {
+            SignInNext::Waiting => "It has not been refreshed yet.",
+            SignInNext::Refreshing => "This device is refreshing it now.",
+            SignInNext::RetryLater => "The last refresh failed and will be tried again.",
+            SignInNext::SignInAgain => "Sign in again to continue.",
         };
-        let waiting = match self.waiting_changes() {
+        let queued = match self.queued_removals() {
             0 => String::new(),
-            n => format!(" {n} change(s) are waiting to be sent."),
+            n => format!(" {n} delete(s) and removal(s) are waiting to be sent."),
         };
         Some(format!(
-            "Your sync sign-in has expired, so nothing is sent or received. {next}{waiting}"
+            "Your sync sign-in has expired, so nothing is sent or received. {next}{queued}"
         ))
     }
 
@@ -5461,10 +5494,6 @@ mod tests {
 
     // ── pending deletes ───────────────────────────────────────────────────────
 
-    /// The pending-delete outbox is the ONLY record that a cloud delete is owed:
-    /// `find_unsynced_nodes` walks the local node snapshot, and a deleted node is
-    /// not in it. So it has to be idempotent (a delete retried over several passes
-    /// is queued once) and it has to survive the process that failed to send it.
     #[test]
     fn an_expired_sign_in_starts_once_ends_with_its_length_and_shows_in_the_notice() {
         let dir = tempfile::tempdir().unwrap();
@@ -5474,12 +5503,49 @@ mod tests {
         assert!(mgr.note_jwt_expired());
         assert!(!mgr.note_jwt_expired(), "already recorded");
         let notice = mgr.status_notice().unwrap();
-        assert!(notice.contains("1 change(s) are waiting"), "{notice}");
-        assert!(mgr.note_sign_in_renewed().is_some());
-        assert!(mgr.note_sign_in_renewed().is_none());
+        assert!(notice.contains("1 delete(s) and removal(s)"), "{notice}");
+        assert!(mgr.end_sign_in_expiry().is_some());
+        assert!(mgr.end_sign_in_expiry().is_none());
         assert!(mgr.status_notice().is_none());
     }
 
+    /// The status says only what is true: not refreshed yet, refreshing, to be retried,
+    /// or sign in again; an in-flight burst of events is not counted as waiting.
+    #[test]
+    fn the_expired_sign_in_status_follows_what_is_happening() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut mgr = SyncStateManager::load(dir.path().join("state.json")).unwrap();
+        mgr.intake_pending_handle()
+            .store(7, std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            !mgr.set_sign_in_expiry_next(SignInNext::Refreshing),
+            "none recorded"
+        );
+        mgr.note_jwt_expired();
+        let said = |m: &SyncStateManager| m.status_notice().unwrap();
+        assert!(said(&mgr).contains("not been refreshed yet"));
+        assert!(
+            !said(&mgr).contains("waiting to be sent"),
+            "events are not counted"
+        );
+        assert!(mgr.set_sign_in_expiry_next(SignInNext::Refreshing));
+        assert!(said(&mgr).contains("refreshing it now"));
+        assert!(mgr.set_sign_in_expiry_next(SignInNext::RetryLater));
+        assert!(said(&mgr).contains("will be tried again"));
+        assert!(mgr.note_sign_in_needs_person());
+        assert!(!mgr.note_sign_in_needs_person(), "told once");
+        assert!(said(&mgr).contains("Sign in again"));
+        assert!(
+            !mgr.set_sign_in_expiry_next(SignInNext::Refreshing),
+            "stays"
+        );
+        assert_eq!(mgr.sign_in_expiry_next(), Some(SignInNext::SignInAgain));
+    }
+
+    /// The pending-delete outbox is the ONLY record that a cloud delete is owed:
+    /// `find_unsynced_nodes` walks the local node snapshot, and a deleted node is
+    /// not in it. So it has to be idempotent (a delete retried over several passes
+    /// is queued once) and it has to survive the process that failed to send it.
     #[test]
     fn pending_deletes_are_deduped_cleared_and_persisted() {
         let dir = tempfile::tempdir().unwrap();

@@ -34,7 +34,7 @@ use nodespace_sync::push::supabase::{
     StructureInput, StructureOutcome, TypedDelivery,
 };
 use nodespace_sync::push::PUSH_CONCURRENCY;
-use nodespace_sync::state::{SyncStateManager, TypedEdgeState};
+use nodespace_sync::state::{SignInNext, SyncStateManager, TypedEdgeState};
 use nodespace_sync::{SupabaseSyncConfig, SupabaseSyncService, SyncStatus};
 use tokio::sync::{broadcast, watch, Mutex, Notify};
 use tokio_util::sync::CancellationToken;
@@ -515,6 +515,10 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
         if handles.current_token().await.is_none() {
             // Signed out: nothing read under the old session stands.
             super::chat_sync::begin_session(&handles.sync_state).await;
+            if !awaiting_sign_in {
+                super::note_sign_in_expiry_ended(&handles.sync_state, super::ExpiryEnd::SignedOut)
+                    .await;
+            }
             let _ = handles.auth_state_tx.send(AuthState::ReauthRequired {
                 reason: crate::auth::ReauthReason::NeverAuthenticated,
             });
@@ -551,19 +555,26 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
         // the wait's wakes grew.
         if std::mem::take(&mut awaiting_sign_in) {
             backoff = BACKOFF_BASE;
+            super::note_sign_in_expiry_ended(&handles.sync_state, super::ExpiryEnd::SignedInAgain)
+                .await;
         }
 
         // --- Step 1.5 — proactive refresh BEFORE using the token (Worker path only) ---
         if let Some(result) = handles.refresh_if_due(&config.user_id).await {
             match result {
                 // The rotated refresh token was saved by the refresh itself.
-                Ok(RefreshOutcome::Refreshed | RefreshOutcome::Skipped) => {}
+                Ok(RefreshOutcome::Skipped) => {}
+                Ok(RefreshOutcome::Refreshed) => {
+                    // A refusal seen before this refresh was of the token it replaced.
+                    handles.sync_state.lock().await.take_jwt_expired();
+                    super::note_sign_in_expiry_ended(
+                        &handles.sync_state,
+                        super::ExpiryEnd::Refreshed,
+                    )
+                    .await;
+                }
                 Ok(RefreshOutcome::ReauthRequired) => {
-                    {
-                        let mut st = handles.sync_state.lock().await;
-                        st.take_jwt_expired();
-                        st.note_sign_in_needs_person();
-                    }
+                    super::note_sign_in_needs_person(&handles.sync_state).await;
                     awaiting_sign_in =
                         end_rejected_session(&handles, &config, &status_tx, &cancel).await;
                     wait_or_cancel(&cancel, backoff).await;
@@ -5777,6 +5788,15 @@ async fn refresh_owed_now(
     forced_refresh_owed(handles, last_forced).await
 }
 
+/// Record what is true of the expired sign-in, if one is recorded.
+async fn set_expiry_next(handles: &OrchestratorHandles, next: SignInNext) {
+    handles
+        .sync_state
+        .lock()
+        .await
+        .set_sign_in_expiry_next(next);
+}
+
 /// Whether the cloud has refused a request as expired and the spacing since the last
 /// forced refresh allows another.
 async fn forced_refresh_owed(
@@ -5913,6 +5933,7 @@ async fn run_in_session_token_refresh(
         let attempt = if forced {
             last_forced = Some(tokio::time::Instant::now());
             warn!("in-session refresh: the cloud said the access token expired — refreshing now");
+            set_expiry_next(&handles, SignInNext::Refreshing).await;
             handles.refresh_now(&user_id).await
         } else {
             handles.refresh_if_due(&user_id).await
@@ -5931,7 +5952,8 @@ async fn run_in_session_token_refresh(
             Ok(RefreshOutcome::Refreshed) => {
                 // A refusal seen while this refresh ran was of the token it replaced.
                 handles.sync_state.lock().await.take_jwt_expired();
-                super::note_sign_in_renewed(&handles.sync_state).await;
+                super::note_sign_in_expiry_ended(&handles.sync_state, super::ExpiryEnd::Refreshed)
+                    .await;
                 // The rotated refresh token was saved by the refresh itself.
                 match handles.current_token().await {
                     Some(entry) => {
@@ -5950,7 +5972,10 @@ async fn run_in_session_token_refresh(
             }
             // Not due yet (clock skew, or a rotation elsewhere); the next loop
             // recomputes the sleep. A rotated token still has to reach the bus.
-            Ok(RefreshOutcome::Skipped) => publish_if_new(&handles, &token_tx).await,
+            Ok(RefreshOutcome::Skipped) => {
+                set_expiry_next(&handles, SignInNext::Waiting).await;
+                publish_if_new(&handles, &token_tx).await
+            }
             // Refresh token is dead / absent (a rotated-out token, a server-side
             // revoke, or an injected access-token session with no refresh token).
             // The store has been cleared and AuthState is ReauthRequired. The live
@@ -5959,11 +5984,7 @@ async fn run_in_session_token_refresh(
             // session as expired. Nothing awaits between the stop and the return: the
             // answer is in place before the loop's teardown aborts this task.
             Ok(RefreshOutcome::ReauthRequired) => {
-                {
-                    let mut st = handles.sync_state.lock().await;
-                    st.take_jwt_expired();
-                    st.note_sign_in_needs_person();
-                }
+                super::note_sign_in_needs_person(&handles.sync_state).await;
                 warn!(
                     "in-session refresh: session can no longer be refreshed (refresh token \
                      dead or absent) — stopping the live session"
@@ -5972,6 +5993,7 @@ async fn run_in_session_token_refresh(
                 return InSessionRefreshEnd::Rejected;
             }
             Err(e) => {
+                set_expiry_next(&handles, SignInNext::RetryLater).await;
                 // Transient / debounced. Wait out the gate's retry-at, which
                 // carries a throttled Worker's `Retry-After`; fall back to the
                 // fixed backoff when no delay is recorded.
@@ -15884,6 +15906,7 @@ mod tests {
     /// A minimal `OrchestratorHandles` for the in-session-refresh tests.
     /// The returned `TempDir` must outlive it (backs the sync-state file).
     fn test_handles() -> (OrchestratorHandles, tempfile::TempDir) {
+        super::super::tests::libsql_first();
         let dir = tempfile::tempdir().unwrap();
         let (auth_state_tx, _rx) = watch::channel(AuthState::ReauthRequired {
             reason: ReauthReason::NeverAuthenticated,
@@ -16452,6 +16475,73 @@ mod tests {
             handles.sync_state.lock().await.jwt_expired_reported(),
             "a refresh that failed does not drop the recorded refusal"
         );
+        assert_eq!(
+            handles.sync_state.lock().await.sign_in_expiry_next(),
+            Some(SignInNext::RetryLater),
+            "the status says the refresh will be tried again"
+        );
+        cancel.cancel();
+        assert_eq!(task.await.unwrap(), InSessionRefreshEnd::Stopped);
+    }
+
+    /// The cloud says the token expired and the refresh token is dead: the status asks for a
+    /// new sign-in, and the refusal is not kept to drive another refresh.
+    #[tokio::test]
+    async fn a_dead_refresh_token_after_an_expiry_asks_for_a_new_sign_in() {
+        let auth = crate::auth::fake_worker::FakeWorker::start().await;
+        auth.set_refresh_response("400 Bad Request", r#"{"error":"invalid_grant"}"#);
+        let (handles, _dir) = live_session_handles(&auth.url).await;
+        handles.sync_state.lock().await.note_jwt_expired();
+        let (token_tx, _rx) = watch::channel(String::new());
+        let task = tokio::spawn(run_in_session_token_refresh(
+            handles.clone(),
+            "u1".into(),
+            token_tx,
+            CancellationToken::new(),
+            CancellationToken::new(),
+        ));
+        skip_to_the_in_session_refresh().await;
+        let end = tokio::time::timeout(Duration::from_secs(10), task)
+            .await
+            .expect("the in-session refresh ends")
+            .unwrap();
+        assert_eq!(end, InSessionRefreshEnd::Rejected);
+        let st = handles.sync_state.lock().await;
+        assert_eq!(st.sign_in_expiry_next(), Some(SignInNext::SignInAgain));
+        assert!(!st.jwt_expired_reported());
+        assert!(st.status_notice().unwrap().contains("Sign in again"));
+    }
+
+    /// A refresh that succeeds after the cloud said the token expired ends the expiry.
+    #[tokio::test]
+    async fn a_refresh_that_succeeds_ends_the_expiry() {
+        let auth = crate::auth::fake_worker::FakeWorker::start().await;
+        let (handles, _dir) = live_session_handles(&auth.url).await;
+        handles.sync_state.lock().await.note_jwt_expired();
+        let (token_tx, _rx) = watch::channel(String::new());
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(run_in_session_token_refresh(
+            handles.clone(),
+            "u1".into(),
+            token_tx,
+            cancel.clone(),
+            CancellationToken::new(),
+        ));
+        skip_to_the_in_session_refresh().await;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while handles
+            .sync_state
+            .lock()
+            .await
+            .sign_in_expiry_next()
+            .is_some()
+        {
+            assert!(
+                Instant::now() < deadline,
+                "the expiry ends with the refresh"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         cancel.cancel();
         assert_eq!(task.await.unwrap(), InSessionRefreshEnd::Stopped);
     }
