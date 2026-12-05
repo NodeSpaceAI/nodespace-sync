@@ -682,60 +682,7 @@ From issue #[number]:
 
 Push WIP commits immediately so the next session can pull them.
 
-## Autonomous Agent Workflow
-
-NodeSpace Sync uses a **semi-autonomous** workflow on the same infrastructure as ShipFarmy: engineers open issues on the NodeSpace project board, Claude agents pick them up, implement them, and drive them through review and merge.
-
-- **Adam the Reviewer** (`adam-deutnet`) — runs every 15 minutes, reviews PRs via `/pragmatic-code-review`, posts findings to GitHub, and issues a binary APPROVE / REQUEST CHANGES verdict.
-- **Eva the Implementor** (`eva-deutnet`) — runs every 30 minutes, handles auto-merge, conflict resolution, CI fixes, review-feedback addressing, WIP resume, and new-issue implementation.
-
-The two agents run independently in separate git worktrees and never touch each other's state.
-
-### Auto-Merge & Conflict Resolution
-
-Eva handles merging, conflict resolution, and new issue implementation autonomously. She picks exactly one task per run, following this priority order — higher priorities preempt lower ones:
-
-| Priority | Condition | Action |
-|----------|-----------|--------|
-| **P0**   | PR approved + CI green + no conflicts | Auto-merge via `gh pr merge --squash --delete-branch` |
-| **P0**   | PR approved + CI green + merge conflicts | Resolve conflicts, push, wait for CI, then merge + delete branch |
-| **P0**   | PR approved + CI failing (actionable) | Investigate, fix, push, wait for CI, then merge |
-| **P0.5** | Any open PR with merge conflicts | Resolve conflicts proactively, push (do NOT merge) |
-| **P0.7** | Non-approved PR with actionable CI failure | Fix CI and push (do NOT merge — reviewer takes over once CI is green) |
-| **P1**   | PR with `CHANGES_REQUESTED` review newer than the latest commit | Address feedback via `/address-review` |
-| **P1.5** | Orphaned feature branch with no PR | Resume interrupted work from the latest WIP commit |
-| **P2**   | Todo issue assigned to `eva-deutnet` on the project board | Implement new issue with incremental WIP commits |
-
-**Key rules:**
-- A PR is **only** merged when it has an `APPROVED` review, all CI checks pass, and there are no merge conflicts.
-- Branch deletion happens **only** on successful merge (via `--delete-branch`).
-- If CI is pending or failing on an approved PR, Eva skips it and retries next cycle.
-- Conflict resolution preserves functionality from both the PR and main — never drops changes from either side.
-- **CI infra failures** (billing, spending limit, runner unavailability) are routed to a one-time notice comment tagging `@Samartha-J-alt` and are never retried by Eva — no code change would unblock them.
-
-> **⛔ Direct pushes to `main` remain forbidden.** The only path to `main` is `gh pr merge`. Auto-merge uses GitHub's squash-merge mechanism — it does not bypass branch protection.
-
-### Timeout Handling & Recovery
-
-Every `claude -p ...` invocation is wrapped by an in-process watchdog that enforces a **25-minute budget per run** (SIGTERM → 30s grace → SIGKILL). The cron fires every 30 minutes, so there is always a 5-minute buffer before the next tick. A startup-kill backstop at 27 min (P0–P1) or 28 min (P1.5/P2) is a safety net for the rare case when the watchdog itself fails.
-
-Because a single run is bounded, long-running work (P1.5 resume, P2 new-issue implementation) is designed to **split across cron cycles**:
-- Eva pushes WIP commits after every major step (schema, API surface, tests, etc.).
-- If Eva is killed mid-flow, the next cycle's **P1.5** path finds the orphaned remote branch with no PR and resumes from the "Remaining Work" section of the latest WIP commit.
-
-**After a timeout kill, the script recovers automatically:**
-1. Scans for "In Progress" issues assigned to `eva-deutnet` on the project board with no open PR.
-2. If a remote branch exists but no PR → leaves it for P1.5 to resume next cycle.
-3. If no branch was pushed → moves the issue back to "Todo" on the project board.
-4. Tracks timeout strikes per issue in `/tmp/nodespace-sync-implementor-timeouts/`.
-
-**Escalation after 2 strikes:**
-
-If an issue times out twice, it is considered too complex for automated implementation:
-- A comment is posted tagging `@Samartha-J-alt` explaining the timeout history.
-- The issue is reassigned from `eva-deutnet` to `Samartha-J-alt`.
-- The issue is moved back to "Todo" for manual attention.
-- Any orphaned remote branch is deleted.
+## Subagents and Slash Commands
 
 ### Specialized Subagents
 
@@ -764,7 +711,7 @@ When a mistake is caught during development or review, the fix MUST be recorded 
 
 - **CI pipeline status MUST be verified at every stage.** PRs have been approved and reviewed with failing CI because nobody checked. CI status is now a mandatory check in three places: (1) after pushing a PR (`gh pr checks --watch`), (2) during `/pragmatic-code-review` (failing CI = automatic REQUEST CHANGES), and (3) during `/address-review` (verify CI passes after pushing fixes). A PR with failing CI is NEVER ready for review, approval, or merge.
 
-- **Reviewers MUST wait for CI to settle before submitting a review.** A stale review written against a commit whose CI has not yet finished is invalid — any CI-related claim in it will go stale within minutes. The reviewer cron (`scripts/nodespace-sync/reviewer.sh`) skips a PR whose head commit has CI in a `PENDING` state and retries on the next cycle. `/pragmatic-code-review` must do the same: if CI is still running on the head commit, wait or defer — do not submit a review.
+- **Reviewers MUST wait for CI to settle before submitting a review.** A stale review written against a commit whose CI has not yet finished is invalid — any CI-related claim in it will go stale within minutes. `/pragmatic-code-review` waits: if CI is still running on the head commit, wait or defer — do not submit a review.
 
 - **CI status scripts must handle both `CheckRun` and `StatusContext` types.** GitHub's `statusCheckRollup` returns two different object types: `CheckRun` (GitHub Actions, with a `conclusion` field) and `StatusContext` (external integrations, with a `state` field). Checking only `.conclusion` causes `StatusContext` entries to appear as PENDING even when they've succeeded, blocking all reviews and merges. When writing jq filters against `statusCheckRollup`, always normalize: use `.state` for `StatusContext` (`__typename == "StatusContext"`) and `.conclusion` for `CheckRun`.
 
@@ -802,8 +749,6 @@ When a mistake is caught during development or review, the fix MUST be recorded 
   `Skipped`, and which callers land where is the scheduler's choice. Assert the real invariant
   (one round-trip, every caller usable), and cover the interleaving-specific branch with a
   separate test that forces the interleaving instead of racing for it.
-
-- **Implementors MUST NOT post duplicate "Review Feedback Addressed" comments.** A PR being in `CHANGES_REQUESTED` state does NOT mean work is needed — it means a reviewer at some point asked for changes. Work is only needed if the latest commit is newer than the latest `CHANGES_REQUESTED` review. When the PR is already addressed, the correct action is to re-request review via `gh api --method POST /repos/{owner}/{repo}/pulls/{n}/requested_reviewers` (GitHub's official signal) and **stop touching the PR** — no status comment, no re-run of `/address-review`. The implementor cron Priority 1 loop and `/address-review` Step 0 both enforce this.
 
 ## Implementation Checklist
 

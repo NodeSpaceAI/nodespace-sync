@@ -13,7 +13,7 @@ This command is used AFTER a PR has been reviewed (typically via `/pragmatic-cod
 
 ## Step 0 — Idempotency Pre-Check (MANDATORY)
 
-> **⛔ Before doing anything else, verify this command has work to do. Re-running on a fully-addressed PR causes duplicate "Review Feedback Addressed" comments to pile up on every cron cycle. Never touch a PR that is already addressed.**
+> **⛔ Before doing anything else, verify this command has work to do. Re-running on a fully-addressed PR causes duplicate "Review Feedback Addressed" comments to pile up. Never touch a PR that is already addressed.**
 
 1. **Fetch the PR's latest review and latest commit timestamps**:
    ```bash
@@ -192,7 +192,7 @@ EOF
    gh api --method POST "repos/<owner>/<repo>/pulls/<pr-number>/requested_reviewers" \
      -f "reviewers[]=<reviewer-login>"
    ```
-   This puts the PR back into the reviewer's pending-review query so the next reviewer cron cycle picks it up. Do NOT rely on comments to signal "ready for re-review" — GitHub's review-request mechanism is the official signal.
+   This puts the PR back into the reviewer's pending-review query. Do NOT rely on comments to signal "ready for re-review" — GitHub's review-request mechanism is the official signal.
 
 8. **Determine if re-review is needed**:
 

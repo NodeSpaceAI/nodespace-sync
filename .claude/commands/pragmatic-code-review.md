@@ -186,7 +186,7 @@ Recommendation: Include `WHERE version = expected_version` in the MERGE statemen
 Engineering Principle: Optimistic concurrency control requires the sender to prove they hold the current version; without it, concurrent edits silently overwrite each other. See the decision "The daemon alone decides version conflicts".
 ```
 
-**IMPORTANT: Only two outcomes are allowed.** Never use COMMENT. If you have ANY feedback — even minor suggestions or nits — use REQUEST CHANGES. Use APPROVE only when the PR is fully ready to merge with zero outstanding items. This binary approach ensures the implementor agent can always determine whether action is needed.
+**IMPORTANT: Only two outcomes are allowed.** Never use COMMENT. If you have ANY feedback — even minor suggestions or nits — use REQUEST CHANGES. Use APPROVE only when the PR is fully ready to merge with zero outstanding items.
 
 ## Post-Review Actions
 
