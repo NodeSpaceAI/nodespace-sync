@@ -1,24 +1,19 @@
 # NodeSpace Sync Service — Development Agent Guide
 
-## CRITICAL: Pre-Release Development — NO BACKWARD COMPATIBILITY
+## CRITICAL: Existing Data Is Kept - No Migration or Compatibility Code
 
-**NodeSpace has ZERO users, NO production deployment, and NO releases.**
+**The team works in a live NodeSpace workspace and NodeSpace has users. Never assume a database can be reset.** A scratch or test database you created yourself is yours to recreate. Existing data is kept, and migration code is still banned: no data migration, backfill, lazy format upgrade, compatibility shim or `#[deprecated]`. A one-off script that carries existing rows to a new shape is written only with the user's confirmation, after a backup.
 
-### Absolute Rules for All Agents
+- NO backward compatibility code - delete old patterns immediately when replaced
+- NO migration code of any kind for data-shape changes: a startup backfill, a lazy on-read format upgrade, or any code that carries existing rows from an old shape to a new one
+- NO gradual rollouts, transition periods, dual-mode support or feature flags for compatibility - implement the new architecture directly and delete the old code
+- NO `#[deprecated]` attributes - delete old code, don't deprecate it
+- NO `#[allow(dead_code)]` - delete unused code, don't suppress warnings
 
-- NO backward compatibility code — Delete old patterns immediately when replaced
-- NO migration strategies — We can reset everything anytime
-- NO gradual rollouts — Implement new architecture directly, delete old code
-- NO transition periods — No dual-mode support, no feature flags for compatibility
-- NO `#[deprecated]` attributes — Delete old code, don't deprecate it
-- NO `#[allow(dead_code)]` — Delete unused code, don't suppress warnings
+If you find yourself writing "for backward compatibility" or "during the transition period", STOP and delete the old code instead. If you catch yourself asking "how do existing databases get the new shape?", do not answer it by resetting a database or writing a backfill: say so on the work item and ask the user.
 
-### What This Means for Implementation
-
-- Make breaking changes without hesitation — we have no users to impact
 - If you break something, fix it immediately in the same work session
-- Delete deprecated code immediately — no "TODO: remove after migration"
-- Implement final architecture directly — skip intermediate steps
+- Delete deprecated code immediately - no "TODO: remove after migration"
 
 ## Project Overview
 
@@ -350,37 +345,39 @@ exists anywhere. A person carries no Sync state (the bound person is recorded in
 
 ## Getting Started as an Agent
 
+### Finding and Tracking Work
+
+**GitHub issues are public intake only; the team's work is tracked in NodeSpace.** Find work with `nodespace node query --title-contains "<title>"` (or `nodespace search "<title>"` when an embedding model is installed), then `nodespace node get <id>`. Claim the work item and record its status and progress on that item in NodeSpace. Never create, edit, assign, or set the status of a GitHub issue for the team's work.
+
 ### Mandatory First Steps for Every Task
 
-**BEFORE ANY IMPLEMENTATION WORK — COMPLETE THIS EXACT SEQUENCE:**
+**BEFORE ANY IMPLEMENTATION WORK, COMPLETE THIS EXACT SEQUENCE:**
 
 **Exception: If continuing from a WIP commit, skip to "Continuing from WIP" section below**
 
-1. **Check git status**: `git status` — commit any pending changes first
-2. **Pull latest changes**: `git fetch origin && git pull origin main`
-3. **Run test baseline**: `cargo test` — record pass/fail counts
-4. **Document baseline**: Add comment to issue with baseline test status
-5. **Determine branching strategy**: Check parent issue for specified approach
-6. **Create/switch to branch**: `git checkout -b feature/issue-<number>-brief-description`
-7. **Assign issue**: `gh issue edit <number> --repo NodeSpaceAI/nodespace-sync --add-assignee "@me"`
-8. **Read issue requirements**: Understand all acceptance criteria
-9. **Plan implementation**: Self-contained approach
+1. **Check git status**: `git status` - commit any pending changes first
+2. **Work in a worktree**: `git fetch origin main` then `git worktree add <path> origin/main -b <branch>`; never edit the main checkout
+3. **Run test baseline**: `cargo test` - record pass/fail counts
+4. **Claim the work item** in NodeSpace and note the baseline test status on it
+5. **Read the work item's requirements**: understand all acceptance criteria
+6. **Read the relevant design documents** from the NodeSpace workspace
+7. **Plan implementation**: self-contained approach
 
 ### Continuing from WIP Commit
 
-1. **Check git status**: `git status` — verify you're on the correct branch
+1. **Check git status**: `git status` - verify you're on the correct branch
 2. **Pull latest changes**: `git fetch origin && git pull origin <branch-name>`
 3. **Review WIP commit message**: Read the handoff commit to understand current state
 4. **Resume implementation**: Continue from "Remaining Work" section in WIP commit message
 
-**DO NOT** re-run baseline tests, re-assign the issue, or create a new branch.
+**DO NOT** re-run baseline tests, re-claim the work item, or create a new branch.
 
 ### CRITICAL PROCESS VIOLATIONS
 
 If you start implementation work without completing the startup sequence:
 1. STOP immediately
 2. Complete the startup sequence
-3. Restart implementation with proper branch and issue assignment
+3. Restart implementation with a proper branch and a claimed work item
 
 ## Architecture Documentation
 
@@ -475,7 +472,7 @@ in short:
   owner and tenant admins only (the viewer's role is read from the roster by the signed-in address; an unknown role
   shows nothing), lists people with a role-aware set of row controls, and shows every refusal as the database's own
   text. The database enforces the rules; the section only hides controls.
-  The collaboration interface (sync#535) is two more contributions: a `treeItemActions` lock on a collection's row
+  The collaboration interface is two more contributions: a `treeItemActions` lock on a collection's row
   (`collection-lock-action.svelte`) and the roster dialog it opens (`collection-roster-dialog.svelte`, an
   `app-shell-modal` chrome contribution). What shows comes from the database's `collection_admin_state` answer for the
   collection, kept in `collab-store.ts` (dropped when the session or database changes) and turned into controls by
@@ -631,24 +628,28 @@ cargo fmt
 
 #### Branch Protection
 
-> **⛔ NEVER push directly to `main`.** All changes — no matter how small — must go through a feature branch and pull request. This includes single-line fixes, config changes, documentation updates, and CI tweaks.
+> **⛔ NEVER push code to `main`.** Every change to code, configuration, workflows or scripts goes through a feature branch and a pull request.
 >
-> - `git push origin main` is **forbidden**
 > - `git push --force origin main` is **forbidden**
-> - Direct commits on `main` are **forbidden**
-> - The only way code reaches `main` is through a **merged PR**
+> - A commit that changes anything other than Markdown documentation, pushed straight to `main`, is **forbidden**
+>
+> **One exception: a documentation-only change.** A change that touches only documentation prose may be committed and pushed to `main` without a pull request. The allowed files are `CLAUDE.md`, `README.md` and other documentation prose Markdown. Everything that instructs agents or runs as tooling still goes through a pull request: anything under `.claude/commands`, `.claude/skills` or `.claude/settings.json`, and any other Markdown that carries agent instructions. If the change touches any file outside the allowed list, it goes through a pull request.
+
+#### Merging
+
+**Never merge a pull request without the user's explicit confirmation.** Open the pull request, get it reviewed and its CI green, report it, and stop. The user decides whether it merges; no review verdict, passing CI or earlier approval of other work stands in for that confirmation. This applies to every pull request, including the agent's own and review-fix updates.
 
 #### Feature Branches
 
-- Branch naming: `feature/issue-<number>-brief-description`
-- Link commits to issues: `git commit -m "Add echo prevention layer (closes #<issue>)"`
+- Branch naming: `<short-description>` (no issue numbers)
+- Commit messages describe the change; they carry no issue or pull request numbers
 
 #### AI Attribution Rule
 
 **NEVER include "Generated with Claude Code", "🤖", or any AI-tool attribution in commit messages, PR descriptions, PR comments, issue comments, or any other output.** The `Co-Authored-By` trailer in commits is the only acceptable attribution.
 
 ```
-Co-Authored-By: Claude Sonnet 4.6 <noreply@anthropic.com>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ```
 
 ### Mid-Implementation Commits & Session Handoffs
@@ -675,7 +676,7 @@ WIP: [Brief description of what was accomplished]
 [2-3 sentences explaining the approach, decisions made, and what to focus on next]
 
 ## Acceptance Criteria Status
-From issue #[number]:
+From the work item:
 - [x] [Completed criterion]
 - [ ] [Remaining criterion]
 ```
@@ -691,7 +692,7 @@ Use specialized subagents for tasks that warrant isolated context (e.g., a deep 
 ```
 IMPORTANT SUBAGENT INSTRUCTIONS:
 - DO NOT repeat the startup sequence — the main agent has already completed this
-- You are working on an EXISTING feature branch with the issue already assigned
+- You are working on an EXISTING feature branch with the work item already claimed in NodeSpace
 - Focus ONLY on the specific technical task assigned to you
 - DO NOT commit changes or create pull requests — the main agent handles git operations
 - Follow all project standards but skip administrative steps
@@ -702,8 +703,8 @@ IMPORTANT SUBAGENT INSTRUCTIONS:
 
 | Command | Purpose |
 |---------|---------|
-| `/pragmatic-code-review` | Comprehensive PR review — posts findings to GitHub with a binary APPROVE / REQUEST CHANGES verdict |
-| `/address-review` | Systematically address code review feedback; guards against duplicate comments; waits for CI before declaring the PR ready |
+| `/pragmatic-code-review` | Comprehensive PR review — posts findings on the PR with a binary APPROVE / REQUEST CHANGES verdict; it never merges |
+| `/address-review` | Systematically address code review feedback; guards against duplicate comments; waits for CI before declaring the PR ready; it never merges |
 
 ### Lessons Learned
 
@@ -756,10 +757,10 @@ When a mistake is caught during development or review, the fix MUST be recorded 
 - [ ] Checked git status and committed any pending changes
 - [ ] Pulled latest changes (`git fetch origin && git pull origin main`)
 - [ ] Recorded test baseline (`cargo test` — pass/fail counts)
-- [ ] Documented baseline in issue
+- [ ] Noted the baseline on the NodeSpace work item
 - [ ] Created/switched to appropriate branch
-- [ ] Assigned issue to self
-- [ ] Read issue requirements and acceptance criteria
+- [ ] Claimed the work item in NodeSpace
+- [ ] Read the work item's requirements and acceptance criteria
 - [ ] Read relevant design documents from the NodeSpace workspace (`nodespace node query --title-contains "<title>"`; `nodespace search` needs an embedding model)
 
 ### During Implementation:
@@ -778,6 +779,7 @@ When a mistake is caught during development or review, the fix MUST be recorded 
 - [ ] Documented test status in PR (baseline vs current)
 - [ ] Used `/pragmatic-code-review` for review
 - [ ] Addressed review feedback or used `/address-review`
+- [ ] Left the merge to the user (never merged without their confirmation)
 
 ## Repository Structure
 
@@ -802,7 +804,6 @@ nodespace-sync/
 ├── CLAUDE.md                     # This file
 └── .claude/                      # Claude Code configuration
     ├── commands/                 # Slash commands (/pragmatic-code-review, /address-review)
-    ├── skills/                   # Skills (github-issue-management)
     └── settings.json             # Permissions
 ```
 
