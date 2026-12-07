@@ -162,9 +162,12 @@ async fn the_replicated_apply_service_carries_the_label_and_the_context() {
     assert_eq!(apply.write_context(), REPLICATED_APPLY_WRITE_CONTEXT);
     assert!(apply.write_context().skip_playbook_triggers);
     assert!(apply.write_context().skip_invariant_rules);
+    // A pulled node keeps the authors it arrived with: no author link is written for it.
+    assert!(apply.write_context().skip_author_links);
     // The base handle is untouched.
     assert!(!ns.write_context().skip_playbook_triggers);
     assert!(!ns.write_context().skip_invariant_rules);
+    assert!(!ns.write_context().skip_author_links);
 
     // Echo prevention: every event of an applied write is tagged with the Sync
     // client id, the origin the push consumer skips.
