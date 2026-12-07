@@ -13341,12 +13341,12 @@ mod tests {
         );
     }
 
-    /// A parent with five children in the cloud under orders 1, 3, 4, 5, 6 (the second
-    /// child left for another parent). Returns the sweep's requests and the number of
-    /// edges written. `cloud_orders` is each local child's order in the cloud, in local
-    /// order; a `None` is a child the cloud does not hold under the parent.
+    /// A parent with five children. Returns the sweep's requests and the number of edges
+    /// written. `cloud_orders` turns the orders stored here (in local order) into each
+    /// child's order in the cloud; a `None` is a child the cloud does not hold under the
+    /// parent.
     async fn edge_pass_over_cloud_orders(
-        cloud_orders: [Option<f64>; 5],
+        cloud_orders: impl Fn([f64; 5]) -> [Option<f64>; 5],
     ) -> (Vec<SeenRequest>, usize) {
         use nodespace_core::{InsertPosition, Node, SqliteStore};
 
@@ -13377,9 +13377,11 @@ mod tests {
             children.push(child);
         }
 
+        let parents_orders = parents_and_orders(&ns, &children).await;
+        let stored: [f64; 5] = std::array::from_fn(|i| parents_orders[i].2.unwrap());
         let held: Vec<(String, f64)> = children
             .iter()
-            .zip(cloud_orders)
+            .zip(cloud_orders(stored))
             .filter_map(|(child, order)| order.map(|o| (child.clone(), o)))
             .collect();
         let script_parent = parent.clone();
@@ -13435,15 +13437,11 @@ mod tests {
         (requests, written)
     }
 
-    /// After one child moved to another parent, the cloud's orders under the old parent
-    /// have a gap while this device counts positions. Same children in the same order:
-    /// nothing is written, so a restart after a move leaves the cloud's sequence numbers
-    /// alone.
+    /// The cloud already holds the orders stored here: nothing is written, so a restart
+    /// leaves the cloud's sequence numbers alone.
     #[tokio::test]
-    async fn edge_pass_writes_nothing_when_the_cloud_orders_only_have_a_gap() {
-        let (requests, written) =
-            edge_pass_over_cloud_orders([Some(1.0), Some(3.0), Some(4.0), Some(5.0), Some(6.0)])
-                .await;
+    async fn edge_pass_writes_nothing_when_the_cloud_holds_the_stored_orders() {
+        let (requests, written) = edge_pass_over_cloud_orders(|s| s.map(Some)).await;
         assert_eq!(written, 0, "{requests:?}");
         assert!(
             !requests.iter().any(|(m, _, _)| m == "POST"),
@@ -13451,23 +13449,409 @@ mod tests {
         );
     }
 
-    /// A reorder made here (the cloud lists two children the other way round) is still
-    /// written: the children whose position the cloud does not already hold.
+    /// A reorder made here (the cloud lists two children the other way round) is written:
+    /// the children whose stored order the cloud does not already hold.
     #[tokio::test]
-    async fn edge_pass_still_writes_a_real_reorder() {
-        let (requests, written) =
-            edge_pass_over_cloud_orders([Some(1.0), Some(4.0), Some(3.0), Some(5.0), Some(6.0)])
-                .await;
-        assert_eq!(written, 3, "{requests:?}");
+    async fn edge_pass_writes_the_children_whose_stored_order_the_cloud_lacks() {
+        let (requests, written) = edge_pass_over_cloud_orders(|s| {
+            [Some(s[0]), Some(s[2]), Some(s[1]), Some(s[3]), Some(s[4])]
+        })
+        .await;
+        assert_eq!(written, 2, "{requests:?}");
     }
 
-    /// A child the cloud does not hold under the parent is written, and so are the
-    /// siblings whose cloud order is not their position.
+    /// A child the cloud does not hold under the parent is written, and only it.
     #[tokio::test]
     async fn edge_pass_still_writes_a_child_the_cloud_lacks() {
         let (requests, written) =
-            edge_pass_over_cloud_orders([Some(1.0), Some(3.0), None, Some(5.0), Some(6.0)]).await;
-        assert_eq!(written, 4, "{requests:?}");
+            edge_pass_over_cloud_orders(|s| [Some(s[0]), Some(s[1]), None, Some(s[3]), Some(s[4])])
+                .await;
+        assert_eq!(written, 1, "{requests:?}");
+    }
+
+    /// A parent with five children and a heading placed after the first one, two children
+    /// moved under the heading and one moved to the front: the shape the person made from
+    /// the CLI. Returns the service, the parent, the heading and the children.
+    async fn moved_and_reordered_children(
+        dir: &std::path::Path,
+    ) -> (Arc<NodeService>, String, String, Vec<String>) {
+        use nodespace_core::{InsertPosition, Node, SqliteStore};
+
+        let mut store = Arc::new(
+            SqliteStore::new(dir.join("db"))
+                .await
+                .map_err(|e| e.to_string())
+                .unwrap(),
+        );
+        let ns = Arc::new(
+            NodeService::new(&mut store)
+                .await
+                .map_err(|e| e.to_string())
+                .unwrap(),
+        );
+        crate::sync_settings::set_sync_enabled(&ns, true)
+            .await
+            .unwrap();
+        let text = |c: &str| Node::new("text".into(), c.into(), serde_json::json!({}));
+        let parent = ns.create_node(text("parent")).await.unwrap();
+        let mut children = Vec::new();
+        for i in 0..5 {
+            let child = ns.create_node(text(&format!("child {i}"))).await.unwrap();
+            ns.create_parent_edge(&child, &parent, InsertPosition::End)
+                .await
+                .unwrap();
+            children.push(child);
+        }
+        let heading = ns.create_node(text("heading")).await.unwrap();
+        ns.create_parent_edge(&heading, &parent, InsertPosition::After(&children[0]))
+            .await
+            .unwrap();
+        for child in &children[1..3] {
+            ns.move_node_unchecked(child, Some(&heading), InsertPosition::End)
+                .await
+                .unwrap();
+        }
+        ns.create_parent_edge(&children[4], &parent, InsertPosition::Beginning)
+            .await
+            .unwrap();
+        (ns, parent, heading, children)
+    }
+
+    /// Every note's parent and the order stored on its link to it, in the order given.
+    async fn parents_and_orders(
+        ns: &Arc<NodeService>,
+        ids: &[String],
+    ) -> Vec<(String, Option<String>, Option<f64>)> {
+        let mut out = Vec::new();
+        for id in ids {
+            let parent = ns.get_parent(id).await.unwrap().map(|p| p.id);
+            let order = match &parent {
+                Some(p) => ns
+                    .store()
+                    .get_relationship_record(p, id, "has_child")
+                    .await
+                    .unwrap()
+                    .map(|r| r.order()),
+                None => None,
+            };
+            out.push((id.clone(), parent, order));
+        }
+        out
+    }
+
+    /// The links the catch-up push sent for `parents`, as the cloud would send them back.
+    async fn catch_up_links(
+        ns: &Arc<NodeService>,
+        state_path: std::path::PathBuf,
+        parents: &[&String],
+    ) -> (Vec<serde_json::Value>, Arc<Mutex<SyncStateManager>>) {
+        let script: Arc<CloudScript> = Arc::new(|method, path| match method {
+            "POST" if path.starts_with("/rest/v1/relationships") => (201, String::new()),
+            _ => (200, "[]".to_string()),
+        });
+        let (base, seen) = spawn_scripted_cloud(script).await;
+        let (ctx, state) = scripted_sweep_ctx(&base, ns.clone(), state_path);
+        for parent in parents {
+            push_children_edges_limited(
+                ns,
+                &ctx.writer,
+                "jwt",
+                parent,
+                true,
+                &Semaphore::new(PUSH_CONCURRENCY),
+            )
+            .await
+            .unwrap();
+        }
+        let sent = relationship_posts(&seen.lock().unwrap());
+        (sent, state)
+    }
+
+    /// A pushed link as the cloud sends it back to every device.
+    fn link_as_delivered(
+        sent: &serde_json::Value,
+        seq: i64,
+    ) -> nodespace_sync::pull::supabase::RemoteApply {
+        let mut row = sent.clone();
+        row["sync_seq"] = serde_json::json!(seq);
+        row["created_at"] = serde_json::json!("2026-12-03T14:09:37Z");
+        nodespace_sync::pull::supabase::RemoteApply::RelUpsert {
+            rel: Box::new(serde_json::from_value(row).unwrap()),
+        }
+    }
+
+    /// The catch-up push sends the order stored on this device (not the child's position
+    /// in its list), and a device that gets its own links back, in any number of
+    /// deliveries, stores nothing different: every parent and order is as it was.
+    #[tokio::test]
+    async fn a_catch_up_push_sends_the_stored_orders_and_its_own_links_coming_back_change_nothing()
+    {
+        super::super::tests::libsql_first();
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, parent, heading, children) = moved_and_reordered_children(dir.path()).await;
+        let mut ids = children.clone();
+        ids.push(heading.clone());
+        let before = parents_and_orders(&ns, &ids).await;
+
+        let (sent, state) =
+            catch_up_links(&ns, dir.path().join("state.json"), &[&parent, &heading]).await;
+        assert_eq!(sent.len(), 6, "every link is sent: {sent:?}");
+        for link in &sent {
+            let child = link["out_node"].as_str().unwrap();
+            let stored = before
+                .iter()
+                .find(|(id, _, _)| id == child)
+                .and_then(|(_, _, order)| *order)
+                .unwrap();
+            assert_eq!(
+                link["properties"]["order"].as_f64(),
+                Some(stored),
+                "the link of {child} carries the order stored here"
+            );
+        }
+
+        // The cloud sends every link back, twice (a live delivery, then a catch-up).
+        let apply_ns = Arc::new(replicated_apply_service(&ns));
+        let pe = Arc::new(Mutex::new(crate::cloud_sync::apply::PendingEdges::default()));
+        let oc: crate::cloud_sync::apply::OrderCache = Arc::new(Mutex::new(
+            crate::cloud_sync::apply::EdgeCache::persistent(&state).await,
+        ));
+        for _ in 0..2 {
+            for (seq, link) in sent.iter().enumerate() {
+                crate::cloud_sync::apply::apply_change(
+                    &apply_ns,
+                    &pe,
+                    &oc,
+                    link_as_delivered(link, seq as i64 + 1),
+                )
+                .await
+                .unwrap();
+            }
+        }
+        assert_eq!(
+            parents_and_orders(&ns, &ids).await,
+            before,
+            "no parent and no stored order changed"
+        );
+    }
+
+    /// An own link coming back after a later change made here (the person reordered again
+    /// before the older link returned) does not undo that change: the later write wins.
+    #[tokio::test]
+    async fn an_own_link_coming_back_late_does_not_undo_a_newer_local_reorder() {
+        super::super::tests::libsql_first();
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, parent, heading, children) = moved_and_reordered_children(dir.path()).await;
+        let (sent, state) =
+            catch_up_links(&ns, dir.path().join("state.json"), &[&parent, &heading]).await;
+
+        // The person puts child 3 first, after the links went out.
+        ns.create_parent_edge(
+            &children[3],
+            &parent,
+            nodespace_core::InsertPosition::Beginning,
+        )
+        .await
+        .unwrap();
+        let mut ids = children.clone();
+        ids.push(heading.clone());
+        let before = parents_and_orders(&ns, &ids).await;
+
+        let apply_ns = Arc::new(replicated_apply_service(&ns));
+        let pe = Arc::new(Mutex::new(crate::cloud_sync::apply::PendingEdges::default()));
+        let oc: crate::cloud_sync::apply::OrderCache = Arc::new(Mutex::new(
+            crate::cloud_sync::apply::EdgeCache::persistent(&state).await,
+        ));
+        for (seq, link) in sent.iter().enumerate() {
+            crate::cloud_sync::apply::apply_change(
+                &apply_ns,
+                &pe,
+                &oc,
+                link_as_delivered(link, seq as i64 + 1),
+            )
+            .await
+            .unwrap();
+        }
+        assert_eq!(parents_and_orders(&ns, &ids).await, before);
+    }
+
+    /// The live push carries the order stored here and names this device on the link, and
+    /// the link coming back changes nothing.
+    #[tokio::test]
+    async fn a_live_link_change_names_this_device_and_coming_back_changes_nothing() {
+        use nodespace_sync::built_in_policy::BuiltInGate;
+        use nodespace_sync::push::supabase::{SupabasePushConsumer, SupabasePushConsumerParams};
+
+        super::super::tests::libsql_first();
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, parent, heading, children) = moved_and_reordered_children(dir.path()).await;
+        let script: Arc<CloudScript> = Arc::new(|_, _| (201, String::new()));
+        let (base, seen) = spawn_scripted_cloud(script).await;
+        let (ctx, st) = scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        let (_token_tx, token_rx) = watch::channel("jwt".to_string());
+        let (_gate_tx, gate_rx) = watch::channel(true);
+        let cancel = CancellationToken::new();
+        let consumer = SupabasePushConsumer::new(SupabasePushConsumerParams {
+            rx: ns.subscribe_to_events(),
+            echo: ctx.echo.clone(),
+            cloud_time: ctx.cloud_time.clone(),
+            writer: ctx.writer.clone(),
+            token_rx,
+            sync_enabled_rx: gate_rx,
+            fetch: build_fetch(ns.clone(), String::new(), Some(st.clone())),
+            cancel: cancel.clone(),
+            sync_state: Some(st.clone()),
+            conflicts: None,
+            rls_rejection: None,
+            push_failed: None,
+            built_in_gate: BuiltInGate::new(ns.clone()),
+        });
+        let run = tokio::spawn(consumer.run());
+
+        // The person moves a child to the front of the heading's children.
+        ns.move_node_unchecked(
+            &children[3],
+            Some(&heading),
+            nodespace_core::InsertPosition::Beginning,
+        )
+        .await
+        .unwrap();
+        for _ in 0..100 {
+            let posts = relationship_posts(&seen.lock().unwrap());
+            if posts
+                .iter()
+                .any(|p| p["out_node"].as_str() == Some(children[3].as_str()))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        cancel.cancel();
+        let _ = run.await;
+        let posts = relationship_posts(&seen.lock().unwrap());
+        let sent = posts
+            .iter()
+            .find(|p| {
+                p["out_node"].as_str() == Some(children[3].as_str())
+                    && p["in_node"].as_str() == Some(heading.as_str())
+            })
+            .unwrap_or_else(|| panic!("the move is pushed: {posts:?}"));
+        let device = st.lock().await.device_id().unwrap();
+        assert_eq!(sent["properties"]["origin"].as_str(), Some(device.as_str()));
+
+        let mut ids = children.clone();
+        ids.push(heading.clone());
+        ids.push(parent.clone());
+        let before = parents_and_orders(&ns, &ids).await;
+        let stored = before
+            .iter()
+            .find(|(id, _, _)| id == &children[3])
+            .and_then(|(_, _, o)| *o);
+        assert_eq!(sent["properties"]["order"].as_f64(), stored);
+        let apply_ns = Arc::new(replicated_apply_service(&ns));
+        let pe = Arc::new(Mutex::new(crate::cloud_sync::apply::PendingEdges::default()));
+        let oc: crate::cloud_sync::apply::OrderCache = Arc::new(Mutex::new(
+            crate::cloud_sync::apply::EdgeCache::persistent(&st).await,
+        ));
+        crate::cloud_sync::apply::apply_change(&apply_ns, &pe, &oc, link_as_delivered(sent, 9))
+            .await
+            .unwrap();
+        assert_eq!(parents_and_orders(&ns, &ids).await, before);
+    }
+
+    /// A second device stores exactly the orders the first one holds, and a change another
+    /// device made to the same link is still applied (to the first device too).
+    #[tokio::test]
+    async fn another_device_stores_the_senders_orders_and_a_peers_change_to_a_link_is_applied() {
+        use nodespace_core::{Node, SqliteStore};
+
+        super::super::tests::libsql_first();
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, parent, heading, children) = moved_and_reordered_children(dir.path()).await;
+        let mut ids = children.clone();
+        ids.push(heading.clone());
+        let sender = parents_and_orders(&ns, &ids).await;
+        let (sent, _) =
+            catch_up_links(&ns, dir.path().join("state.json"), &[&parent, &heading]).await;
+
+        // A second device holds the same notes, none of them under anything yet.
+        let dir2 = tempfile::tempdir().unwrap();
+        let mut store2 = Arc::new(
+            SqliteStore::new(dir2.path().join("db"))
+                .await
+                .map_err(|e| e.to_string())
+                .unwrap(),
+        );
+        let ns2 = Arc::new(
+            NodeService::new(&mut store2)
+                .await
+                .map_err(|e| e.to_string())
+                .unwrap(),
+        );
+        for id in ids.iter().chain([&parent]) {
+            ns2.create_node(Node::new_with_id(
+                id.clone(),
+                "text".into(),
+                "n".into(),
+                serde_json::json!({}),
+            ))
+            .await
+            .unwrap();
+        }
+        let state2 = Arc::new(Mutex::new(
+            SyncStateManager::load(dir2.path().join("state.json")).unwrap(),
+        ));
+        let apply2 = Arc::new(replicated_apply_service(&ns2));
+        let pe2 = Arc::new(Mutex::new(crate::cloud_sync::apply::PendingEdges::default()));
+        let oc2: crate::cloud_sync::apply::OrderCache = Arc::new(Mutex::new(
+            crate::cloud_sync::apply::EdgeCache::persistent(&state2).await,
+        ));
+        for (seq, link) in sent.iter().enumerate() {
+            crate::cloud_sync::apply::apply_change(
+                &apply2,
+                &pe2,
+                &oc2,
+                link_as_delivered(link, seq as i64 + 1),
+            )
+            .await
+            .unwrap();
+        }
+        assert_eq!(
+            parents_and_orders(&ns2, &ids).await,
+            sender,
+            "the second device stores the parents and the very orders the sender holds"
+        );
+
+        // A peer reorders one link: the first device (whose own links these are) applies it.
+        let moved = &children[0];
+        let mut peer_row = sent
+            .iter()
+            .find(|l| l["out_node"].as_str() == Some(moved.as_str()))
+            .unwrap()
+            .clone();
+        peer_row["properties"] = serde_json::json!({ "order": 99.25, "origin": "another-device" });
+        let apply_ns = Arc::new(replicated_apply_service(&ns));
+        let pe = Arc::new(Mutex::new(crate::cloud_sync::apply::PendingEdges::default()));
+        let state1 = Arc::new(Mutex::new(
+            SyncStateManager::load(dir.path().join("state-b.json")).unwrap(),
+        ));
+        let oc: crate::cloud_sync::apply::OrderCache = Arc::new(Mutex::new(
+            crate::cloud_sync::apply::EdgeCache::persistent(&state1).await,
+        ));
+        crate::cloud_sync::apply::apply_change(
+            &apply_ns,
+            &pe,
+            &oc,
+            link_as_delivered(&peer_row, 50),
+        )
+        .await
+        .unwrap();
+        let after = parents_and_orders(&ns, &[moved.clone()]).await;
+        assert_eq!(
+            after[0].2,
+            Some(99.25),
+            "the peer's change to the link is applied"
+        );
     }
 
     /// TOCTOU guard: `plan_edge_write` decides to retire the stale P1 edge from a

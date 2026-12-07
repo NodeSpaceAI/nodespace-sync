@@ -275,6 +275,20 @@ fn pushable_edge_row(rel: &RelationshipEvent) -> Option<Value> {
     }
 }
 
+/// Put the writing device's name on a `has_child` edge row's `properties`
+/// (`properties.origin`). No name: the row is left as it is.
+pub fn stamp_edge_origin(edge: &mut Value, origin: Option<&str>) {
+    let Some(origin) = origin else {
+        return;
+    };
+    if let Some(props) = edge.get_mut("properties").and_then(Value::as_object_mut) {
+        props.insert(
+            crate::push::postgrest::EDGE_ORIGIN_KEY.to_string(),
+            Value::String(origin.to_string()),
+        );
+    }
+}
+
 /// Does this domain event concern the settings node or its `has_role` edge?
 /// Those never leave the device (ADR-083 §2), so no push handler sees them.
 pub fn touches_device_local_state(event: &DomainEvent) -> bool {
@@ -1535,6 +1549,13 @@ pub async fn repush_parent_move(
                 None => json!({}),
             },
         });
+        let mut edge = edge;
+        stamp_edge_origin(
+            &mut edge,
+            crate::push::postgrest::own_edge_origin(writer.known_edges())
+                .await
+                .as_deref(),
+        );
         match writer.insert_relationship(&token(), &edge).await {
             Ok(WriteOutcome::Applied { .. }) => {
                 debug!(
@@ -3631,10 +3652,18 @@ where
         if crate::typed_edges::is_typed_kind(&rel.relationship_type) {
             return self.push_typed_edge(&rel).await;
         }
-        let Some(edge) = pushable_edge_row(&rel) else {
+        let Some(mut edge) = pushable_edge_row(&rel) else {
             debug!(rel_id = %rel.id, relationship_type = %rel.relationship_type, "supabase push: edge type not pushed (member_of, mentions and the typed kinds are handled above)");
             return Ok(());
         };
+        // Name this device on the link, so it is not applied back here when the cloud
+        // sends it round.
+        stamp_edge_origin(
+            &mut edge,
+            crate::push::postgrest::own_edge_origin(self.sync_state.as_ref())
+                .await
+                .as_deref(),
+        );
         // No client `id`: the schema default `gen_random_uuid()` assigns it. No
         // L2 echo key for edges (no version column); the pull side re-applies via
         // a sync-tagged NodeService so the L1 origin gate breaks the loop.

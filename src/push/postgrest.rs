@@ -2695,6 +2695,30 @@ pub fn edge_moved_at(properties: &Value) -> Option<DateTime<Utc>> {
         .map(|d| d.with_timezone(&Utc))
 }
 
+/// The key a `has_child` edge's `properties` carry the writing device's name under (see
+/// `SyncStateData::device_id`). The cloud stores `properties` as it is sent, and a device
+/// reads only the keys it knows (`order`, `moved_at`), so a build that does not know this
+/// one applies the edge as before.
+pub const EDGE_ORIGIN_KEY: &str = "origin";
+
+/// The device that wrote a `has_child` edge, read from its `properties`. `None` for an
+/// edge written by a build that names none.
+pub fn edge_origin(properties: &Value) -> Option<&str> {
+    properties
+        .get(EDGE_ORIGIN_KEY)
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+}
+
+/// This device's name for the links it writes, from the sync state (made on first use).
+/// `None` when there is no state or it could not be saved: the link is then sent without
+/// one and every device applies it as it did before.
+pub async fn own_edge_origin(
+    state: Option<&Arc<Mutex<crate::state::SyncStateManager>>>,
+) -> Option<String> {
+    state?.lock().await.device_id()
+}
+
 /// Parse a `probe_node` embedded-select response body into a [`CloudNodeProbe`].
 ///
 /// The request embeds the parent `has_child` edge, so each node row carries a

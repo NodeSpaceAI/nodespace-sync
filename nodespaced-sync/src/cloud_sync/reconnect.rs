@@ -3822,6 +3822,7 @@ mod tests {
                 parent: REPLAY_PARENT.into(),
                 edge_at: None,
                 order: None,
+                exact: false,
             });
 
         let (tx, _rx) = watch::channel(String::new());
@@ -3931,6 +3932,7 @@ mod tests {
                 parent: REPLAY_PARENT.into(),
                 edge_at: None,
                 order: None,
+                exact: false,
             });
 
         let (tx, _rx) = watch::channel(String::new());
@@ -4852,6 +4854,7 @@ mod tests {
                     parent: REPLAY_SIBLING.into(),
                     edge_at: None,
                     order: None,
+                    exact: false,
                 });
             }
         }
