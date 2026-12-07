@@ -3841,15 +3841,19 @@ pub async fn apply_cold_rel_sweep_batched(
     // even when that replay halted on a row, so the nodes behind the halted row are absent
     // here; one edge naming one of them would fail the whole bulk on the foreign key and
     // send every edge of the page down the per-row path.
+    // Each node once: a parent of many children would otherwise be asked for once per link.
     let has_child_ends: Vec<String> = rel_applies
         .iter()
         .filter_map(|c| match c {
             RemoteApply::RelUpsert { rel } if rel.relationship_type == "has_child" => {
-                Some([rel.in_node.clone(), rel.out_node.clone()])
+                Some([rel.in_node.as_str(), rel.out_node.as_str()])
             }
             _ => None,
         })
         .flatten()
+        .collect::<HashSet<&str>>()
+        .into_iter()
+        .map(str::to_string)
         .collect();
     let held_ends = if has_child_ends.is_empty() {
         HashMap::new()
@@ -11560,6 +11564,95 @@ mod tests {
             .unwrap_or_else(|| panic!("the attach is logged: {text}"));
         assert!(line.contains("attached=1"), "{line}");
         assert!(line.contains("still_waiting=0"), "{line}");
+    }
+
+    /// The other end: a cold page's link names a parent this device does not hold while its
+    /// child is here. The bulk lands the other link without a foreign-key failure, the log
+    /// names the missing parent, the link waits with the cursor held below it, and the
+    /// parent's landing attaches the child under it.
+    #[tokio::test]
+    async fn a_cold_sweep_edge_naming_a_missing_parent_is_named_buffered_and_attached_later() {
+        #[derive(Clone, Default)]
+        struct LogBuf(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for LogBuf {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuf {
+            type Writer = LogBuf;
+            fn make_writer(&'a self) -> LogBuf {
+                self.clone()
+            }
+        }
+        super::super::tests::libsql_first();
+        crate::test_log::keep_every_callsite_enabled();
+        let logs = LogBuf::default();
+        let _guard = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_writer(logs.clone())
+                .with_ansi(false)
+                .with_max_level(tracing::Level::INFO)
+                .finish(),
+        );
+
+        let (ns, _dir) = test_ns().await;
+        let pe = Arc::new(Mutex::new(PendingEdges::default()));
+        let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
+        const PARENT_HERE: &str = "00000000-0000-4000-8000-000000b2000a";
+        const PARENT_LATE: &str = "00000000-0000-4000-8000-000000b2000b";
+        const CHILD_1: &str = "00000000-0000-4000-8000-000000b20001";
+        const CHILD_2: &str = "00000000-0000-4000-8000-000000b20002";
+        for id in [PARENT_HERE, CHILD_1, CHILD_2] {
+            seed_local(&ns, id, id, 1).await;
+        }
+        let applies = vec![
+            has_child_upsert(PARENT_HERE, CHILD_1, Some(1.0), 20),
+            has_child_upsert(PARENT_LATE, CHILD_2, Some(1.0), 21),
+        ];
+
+        let outcome = apply_cold_rel_sweep_batched(&ns, &pe, &oc, &applies).await;
+        assert_eq!(
+            outcome,
+            ColdRelSweep::Deferred {
+                first_deferred_seq: 21
+            },
+            "the cursor is held below the link waiting for its parent"
+        );
+        let text = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            !text.contains("bulk has_child failed"),
+            "the bulk does not trip on the missing parent: {text}"
+        );
+        let line = text
+            .lines()
+            .find(|l| l.contains("buffered until it lands"))
+            .unwrap_or_else(|| panic!("the buffered link is logged: {text}"));
+        assert!(
+            line.contains(PARENT_LATE),
+            "the missing parent is named: {line}"
+        );
+        assert!(line.contains("missing_parents=1"), "{line}");
+        assert!(line.contains("missing_children=0"), "{line}");
+        assert_eq!(parent_of(&ns, CHILD_1).await.as_deref(), Some(PARENT_HERE));
+        assert_eq!(parent_of(&ns, CHILD_2).await, None, "not attached yet");
+        assert_eq!(pe.lock().await.len(), 1, "the link is buffered");
+
+        // The parent lands: the buffered link attaches the child under it.
+        apply_change(
+            &ns,
+            &pe,
+            &oc,
+            upsert(PARENT_LATE, 1, "late parent", "2026-01-01T00:00:00Z", 22),
+        )
+        .await
+        .unwrap();
+        assert!(pe.lock().await.is_empty());
+        assert_eq!(parent_of(&ns, CHILD_2).await.as_deref(), Some(PARENT_LATE));
     }
 
     /// The cold-sweep batch also applies `member_of` (via `bulk_add_to_collections`),
