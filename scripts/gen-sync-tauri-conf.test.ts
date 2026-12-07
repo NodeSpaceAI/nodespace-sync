@@ -44,6 +44,12 @@ describe('generateConf', () => {
     expect(gen().identifier).toBe('com.nodespace.desktop');
     expect(gen().productName).toBe('NodeSpace');
   });
+  test('keeps the identifier and copies core\'s deep-link scheme, which no overlay restates', () => {
+    const withLinks = { ...CORE_CONF, plugins: { 'deep-link': { desktop: { schemes: ['nodespace'] } } } };
+    const c = generateConf({ coreConf: withLinks, overlay: OVERLAY, syncVersion: '0.1.0' });
+    expect(c.identifier).toBe('com.nodespace.desktop');
+    expect(c.plugins['deep-link']).toEqual({ desktop: { schemes: ['nodespace'] } });
+  });
   test('takes the Sync version, the Sync plist and keeps the rest of the macOS block', () => {
     const c = gen();
     expect(c.version).toBe('0.1.0');
