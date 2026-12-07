@@ -240,3 +240,61 @@ export function appendToTestsModule(src: string, harness: string): string {
   if (!trimmed.endsWith("}")) throw new Error("unexpected end of source");
   return trimmed.slice(0, -1) + harness + "}\n";
 }
+
+/**
+ * The commit the previous release was built from. Each release is tagged `v<version>` on the
+ * commit the workflow built it from, so the tag is the exact answer. Without a tag the answer is
+ * a guess (the commit that set the version, which is not always the commit that was built), so
+ * it is refused unless `allowUntagged` is set (local use only).
+ */
+export function resolvePreviousRef(
+  version: string,
+  tagCommit: string | null,
+  versionSetCommits: string[],
+  allowUntagged: boolean,
+): { ref: string; exact: boolean } {
+  if (tagCommit) return { ref: tagCommit, exact: true };
+  if (!allowUntagged) {
+    throw new Error(
+      `release v${version} has no tag in this repository, so the commit it was built from is unknown. ` +
+        `Tag it on the built commit (git tag v${version} <commit> && git push origin v${version}), or pass --allow-untagged to guess the commit that set the version.`,
+    );
+  }
+  const ref = versionSetCommits[versionSetCommits.length - 1];
+  if (!ref) throw new Error(`no commit sets version ${version} in app/Cargo.toml; pass --previous <ref>`);
+  return { ref, exact: false };
+}
+
+/**
+ * What the release workflow writes into the notes of a run that skipped notarization (a test
+ * build for the team's own Macs, published but never tagged). The first is the explicit line the
+ * workflow adds to such notes; the second is the sentence older releases carry.
+ */
+export const TEST_BUILD_MARKERS = ["Test build, not a real release.", "Signed, NOT notarized"];
+
+export function isTestBuild(notes: string): boolean {
+  return TEST_BUILD_MARKERS.some((m) => notes.includes(m));
+}
+
+/** Every published version at or below `current`, highest first. */
+export function versionsAtOrBelow(published: string[], current: string): string[] {
+  const cur = parseVersion(current);
+  if (!cur) return [];
+  return published
+    .map((v) => ({ v: v.replace(/^v/, ""), n: parseVersion(v) }))
+    .filter((x): x is { v: string; n: number[] } => x.n !== null && compareVersions(x.n, cur) <= 0)
+    .sort((a, b) => compareVersions(b.n, a.n))
+    .map((x) => x.v);
+}
+
+/** The highest published version at or below `current` that is a real release, not a test build. */
+export async function previousRealVersion(
+  published: string[],
+  current: string,
+  notesOf: (version: string) => Promise<string>,
+): Promise<string | null> {
+  for (const v of versionsAtOrBelow(published, current)) {
+    if (!isTestBuild(await notesOf(v))) return v;
+  }
+  return null;
+}

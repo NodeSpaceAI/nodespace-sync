@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import {
-  appendToTestsModule, failed, judge, packageVersion, parseFacts, parsePushFacts, parseSchemaFact, previousVersion, renderTable, violations, type Fact,
+  appendToTestsModule, failed, judge, packageVersion, parseFacts, parsePushFacts, parseSchemaFact, previousVersion, previousRealVersion, isTestBuild, versionsAtOrBelow, renderTable, resolvePreviousRef, violations, type Fact,
 } from "./lib/previous-release";
 
 const fact = (over: Partial<Fact> = {}): Fact => ({
@@ -163,6 +163,49 @@ describe("previousVersion", () => {
     expect(previousVersion([], "0.1.9")).toBeNull();
     expect(previousVersion(published, "next")).toBeNull();
     expect(previousVersion(["latest"], "0.1.9")).toBeNull();
+  });
+});
+
+describe("test builds are skipped when finding the previous release", () => {
+  const notes: Record<string, string> = {
+    "0.1.15": "Sync 0.1.15. Signed, NOT notarized (Apple notarization was unavailable for this build).",
+    "0.1.14": "Sync 0.1.14. Test build, not a real release.\n\n| table |",
+    "0.1.13": "Sync 0.1.13. Signed and notarized by Apple.",
+    "0.1.12": "Sync 0.1.12. Signed and notarized by Apple.",
+  };
+  const published = ["v0.1.12", "v0.1.15", "v0.1.13", "v0.1.14"];
+  const notesOf = async (v: string) => notes[v] ?? "";
+  test("recognises both markers and not a notarized release", () => {
+    expect(isTestBuild(notes["0.1.15"])).toBe(true);
+    expect(isTestBuild(notes["0.1.14"])).toBe(true);
+    expect(isTestBuild(notes["0.1.13"])).toBe(false);
+  });
+  test("orders everything at or below the current version, highest first", () => {
+    expect(versionsAtOrBelow(published, "0.1.14")).toEqual(["0.1.14", "0.1.13", "0.1.12"]);
+    expect(versionsAtOrBelow(published, "next")).toEqual([]);
+  });
+  test("skips test builds down to the newest real release", async () => {
+    expect(await previousRealVersion(published, "0.1.16", notesOf)).toBe("0.1.13");
+    expect(await previousRealVersion(published, "0.1.13", notesOf)).toBe("0.1.13");
+    expect(await previousRealVersion(published, "0.1.12", notesOf)).toBe("0.1.12");
+  });
+  test("only test builds, or nothing published, finds none", async () => {
+    expect(await previousRealVersion(["v0.1.15"], "0.1.16", notesOf)).toBeNull();
+    expect(await previousRealVersion([], "0.1.16", notesOf)).toBeNull();
+  });
+  test("a numeric, not textual, order", async () => {
+    expect(await previousRealVersion(["v0.1.9", "v0.1.10"], "0.1.12", async () => "")).toBe("0.1.10");
+  });
+});
+
+describe("resolvePreviousRef", () => {
+  test("a tag is the exact answer, even when other commits set the version", () => {
+    expect(resolvePreviousRef("0.1.9", "dd38843", ["3f4d176"], false)).toEqual({ ref: "dd38843", exact: true });
+  });
+  test("no tag is an error that names the commands, unless a guess is allowed", () => {
+    expect(() => resolvePreviousRef("0.1.9", null, ["3f4d176"], false)).toThrow(/git tag v0\.1\.9/);
+    expect(resolvePreviousRef("0.1.9", null, ["new", "3f4d176"], true)).toEqual({ ref: "3f4d176", exact: false });
+    expect(() => resolvePreviousRef("0.1.9", null, [], true)).toThrow(/no commit sets/);
   });
 });
 
