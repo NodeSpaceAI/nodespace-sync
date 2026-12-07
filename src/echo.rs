@@ -61,11 +61,14 @@ pub const SYNC_SERVICE_CLIENT_ID: &str = "sync-service";
 /// The write context of a replicated apply: data pulled from the cloud was
 /// already validated and committed there, so the local database neither fires
 /// playbook triggers on it nor runs invariant rules in the write transaction
-/// (core repairs and logs after commit instead).
+/// (core repairs and logs after commit instead). Core also records no author for
+/// the write: a node pulled from the cloud keeps the creator and last modifier it
+/// arrived with, and the person receiving it is recorded as neither.
 pub const REPLICATED_APPLY_WRITE_CONTEXT: nodespace_core::db::WriteContext =
     nodespace_core::db::WriteContext {
         skip_playbook_triggers: true,
         skip_invariant_rules: true,
+        skip_author_links: true,
     };
 
 /// The ONE constructor of the Sync service's own `NodeService`: every write the

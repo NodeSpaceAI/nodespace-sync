@@ -15,12 +15,12 @@ path = "src/main.rs"
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 # The bundle-staging helpers build.rs runs before tauri_build::build().
-nodespace-app-build = { git = "https://github.com/NodeSpaceAI/nodespace-core.git", rev = "eacc722f4a3064f14e8ea72853dd36fd78b71050" }
+nodespace-app-build = { git = "https://github.com/NodeSpaceAI/nodespace-core.git", rev = "2b9f29c380ffd5506d2cf2769dcf73da770a52cf" }
 
 [dependencies]
 # Core's desktop-app library: `run`, `AppExtensions`, the window capability. One core
 # revision for every core dependency in this repo (scripts/bump-core-rev.ts moves them together).
-nodespace-app-lib = { git = "https://github.com/NodeSpaceAI/nodespace-core.git", rev = "eacc722f4a3064f14e8ea72853dd36fd78b71050" }
+nodespace-app-lib = { git = "https://github.com/NodeSpaceAI/nodespace-core.git", rev = "2b9f29c380ffd5506d2cf2769dcf73da770a52cf" }
 tauri = { version = "2", features = [] }
 # Direct dependencies only for their permission files: core's window capability (added by
 # nodespace-app-lib's `run`) grants opener:default and dialog:default, and tauri_build
@@ -28,6 +28,9 @@ tauri = { version = "2", features = [] }
 # src/window_capability_tests.rs fails when this list falls behind core's capability.
 tauri-plugin-opener = "2"
 tauri-plugin-dialog = "2"
+# `generate_context!` expands to `serde_json` calls once tauri.conf.json has a `plugins`
+# section (the deep-link scheme), so the app crate needs it itself.
+serde_json = "1"
 # The Sync plugin (its own crate, so its permission files reach the ACL).
 tauri-plugin-nodespace-sync = { path = "plugin" }
 # The re-check loop's sleep (src/update_feed.rs); tauri's async runtime is tokio.
@@ -36,7 +39,6 @@ tokio = { version = "1", features = ["rt", "time"] }
 [dev-dependencies]
 # tauri::test::MockRuntime, to build this crate's real context and ACL in the tests.
 tauri = { version = "2", features = ["test"] }
-serde_json = "1"
 toml = "0.8"
 # The update-check tests drive core's check against a local HTTP endpoint (src/update_check_tests.rs).
 tokio = { version = "1", features = ["macros", "rt", "time"] }

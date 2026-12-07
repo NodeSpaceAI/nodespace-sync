@@ -62,6 +62,8 @@ async fn main() -> Result<()> {
             properties: "{}".into(),
             collections: vec![],
             collection_ids: vec![],
+            relationships: vec![],
+            compare_skills: false,
             lifecycle_status: None,
             id: None,
             position: None,
