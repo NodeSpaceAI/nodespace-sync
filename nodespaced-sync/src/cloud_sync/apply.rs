@@ -3620,8 +3620,8 @@ pub async fn apply_change(
 pub enum ColdRelSweep {
     /// The ENTIRE set applied via the fast path — advance the cursor to the page max.
     Applied,
-    /// The present-endpoint edges applied fast, but some `member_of` edges were deferred
-    /// to the in-memory `pending_edges` (their member or collection hadn't landed yet).
+    /// The present-endpoint edges applied fast, but some `has_child` or `member_of` edges
+    /// were deferred to the in-memory `pending_edges` (a node they name hadn't landed yet).
     /// The cursor MUST NOT advance past the earliest deferred edge: it lives only in
     /// memory until [`drain_pending_edges`] re-applies it, so a restart before then would
     /// lose it AND never re-pull it. The caller caps its advance at `first_deferred_seq`
@@ -3719,7 +3719,11 @@ async fn missing_has_child_endpoints(
 /// the target is a collection and emits no membership event — acceptable for a
 /// from-scratch sweep (cloud data is trusted; the app renders membership on query).
 ///
-/// The `member_of` bulk is FK-resilient rather than all-or-nothing. Nodes and edges
+/// Both bulks are FK-resilient rather than all-or-nothing. The cold sweep runs after the
+/// node replay even when that replay halted on a row, so every node behind the halted row
+/// is absent here: a `has_child` edge naming an absent node is taken out of the bulk and
+/// applied per-row (which buffers it until the node lands), and the cursor is held below
+/// the earliest such edge, exactly as for a deferred `member_of`. For `member_of`: Nodes and edges
 /// interleave by `sync_seq` on a large cold pull, so a single edge whose member or
 /// collection hasn't landed yet would FK-fail and roll back the WHOLE batch, forcing
 /// slow per-row apply of every edge on the page. Instead the edges are pre-filtered:
@@ -3830,10 +3834,48 @@ pub async fn apply_cold_rel_sweep_batched(
     {
         return ColdRelSweep::FellBack;
     }
+    // The has_child edges naming a node this device does not hold (yet): applied one by
+    // one after the bulk, which buffers each until its node lands.
+    let mut has_child_early: Vec<&RemoteApply> = Vec::new();
+    // Which has_child endpoints this device holds. A cold sweep runs after the node replay
+    // even when that replay halted on a row, so the nodes behind the halted row are absent
+    // here; one edge naming one of them would fail the whole bulk on the foreign key and
+    // send every edge of the page down the per-row path.
+    // Each node once: a parent of many children would otherwise be asked for once per link.
+    let has_child_ends: Vec<String> = rel_applies
+        .iter()
+        .filter_map(|c| match c {
+            RemoteApply::RelUpsert { rel } if rel.relationship_type == "has_child" => {
+                Some([rel.in_node.as_str(), rel.out_node.as_str()])
+            }
+            _ => None,
+        })
+        .flatten()
+        .collect::<HashSet<&str>>()
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    let held_ends = if has_child_ends.is_empty() {
+        HashMap::new()
+    } else {
+        match ns.store().get_nodes_by_ids(&has_child_ends).await {
+            Ok(nodes) => nodes,
+            Err(e) => {
+                warn!(error = %e, "cold rel sweep: has_child endpoint pre-check failed — falling back to per-row");
+                return ColdRelSweep::FellBack;
+            }
+        }
+    };
     for change in rel_applies {
         match change {
             RemoteApply::RelUpsert { rel } if rel.relationship_type == "has_child" => {
                 match rel.properties.get("order").and_then(|v| v.as_f64()) {
+                    Some(_)
+                        if !held_ends.contains_key(&rel.in_node)
+                            || !held_ends.contains_key(&rel.out_node) =>
+                    {
+                        has_child_early.push(change)
+                    }
                     Some(o) => has_child.push((
                         rel.id.clone(),
                         rel.in_node.clone(),
@@ -3851,8 +3893,8 @@ pub async fn apply_cold_rel_sweep_batched(
             _ => rest.push(change),
         }
     }
-    // Batch has_child (one transaction). A missing endpoint (FK) or any error rolls it
-    // back → fall back to per-row.
+    // Batch has_child (one transaction). Every edge here names two nodes this device
+    // holds; any error still rolls it back → fall back to per-row.
     let has_child_edges: Vec<(String, String, f64)> = has_child
         .iter()
         .map(|(_, parent, child, order)| (parent.clone(), child.clone(), *order))
@@ -3907,6 +3949,54 @@ pub async fn apply_cold_rel_sweep_batched(
         // (kept by a restored database) no longer describes it.
         forget_local_move(order_cache, child).await;
     }
+    // The has_child edges naming a node this device does not hold go through the per-row
+    // apply, which buffers each until its node lands (and places it then). Logged once
+    // for the batch, naming a few of the absent nodes, since a node the cloud has and
+    // this device lacks after a node replay is worth knowing about.
+    let mut early_first_seq: Option<u64> = None;
+    if !has_child_early.is_empty() {
+        let early_edges: Vec<(String, String, f64)> = has_child_early
+            .iter()
+            .filter_map(|c| match c {
+                RemoteApply::RelUpsert { rel } => {
+                    Some((rel.in_node.clone(), rel.out_node.clone(), 0.0))
+                }
+                _ => None,
+            })
+            .collect();
+        let missing = missing_has_child_endpoints(ns, &early_edges).await;
+        info!(
+            edges = early_edges.len(),
+            missing_children = missing.children.0,
+            missing_child_sample = ?missing.children.1,
+            missing_parents = missing.parents.0,
+            missing_parent_sample = ?missing.parents.1,
+            "cold rel sweep: parent links naming a node this device does not hold yet are buffered until it lands"
+        );
+        let (mut buffered, mut applied) = (0usize, 0usize);
+        for change in has_child_early {
+            let seq = match change {
+                RemoteApply::RelUpsert { rel } if rel.sync_seq >= 0 => Some(rel.sync_seq as u64),
+                _ => None,
+            };
+            match apply_change(ns, pending_edges, order_cache, change.clone()).await {
+                Ok(Applied { durable: true, .. }) => applied += 1,
+                Ok(Applied { durable: false, .. }) => {
+                    // A buffered edge holds the cursor below it; with no seq it cannot.
+                    let Some(s) = seq else {
+                        return ColdRelSweep::FellBack;
+                    };
+                    buffered += 1;
+                    early_first_seq = Some(early_first_seq.map_or(s, |m| m.min(s)));
+                }
+                Err(()) => return ColdRelSweep::FellBack,
+            }
+        }
+        debug!(
+            buffered,
+            applied, "cold rel sweep: parent links naming an absent node applied one by one"
+        );
+    }
     // Pre-filter member_of by endpoint existence so one genuinely-early edge doesn't
     // FK-roll back the whole page's membership. One batched read of every endpoint id
     // (the same store method the node batch uses); on a read error there's no way to
@@ -3927,7 +4017,7 @@ pub async fn apply_cold_rel_sweep_batched(
     // The earliest `sync_seq` deferred — the cursor floor. A deferred edge with no
     // usable seq can't cap the cursor safely, so the whole page falls to per-row
     // (which holds the cursor via its gap machinery) rather than risking a skip.
-    let mut first_deferred_seq: Option<u64> = None;
+    let mut first_deferred_seq: Option<u64> = early_first_seq;
     for (member, collection, seq) in member_of {
         if member_removal_owed(order_cache, &collection, &member).await {
             continue;
@@ -11351,10 +11441,11 @@ mod tests {
         );
     }
 
-    /// One edge of a cold page names a child this device does not hold: the bulk insert
-    /// fails on the foreign key and rolls back, the log names the missing child, the
-    /// per-row pass lands the other edges and buffers the one whose child is missing,
-    /// and the child's landing attaches it and says so.
+    /// One edge of a cold page names a child this device does not hold (the node replay
+    /// halted before it): the bulk lands the other edges without a foreign-key failure, the
+    /// log names the missing child, the edge is buffered with the cursor held below it, and
+    /// the child's landing attaches it and says so. Before, the one edge rolled the whole
+    /// bulk back and sent every edge of the page down the per-row path.
     #[tokio::test]
     async fn a_cold_sweep_edge_naming_a_missing_child_is_named_buffered_and_attached_later() {
         #[derive(Clone, Default)]
@@ -11402,12 +11493,23 @@ mod tests {
         ];
 
         let outcome = apply_cold_rel_sweep_batched(&ns, &pe, &oc, &applies).await;
-        assert_eq!(outcome, ColdRelSweep::FellBack);
+        assert_eq!(
+            outcome,
+            ColdRelSweep::Deferred {
+                first_deferred_seq: 11
+            },
+            "the cursor is held below the buffered edge"
+        );
+        assert_eq!(cold_rel_cursor_advance(&outcome, Some(12)), Some(10));
         let text = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            !text.contains("bulk has_child failed"),
+            "the bulk does not trip on the missing child: {text}"
+        );
         let line = text
             .lines()
-            .find(|l| l.contains("bulk has_child failed"))
-            .unwrap_or_else(|| panic!("the fallback is logged: {text}"));
+            .find(|l| l.contains("buffered until it lands"))
+            .unwrap_or_else(|| panic!("the buffered edge is logged: {text}"));
         assert!(line.contains(LATE), "the missing child is named: {line}");
         assert!(line.contains("missing_children=1"), "{line}");
         assert!(line.contains("missing_parents=0"), "{line}");
@@ -11415,13 +11517,6 @@ mod tests {
             !line.contains(HERE_1),
             "present nodes are not named: {line}"
         );
-
-        // The caller's per-row pass: the others land, the missing one waits.
-        let mut durable = Vec::new();
-        for change in applies {
-            durable.push(apply_change(&ns, &pe, &oc, change).await.unwrap().durable);
-        }
-        assert_eq!(durable, vec![true, false, true]);
         assert_eq!(
             pe.lock().await.len(),
             1,
@@ -11450,6 +11545,18 @@ mod tests {
         .unwrap();
         assert!(pe.lock().await.is_empty());
         assert_eq!(parent_of(&ns, LATE).await.as_deref(), Some(PARENT));
+        let ordered: Vec<String> = ns
+            .get_children(PARENT)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|k| k.id)
+            .collect();
+        assert_eq!(
+            ordered,
+            vec![HERE_1.to_string(), LATE.to_string(), HERE_2.to_string()],
+            "the late child takes its cloud place among the bulk-applied siblings"
+        );
         let text = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
         let line = text
             .lines()
@@ -11457,6 +11564,95 @@ mod tests {
             .unwrap_or_else(|| panic!("the attach is logged: {text}"));
         assert!(line.contains("attached=1"), "{line}");
         assert!(line.contains("still_waiting=0"), "{line}");
+    }
+
+    /// The other end: a cold page's link names a parent this device does not hold while its
+    /// child is here. The bulk lands the other link without a foreign-key failure, the log
+    /// names the missing parent, the link waits with the cursor held below it, and the
+    /// parent's landing attaches the child under it.
+    #[tokio::test]
+    async fn a_cold_sweep_edge_naming_a_missing_parent_is_named_buffered_and_attached_later() {
+        #[derive(Clone, Default)]
+        struct LogBuf(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for LogBuf {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuf {
+            type Writer = LogBuf;
+            fn make_writer(&'a self) -> LogBuf {
+                self.clone()
+            }
+        }
+        super::super::tests::libsql_first();
+        crate::test_log::keep_every_callsite_enabled();
+        let logs = LogBuf::default();
+        let _guard = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_writer(logs.clone())
+                .with_ansi(false)
+                .with_max_level(tracing::Level::INFO)
+                .finish(),
+        );
+
+        let (ns, _dir) = test_ns().await;
+        let pe = Arc::new(Mutex::new(PendingEdges::default()));
+        let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
+        const PARENT_HERE: &str = "00000000-0000-4000-8000-000000b2000a";
+        const PARENT_LATE: &str = "00000000-0000-4000-8000-000000b2000b";
+        const CHILD_1: &str = "00000000-0000-4000-8000-000000b20001";
+        const CHILD_2: &str = "00000000-0000-4000-8000-000000b20002";
+        for id in [PARENT_HERE, CHILD_1, CHILD_2] {
+            seed_local(&ns, id, id, 1).await;
+        }
+        let applies = vec![
+            has_child_upsert(PARENT_HERE, CHILD_1, Some(1.0), 20),
+            has_child_upsert(PARENT_LATE, CHILD_2, Some(1.0), 21),
+        ];
+
+        let outcome = apply_cold_rel_sweep_batched(&ns, &pe, &oc, &applies).await;
+        assert_eq!(
+            outcome,
+            ColdRelSweep::Deferred {
+                first_deferred_seq: 21
+            },
+            "the cursor is held below the link waiting for its parent"
+        );
+        let text = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            !text.contains("bulk has_child failed"),
+            "the bulk does not trip on the missing parent: {text}"
+        );
+        let line = text
+            .lines()
+            .find(|l| l.contains("buffered until it lands"))
+            .unwrap_or_else(|| panic!("the buffered link is logged: {text}"));
+        assert!(
+            line.contains(PARENT_LATE),
+            "the missing parent is named: {line}"
+        );
+        assert!(line.contains("missing_parents=1"), "{line}");
+        assert!(line.contains("missing_children=0"), "{line}");
+        assert_eq!(parent_of(&ns, CHILD_1).await.as_deref(), Some(PARENT_HERE));
+        assert_eq!(parent_of(&ns, CHILD_2).await, None, "not attached yet");
+        assert_eq!(pe.lock().await.len(), 1, "the link is buffered");
+
+        // The parent lands: the buffered link attaches the child under it.
+        apply_change(
+            &ns,
+            &pe,
+            &oc,
+            upsert(PARENT_LATE, 1, "late parent", "2026-01-01T00:00:00Z", 22),
+        )
+        .await
+        .unwrap();
+        assert!(pe.lock().await.is_empty());
+        assert_eq!(parent_of(&ns, CHILD_2).await.as_deref(), Some(PARENT_LATE));
     }
 
     /// The cold-sweep batch also applies `member_of` (via `bulk_add_to_collections`),

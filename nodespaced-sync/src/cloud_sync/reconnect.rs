@@ -450,7 +450,7 @@ where
     let rows = match fetch(held.clone()).await {
         Ok(rows) => rows,
         Err(e) => {
-            warn!(error = %e, held = held.len(), "reconnect catch-up: cannot fetch the held tombstones — kept until the next catch-up cycle");
+            warn!(error = %format!("{e:#}"), held = held.len(), "reconnect catch-up: cannot fetch the held tombstones — kept until the next catch-up cycle");
             return false;
         }
     };
@@ -516,7 +516,7 @@ where
     let rows = match fetch(held.clone()).await {
         Ok(rows) => rows,
         Err(e) => {
-            warn!(error = %e, held = held.len(), "reconnect catch-up: cannot fetch the held node rows — kept until the next catch-up cycle");
+            warn!(error = %format!("{e:#}"), held = held.len(), "reconnect catch-up: cannot fetch the held node rows — kept until the next catch-up cycle");
             return false;
         }
     };
@@ -586,7 +586,7 @@ where
     let present = match cloud_holds(held.clone()).await {
         Ok(p) => p,
         Err(e) => {
-            warn!(error = %e, held = held.len(), "reconnect catch-up: cannot ask the cloud about held hard deletes — kept for the next cycle");
+            warn!(error = %format!("{e:#}"), held = held.len(), "reconnect catch-up: cannot ask the cloud about held hard deletes — kept for the next cycle");
             return false;
         }
     };
@@ -1272,7 +1272,7 @@ pub async fn run_reconnect_replay(
         }
         Err(e) => {
             if !note_cloud_refusal(sync_state, &e).await {
-                warn!(error = %e, "reconnect replay failed — continuing with live sync");
+                warn!(error = %format!("{e:#}"), "reconnect replay failed — continuing with live sync");
             }
             None
         }
@@ -1340,7 +1340,7 @@ async fn fetch_nodes_for_buffered_edges(
         Ok(applies) => applies,
         Err(e) => {
             if !note_cloud_refusal(sync_state, &e).await {
-                warn!(error = %e, "reconnect replay: could not fetch the nodes the buffered edges wait for — they stay buffered");
+                warn!(error = %format!("{e:#}"), "reconnect replay: could not fetch the nodes the buffered edges wait for — they stay buffered");
             }
             return;
         }
@@ -1502,7 +1502,7 @@ pub async fn reconcile_membership(
         Ok(c) => c,
         Err(e) => {
             if !repeats_open_expiry(&e) {
-                warn!(error = %e, "membership reconcile: fetch failed — keeping known set");
+                warn!(error = %format!("{e:#}"), "membership reconcile: fetch failed — keeping known set");
             }
             return ReconcileWitness { cycle };
         }
@@ -1622,7 +1622,7 @@ pub async fn reconcile_membership(
             // until the next clean probe; gains are additive and still apply.
             if sync_state.lock().await.note_collection_probe(true) {
                 if !repeats_open_expiry(&e) {
-                    warn!(error = %e, "membership reconcile: accessibility probe failed — keeping every loss until the next clean probe");
+                    warn!(error = %format!("{e:#}"), "membership reconcile: accessibility probe failed — keeping every loss until the next clean probe");
                 }
             } else {
                 debug!(error = %e, "membership reconcile: accessibility probe still failing — keeping every loss");
@@ -1693,7 +1693,7 @@ pub async fn reconcile_membership(
                 }
                 Err(e) => {
                     if !repeats_open_expiry(&e) {
-                        warn!(error = %e, "membership reconcile: scoped gained node pull failed — full from-0 re-pull");
+                        warn!(error = %format!("{e:#}"), "membership reconcile: scoped gained node pull failed — full from-0 re-pull");
                     }
                     replay_nodes_since(
                         &http,
@@ -1723,7 +1723,7 @@ pub async fn reconcile_membership(
                 .map(|(a, _)| a)
             }
             Err(e) => {
-                warn!(error = %e, "membership reconcile: reachability RPC unavailable — full from-0 re-pull");
+                warn!(error = %format!("{e:#}"), "membership reconcile: reachability RPC unavailable — full from-0 re-pull");
                 replay_nodes_since(
                     &http,
                     &config.base_url,
@@ -1828,7 +1828,7 @@ pub async fn reconcile_membership(
                     Err(e) => {
                         all_applied = false;
                         if !repeats_open_expiry(&e) {
-                            warn!(error = %e, "membership reconcile: gained-collection edge replay failed — retrying next reconnect");
+                            warn!(error = %format!("{e:#}"), "membership reconcile: gained-collection edge replay failed — retrying next reconnect");
                         }
                     }
                 }
@@ -1857,7 +1857,7 @@ pub async fn reconcile_membership(
             }
             Err(e) => {
                 if !repeats_open_expiry(&e) {
-                    warn!(error = %e, "membership reconcile: gained-collection replay failed — retrying next reconnect");
+                    warn!(error = %format!("{e:#}"), "membership reconcile: gained-collection replay failed — retrying next reconnect");
                 }
             }
         }
@@ -4671,6 +4671,178 @@ mod tests {
         );
         assert!(children_of(&ns, REPLAY_PARENT).await.is_empty());
         assert_eq!(sync_state.lock().await.last_rel_cursor(), Some(9));
+    }
+
+    /// A log writer for the tests below that read what the catch-up said.
+    #[derive(Clone, Default)]
+    struct LogBuf(Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for LogBuf {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuf {
+        type Writer = LogBuf;
+        fn make_writer(&'a self) -> LogBuf {
+            self.clone()
+        }
+    }
+    impl LogBuf {
+        fn capture(&self) -> tracing::subscriber::DefaultGuard {
+            crate::test_log::keep_every_callsite_enabled();
+            tracing::subscriber::set_default(
+                tracing_subscriber::fmt()
+                    .with_writer(self.clone())
+                    .with_ansi(false)
+                    .with_max_level(tracing::Level::INFO)
+                    .finish(),
+            )
+        }
+        fn text(&self) -> String {
+            String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+        }
+    }
+
+    /// The sequence behind the cold sweep's foreign-key failure on a real device: a row core
+    /// refuses for what it carries (there, a field the type does not declare, refused as an
+    /// invalid update) halted the node replay at every cycle, so the notes behind it never
+    /// landed, and the cold relationship sweep, which runs after a halted replay too, named
+    /// them. The refused row is set aside now: the note behind it lands, the replay does not
+    /// halt, and the cold sweep finds both nodes of every link it carries.
+    #[tokio::test]
+    async fn a_row_core_refuses_does_not_keep_the_notes_behind_it_from_the_cold_sweep() {
+        const REFUSED: &str = "00000000-0000-4000-8000-0000000009b1";
+        let since = format!(
+            r#"[{{"id":"{REFUSED}","node_type":"task","content":"refused","properties":{{"task":{{"status":"not-a-status"}}}},"version":1,"modified_at":"2026-01-01T00:00:00Z","sync_seq":4,"is_deleted":false}},
+                {{"id":"{REPLAY_CHILD}","node_type":"text","content":"behind","properties":{{}},"version":1,"modified_at":"2026-01-01T00:00:00Z","sync_seq":5,"is_deleted":false}}]"#
+        );
+        let (ns, sync_state, config, _dir, _requests) =
+            replay_fixture(since, "[]".into(), parent_edge_row()).await;
+        let mut live = LiveEdges::empty();
+        live.order_cache = Arc::new(Mutex::new(EdgeCache::persistent(&sync_state).await));
+        let logs = LogBuf::default();
+        let _guard = logs.capture();
+
+        let (tx, _rx) = watch::channel(String::new());
+        let pending = run_reconnect_replay(
+            &config,
+            "jwt",
+            &ns,
+            &sync_state,
+            CycleToken::mint(),
+            &tx,
+            &live,
+        )
+        .await
+        .expect("the replay ran");
+
+        assert!(!pending.halted, "the refused row does not halt the replay");
+        assert_eq!(
+            pending.applied_up_to,
+            Some(5),
+            "the cursor passes both rows"
+        );
+        assert_eq!(sync_state.lock().await.parked_row_count(), 1);
+        assert_eq!(
+            children_of(&ns, REPLAY_PARENT).await,
+            vec![REPLAY_SIBLING.to_string(), REPLAY_CHILD.to_string()],
+            "the link to the note behind the refused row applies"
+        );
+        assert_eq!(
+            sync_state.lock().await.last_rel_cursor(),
+            Some(9),
+            "the cold sweep applied every link on the fast path"
+        );
+        let text = logs.text();
+        assert!(!text.contains("bulk has_child failed"), "{text}");
+        assert!(!text.contains("buffered until it lands"), "{text}");
+    }
+
+    /// A replay that halts in front of a row (a busy store: a few tries are allowed before it
+    /// is set aside) still runs the cold relationship sweep, and a link to a note behind the
+    /// halted row names a node this device does not hold. The sweep no longer fails on the
+    /// foreign key for it: the other links land in bulk, this one waits with the cursor held
+    /// below it, the note is fetched by id and the link attaches.
+    #[tokio::test]
+    async fn a_halted_replay_leaves_no_foreign_key_failure_in_the_cold_sweep() {
+        use crate::cloud_sync::apply::FAIL_NODE_CREATES;
+        const STUCK: &str = "00000000-0000-4000-8000-0000000009c1";
+        const HERE: &str = "00000000-0000-4000-8000-0000000009c2";
+        // The AI chat row (chat sync off) puts the page on the per-row path, where the
+        // injected failure is consulted.
+        let since = format!(
+            r#"[{{"id":"{STUCK}","node_type":"text","content":"stuck","properties":{{}},"version":1,"modified_at":"2026-01-01T00:00:00Z","sync_seq":4,"is_deleted":false}},
+                {{"id":"{REPLAY_CHILD}","node_type":"text","content":"behind","properties":{{}},"version":1,"modified_at":"2026-01-01T00:00:00Z","sync_seq":5,"is_deleted":false}},
+                {{"id":"00000000-0000-4000-8000-0000000009c3","node_type":"ai-chat","content":"a chat","properties":{{"agent":"a"}},"version":1,"modified_at":"2026-01-01T00:00:00Z","sync_seq":6,"is_deleted":false}}]"#
+        );
+        let edges = format!(
+            r#"[{{"id":"{}","in_node":"{REPLAY_PARENT}","out_node":"{HERE}","relationship_type":"has_child","properties":{{"order":1.0}},"sync_seq":8,"created_at":"2026-01-01T00:00:00Z"}},
+                {{"id":"{}","in_node":"{REPLAY_PARENT}","out_node":"{REPLAY_CHILD}","relationship_type":"has_child","properties":{{"order":2.0}},"sync_seq":9,"created_at":"2026-01-01T00:00:00Z"}}]"#,
+            nodespace_sync::push::supabase::edge_id(REPLAY_PARENT, HERE, "has_child"),
+            nodespace_sync::push::supabase::edge_id(REPLAY_PARENT, REPLAY_CHILD, "has_child")
+        );
+        let (ns, sync_state, config, _dir, _requests) =
+            replay_fixture(since, child_row(), edges).await;
+        ns.create_node(Node::new_with_id(
+            HERE.into(),
+            "text".into(),
+            "here".into(),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+        FAIL_NODE_CREATES.with(|f| {
+            *f.borrow_mut() = Some((STUCK.to_string(), || {
+                NodeServiceError::QueryFailed("database is locked".into())
+            }))
+        });
+        let mut live = LiveEdges::empty();
+        live.order_cache = Arc::new(Mutex::new(EdgeCache::persistent(&sync_state).await));
+        let logs = LogBuf::default();
+        let _guard = logs.capture();
+
+        let (tx, _rx) = watch::channel(String::new());
+        let pending = run_reconnect_replay(
+            &config,
+            "jwt",
+            &ns,
+            &sync_state,
+            CycleToken::mint(),
+            &tx,
+            &live,
+        )
+        .await
+        .expect("the replay ran");
+        FAIL_NODE_CREATES.with(|f| *f.borrow_mut() = None);
+
+        assert!(pending.halted, "the replay halts in front of the stuck row");
+        let text = logs.text();
+        assert!(
+            !text.contains("bulk has_child failed"),
+            "no foreign-key failure: {text}"
+        );
+        assert!(
+            text.contains("buffered until it lands") && text.contains(REPLAY_CHILD),
+            "the link waiting for the note is named: {text}"
+        );
+        assert_eq!(
+            sync_state.lock().await.last_rel_cursor(),
+            Some(8),
+            "the cursor is held below the waiting link"
+        );
+        assert_eq!(
+            children_of(&ns, REPLAY_PARENT).await,
+            vec![
+                REPLAY_SIBLING.to_string(),
+                HERE.to_string(),
+                REPLAY_CHILD.to_string()
+            ],
+            "the link landed in bulk, and the waiting one attached once its note was fetched"
+        );
     }
 
     /// A note the cloud does not give this person (deleted, or not theirs to read)
