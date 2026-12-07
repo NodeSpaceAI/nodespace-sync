@@ -633,7 +633,7 @@ cargo fmt
 > - `git push --force origin main` is **forbidden**
 > - A commit that changes anything other than Markdown documentation, pushed straight to `main`, is **forbidden**
 >
-> **One exception: a documentation-only change.** A change that touches only Markdown documentation files (`CLAUDE.md`, `README.md`) may be committed and pushed to `main` without a pull request. If the change touches any other file, it goes through a pull request.
+> **One exception: a documentation-only change.** A change that touches only documentation prose may be committed and pushed to `main` without a pull request. The allowed files are `CLAUDE.md`, `README.md` and other documentation prose Markdown. Everything that instructs agents or runs as tooling still goes through a pull request: anything under `.claude/commands`, `.claude/skills` or `.claude/settings.json`, and any other Markdown that carries agent instructions. If the change touches any file outside the allowed list, it goes through a pull request.
 
 #### Merging
 

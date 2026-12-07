@@ -1,10 +1,8 @@
 {
   "permissions": {
     "allow": [
-      "Bash(gh issue *)",
       "Bash(gh pr *)",
       "Bash(gh api *)",
-      "Bash(gh project *)",
       "Bash(cargo *)",
       "Bash(git status *)",
       "Bash(git diff *)",
