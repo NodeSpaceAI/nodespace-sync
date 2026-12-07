@@ -13846,7 +13846,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let after = parents_and_orders(&ns, &[moved.clone()]).await;
+        let after = parents_and_orders(&ns, std::slice::from_ref(moved)).await;
         assert_eq!(
             after[0].2,
             Some(99.25),
