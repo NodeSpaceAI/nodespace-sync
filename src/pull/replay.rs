@@ -147,6 +147,57 @@ pub const OVERLAP: u64 = WINDOW;
 /// falls back to live sync and retries) rather than hanging.
 const MAX_WINDOWS: u64 = 1_000_000;
 
+/// How many row ids a batch that does not decode names; the rest are only counted.
+const UNDECODED_ID_SAMPLE: usize = 5;
+
+/// Decode one replay batch. When it does not decode, the error says which rows the batch
+/// held: the request (`what`, e.g. the `sync_seq` window), how many rows, a few of their ids
+/// and their `sync_seq` range, and the first row that does not decode. Ids and numbers only:
+/// a row's content is never put in the error.
+fn decode_batch<T: serde::de::DeserializeOwned>(body: &str, what: &str) -> Result<Vec<T>> {
+    let whole = match serde_json::from_str::<Vec<T>>(body) {
+        Ok(rows) => return Ok(rows),
+        Err(e) => e,
+    };
+    let Ok(rows) = serde_json::from_str::<Vec<serde_json::Value>>(body) else {
+        return Err(anyhow::Error::new(whole).context(format!(
+            "{what}: the body ({} bytes) is not a list of rows",
+            body.len()
+        )));
+    };
+    let id_of = |v: &serde_json::Value| {
+        v.get("id")
+            .and_then(|i| i.as_str())
+            .unwrap_or("(no id)")
+            .to_string()
+    };
+    let seqs: Vec<i64> = rows
+        .iter()
+        .filter_map(|v| v.get("sync_seq").and_then(|s| s.as_i64()))
+        .collect();
+    let sample: Vec<String> = rows.iter().take(UNDECODED_ID_SAMPLE).map(id_of).collect();
+    let mut held = format!("{what}: {} rows, ids {sample:?}", rows.len());
+    if rows.len() > UNDECODED_ID_SAMPLE {
+        held.push_str(&format!(" and {} more", rows.len() - UNDECODED_ID_SAMPLE));
+    }
+    if let (Some(lo), Some(hi)) = (seqs.iter().min(), seqs.iter().max()) {
+        held.push_str(&format!(", sync_seq {lo} to {hi}"));
+    }
+    let bad = rows
+        .iter()
+        .find_map(|v| serde_json::from_value::<T>(v.clone()).err().map(|e| (v, e)));
+    Err(match bad {
+        Some((row, e)) => anyhow::Error::new(e).context(format!(
+            "{held}; row {} (sync_seq {}) does not decode",
+            id_of(row),
+            row.get("sync_seq")
+                .and_then(|s| s.as_i64())
+                .map_or("none".to_string(), |s| s.to_string())
+        )),
+        None => anyhow::Error::new(whole).context(held),
+    })
+}
+
 /// The highest `sync_seq` **visible to the caller** (RLS-gated) in `url`'s table,
 /// via a single-row index-ordered probe — the upper bound the windowed replay
 /// climbs to. `None` when the caller can see no rows. Negative seqs are treated as
@@ -180,7 +231,7 @@ async fn max_visible_sync_seq(
         .context("replay probe max sync_seq")?;
     let status = resp.status().as_u16();
     let headers = resp.headers().clone();
-    let body = resp.text().await.unwrap_or_default();
+    let body = resp.text().await.context("read replay probe body")?;
     if !(200..300).contains(&status) {
         return Err(http_error(
             "PostgREST replay probe failed",
@@ -267,7 +318,7 @@ pub async fn replay_nodes_since(
             .context("replay GET nodes")?;
         let status = resp.status().as_u16();
         let headers = resp.headers().clone();
-        let body = resp.text().await.unwrap_or_default();
+        let body = resp.text().await.context("read replay nodes batch body")?;
         if !(200..300).contains(&status) {
             return Err(http_error(
                 "PostgREST replay failed",
@@ -276,8 +327,10 @@ pub async fn replay_nodes_since(
                 &body,
             ));
         }
-        let nodes: Vec<SupabaseNode> =
-            serde_json::from_str(&body).context("decode replay nodes batch")?;
+        let nodes: Vec<SupabaseNode> = decode_batch(
+            &body,
+            &format!("decode replay nodes batch (sync_seq above {lo} up to {hi})"),
+        )?;
         applied_max = max_cursor(&nodes).max(applied_max);
         applies.extend(nodes.into_iter().map(|node| RemoteApply::NodeUpsert {
             node: Box::new(node),
@@ -342,7 +395,10 @@ pub async fn replay_nodes_by_ids(
             .context("replay GET nodes by id")?;
         let status = resp.status().as_u16();
         let headers = resp.headers().clone();
-        let body = resp.text().await.unwrap_or_default();
+        let body = resp
+            .text()
+            .await
+            .context("read scoped replay nodes batch body")?;
         if !(200..300).contains(&status) {
             return Err(http_error(
                 "PostgREST scoped node replay failed",
@@ -351,8 +407,13 @@ pub async fn replay_nodes_by_ids(
                 &body,
             ));
         }
-        let nodes: Vec<SupabaseNode> =
-            serde_json::from_str(&body).context("decode scoped replay nodes batch")?;
+        let nodes: Vec<SupabaseNode> = decode_batch(
+            &body,
+            &format!(
+                "decode scoped replay nodes batch ({} ids asked for)",
+                chunk.len()
+            ),
+        )?;
         applies.extend(nodes.into_iter().map(|node| RemoteApply::NodeUpsert {
             node: Box::new(node),
         }));
@@ -438,8 +499,10 @@ pub async fn replay_relationships_since(
                 &body,
             ));
         }
-        let rels: Vec<crate::pull::supabase::SupabaseRelationship> =
-            serde_json::from_str(&body).context("decode replay relationships batch")?;
+        let rels: Vec<crate::pull::supabase::SupabaseRelationship> = decode_batch(
+            &body,
+            &format!("decode replay relationships batch (sync_seq above {lo} up to {hi})"),
+        )?;
         let batch_max = rels
             .iter()
             .filter(|r| r.sync_seq >= 0)
@@ -711,6 +774,133 @@ mod tests {
             !full.contains("decode replay relationships batch"),
             "{full}"
         );
+    }
+
+    /// A server answering the max-`sync_seq` probe (`limit=1`) with `probe` and every other
+    /// request with `rest`, both raw HTTP responses.
+    async fn serve_probe_then(probe: String, rest: String) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let (probe, rest) = (probe.clone(), rest.clone());
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let resp = if req.contains("limit=1") { probe } else { rest };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    fn ok(body: &str) -> String {
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    /// A 200 that promises more body than it sends.
+    fn cut_off() -> String {
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 500\r\nConnection: close\r\n\r\n[{\"id\":\"a\"".to_string()
+    }
+
+    /// A body cut off mid-read is told as a read failure on every replay request, never
+    /// turned into an empty body that then "does not decode".
+    #[tokio::test]
+    async fn a_cut_off_body_names_the_read_failure_on_every_replay_request() {
+        let http = reqwest::Client::new();
+        let probe_ok = ok(r#"[{"sync_seq":5}]"#);
+
+        let url = serve_probe_then(cut_off(), cut_off()).await;
+        let err = replay_nodes_since(&http, &url, "anon", "tenant", "jwt", Some(0))
+            .await
+            .unwrap_err();
+        let full = format!("{err:#}");
+        assert!(full.contains("read replay probe body"), "{full}");
+        assert!(!full.contains("decode"), "{full}");
+
+        let url = serve_probe_then(probe_ok.clone(), cut_off()).await;
+        let err = replay_nodes_since(&http, &url, "anon", "tenant", "jwt", Some(0))
+            .await
+            .unwrap_err();
+        let full = format!("{err:#}");
+        assert!(full.contains("read replay nodes batch body"), "{full}");
+        assert!(!full.contains("decode"), "{full}");
+
+        let err = replay_nodes_by_ids(&http, &url, "anon", "tenant", "jwt", &["a".to_string()])
+            .await
+            .unwrap_err();
+        let full = format!("{err:#}");
+        assert!(
+            full.contains("read scoped replay nodes batch body"),
+            "{full}"
+        );
+        assert!(!full.contains("decode"), "{full}");
+    }
+
+    /// A relationships batch that does not decode names the window it was asked for, how
+    /// many rows it held, their ids and `sync_seq` range, and the row that does not decode.
+    #[tokio::test]
+    async fn a_relationships_batch_that_does_not_decode_names_the_rows_it_held() {
+        let rows = r#"[{"id":"edge-1","in_node":"p","out_node":"c1","relationship_type":"has_child","properties":{},"sync_seq":3},
+                       {"id":"edge-2","in_node":"p","out_node":"c2","relationship_type":"has_child","properties":{},"sync_seq":"four"},
+                       {"id":"edge-3","in_node":"p","out_node":"c3","relationship_type":"has_child","properties":{},"sync_seq":5}]"#;
+        let url = serve_probe_then(ok(r#"[{"sync_seq":5}]"#), ok(rows)).await;
+        let http = reqwest::Client::new();
+        let err = replay_relationships_since(&http, &url, "anon", "tenant", "jwt", None)
+            .await
+            .unwrap_err();
+        let full = format!("{err:#}");
+        assert!(full.contains("decode replay relationships batch"), "{full}");
+        assert!(full.contains("sync_seq above 0 up to 5"), "{full}");
+        assert!(full.contains("3 rows"), "{full}");
+        for id in ["edge-1", "edge-2", "edge-3"] {
+            assert!(full.contains(id), "{full}");
+        }
+        assert!(full.contains("sync_seq 3 to 5"), "{full}");
+        assert!(
+            full.contains("row edge-2 (sync_seq none) does not decode"),
+            "{full}"
+        );
+    }
+
+    /// The same for a node batch, without putting any row's content in the error; and a body
+    /// that is not a list of rows says so with its size.
+    #[tokio::test]
+    async fn a_node_batch_that_does_not_decode_names_its_rows_but_not_their_content() {
+        let rows = r#"[{"id":"n-1","node_type":"text","content":"private words","properties":{},"version":1,"modified_at":"2026-01-01T00:00:00Z","sync_seq":2,"is_deleted":false},
+                       {"id":"n-2","node_type":"text","content":"more private words","properties":{},"version":"one","modified_at":"2026-01-01T00:00:00Z","sync_seq":4,"is_deleted":false}]"#;
+        let url = serve_probe_then(ok(r#"[{"sync_seq":4}]"#), ok(rows)).await;
+        let http = reqwest::Client::new();
+        let err = replay_nodes_since(&http, &url, "anon", "tenant", "jwt", None)
+            .await
+            .unwrap_err();
+        let full = format!("{err:#}");
+        assert!(full.contains("decode replay nodes batch"), "{full}");
+        assert!(full.contains("2 rows"), "{full}");
+        assert!(full.contains("sync_seq 2 to 4"), "{full}");
+        assert!(
+            full.contains("row n-2 (sync_seq 4) does not decode"),
+            "{full}"
+        );
+        assert!(!full.contains("private words"), "{full}");
+
+        let url = serve_probe_then(ok(r#"[{"sync_seq":4}]"#), ok("<html>gateway</html>")).await;
+        let err = replay_nodes_since(&http, &url, "anon", "tenant", "jwt", None)
+            .await
+            .unwrap_err();
+        let full = format!("{err:#}");
+        assert!(full.contains("is not a list of rows"), "{full}");
+        assert!(full.contains("20 bytes"), "{full}");
     }
 
     #[tokio::test]

@@ -48,7 +48,10 @@ pub async fn fetch_my_collections(
         .await
         .context("rpc my_collection_ids")?;
     let status = resp.status().as_u16();
-    let body = resp.text().await.unwrap_or_default();
+    let body = resp
+        .text()
+        .await
+        .context("read my_collection_ids response body")?;
     if !(200..300).contains(&status) {
         bail!("my_collection_ids failed: HTTP {status}: {body}");
     }
@@ -97,7 +100,10 @@ pub async fn fetch_accessible_collections(
             .await
             .context("get accessible collections")?;
         let status = resp.status().as_u16();
-        let body = resp.text().await.unwrap_or_default();
+        let body = resp
+            .text()
+            .await
+            .context("read accessible collections response body")?;
         if !(200..300).contains(&status) {
             bail!("accessible collections fetch failed: HTTP {status}: {body}");
         }
@@ -170,7 +176,10 @@ pub async fn fetch_reachable_node_ids(
         .await
         .context("rpc collection_reachable_node_ids")?;
     let status = resp.status().as_u16();
-    let body = resp.text().await.unwrap_or_default();
+    let body = resp
+        .text()
+        .await
+        .context("read collection_reachable_node_ids response body")?;
     if !(200..300).contains(&status) {
         bail!("collection_reachable_node_ids failed: HTTP {status}: {body}");
     }
@@ -461,7 +470,10 @@ pub async fn fetch_my_tenant_memberships(
         .await
         .context("rpc my_tenant_memberships")?;
     let status = resp.status().as_u16();
-    let body = resp.text().await.unwrap_or_default();
+    let body = resp
+        .text()
+        .await
+        .context("read my_tenant_memberships response body")?;
     if !(200..300).contains(&status) {
         bail!("my_tenant_memberships failed: HTTP {status}: {body}");
     }
@@ -864,6 +876,42 @@ mod tests {
         let got = restricted_of(&base, &v(&["a", "b", "c"])).await;
         assert_eq!(got, BTreeSet::from(["a".to_string()]), "c has no row: kept");
         assert_eq!(*calls.lock().unwrap(), vec![v(&["a", "b", "c"])]);
+    }
+
+    /// A membership answer cut off mid-read is a read failure, not an empty body that then
+    /// "does not decode".
+    #[tokio::test]
+    async fn a_cut_off_membership_answer_names_the_read_failure() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 500\r\nConnection: close\r\n\r\n[\"a\"")
+                        .await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        let err = fetch_my_collections(
+            &reqwest::Client::new(),
+            &format!("http://{addr}"),
+            "k",
+            "tenant_x",
+            "jwt",
+        )
+        .await
+        .unwrap_err();
+        let full = format!("{err:#}");
+        assert!(
+            full.contains("read my_collection_ids response body"),
+            "{full}"
+        );
+        assert!(!full.contains("decode"), "{full}");
     }
 
     #[tokio::test]
