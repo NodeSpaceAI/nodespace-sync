@@ -2622,11 +2622,15 @@ thread_local! {
     static RETRY_ATTEMPTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// Builds the error an injected create failure returns.
+#[cfg(test)]
+pub(crate) type MakeError = fn() -> NodeServiceError;
+
 #[cfg(test)]
 thread_local! {
     /// Makes the create of the pulled node with this id fail with this error, as a busy store or
     /// a refusing rule would (the error is built per attempt).
-    pub(crate) static FAIL_NODE_CREATES: std::cell::RefCell<Option<(String, fn() -> NodeServiceError)>> =
+    pub(crate) static FAIL_NODE_CREATES: std::cell::RefCell<Option<(String, MakeError)>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -20522,7 +20526,7 @@ mod tests {
     /// nothing is parked, and the same row applies on the next try.
     #[tokio::test]
     async fn a_transient_failure_still_halts_and_retries() {
-        let errors: [(&str, fn() -> NodeServiceError); 4] = [
+        let errors: [(&str, MakeError); 4] = [
             ("a busy store", || {
                 NodeServiceError::QueryFailed("database is locked".into())
             }),
@@ -20566,7 +20570,7 @@ mod tests {
     /// broken) are set aside at once, and the page goes on.
     #[tokio::test]
     async fn an_invariant_or_hierarchy_refusal_is_set_aside_and_the_page_goes_on() {
-        let errors: [(&str, fn() -> NodeServiceError); 3] = [
+        let errors: [(&str, MakeError); 3] = [
             ("an invariant rule", || {
                 NodeServiceError::InvariantRuleFailed {
                     play_id: "p".into(),
