@@ -2430,6 +2430,24 @@ fn is_undeclared_key_refusal(e: &NodeServiceError) -> bool {
     text.contains("is not a field of the type") && text.contains("no schema in its chain declares")
 }
 
+/// Is `e` a refusal core would give again on every attempt, whatever has landed since? These
+/// are verdicts on the row itself: it fails validation, a play rejects it, its type is not
+/// known here or its definition cannot be read. Every other error (a store failure, a busy
+/// database, a foreign key whose parent has not landed, a version conflict, a node not found)
+/// can pass on its own, so it holds the cursor and the row is pulled again. Core reports store
+/// failures one way whether they are lasting or not, so those are never taken as permanent.
+fn is_permanent_refusal(e: &NodeServiceError) -> bool {
+    matches!(
+        e,
+        NodeServiceError::ValidationFailed(_)
+            | NodeServiceError::InvalidUpdate(_)
+            | NodeServiceError::PlayValidationFailed { .. }
+            | NodeServiceError::PlayRuleRejected { .. }
+            | NodeServiceError::UnknownNodeType { .. }
+            | NodeServiceError::SerializationError(_)
+    )
+}
+
 /// Set a pulled row aside in the durable sync state because core refused one of its keys,
 /// and hold its node back from every push. Logged at warn level with the row and the reason,
 /// once per row per process. Returns whether the row is parked, durably (its own table row,
@@ -2495,7 +2513,7 @@ async fn park_refused_row(
             node_id = %node.id,
             node_type = %node.node_type,
             reason = %reason,
-            "a pulled row was set aside: this database does not declare a field the row carries. Declare the field on the type and it applies at the next session start; until then the workspace's copy stays untouched and this device sends nothing about the node"
+            "a pulled row was set aside: core refused it (see the reason). It is tried again at the next session start, or once the field it names is declared; until then the workspace's copy stays untouched and this device sends nothing about the node"
         );
     }
     true
@@ -2560,6 +2578,13 @@ fn mark_pulled_row(
 thread_local! {
     /// How many parked rows the retry actually applied or tried to apply on this test thread.
     static RETRY_ATTEMPTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Makes the create of a pulled node fail as a busy store would (a failure that is not a
+    /// verdict on the row).
+    static FAIL_NODE_CREATES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(test)]
@@ -3024,6 +3049,21 @@ pub async fn apply_change(
                     error!(node_id = %core.id, error = %e, "apply: node upsert refused and the row could not be parked");
                     return Err(());
                 }
+                // Core refuses the row for a reason that is the same on every attempt (the row
+                // breaks a rule of its type, or its type is not known here): retrying it would
+                // only stop the pull at it for good. It is set aside whole like the refusal
+                // above, the node is held back from every push, and the cursor goes on.
+                // It is tried again at the next session start.
+                Err(e) if is_permanent_refusal(&e) => {
+                    if park_refused_row(ns, order_cache, &node, e.to_string(), String::new()).await
+                    {
+                        return Ok(Applied::parked_row());
+                    }
+                    error!(node_id = %core.id, error = %e, "apply: node upsert refused and the row could not be parked");
+                    return Err(());
+                }
+                // Anything else may pass on its own (the store was busy, a parent or an edge
+                // has not landed yet): the cursor holds and the row is pulled again.
                 Err(e) => {
                     error!(node_id = %core.id, error = %e, "apply: node upsert failed");
                     return Err(());
@@ -5368,6 +5408,74 @@ pub(super) async fn apply_node_upsert(
     apply_node_upsert_inner(ns, id, core, cloud_version, false, None, base).await
 }
 
+/// Does `node` define a user schema with fields? Core refuses to create one with a plain create
+/// ("create it with create_schema, which checks them"), so a pulled one is made through the
+/// schema path instead.
+fn schema_carries_fields(node: &nodespace_core::Node) -> bool {
+    node.node_type == "schema"
+        && node
+            .properties
+            .get("fields")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|fields| !fields.is_empty())
+}
+
+/// Create the user schema a pulled row defines through core's `create_schema`, which checks its
+/// fields and writes them as the definition. The row's name, fields, abstract flag, structural
+/// rules and templates carry over; its description is not given, since the description is a
+/// child subtree that arrives as its own rows. Returns the version the local row holds.
+///
+/// A refusal of the definition itself (an id that is not the name's, a field core rejects) comes
+/// back as an invalid update, which the caller sets the row aside for; a failure of the store
+/// comes back as a query failure, which holds the cursor and tries again.
+async fn create_schema_from_row(
+    ns: &Arc<NodeService>,
+    node: &nodespace_core::Node,
+) -> Result<i64, NodeServiceError> {
+    use nodespace_core::markdown::MarkdownError;
+    use nodespace_core::schema::{create_schema, parse_create_schema_params};
+    use nodespace_core::services::normalize_schema_id;
+
+    // `create_schema` names the schema's id from its name; a row under another id cannot be made
+    // that way, and making it under the wrong id would leave the peer's schema unreachable.
+    if normalize_schema_id(&node.content) != node.id {
+        return Err(NodeServiceError::invalid_update(format!(
+            "Schema '{}' is stored under the id '{}', which is not the id its name gives it.",
+            node.content, node.id
+        )));
+    }
+    let props = &node.properties;
+    let mut params = serde_json::json!({
+        "name": node.content,
+        "description": "",
+        "fields": props.get("fields").cloned().unwrap_or_else(|| serde_json::json!([])),
+        "abstract": props.get("abstract").and_then(serde_json::Value::as_bool).unwrap_or(false),
+    });
+    for (key, param) in [
+        ("children", "children"),
+        ("parent", "parent"),
+        ("titleTemplate", "title_template"),
+        (
+            "propertiesHeaderSummaryTemplate",
+            "properties_header_summary_template",
+        ),
+    ] {
+        if let Some(value) = props.get(key) {
+            params[param] = value.clone();
+        }
+    }
+    let refused = |e: MarkdownError| match e {
+        MarkdownError::InvalidParams(msg) => NodeServiceError::invalid_update(msg),
+        other => NodeServiceError::QueryFailed(other.to_string()),
+    };
+    let parsed = parse_create_schema_params(params).map_err(refused)?;
+    let created = create_schema(ns, parsed).await.map_err(refused)?;
+    ns.get_node(&created.schema_id)
+        .await?
+        .map(|n| n.version)
+        .ok_or_else(|| NodeServiceError::node_not_found(created.schema_id))
+}
+
 /// [`apply_node_upsert`] without the stale/LWW gate: the cloud row replaces the
 /// local node unconditionally. For a conflict that has ALREADY been decided in the
 /// cloud's favour (a lost last-write-wins, or a write the database refused), where
@@ -5603,11 +5711,22 @@ async fn apply_node_upsert_inner(
             }
         }
     };
+    // Creates the row and reports the version the local row now holds. A schema that carries
+    // fields cannot be made by a plain create (core checks fields only in `create_schema`), so
+    // it goes through that path; its version is read back, since `create_schema` starts at 1.
     let write_create = |existing_props: Option<serde_json::Value>| {
         let reconciled_node = &reconciled_node;
         async move {
-            ns.maintaining_system_fields(ns.create_node(reconciled_node(existing_props.as_ref())))
-                .await
+            #[cfg(test)]
+            if FAIL_NODE_CREATES.with(|f| f.get()) {
+                return Err(NodeServiceError::QueryFailed("database is locked".into()));
+            }
+            let node = reconciled_node(existing_props.as_ref());
+            if schema_carries_fields(&node) {
+                return create_schema_from_row(ns, &node).await;
+            }
+            ns.maintaining_system_fields(ns.create_node(node)).await?;
+            Ok(core.version)
         }
     };
     match existing_node {
@@ -5729,8 +5848,7 @@ async fn apply_node_upsert_inner(
             match write_update(existing.version, existing.clone()).await {
                 Ok(updated) => landed = updated.version,
                 Err(e) if is_node_not_found_error(&e) => {
-                    write_create(Some(existing.properties.clone())).await?;
-                    landed = core.version;
+                    landed = write_create(Some(existing.properties.clone())).await?;
                 }
                 // A seeded root edited since it was read: the edit stays, nothing is lost.
                 Err(NodeServiceError::VersionConflict { .. })
@@ -5744,8 +5862,7 @@ async fn apply_node_upsert_inner(
         // A create persists the node's own `version`, so the local row lands
         // exactly on the cloud version here.
         None => {
-            write_create(None).await?;
-            landed = core.version;
+            landed = write_create(None).await?;
         }
     }
 
@@ -19942,6 +20059,213 @@ mod tests {
         )
         .await
         .expect("a user's own field writes");
+    }
+
+    /// A pulled row of a type this device does not know, shaped as `upsert_at` builds it.
+    fn row_at(id: &str, ty: &str, props: serde_json::Value, seq: u64) -> RemoteApply {
+        RemoteApply::NodeUpsert {
+            node: Box::new(
+                serde_json::from_value(serde_json::json!({
+                    "id": id, "node_type": ty, "content": id, "properties": props,
+                    "version": 3, "modified_at": "2099-01-01T00:00:00+00:00", "sync_seq": seq,
+                }))
+                .unwrap(),
+            ),
+        }
+    }
+
+    const REFUSED_ID: &str = "00000000-0000-4000-8000-00000000f001";
+    const LATER_ID: &str = "00000000-0000-4000-8000-00000000f002";
+
+    fn user_schema_row(seq: u64) -> RemoteApply {
+        row_at(
+            "rigcase",
+            "schema",
+            serde_json::json!({
+                "isCore": false,
+                "schemaVersion": 1,
+                "fields": [{ "name": "color", "type": "text", "protection": "user", "indexed": false }],
+            }),
+            seq,
+        )
+    }
+
+    /// A user-made schema that arrives with fields is made through core's schema path (a plain
+    /// create refuses it), so the device holds the schema with its fields, the row is not set
+    /// aside, and the rows behind it apply. Both the per-row and the batched page.
+    async fn a_pulled_schema_with_fields_is_applied(batched: bool) {
+        let (apply, _dir) = parked_apply().await;
+        let (ns, pe, oc) = (&apply.ns, &apply.pending_edges, &apply.order_cache);
+        let page = vec![
+            user_schema_row(4),
+            row_at(LATER_ID, "text", serde_json::json!({}), 5),
+        ];
+        if batched {
+            let out = apply_node_upserts_batched(ns, pe, oc, &page).await;
+            assert!(!out.halted, "the page does not halt on the schema");
+            assert_eq!(out.applied_up_to, Some(5));
+        } else {
+            for change in page {
+                let applied = apply_change(ns, pe, oc, change).await.expect("applied");
+                assert!(!applied.parked, "the schema is applied, not set aside");
+            }
+        }
+        let schema = ns
+            .get_schema_node("rigcase")
+            .await
+            .unwrap()
+            .expect("the schema");
+        assert_eq!(schema.fields.len(), 1, "the fields arrive with it");
+        assert_eq!(schema.fields[0].name, "color");
+        assert_eq!(apply.sync_state.lock().await.parked_row_count(), 0);
+        assert!(
+            ns.get_node(LATER_ID).await.unwrap().is_some(),
+            "the row behind applies"
+        );
+        // The device can then hold an instance of the type.
+        ns.create_node(Node::new_with_id(
+            "00000000-0000-4000-8000-00000000f003".into(),
+            "rigcase".into(),
+            "x".into(),
+            serde_json::json!({}),
+        ))
+        .await
+        .expect("an instance of the pulled schema");
+    }
+
+    #[tokio::test]
+    async fn a_pulled_schema_with_fields_is_applied_per_row() {
+        a_pulled_schema_with_fields_is_applied(false).await;
+    }
+
+    #[tokio::test]
+    async fn a_pulled_schema_with_fields_is_applied_in_a_batched_page() {
+        a_pulled_schema_with_fields_is_applied(true).await;
+    }
+
+    /// The version the local schema row holds is what the apply reports, not the cloud's.
+    #[tokio::test]
+    async fn a_pulled_schema_reports_the_version_the_local_row_holds() {
+        let (apply, _dir) = parked_apply().await;
+        let (ns, pe, oc) = (&apply.ns, &apply.pending_edges, &apply.order_cache);
+        let applied = apply_change(ns, pe, oc, user_schema_row(4)).await.unwrap();
+        let held = ns.get_node("rigcase").await.unwrap().unwrap().version;
+        assert_eq!(applied.local_version, Some(held));
+    }
+
+    /// A schema row stored under an id other than its name's cannot be made through
+    /// `create_schema`: it is set aside, not retried for ever.
+    #[tokio::test]
+    async fn a_pulled_schema_under_the_wrong_id_is_set_aside() {
+        let (apply, _dir) = parked_apply().await;
+        let (ns, pe, oc) = (&apply.ns, &apply.pending_edges, &apply.order_cache);
+        let mut row = user_schema_row(4);
+        if let RemoteApply::NodeUpsert { node } = &mut row {
+            node.content = "Another Name".into();
+        }
+        let applied = apply_change(ns, pe, oc, row).await.expect("settled");
+        assert!(applied.parked);
+        assert!(ns.get_schema_node("another-name").await.unwrap().is_none());
+        assert!(ns.get_schema_node("rigcase").await.unwrap().is_none());
+    }
+
+    /// A row core refuses for a reason that never changes (here a task with a status its schema
+    /// does not allow) is set aside and reported; the page goes on past it, the rows behind it apply, and
+    /// nothing is held. Per-row and batched.
+    async fn a_permanently_refused_row_is_set_aside(batched: bool) {
+        let (apply, _dir) = parked_apply().await;
+        let (ns, pe, oc) = (&apply.ns, &apply.pending_edges, &apply.order_cache);
+        let page = vec![
+            row_at(
+                REFUSED_ID,
+                "task",
+                serde_json::json!({ "task": { "status": "not-a-status" } }),
+                4,
+            ),
+            row_at(LATER_ID, "text", serde_json::json!({}), 5),
+        ];
+        if batched {
+            let out = apply_node_upserts_batched(ns, pe, oc, &page).await;
+            assert!(!out.halted, "the page goes on past the refused row");
+            assert_eq!(out.applied_up_to, Some(5), "the cursor passes it");
+        } else {
+            let out = apply_page_per_row(ns, pe, oc, &page).await;
+            assert!(!out.halted);
+            assert_eq!(out.applied_up_to, Some(5));
+        }
+        assert!(ns.get_node(REFUSED_ID).await.unwrap().is_none());
+        assert!(
+            ns.get_node(LATER_ID).await.unwrap().is_some(),
+            "the later row applies"
+        );
+        let st = apply.sync_state.lock().await;
+        assert_eq!(st.parked_row_count(), 1, "the refused row is set aside");
+        assert!(st.parked_ids().contains(&REFUSED_ID.to_string()));
+    }
+
+    #[tokio::test]
+    async fn a_permanently_refused_row_is_set_aside_per_row() {
+        a_permanently_refused_row_is_set_aside(false).await;
+    }
+
+    #[tokio::test]
+    async fn a_permanently_refused_row_is_set_aside_in_a_batched_page() {
+        a_permanently_refused_row_is_set_aside(true).await;
+    }
+
+    /// A failure that is not a verdict on the row (a busy store) is not set aside: the page
+    /// halts in front of the row, nothing is parked, and the same row applies on the next try.
+    #[tokio::test]
+    async fn a_transient_failure_still_halts_and_retries() {
+        let (apply, _dir) = parked_apply().await;
+        let (ns, pe, oc) = (&apply.ns, &apply.pending_edges, &apply.order_cache);
+        let page = vec![
+            row_at(REFUSED_ID, "text", serde_json::json!({}), 4),
+            row_at(LATER_ID, "text", serde_json::json!({}), 5),
+        ];
+        FAIL_NODE_CREATES.with(|f| f.set(true));
+        let out = apply_page_per_row(ns, pe, oc, &page).await;
+        FAIL_NODE_CREATES.with(|f| f.set(false));
+        assert!(out.halted, "the page halts on a transient failure");
+        assert_eq!(out.applied_up_to, None, "the cursor stays in front of it");
+        assert_eq!(
+            apply.sync_state.lock().await.parked_row_count(),
+            0,
+            "nothing is set aside"
+        );
+        assert!(ns.get_node(REFUSED_ID).await.unwrap().is_none());
+
+        let out = apply_page_per_row(ns, pe, oc, &page).await;
+        assert!(!out.halted, "the retry applies the row");
+        assert_eq!(out.applied_up_to, Some(5));
+        assert!(ns.get_node(REFUSED_ID).await.unwrap().is_some());
+    }
+
+    /// Which refusals are verdicts on the row and which may pass on their own.
+    #[test]
+    fn only_verdicts_on_the_row_are_permanent_refusals() {
+        for permanent in [
+            NodeServiceError::invalid_update("x"),
+            NodeServiceError::UnknownNodeType {
+                node_type: "t".into(),
+            },
+            NodeServiceError::PlayValidationFailed { errors: "e".into() },
+            NodeServiceError::SerializationError("s".into()),
+        ] {
+            assert!(is_permanent_refusal(&permanent), "{permanent}");
+        }
+        for transient in [
+            NodeServiceError::QueryFailed("FOREIGN KEY constraint failed".into()),
+            NodeServiceError::QueryFailed("database is locked".into()),
+            NodeServiceError::TransactionFailed {
+                context: "c".into(),
+            },
+            NodeServiceError::node_not_found("n"),
+            NodeServiceError::invalid_parent("p"),
+            NodeServiceError::version_conflict("n", 1, 2),
+        ] {
+            assert!(!is_permanent_refusal(&transient), "{transient}");
+        }
     }
 
     /// Finding for the wedge question: a row core refuses makes `apply_change` fail and the
