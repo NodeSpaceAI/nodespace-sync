@@ -65,7 +65,10 @@ jobs:
   build-sync-pkg-macos:
     name: Build the Sync .pkg (macOS, Apple Silicon)
     runs-on: macos-latest # Apple Silicon (the label core's release uses; macos-14 is no longer provided)
-    timeout-minutes: 90
+    # 150, not 90: the previous-release gate compiles the previous tree twice and this build's
+    # tests on top of the release build; the gate's cache (below) makes later runs shorter, but the
+    # first run, and any run after the lockfile changes, is cold.
+    timeout-minutes: 150
     outputs:
       version: ${{ steps.version.outputs.version }}
     env:
@@ -107,6 +110,11 @@ jobs:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           RELEASES_REPO_PAT: ${{ secrets.RELEASES_REPO_PAT }}
         run: bun scripts/release-preflight.ts --env
+
+      - name: Previous release is tagged (fail before any build)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bun run check:previous-release --check-tagged
 
       - name: Pick the pinned core revision
         id: pin
@@ -170,6 +178,18 @@ jobs:
             --pattern "nomic-embed-text-v1.5.Q8_0.gguf" --dir "$MODEL_DIR/"
           (cd .core && bun run scripts/download-models.ts --bundle --verify-only)
           cp "$MODEL_DIR/nomic-embed-text-v1.5.Q8_0.gguf" app/resources/models/
+
+      - name: Cache the gate's builds
+        # SHA-pinned (v4.2.4). The gate builds the previous release's tree in target-previous-release.
+        uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809
+        with:
+          path: |
+            target-previous-release
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: previous-release-gate-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            previous-release-gate-${{ runner.os }}-
 
       - name: Previous-release gate (what the previous release does with this build's data)
         env:
@@ -278,6 +298,8 @@ jobs:
           {
             echo "NodeSpace Sync ${version} for Apple Silicon Macs. ${NOTARIZATION_NOTE} SHA-256: ${sha}"
             echo
+            echo "Built from commit ${GITHUB_SHA}."
+            echo
             echo "### What the previous release does with the new data"
             echo
             cat "$PREVIOUS_RELEASE_TABLE"
@@ -290,9 +312,12 @@ jobs:
   # Tags the commit this run built as v<version> in this repository, so the next release's gate
   # finds its previous release exactly. Runs only after the release is published. It creates a
   # tag that does not exist and leaves an existing tag alone; it never moves or deletes one.
+  # A run with skip_notarization is a test build for the team's own Macs, not a real release, so
+  # it is not tagged (the next release's gate would compare against it).
   tag-release:
     name: Tag the built commit
     needs: build-sync-pkg-macos
+    if: ${{ !inputs.skip_notarization }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

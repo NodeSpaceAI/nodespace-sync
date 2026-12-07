@@ -4,7 +4,10 @@
 // node that no longer fingerprints equal to the row.
 //
 //   bun run check:previous-release [--previous <version|ref>] [--target-dir <dir>]
-//                                  [--rows <file>] [--schema <file>]
+//                                  [--rows <file>] [--schema <file>] [--table-out <file>]
+//                                  [--allow-untagged] [--check-tagged]
+//   --check-tagged only resolves the previous release (the cheap check the release workflow runs
+//   first, so an untagged previous release fails the run before any build) and exits.
 //
 // 1. Finds the previous release: the highest version published in the releases repository
 //    (RELEASES_REPO, default NodeSpaceAI/nodespace-sync-releases) that is not newer than the
@@ -65,6 +68,10 @@ async function findPrevious(): Promise<{ version: string; ref: string }> {
 }
 
 const prev = await findPrevious();
+if (args.includes("--check-tagged")) {
+  console.log(`previous release ${prev.version} is tagged: ${prev.ref}`);
+  process.exit(0);
+}
 const tmp = mkdtempSync(join(tmpdir(), "previous-release-"));
 const dir = join(tmp, "tree");
 const schemaOut = join(tmp, "previous_release_schema.json");

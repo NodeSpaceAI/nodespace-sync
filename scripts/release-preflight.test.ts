@@ -196,7 +196,25 @@ describe('workflow invariants break when the workflow does', () => {
     expect(ids(late)).toEqual(['workflow.previous-release-gate']);
     expect(ids(mutate('git/refs', 'git/tags'))).toEqual(['workflow.tag-release']);
     expect(ids(mutate('    permissions:\n      contents: write\n', ''))).toEqual(['workflow.tag-release']);
-    expect(ids(mutate('  tag-release:', '  tag-it:'))).toEqual(['workflow.tag-release']);
+    expect(ids(mutate('  tag-release:', '  tag-it:'))).toEqual(['workflow.tag-release', 'workflow.gate-not-defeated']);
+  });
+  test('nothing may defeat the gate or the tag job', () => {
+    const G = ['workflow.gate-not-defeated'];
+    const gateName = "      - name: Previous-release gate (what the previous release does with this build's data)\n";
+    const tagName = '      - name: Previous release is tagged (fail before any build)\n';
+    expect(ids(mutate('    timeout-minutes: 150\n    outputs:', '    timeout-minutes: 150\n    continue-on-error: true\n    outputs:'))).toEqual(G);
+    expect(ids(mutate(gateName, gateName + '        if: ${{ false }}\n'))).toEqual(G);
+    expect(ids(mutate(tagName, tagName + '        if: ${{ inputs.skip_notarization }}\n'))).toEqual(G);
+    expect(ids(mutate('    if: ${{ !inputs.skip_notarization }}\n', '    if: ${{ always() }}\n'))).toEqual(G);
+    expect(ids(mutate('    if: ${{ !inputs.skip_notarization }}\n', ''))).toEqual(G);
+    expect(ids(mutate('    if: ${{ !inputs.skip_notarization }}\n', '    if: ${{ !inputs.skip_notarization }}\n    continue-on-error: true\n'))).toEqual(G);
+  });
+  test('the tagged check comes before the core checkout', () => {
+    const at = wf.indexOf('      - name: Previous release is tagged');
+    const end = wf.indexOf('      - name: Pick the pinned core revision');
+    const step = wf.slice(at, end);
+    const moved = (wf.slice(0, at) + wf.slice(end)).replace('      - name: Install Rust', step + '      - name: Install Rust');
+    expect(ids(moved)).toEqual(['workflow.gate-not-defeated']);
   });
   test('the publish step: present, after the signing run, with the token, published as latest', () => {
     const real = 'run: bash scripts/build-sync-pkg.sh\n';
