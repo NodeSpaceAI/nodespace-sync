@@ -713,6 +713,9 @@ pub enum PendingEdge {
         parent: String,
         edge_at: Option<DateTime<Utc>>,
         order: Option<f64>,
+        /// The edge names the device that wrote it, so its `order` is the value stored
+        /// there and is stored here as it is (see `apply_has_child`).
+        exact: bool,
     },
     /// `member` joins `collection` (collection membership).
     MemberOf { member: String, collection: String },
@@ -3081,6 +3084,37 @@ pub async fn apply_change(
             // The sender's authoritative sibling order (S2). Absent on
             // legacy edges → apply_has_child falls back to append-at-end.
             let order = rel.properties.get("order").and_then(|v| v.as_f64());
+            // The device that wrote the link, when its build says so. A link has no record
+            // version to tell this device's own write from a peer's, so the name is what
+            // does: a link this device wrote and already holds is not applied back onto
+            // itself, whichever way it arrives (live or in a catch-up).
+            let origin = nodespace_sync::push::postgrest::edge_origin(&rel.properties);
+            if let Some(origin) = origin {
+                if own_device_id(order_cache).await.as_deref() == Some(origin)
+                    && ns
+                        .get_parent(&child)
+                        .await
+                        .ok()
+                        .flatten()
+                        .map(|p| p.id)
+                        .as_deref()
+                        == Some(parent.as_str())
+                {
+                    debug!(parent = %parent, child = %child, "apply: skip (own link — this device wrote it and holds it)");
+                    // What the cloud holds is still remembered: a later delete of the
+                    // edge is named by its id, and the orders place a peer's edge.
+                    if let Some(o) = order {
+                        order_cache
+                            .lock()
+                            .await
+                            .order
+                            .insert((parent.clone(), child.clone()), o);
+                    }
+                    cache_edge_endpoint(order_cache, &rel.id, &parent, &child).await;
+                    return Ok(Applied::no_node(true));
+                }
+            }
+            let exact = origin.is_some() && order.is_some();
             // An older cloud parent edge replayed over a move made here and not yet
             // pushed (the cloud still holds the edge from before the move) must not
             // move the note back: it is the cloud that is behind. The sweep pushes the
@@ -3095,7 +3129,7 @@ pub async fn apply_change(
                 debug!(parent = %parent, child = %child, "apply: a cloud parent edge older than this device's own move of the note — keeping the move for the sweep to push");
                 return Ok(Applied::no_node(true));
             }
-            if let Err(e) = apply_has_child(ns, order_cache, &parent, &child, order).await {
+            if let Err(e) = apply_has_child(ns, order_cache, &parent, &child, order, exact).await {
                 // Node and relationship realtime streams are independent — the edge
                 // can beat its node rows. Buffer it and retry when the missing node
                 // lands (drain_pending_edges), instead of dropping it and leaving
@@ -3108,6 +3142,7 @@ pub async fn apply_change(
                         parent,
                         edge_at: rel.edge_time(),
                         order,
+                        exact,
                     },
                 );
                 // deferred — buffered, not durably applied
@@ -4179,6 +4214,7 @@ async fn apply_has_child(
     parent: &str,
     child: &str,
     order: Option<f64>,
+    exact: bool,
 ) -> Result<(), NodeServiceError> {
     let key = (parent.to_string(), child.to_string());
     // Effective order = the incoming one (remembered for later reorders / buffered
@@ -4194,6 +4230,12 @@ async fn apply_has_child(
 
     let children = ns.get_children(parent).await.unwrap_or_default();
     let already_child = children.iter().any(|c| c.id == child);
+
+    // A link that names its writer carries the order stored there: it is stored here as
+    // it is, so the sibling order is the writer's, not a placement worked out from it.
+    if let (true, Some(order)) = (exact, effective_order) {
+        return apply_has_child_exact(ns, parent, child, order, already_child).await;
+    }
 
     // Decide the target placement from the cloud order + the cloud orders we know
     // for the *other* local children.
@@ -4244,6 +4286,9 @@ async fn apply_has_child(
         if !needs_move {
             return Ok(());
         }
+        info!(parent = %parent, child = %child, "apply: a change from the cloud reordered a note under its parent here");
+    } else {
+        log_cloud_reparent(ns, parent, child).await;
     }
 
     // Resolve to an InsertPosition. Uncertain → append after the last sibling (the
@@ -4262,6 +4307,60 @@ async fn apply_has_child(
         },
     };
     ns.create_parent_edge(child, parent, position).await
+}
+
+/// Apply a link that names its writer, storing the order it carries as it is. The note is
+/// put under `parent` (at the end, then given the order) when it is not there, and the
+/// order is written only when it differs from the stored one.
+async fn apply_has_child_exact(
+    ns: &Arc<NodeService>,
+    parent: &str,
+    child: &str,
+    order: f64,
+    already_child: bool,
+) -> Result<(), NodeServiceError> {
+    if !already_child {
+        log_cloud_reparent(ns, parent, child).await;
+        ns.create_parent_edge(child, parent, InsertPosition::End)
+            .await?;
+    }
+    let held = ns
+        .store()
+        .get_relationship_record(parent, child, "has_child")
+        .await
+        .ok()
+        .flatten()
+        .map(|r| r.order());
+    if held.is_some_and(|h| (h - order).abs() < 1e-9) {
+        return Ok(());
+    }
+    if already_child {
+        info!(parent = %parent, child = %child, from = ?held, to = order, "apply: a change from the cloud reordered a note under its parent here");
+    }
+    ns.update_relationship_properties(
+        parent,
+        "has_child",
+        child,
+        serde_json::json!({ "order": order }),
+    )
+    .await
+}
+
+/// Say when a change from the cloud takes a note from the parent it has here to another
+/// one (a note that has no parent yet is only attached).
+async fn log_cloud_reparent(ns: &Arc<NodeService>, parent: &str, child: &str) {
+    if let Ok(Some(previous)) = ns.get_parent(child).await {
+        if previous.id != parent {
+            info!(child = %child, from = %previous.id, to = %parent, "apply: a change from the cloud moved a note to another parent here");
+        }
+    }
+}
+
+/// This device's name on the links it writes (see `SyncStateData::device_id`), `None`
+/// for a cache with no durable state (tests).
+async fn own_device_id(order_cache: &OrderCache) -> Option<String> {
+    let durable = order_cache.lock().await.durable_handle();
+    nodespace_sync::push::postgrest::own_edge_origin(durable.as_ref()).await
 }
 
 /// What applying one typed edge from the workspace did.
@@ -4825,6 +4924,7 @@ async fn drain_pending_edges_for(
                 parent,
                 edge_at,
                 order,
+                exact,
             } => {
                 // The same check as for a live edge: an older cloud edge that waited for
                 // its node must not move the note back over a move made here meanwhile.
@@ -4837,7 +4937,9 @@ async fn drain_pending_edges_for(
                 }
                 // The order the edge carried goes back into the cache (it may have been
                 // evicted meanwhile), so the edge keeps its slot.
-                if let Err(e) = apply_has_child(ns, order_cache, parent, child, *order).await {
+                if let Err(e) =
+                    apply_has_child(ns, order_cache, parent, child, *order, *exact).await
+                {
                     debug!(parent = %parent, child = %child, error = %e, "apply: buffered has_child edge still not applicable — re-buffering");
                     failed.push(edge);
                 } else {
@@ -6654,6 +6756,7 @@ mod tests {
             parent: p.into(),
             edge_at: None,
             order: Some(1.0),
+            exact: false,
         });
 
         drain_pending_edges(&ns, &pe, &oc, b).await;
@@ -6696,7 +6799,9 @@ mod tests {
         ns.create_parent_edge(b, p, InsertPosition::End)
             .await
             .unwrap();
-        apply_has_child(&ns, &oc, p, b, Some(1.0)).await.unwrap();
+        apply_has_child(&ns, &oc, p, b, Some(1.0), false)
+            .await
+            .unwrap();
         if evict_b_first {
             // Two more orders push b's out of both generations.
             note_cloud_order(&oc, "x", "1", 1.0).await;
@@ -6704,7 +6809,9 @@ mod tests {
             note_cloud_order(&oc, "x", "3", 1.0).await;
             assert_eq!(oc.lock().await.order.get(&ok(p, b)), None);
         }
-        apply_has_child(&ns, &oc, p, a, Some(2.0)).await.unwrap();
+        apply_has_child(&ns, &oc, p, a, Some(2.0), false)
+            .await
+            .unwrap();
         ns.get_children(p)
             .await
             .unwrap()
@@ -18247,6 +18354,7 @@ mod tests {
             parent: parent.into(),
             edge_at: edge_at.map(|t| t.parse().unwrap()),
             order: None,
+            exact: false,
         }
     }
 
@@ -20680,6 +20788,9 @@ mod tests {
                     serde_json::json!({ "collection": { "owner_person_id": "00000000-0000-4000-8000-0000000000b8" } }), vec![], 13).await),
             known("has_child_edge_with_order_and_moved_at", "has_child",
                 serde_json::json!({ "order": 1.5, "moved_at": "2099-01-01T00:00:00+00:00" }),
+                serde_json::json!({ "order": 1.5 }), ("text", "text"), None),
+            known("has_child_edge_with_order_and_origin", "has_child",
+                serde_json::json!({ "order": 1.5, "origin": "0a1b2c3d-0000-4000-8000-000000000001" }),
                 serde_json::json!({ "order": 1.5 }), ("text", "text"), None),
             known("has_child_edge_with_order", "has_child",
                 serde_json::json!({ "order": 1.5 }), serde_json::json!({ "order": 1.5 }), ("text", "text"), None),

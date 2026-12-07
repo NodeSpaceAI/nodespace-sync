@@ -397,6 +397,36 @@
     "expect_remove": "removed",
     "in_type": "text",
     "kind": "edge",
+    "label": "has_child_edge_with_order_and_origin",
+    "out_type": "text",
+    "row": {
+      "id": "48a8e33e-f252-5f4c-b6a4-7031b8b353a8",
+      "in_node": "00000000-0000-4000-8000-0000000f0001",
+      "out_node": "00000000-0000-4000-8000-0000000f0002",
+      "properties": {
+        "order": 1.5,
+        "origin": "0a1b2c3d-0000-4000-8000-000000000001"
+      },
+      "relationship_type": "has_child",
+      "sync_seq": 20
+    }
+  },
+  {
+    "baseline_row": {
+      "id": "48a8e33e-f252-5f4c-b6a4-7031b8b353a8",
+      "in_node": "00000000-0000-4000-8000-0000000f0001",
+      "out_node": "00000000-0000-4000-8000-0000000f0002",
+      "properties": {
+        "order": 1.5
+      },
+      "relationship_type": "has_child",
+      "sync_seq": 20
+    },
+    "declare_text_peerfield_first": false,
+    "expect": "applied",
+    "expect_remove": "removed",
+    "in_type": "text",
+    "kind": "edge",
     "label": "has_child_edge_with_order",
     "out_type": "text",
     "row": {

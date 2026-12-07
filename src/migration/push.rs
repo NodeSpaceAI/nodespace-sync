@@ -290,9 +290,8 @@ pub async fn push_children_edges_skipping(
     // Each child's decide-then-write sequence (probe, insert, optional delete)
     // is self-contained: `plan_edge_write` decides purely from THAT child's own
     // cloud parent edges, never from a sibling's. The sibling `order` value
-    // written below comes from each child's PRECOMPUTED `position` in
-    // `children` (the local fractional-order sort already captured before this
-    // point) rather than from write order, so it round-trips identically no
+    // written below is each child's stored order, read before the
+    // fan-out, rather than from write order, so it round-trips identically no
     // matter which child's network round-trip happens to land first. That
     // makes it safe to fan the children out with the same bounded concurrency
     // the OUTER loop across DIFFERENT parents already uses
@@ -317,34 +316,32 @@ pub async fn push_children_edges_skipping(
     // `sync_seq`-guarded delete), so a retried pass after the error surfaces
     // converges the same way regardless.
     //
-    // Materialise owned (position, id) pairs before streaming so the stream
+    // Materialise owned (order, id) pairs before streaming so the stream
     // carries no borrowed lifetimes (avoids a higher-ranked-lifetime
     // inference failure — same reason nodespaced-sync's orchestrator does the
     // same before its own `buffer_unordered` passes).
     //
-    // `position` is taken over the FULL sibling list before any skipped child is
-    // filtered out, so the surviving siblings keep the order values they would
-    // have had anyway.
     // A person-owned parent can hold a built-in child (a custom item filed under a
     // seeded one's sibling, a seed reconcile): that edge stays local, as the live push
     // decides for the same edge.
-    let owned: Vec<(usize, String)> = children
-        .iter()
-        .enumerate()
-        .filter(|(_, child)| {
-            !skip_children.contains(&child.id)
-                && writer.chat_gate().permits_child_of_clear_parent(child)
-                && (!parent_is_seeded_root || crate::built_in_policy::is_seed_root(child))
-                && writer.built_in_gate().judge_child_of_clear_parent(child)
-                    == BuiltInVerdict::Clear
-        })
-        .map(|(position, child)| (position, child.id.clone()))
-        .collect();
-    // The order this pass writes is each child's position among its siblings, not a
-    // value kept from before. After a sibling left the parent, the cloud's orders have a
-    // gap (1, 3, 4) while the positions here do not (1, 2, 3): the children are in the
-    // same order already, and rewriting them would only make the cloud send every peer a
-    // changed row for nothing, once, on the first restart after a move.
+    let mut owned: Vec<(f64, String)> = Vec::new();
+    for (position, child) in children.iter().enumerate() {
+        if skip_children.contains(&child.id)
+            || !writer.chat_gate().permits_child_of_clear_parent(child)
+            || (parent_is_seeded_root && !crate::built_in_policy::is_seed_root(child))
+            || writer.built_in_gate().judge_child_of_clear_parent(child) != BuiltInVerdict::Clear
+        {
+            continue;
+        }
+        owned.push((
+            stored_child_order(ns, parent_id, &child.id, position).await,
+            child.id.clone(),
+        ));
+    }
+    // The order this pass writes is the one stored on this device for each link, the same
+    // value the live push sends, so the cloud and every peer hold exactly what is stored
+    // here. Rewriting only what differs keeps a restart from making the cloud send every
+    // peer a changed row for nothing.
     let order_in_sync = retire_stale_parents && {
         // The read is one request in flight like any child's, so it holds a permit too.
         let _permit = limiter
@@ -353,9 +350,12 @@ pub async fn push_children_edges_skipping(
             .expect("edge-push limiter is never closed");
         cloud_sibling_order_matches(writer, jwt, parent_id, &owned).await
     };
+    // This device's name goes on every link written, so it is not applied back here.
+    let origin = crate::push::postgrest::own_edge_origin(writer.known_edges()).await;
     let outcomes: Vec<Result<usize>> = stream::iter(owned)
-        .map(|(position, child_id)| {
+        .map(|(order, child_id)| {
             let ns = ns.clone();
+            let origin = origin.clone();
             let writer = writer.clone();
             let jwt = jwt.to_string();
             let parent_id = parent_id.to_string();
@@ -371,7 +371,7 @@ pub async fn push_children_edges_skipping(
                     &writer,
                     &jwt,
                     &parent_id,
-                    position,
+                    (order, origin.as_deref()),
                     &child_id,
                     match (retire_stale_parents, order_in_sync) {
                         (false, _) => StaleParentBackstop::Off,
@@ -415,7 +415,8 @@ async fn push_one_child_edge(
     writer: &PostgrestWriter,
     jwt: &str,
     parent_id: &str,
-    position: usize,
+    // The order stored here for the link, and this device's name for it.
+    (order, origin): (f64, Option<&str>),
     child_id: &str,
     backstop: StaleParentBackstop,
 ) -> Result<usize> {
@@ -437,7 +438,7 @@ async fn push_one_child_edge(
             jwt,
             parent_id,
             child_id,
-            (position + 1) as f64,
+            order,
             backstop == StaleParentBackstop::OnOrderInSync,
         )
         .await
@@ -472,25 +473,21 @@ async fn push_one_child_edge(
 
     let mut pushed = 0;
     if should_write {
-        // Carry a sibling `order` so the receiver places the children in the
-        // sender's order instead of appending at the end (mirroring the live
-        // path's edge row). `get_children` returns children sorted by their
-        // local fractional order; the exact float values live on the local
-        // edge rows (not reachable through `NodeService`), so project the
-        // sorted POSITION as a 1-based sequence — the receiver only sorts by
-        // the value, so the ordering round-trips exactly, and later live
-        // reorders carry their real fractional values which interleave
-        // correctly.
-        let edge = json!({
+        // The sibling `order` is the value stored on this device for the link (the live
+        // path's edge row carries the same), so the receiver stores exactly it and the
+        // children stay in the order they have here.
+        let mut properties = json!({ "order": order });
+        if let Some(at) = moved_at {
+            properties["moved_at"] = json!(at.to_rfc3339());
+        }
+        let mut edge = json!({
             "id": edge_id(parent_id, child_id, "has_child"),
             "in_node": parent_id,
             "out_node": child_id,
             "relationship_type": "has_child",
-            "properties": match moved_at {
-                Some(at) => json!({ "order": (position + 1) as f64, "moved_at": at.to_rfc3339() }),
-                None => json!({ "order": (position + 1) as f64 }),
-            },
+            "properties": properties,
         });
+        crate::push::supabase::stamp_edge_origin(&mut edge, origin);
         match writer.insert_relationship(jwt, &edge).await? {
             WriteOutcome::Applied { .. } => pushed += 1,
             WriteOutcome::NotApplied => {
@@ -564,31 +561,47 @@ async fn push_one_child_edge(
     Ok(pushed)
 }
 
-/// Whether the cloud already holds every one of `owned` (local sibling order) under
-/// `parent_id` and lists them in that same order. Only the order of the orders counts:
-/// the values themselves may have gaps. Any child the cloud does not show, a tie, a
-/// reversal or a failed read says no, and the caller then writes the positions as before.
+/// The order stored on this device for the link `parent_id` -> `child_id`; `position` (0-based,
+/// counted as 1-based) when the store cannot say (the link is not there, or the read
+/// failed), which is the value an unread link has always been sent with.
+async fn stored_child_order(
+    ns: &NodeService,
+    parent_id: &str,
+    child_id: &str,
+    position: usize,
+) -> f64 {
+    match ns
+        .store()
+        .get_relationship_record(parent_id, child_id, "has_child")
+        .await
+    {
+        Ok(Some(record)) => record.properties.get("order").and_then(Value::as_f64),
+        _ => None,
+    }
+    .unwrap_or((position + 1) as f64)
+}
+
+/// Whether the cloud already holds every one of `owned` under `parent_id` at the order
+/// stored here. Any child the cloud does not show, a different value or a failed read says
+/// no, and the caller then writes the stored orders.
 async fn cloud_sibling_order_matches(
     writer: &PostgrestWriter,
     jwt: &str,
     parent_id: &str,
-    owned: &[(usize, String)],
+    owned: &[(f64, String)],
 ) -> bool {
     let cloud = match writer.child_edge_orders(jwt, parent_id).await {
         Ok(orders) => orders,
         Err(e) => {
-            debug!(parent = %parent_id, error = %e, "push sweep: sibling orders in the cloud unreadable — writing the positions");
+            debug!(parent = %parent_id, error = %e, "push sweep: sibling orders in the cloud unreadable — writing the stored orders");
             return false;
         }
     };
-    let mut previous = f64::NEG_INFINITY;
-    for (_, child_id) in owned {
-        match cloud.get(child_id) {
-            Some(&order) if order > previous => previous = order,
-            _ => return false,
-        }
-    }
-    true
+    owned.iter().all(|(order, child_id)| {
+        cloud
+            .get(child_id)
+            .is_some_and(|o| (o - order).abs() < 1e-9)
+    })
 }
 
 /// What `push_children_edges_limited` should do for one child, decided by

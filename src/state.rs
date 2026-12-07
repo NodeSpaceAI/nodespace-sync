@@ -176,6 +176,13 @@ pub struct SyncStateData {
     #[serde(default)]
     pub bound_person_id: Option<String>,
 
+    /// Names this device on the links it writes (`properties.origin` of a `has_child`
+    /// edge), so the device can tell a link it wrote from one another device wrote when
+    /// the cloud sends it back. A link has no record version to compare, which is how a
+    /// note's content and a delete are recognised. Made once, on first use, and kept.
+    #[serde(default)]
+    pub device_id: Option<String>,
+
     /// Node ids whose cloud delete was attempted and did not land (offline, a 5xx,
     /// any transport fault), kept until a retry lands it.
     ///
@@ -1583,6 +1590,26 @@ impl SyncStateManager {
             self.edges_removed.insert(id);
         }
         dropped
+    }
+
+    /// The name this device puts on the links it writes (see [`SyncStateData::device_id`]).
+    /// Made and saved on first use. `None` only when the name could not be saved: a name
+    /// that is not kept would differ after a restart and so never match, which is the
+    /// same as sending none.
+    pub fn device_id(&mut self) -> Option<String> {
+        if let Some(id) = &self.state.device_id {
+            return Some(id.clone());
+        }
+        let id = uuid::Uuid::new_v4().to_string();
+        self.state.device_id = Some(id.clone());
+        match self.save() {
+            Ok(()) => Some(id),
+            Err(e) => {
+                self.state.device_id = None;
+                tracing::warn!(error = %e, "could not save this device's name for its links — they are sent without one");
+                None
+            }
+        }
     }
 
     /// This device's bound PersonNode id, if the identity bind has completed.
