@@ -371,8 +371,7 @@ pub async fn push_children_edges_skipping(
                     &writer,
                     &jwt,
                     &parent_id,
-                    order,
-                    origin.as_deref(),
+                    (order, origin.as_deref()),
                     &child_id,
                     match (retire_stale_parents, order_in_sync) {
                         (false, _) => StaleParentBackstop::Off,
@@ -416,8 +415,8 @@ async fn push_one_child_edge(
     writer: &PostgrestWriter,
     jwt: &str,
     parent_id: &str,
-    order: f64,
-    origin: Option<&str>,
+    // The order stored here for the link, and this device's name for it.
+    (order, origin): (f64, Option<&str>),
     child_id: &str,
     backstop: StaleParentBackstop,
 ) -> Result<usize> {
