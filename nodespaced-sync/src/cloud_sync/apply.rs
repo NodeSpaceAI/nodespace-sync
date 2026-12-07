@@ -2459,6 +2459,33 @@ fn is_permanent_refusal(e: &NodeServiceError) -> bool {
 /// two, and a row that fails this many times in a row is not going to apply by waiting.
 pub const MAX_CONSECUTIVE_HALTS: u32 = 3;
 
+/// The same bound for a store that says it is locked or busy: that clears by itself, so the row
+/// is given longer (a long import or a checkpoint can hold the store for minutes) before it is
+/// set aside. Still a bound: a row cannot stop the pull for ever.
+pub const MAX_CONSECUTIVE_HALTS_BUSY: u32 = 10;
+
+/// Does `e` say the local store is locked or busy (a failure that passes on its own)?
+fn is_busy_store_error(e: &NodeServiceError) -> bool {
+    matches!(
+        e,
+        NodeServiceError::QueryFailed(_)
+            | NodeServiceError::DatabaseError(_)
+            | NodeServiceError::TransactionFailed { .. }
+    ) && {
+        let text = e.to_string().to_lowercase();
+        text.contains("locked") || text.contains("busy")
+    }
+}
+
+/// How many halts in a row `e` is allowed before its row is set aside.
+fn halt_bound_for(e: &NodeServiceError) -> u32 {
+    if is_busy_store_error(e) {
+        MAX_CONSECUTIVE_HALTS_BUSY
+    } else {
+        MAX_CONSECUTIVE_HALTS
+    }
+}
+
 /// Consecutive halts per row id in this process (the count and the last error). Cleared when the
 /// row applies or is set aside.
 static ROW_HALTS: std::sync::Mutex<Option<HashMap<String, (u32, String)>>> =
@@ -2488,6 +2515,27 @@ fn forget_halts(id: &str) {
 /// The reason stored for a row core refused (see [`nodespace_sync::state::REFUSED_PREFIX`]).
 fn refused_reason(why: impl std::fmt::Display) -> String {
     format!("{}{why}", nodespace_sync::state::REFUSED_PREFIX)
+}
+
+/// The error logged when a row cannot be set aside because the list of rows set aside is full.
+fn set_aside_list_full_message(node_id: &str, node_type: &str, waiting: &str) -> String {
+    format!(
+        "The catch-up is stopped at row {node_id} ({node_type}): this device cannot apply it, and the list of rows it has set aside is full ({} rows or {} bytes), so this row cannot be set aside too. Fix or remove what the set-aside rows wait for, or the row in the workspace. {waiting}",
+        nodespace_sync::state::MAX_PARKED_ROWS,
+        nodespace_sync::state::MAX_PARKED_BYTES
+    )
+}
+
+/// The keys a pulled schema row carries that are applied only when the schema is first made
+/// here (see [`nodespace_sync::node_kinds::SCHEMA_DEFINITION_EXTRAS`]).
+fn schema_extras_of(node: &nodespace_sync::pull::supabase::SupabaseNode) -> Vec<&'static str> {
+    if node.node_type != "schema" {
+        return Vec::new();
+    }
+    nodespace_sync::node_kinds::SCHEMA_DEFINITION_EXTRAS
+        .into_iter()
+        .filter(|k| node.properties.get(*k).is_some())
+        .collect()
 }
 
 /// Set a pulled row aside in the durable sync state because core refused one of its keys,
@@ -2540,8 +2588,8 @@ async fn park_refused_row(
                 // Never parkable, whatever else is parked: dropping it would lose it, so the
                 // pull stops at it, loudly, until the row is made smaller in the workspace.
                 error!(node_id = %node.id, field = %field, node_type = %node.node_type, bytes = row_bytes, limit = nodespace_sync::state::MAX_PARKED_BYTES, "parked rows: this single row is larger than the parked-rows limit, so it can never be parked and the pull stops at it");
-            } else {
-                error!(node_id = %node.id, field = %field, node_type = %node.node_type, "parked rows: too many rows (or too many bytes of them) are waiting for fields to be declared, so this one is not parked and the pull stops at it. {waiting}");
+            } else if first_report_of(&format!("park-list-full:{}", node.id)) {
+                error!(node_id = %node.id, node_type = %node.node_type, "{}", set_aside_list_full_message(&node.id, &node.node_type, &waiting));
             }
             return false;
         }
@@ -3045,6 +3093,16 @@ pub async fn apply_change(
                 error!(node_id = %node.id, "apply: a row in a retired shape could not be parked");
                 return Err(());
             }
+            // A schema row's parent, relationships and description are applied only when the
+            // schema is first made here: they are left out of the row's digest, so a later row
+            // changing only those looks unchanged. Said once, rather than ignored silently.
+            let extras = schema_extras_of(&node);
+            if !extras.is_empty()
+                && ns.get_node(&node.id).await.ok().flatten().is_some()
+                && first_report_of(&format!("schema-extras:{}:{}", node.id, node.version))
+            {
+                info!(node_id = %node.id, keys = ?extras, "apply: a pulled schema row carries keys that are only applied when the schema is first made here; a change to them is not applied to the schema already held");
+            }
             // The custom fields and relationships the row depends on are declared before core
             // sees it; one this device cannot take over holds the row, named, and changes nothing.
             if let Some(problem) = declare_from_row(ns, &node).await {
@@ -3120,7 +3178,7 @@ pub async fn apply_change(
                 Err(e) => {
                     error!(node_id = %core.id, error = %e, "apply: node upsert failed");
                     let (halts, last) = note_halt(&core.id, &e.to_string());
-                    if halts >= MAX_CONSECUTIVE_HALTS {
+                    if halts >= halt_bound_for(&e) {
                         let reason = refused_reason(format!(
                             "not applied after {halts} tries in a row; the last error was: {last}"
                         ));
@@ -20667,6 +20725,116 @@ mod tests {
         let out = failing_create(id, make, apply_page_per_row(&ns2, pe, oc, &page)).await;
         assert!(out.halted);
         assert_eq!(apply.sync_state.lock().await.parked_row_count(), 0);
+    }
+
+    /// A store that says it is locked is given longer than other failures before its row is set
+    /// aside (it clears by itself), but the bound is still there: at `MAX_CONSECUTIVE_HALTS_BUSY`
+    /// the row is set aside and the catch-up goes on.
+    #[tokio::test]
+    async fn a_busy_store_is_given_a_longer_bound_that_is_still_a_bound() {
+        assert!(
+            (MAX_CONSECUTIVE_HALTS..=100).contains(&MAX_CONSECUTIVE_HALTS_BUSY),
+            "a longer bound, but a small one"
+        );
+        let id = "00000000-0000-4000-8000-00000000f401";
+        let (apply, _dir) = parked_apply().await;
+        let (ns, pe, oc) = (&apply.ns, &apply.pending_edges, &apply.order_cache);
+        let page = vec![
+            row_at(id, "text", serde_json::json!({}), 4),
+            row_at(LATER_ID, "text", serde_json::json!({}), 5),
+        ];
+        let make: MakeError = || NodeServiceError::QueryFailed("database is locked".into());
+        for attempt in 1..MAX_CONSECUTIVE_HALTS_BUSY {
+            let out = failing_create(id, make, apply_page_per_row(ns, pe, oc, &page)).await;
+            assert!(
+                out.halted,
+                "attempt {attempt}: a busy store still halts and retries"
+            );
+            assert_eq!(
+                apply.sync_state.lock().await.parked_row_count(),
+                0,
+                "attempt {attempt}"
+            );
+        }
+        let out = failing_create(id, make, apply_page_per_row(ns, pe, oc, &page)).await;
+        assert!(!out.halted, "the bound still sets the row aside");
+        assert_eq!(out.applied_up_to, Some(5));
+        assert_eq!(apply.sync_state.lock().await.parked_row_count(), 1);
+    }
+
+    /// Only a store that says it is locked or busy gets the longer bound.
+    #[test]
+    fn only_a_locked_or_busy_store_gets_the_longer_halt_bound() {
+        let busy = NodeServiceError::QueryFailed("database is locked".into());
+        let also_busy = NodeServiceError::TransactionFailed {
+            context: "Busy".into(),
+        };
+        let other = NodeServiceError::QueryFailed("trigger refused the row".into());
+        assert_eq!(halt_bound_for(&busy), MAX_CONSECUTIVE_HALTS_BUSY);
+        assert_eq!(halt_bound_for(&also_busy), MAX_CONSECUTIVE_HALTS_BUSY);
+        assert_eq!(halt_bound_for(&other), MAX_CONSECUTIVE_HALTS);
+        assert_eq!(
+            halt_bound_for(&NodeServiceError::node_not_found("n")),
+            MAX_CONSECUTIVE_HALTS
+        );
+    }
+
+    /// When the set-aside list is full the log says plainly that the catch-up is stopped, why,
+    /// and at which row.
+    #[test]
+    fn the_full_list_error_names_the_row_and_says_the_catch_up_is_stopped() {
+        let text =
+            set_aside_list_full_message("row-17", "task", "2000 synced item(s) are refused.");
+        assert!(text.contains("catch-up is stopped"), "{text}");
+        assert!(text.contains("row-17"), "{text}");
+        assert!(
+            text.contains("list of rows it has set aside is full"),
+            "{text}"
+        );
+    }
+
+    /// A later row for a schema already held, changing only the parent, relationships or
+    /// description, is not applied (those are applied when the schema is first made); it is
+    /// noticed (the keys are listed) and the schema keeps what it holds.
+    #[tokio::test]
+    async fn a_schema_update_changing_only_the_creation_time_keys_is_noticed_and_not_applied() {
+        let mut definition = color_schema();
+        definition["extends"] = "task".into();
+        let first = peer_schema_row(definition, serde_json::json!({ "extends": "task" }), 4).await;
+        let (apply, _dir) = parked_apply().await;
+        let (ns, pe, oc) = (&apply.ns, &apply.pending_edges, &apply.order_cache);
+        apply_change(ns, pe, oc, first.clone()).await.unwrap();
+        let RemoteApply::NodeUpsert { node } = &first else {
+            unreachable!()
+        };
+        let mut changed = (**node).clone();
+        changed.properties["extends"] = "note".into();
+        changed.properties["description"] = "now described".into();
+        changed.version = 9;
+        assert_eq!(schema_extras_of(&changed), ["extends", "description"]);
+        assert!(schema_extras_of(&(**node).clone()).contains(&"extends"));
+        apply_change(
+            ns,
+            pe,
+            oc,
+            RemoteApply::NodeUpsert {
+                node: Box::new(changed),
+            },
+        )
+        .await
+        .unwrap();
+        let schema = ns.get_schema_node("rigcase").await.unwrap().unwrap();
+        assert_eq!(
+            schema.extends.as_deref(),
+            Some("task"),
+            "the held parent is kept"
+        );
+        let mut plain = (**node).clone();
+        plain.properties = serde_json::json!({ "fields": [] });
+        assert!(schema_extras_of(&plain).is_empty());
+        plain.node_type = "text".into();
+        plain.properties = serde_json::json!({ "extends": "x" });
+        assert!(schema_extras_of(&plain).is_empty(), "only schema rows");
     }
 
     /// Which refusals are verdicts on the row and which may pass on their own.
