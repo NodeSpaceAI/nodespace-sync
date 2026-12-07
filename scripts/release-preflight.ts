@@ -292,6 +292,13 @@ export function checkWorkflow(wfRaw: string, tauriMinMacos: string): Finding[] {
   const create = publish >= 0 ? wf.slice(publish) : '';
   const publishOk = publish > real && real >= 0 && /GH_TOKEN:\s*\$\{\{\s*secrets\.RELEASES_REPO_PAT\s*\}\}/.test(wf) && /--repo "\$RELEASES_REPO"/.test(create) && /--latest/.test(create) && !/--draft|--prerelease/.test(create) && /"\$out\/NodeSpace-Sync\.pkg\.sha256"/.test(create);
   out.push(publishOk ? ok('workflow.publish', 'the signed package and its SHA-256 are published to the releases repository after the signing run') : fail('workflow.publish', 'a `gh release create` step must follow the signing run, use RELEASES_REPO_PAT and --repo "$RELEASES_REPO", publish NodeSpace-Sync.pkg and its .sha256 with --latest, and not be a draft or prerelease'));
+  // The previous-release gate runs before anything is signed, may not guess the previous commit,
+  // and its table reaches the notes; the built commit is tagged afterwards.
+  const gate = wf.search(/run:[^\n]*check:previous-release|^\s+bun run check:previous-release/m);
+  const gateLine = wf.split('\n').filter((l) => l.includes('check:previous-release')).join('\n');
+  const gateOk = gate >= 0 && certs >= 0 && gate < certs && !gateLine.includes('--allow-untagged') && gateLine.includes('--table-out') && /fetch-depth:\s*0/.test(wf.slice(0, gate)) && /--notes-file/.test(create) && /previous-release-table/.test(wf) && !/--notes\s/.test(create);
+  out.push(gateOk ? ok('workflow.previous-release-gate', 'the previous-release gate runs before signing, needs the previous release tagged, and its table goes into the release notes') : fail('workflow.previous-release-gate', 'a `bun run check:previous-release --table-out <file>` step must run before the certificate import (without --allow-untagged, on a full-history checkout), and the release notes must be built from its table (--notes-file)'));
+  out.push(/\n\s+tag-release:[\s\S]*needs:\s*build-sync-pkg-macos[\s\S]*contents:\s*write[\s\S]*git\/refs/.test(wf) ? ok('workflow.tag-release', 'a final job tags the built commit v<version> after the release is published') : fail('workflow.tag-release', 'a tag-release job (needs the build job, contents: write) must create the v<version> tag on the built commit through git/refs'));
   return out;
 }
 

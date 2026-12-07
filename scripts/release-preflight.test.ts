@@ -146,6 +146,8 @@ describe('workflow invariants break when the workflow does', () => {
   const wf = src.workflow;
   const cfg = checkConfig(src);
   const ids = (t: string) => failed(checkWorkflow(t, cfg.minMacos));
+  // the core checkout's fetch-tags line (the sync checkout has one too)
+  const CORE_TAGS = /(repository: NodeSpaceAI\/nodespace-core[\s\S]*?fetch-tags: )true/;
   const mutate = (from: string | RegExp, to: string) => {
     const t = wf.replace(from, to);
     expect(t).not.toBe(wf); // the mutation must apply
@@ -160,7 +162,7 @@ describe('workflow invariants break when the workflow does', () => {
     expect(ids(mutate(/\s+MACOSX_DEPLOYMENT_TARGET: "14.0"/, ''))).toEqual(['workflow.deployment-target']);
   });
   test('a core checkout without tags', () => {
-    expect(ids(mutate('fetch-tags: true', 'fetch-tags: false'))).toEqual(['workflow.core-tags']);
+    expect(ids(mutate(CORE_TAGS, '$1false'))).toEqual(['workflow.core-tags']);
   });
   test('a floating Rust toolchain', () => {
     expect(ids(mutate('toolchain: ${{ steps.toolchain.outputs.channel }}', 'toolchain: stable'))).toEqual(['workflow.toolchain']);
@@ -170,7 +172,7 @@ describe('workflow invariants break when the workflow does', () => {
   });
   test('a check is not satisfied by a comment', () => {
     expect(ids(mutate('bun run scripts/download-models.ts --bundle --verify-only', 'true') + '\n# download-models.ts --bundle --verify-only\n')).toEqual(['workflow.model-sha']);
-    expect(ids(mutate('fetch-tags: true', 'fetch-tags: false').replace('jobs:', '# fetch-tags: true\njobs:'))).toEqual(['workflow.core-tags']);
+    expect(ids(mutate(CORE_TAGS, '$1false').replace('jobs:', '# fetch-tags: true\njobs:'))).toEqual(['workflow.core-tags']);
   });
   test('a trigger other than manual dispatch', () => {
     expect(ids(mutate('  workflow_dispatch:', '  workflow_dispatch:\n  push:\n    branches: [main]')).includes('workflow.trigger')).toBe(true);
@@ -179,6 +181,22 @@ describe('workflow invariants break when the workflow does', () => {
     expect(ids(mutate(/secrets\.APPLE_ID\b/g, 'secrets.APPLE_IDD'))).toContain('workflow.names');
     expect(ids(mutate(/secrets\.APPLE_ID\b/g, 'secrets.APPLE_IDD'))).toContain('workflow.unused');
     expect(ids(mutate(/vars\.SYNC_ANON_KEY/g, 'vars.NOPE'))).toContain('workflow.unused');
+  });
+  test('the previous-release gate and the tag job: present, before signing, strict, in the notes', () => {
+    expect(ids(mutate('bun run check:previous-release --table-out', 'true # '))).toEqual(['workflow.previous-release-gate']);
+    expect(ids(mutate('bun run check:previous-release --table-out', 'bun run check:previous-release --allow-untagged --table-out'))).toEqual(['workflow.previous-release-gate']);
+    expect(ids(mutate('--notes-file "$out/notes.md"', '--notes "x"'))).toEqual(['workflow.previous-release-gate']);
+    // the gate after the certificate import is too late
+    const gateAt = wf.indexOf('      - name: Previous-release gate');
+    const versionAt = wf.indexOf('      - name: Read the Sync version');
+    const certAt = wf.indexOf('      - name: Import the Apple Developer certificates');
+    const gate = wf.slice(gateAt, versionAt);
+    const late = (wf.slice(0, gateAt) + wf.slice(versionAt)).replace('      - name: Build the Sync app', gate + '      - name: Build the Sync app');
+    expect(certAt).toBeGreaterThan(versionAt);
+    expect(ids(late)).toEqual(['workflow.previous-release-gate']);
+    expect(ids(mutate('git/refs', 'git/tags'))).toEqual(['workflow.tag-release']);
+    expect(ids(mutate('    permissions:\n      contents: write\n', ''))).toEqual(['workflow.tag-release']);
+    expect(ids(mutate('  tag-release:', '  tag-it:'))).toEqual(['workflow.tag-release']);
   });
   test('the publish step: present, after the signing run, with the token, published as latest', () => {
     const real = 'run: bash scripts/build-sync-pkg.sh\n';
@@ -196,7 +214,7 @@ describe('workflow invariants break when the workflow does', () => {
     const publishStep = wf.slice(at);
     const moved = wf.slice(0, at).replace('      - name: Build, sign and notarize', publishStep + '\n      - name: Build, sign and notarize');
     expect(moved).not.toBe(wf);
-    expect(ids(moved)).toEqual(['workflow.publish']);
+    expect(ids(moved)).toEqual(['workflow.publish', 'workflow.previous-release-gate']);
   });
   test('the preflight after the certificates, the dry run after the signing run, an Intel runner', () => {
     expect(ids(mutate('bun scripts/release-preflight.ts --env', 'true'))).toEqual(['workflow.preflight-first']);

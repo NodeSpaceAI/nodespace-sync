@@ -6,6 +6,13 @@
 # download routes to that repository's latest release. The package is also kept as a workflow
 # artifact for 7 days. After the release is published, the operator sets SYNC_LATEST_VERSION
 # (and SYNC_LATEST_SHA256) on the Worker and redeploys (operations/cloud-operations.md).
+# Before anything is signed, the job runs the previous-release gate (bun run
+# check:previous-release): it feeds what this build writes to the previous release's apply code
+# and fails the release on a new park or Problem status. The previous release is found exactly:
+# every release is tagged v<version> in THIS repository on the commit it was built from, by the
+# last job of this workflow (tag-release), and the gate refuses a previous release without a tag.
+# The gate's table is added to the release notes.
+#
 # Anyone can download the installer: that is accepted; its integrity is the Apple notarization
 # plus the published SHA-256. The sync repository's own releases stay private and unused.
 #
@@ -59,6 +66,8 @@ jobs:
     name: Build the Sync .pkg (macOS, Apple Silicon)
     runs-on: macos-latest # Apple Silicon (the label core's release uses; macos-14 is no longer provided)
     timeout-minutes: 90
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     env:
       # Same Developer ID team as core (a different team re-prompts for saved permissions and
       # keychain access after the app is replaced). The variables name the certificates; the
@@ -78,6 +87,9 @@ jobs:
         uses: actions/checkout@v4
         with:
           persist-credentials: false
+          # The previous-release gate builds the previous release's commit (found by its tag).
+          fetch-depth: 0
+          fetch-tags: true
 
       - name: Install bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
@@ -159,6 +171,25 @@ jobs:
           (cd .core && bun run scripts/download-models.ts --bundle --verify-only)
           cp "$MODEL_DIR/nomic-embed-text-v1.5.Q8_0.gguf" app/resources/models/
 
+      - name: Previous-release gate (what the previous release does with this build's data)
+        env:
+          # Reads the public releases repository's release list; nothing is written.
+          GH_TOKEN: ${{ github.token }}
+          PREVIOUS_RELEASE_TABLE: ${{ runner.temp }}/previous-release-table.md
+        run: |
+          set -euo pipefail
+          # Exits 1 on a new park, a Problem status, a halted pull or a node that no longer
+          # fingerprints equal to its row, and when the previous release has no tag.
+          bun run check:previous-release --table-out "$PREVIOUS_RELEASE_TABLE"
+          [ -s "$PREVIOUS_RELEASE_TABLE" ] || { echo "::error::the gate wrote no table"; exit 1; }
+
+      - name: Read the Sync version
+        id: version
+        run: |
+          version="$(sed -n 's/^version *= *"\(.*\)"/\1/p' app/Cargo.toml | head -1)"
+          [[ "$version" =~ ^[0-9]+(\.[0-9]+){1,3}$ ]] || { echo "::error::could not read the Sync version from app/Cargo.toml"; exit 1; }
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
       - name: Import the Apple Developer certificates
         env:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
@@ -222,6 +253,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.RELEASES_REPO_PAT }}
           NOTARIZATION_NOTE: ${{ inputs.skip_notarization && 'Signed, NOT notarized (Apple notarization was unavailable for this build).' || 'Signed and notarized by Apple.' }}
+          PREVIOUS_RELEASE_TABLE: ${{ runner.temp }}/previous-release-table.md
         run: |
           set -euo pipefail
           pkg="$(ls target/pkg-output/*.pkg)"
@@ -241,7 +273,46 @@ jobs:
           (cd "$out" && shasum -a 256 NodeSpace-Sync.pkg > NodeSpace-Sync.pkg.sha256)
           sha="$(cut -d' ' -f1 "$out/NodeSpace-Sync.pkg.sha256")"
           [[ "$sha" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::could not compute the SHA-256"; exit 1; }
+          # The notes carry the gate's table: what the previous release does with each new kind.
+          [ -s "$PREVIOUS_RELEASE_TABLE" ] || { echo "::error::no previous-release table to put in the release notes"; exit 1; }
+          {
+            echo "NodeSpace Sync ${version} for Apple Silicon Macs. ${NOTARIZATION_NOTE} SHA-256: ${sha}"
+            echo
+            echo "### What the previous release does with the new data"
+            echo
+            cat "$PREVIOUS_RELEASE_TABLE"
+          } > "$out/notes.md"
           gh release create "$tag" "$out/NodeSpace-Sync.pkg" "$out/NodeSpace-Sync.pkg.sha256" \
             --repo "$RELEASES_REPO" --title "NodeSpace Sync ${version}" --latest \
-            --notes "NodeSpace Sync ${version} for Apple Silicon Macs. ${NOTARIZATION_NOTE} SHA-256: ${sha}"
+            --notes-file "$out/notes.md"
           echo "Published ${tag} to ${RELEASES_REPO}. Next: set SYNC_LATEST_VERSION=${version} and SYNC_LATEST_SHA256=${sha} on the Worker and redeploy."
+
+  # Tags the commit this run built as v<version> in this repository, so the next release's gate
+  # finds its previous release exactly. Runs only after the release is published. It creates a
+  # tag that does not exist and leaves an existing tag alone; it never moves or deletes one.
+  tag-release:
+    name: Tag the built commit
+    needs: build-sync-pkg-macos
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Create the version tag on the built commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.build-sync-pkg-macos.outputs.version }}
+          BUILT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          [[ "$VERSION" =~ ^[0-9]+(\.[0-9]+){1,3}$ ]] || { echo "::error::no Sync version from the build job"; exit 1; }
+          tag="v${VERSION}"
+          existing="$(gh api "repos/${GITHUB_REPOSITORY}/git/matching-refs/tags/${tag}" --jq ".[] | select(.ref == \"refs/tags/${tag}\") | .object.sha")"
+          if [ -z "$existing" ]; then
+            gh api -X POST "repos/${GITHUB_REPOSITORY}/git/refs" -f "ref=refs/tags/${tag}" -f "sha=${BUILT_SHA}" --silent
+            echo "Tagged ${tag} on ${BUILT_SHA}."
+          elif [ "$existing" = "$BUILT_SHA" ]; then
+            echo "${tag} already points at ${BUILT_SHA}."
+          else
+            echo "::error::${tag} already points at ${existing}, not the built commit ${BUILT_SHA}; fix the tag by hand"; exit 1
+          fi

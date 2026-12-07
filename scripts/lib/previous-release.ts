@@ -240,3 +240,27 @@ export function appendToTestsModule(src: string, harness: string): string {
   if (!trimmed.endsWith("}")) throw new Error("unexpected end of source");
   return trimmed.slice(0, -1) + harness + "}\n";
 }
+
+/**
+ * The commit the previous release was built from. Each release is tagged `v<version>` on the
+ * commit the workflow built it from, so the tag is the exact answer. Without a tag the answer is
+ * a guess (the commit that set the version, which is not always the commit that was built), so
+ * it is refused unless `allowUntagged` is set (local use only).
+ */
+export function resolvePreviousRef(
+  version: string,
+  tagCommit: string | null,
+  versionSetCommits: string[],
+  allowUntagged: boolean,
+): { ref: string; exact: boolean } {
+  if (tagCommit) return { ref: tagCommit, exact: true };
+  if (!allowUntagged) {
+    throw new Error(
+      `release v${version} has no tag in this repository, so the commit it was built from is unknown. ` +
+        `Tag it on the built commit (git tag v${version} <commit> && git push origin v${version}), or pass --allow-untagged to guess the commit that set the version.`,
+    );
+  }
+  const ref = versionSetCommits[versionSetCommits.length - 1];
+  if (!ref) throw new Error(`no commit sets version ${version} in app/Cargo.toml; pass --previous <ref>`);
+  return { ref, exact: false };
+}

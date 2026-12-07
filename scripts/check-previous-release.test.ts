@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import {
-  appendToTestsModule, failed, judge, packageVersion, parseFacts, parsePushFacts, parseSchemaFact, previousVersion, renderTable, violations, type Fact,
+  appendToTestsModule, failed, judge, packageVersion, parseFacts, parsePushFacts, parseSchemaFact, previousVersion, renderTable, resolvePreviousRef, violations, type Fact,
 } from "./lib/previous-release";
 
 const fact = (over: Partial<Fact> = {}): Fact => ({
@@ -163,6 +163,17 @@ describe("previousVersion", () => {
     expect(previousVersion([], "0.1.9")).toBeNull();
     expect(previousVersion(published, "next")).toBeNull();
     expect(previousVersion(["latest"], "0.1.9")).toBeNull();
+  });
+});
+
+describe("resolvePreviousRef", () => {
+  test("a tag is the exact answer, even when other commits set the version", () => {
+    expect(resolvePreviousRef("0.1.9", "dd38843", ["3f4d176"], false)).toEqual({ ref: "dd38843", exact: true });
+  });
+  test("no tag is an error that names the commands, unless a guess is allowed", () => {
+    expect(() => resolvePreviousRef("0.1.9", null, ["3f4d176"], false)).toThrow(/git tag v0\.1\.9/);
+    expect(resolvePreviousRef("0.1.9", null, ["new", "3f4d176"], true)).toEqual({ ref: "3f4d176", exact: false });
+    expect(() => resolvePreviousRef("0.1.9", null, [], true)).toThrow(/no commit sets/);
   });
 });
 
