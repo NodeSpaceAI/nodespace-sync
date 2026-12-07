@@ -156,7 +156,7 @@ pub fn fingerprint_of_cloud_columns(
         node_type,
         content,
         &crate::declarations::without_declarations(&crate::node_kinds::without_dead_person_state(
-            properties,
+            &crate::node_kinds::without_schema_definition_extras(node_type, properties),
         )),
         lifecycle_status,
     )

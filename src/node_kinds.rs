@@ -186,6 +186,36 @@ pub fn without_dead_person_state(properties: &Value) -> Cow<'_, Value> {
     Cow::Owned(owned)
 }
 
+/// The keys a pulled `schema` row may carry that are not part of the schema's node row on
+/// any device: the type it extends, its relationships and its description are stored as
+/// declaration edges and a child subtree, and are handed to core's `create_schema` when the
+/// schema is made. A device never holds them as properties, so they are left out of the
+/// digest of the cloud row: the stored row and the row it was made from then compare equal,
+/// and the device does not send the schema back changed.
+pub const SCHEMA_DEFINITION_EXTRAS: [&str; 3] = ["extends", "relationships", "description"];
+
+/// `properties` without [`SCHEMA_DEFINITION_EXTRAS`] when `node_type` is a schema.
+pub fn without_schema_definition_extras<'a>(
+    node_type: &str,
+    properties: &'a Value,
+) -> Cow<'a, Value> {
+    match properties.as_object() {
+        Some(map)
+            if node_type == "schema"
+                && SCHEMA_DEFINITION_EXTRAS
+                    .iter()
+                    .any(|k| map.contains_key(*k)) =>
+        {
+            let mut map = map.clone();
+            for key in SCHEMA_DEFINITION_EXTRAS {
+                map.remove(key);
+            }
+            Cow::Owned(Value::Object(map))
+        }
+        _ => Cow::Borrowed(properties),
+    }
+}
+
 /// The person a private collection belongs to, when it names a usable one.
 pub fn owner_person_id_of(properties: &Value) -> Option<&str> {
     properties

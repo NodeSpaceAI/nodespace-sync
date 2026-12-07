@@ -2430,6 +2430,114 @@ fn is_undeclared_key_refusal(e: &NodeServiceError) -> bool {
     text.contains("is not a field of the type") && text.contains("no schema in its chain declares")
 }
 
+/// Is `e` a refusal core would give again on every attempt, whatever has landed since? These
+/// are verdicts on the row: it fails validation, a play or an invariant rejects it, it would
+/// break a tree rule, its type is not known here or its definition cannot be read. Every other
+/// error (a store failure, a busy database, a foreign key whose parent has not landed, a version
+/// conflict, a node not found) may pass on its own, so it holds the cursor and the row is pulled
+/// again. Core reports store failures one way whether they are lasting or not (a trigger's
+/// refusal looks like a busy database), so those are never taken as permanent here; instead
+/// [`note_halt`] sets a row aside after [`MAX_CONSECUTIVE_HALTS`] failures in a row, whatever
+/// the error, so no row can stop the pull for ever.
+fn is_permanent_refusal(e: &NodeServiceError) -> bool {
+    matches!(
+        e,
+        NodeServiceError::ValidationFailed(_)
+            | NodeServiceError::InvalidUpdate(_)
+            | NodeServiceError::PlayValidationFailed { .. }
+            | NodeServiceError::PlayRuleRejected { .. }
+            | NodeServiceError::UnknownNodeType { .. }
+            | NodeServiceError::SerializationError(_)
+            | NodeServiceError::InvariantRuleFailed { .. }
+            | NodeServiceError::TreeInvariantViolation(_)
+            | NodeServiceError::HierarchyViolation(_)
+    )
+}
+
+/// How many times in a row one row may halt the pull before it is set aside, whatever core said.
+/// Small: a transient failure (a busy store, a parent not landed yet) clears on the next try or
+/// two, and a row that fails this many times in a row is not going to apply by waiting.
+pub const MAX_CONSECUTIVE_HALTS: u32 = 3;
+
+/// The same bound for a store that says it is locked or busy: that clears by itself, so the row
+/// is given longer (a long import or a checkpoint can hold the store for minutes) before it is
+/// set aside. Still a bound: a row cannot stop the pull for ever.
+pub const MAX_CONSECUTIVE_HALTS_BUSY: u32 = 10;
+
+/// Does `e` say the local store is locked or busy (a failure that passes on its own)?
+fn is_busy_store_error(e: &NodeServiceError) -> bool {
+    matches!(
+        e,
+        NodeServiceError::QueryFailed(_)
+            | NodeServiceError::DatabaseError(_)
+            | NodeServiceError::TransactionFailed { .. }
+    ) && {
+        let text = e.to_string().to_lowercase();
+        text.contains("locked") || text.contains("busy")
+    }
+}
+
+/// How many halts in a row `e` is allowed before its row is set aside.
+fn halt_bound_for(e: &NodeServiceError) -> u32 {
+    if is_busy_store_error(e) {
+        MAX_CONSECUTIVE_HALTS_BUSY
+    } else {
+        MAX_CONSECUTIVE_HALTS
+    }
+}
+
+/// Consecutive halts per row id in this process (the count and the last error). Cleared when the
+/// row applies or is set aside.
+static ROW_HALTS: std::sync::Mutex<Option<HashMap<String, (u32, String)>>> =
+    std::sync::Mutex::new(None);
+
+/// Record that the row `id` halted the pull with `error`. Returns the consecutive count and the
+/// last error.
+fn note_halt(id: &str, error: &str) -> (u32, String) {
+    let mut guard = ROW_HALTS.lock().unwrap_or_else(|e| e.into_inner());
+    let entry = guard
+        .get_or_insert_with(Default::default)
+        .entry(id.to_string())
+        .or_insert((0, String::new()));
+    entry.0 += 1;
+    entry.1 = error.to_string();
+    entry.clone()
+}
+
+/// Forget the halts of the row `id` (it applied, or it was set aside).
+fn forget_halts(id: &str) {
+    let mut guard = ROW_HALTS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(map) = guard.as_mut() {
+        map.remove(id);
+    }
+}
+
+/// The reason stored for a row core refused (see [`nodespace_sync::state::REFUSED_PREFIX`]).
+fn refused_reason(why: impl std::fmt::Display) -> String {
+    format!("{}{why}", nodespace_sync::state::REFUSED_PREFIX)
+}
+
+/// The error logged when a row cannot be set aside because the list of rows set aside is full.
+fn set_aside_list_full_message(node_id: &str, node_type: &str, waiting: &str) -> String {
+    format!(
+        "The catch-up is stopped at row {node_id} ({node_type}): this device cannot apply it, and the list of rows it has set aside is full ({} rows or {} bytes), so this row cannot be set aside too. Fix or remove what the set-aside rows wait for, or the row in the workspace. {waiting}",
+        nodespace_sync::state::MAX_PARKED_ROWS,
+        nodespace_sync::state::MAX_PARKED_BYTES
+    )
+}
+
+/// The keys a pulled schema row carries that are applied only when the schema is first made
+/// here (see [`nodespace_sync::node_kinds::SCHEMA_DEFINITION_EXTRAS`]).
+fn schema_extras_of(node: &nodespace_sync::pull::supabase::SupabaseNode) -> Vec<&'static str> {
+    if node.node_type != "schema" {
+        return Vec::new();
+    }
+    nodespace_sync::node_kinds::SCHEMA_DEFINITION_EXTRAS
+        .into_iter()
+        .filter(|k| node.properties.get(*k).is_some())
+        .collect()
+}
+
 /// Set a pulled row aside in the durable sync state because core refused one of its keys,
 /// and hold its node back from every push. Logged at warn level with the row and the reason,
 /// once per row per process. Returns whether the row is parked, durably (its own table row,
@@ -2480,8 +2588,8 @@ async fn park_refused_row(
                 // Never parkable, whatever else is parked: dropping it would lose it, so the
                 // pull stops at it, loudly, until the row is made smaller in the workspace.
                 error!(node_id = %node.id, field = %field, node_type = %node.node_type, bytes = row_bytes, limit = nodespace_sync::state::MAX_PARKED_BYTES, "parked rows: this single row is larger than the parked-rows limit, so it can never be parked and the pull stops at it");
-            } else {
-                error!(node_id = %node.id, field = %field, node_type = %node.node_type, "parked rows: too many rows (or too many bytes of them) are waiting for fields to be declared, so this one is not parked and the pull stops at it. {waiting}");
+            } else if first_report_of(&format!("park-list-full:{}", node.id)) {
+                error!(node_id = %node.id, node_type = %node.node_type, "{}", set_aside_list_full_message(&node.id, &node.node_type, &waiting));
             }
             return false;
         }
@@ -2495,7 +2603,7 @@ async fn park_refused_row(
             node_id = %node.id,
             node_type = %node.node_type,
             reason = %reason,
-            "a pulled row was set aside: this database does not declare a field the row carries. Declare the field on the type and it applies at the next session start; until then the workspace's copy stays untouched and this device sends nothing about the node"
+            "a pulled row was set aside: core refused it (see the reason). It is tried again at the next session start, or once the field it names is declared; until then the workspace's copy stays untouched and this device sends nothing about the node"
         );
     }
     true
@@ -2560,6 +2668,18 @@ fn mark_pulled_row(
 thread_local! {
     /// How many parked rows the retry actually applied or tried to apply on this test thread.
     static RETRY_ATTEMPTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Builds the error an injected create failure returns.
+#[cfg(test)]
+pub(crate) type MakeError = fn() -> NodeServiceError;
+
+#[cfg(test)]
+thread_local! {
+    /// Makes the create of the pulled node with this id fail with this error, as a busy store or
+    /// a refusing rule would (the error is built per attempt).
+    pub(crate) static FAIL_NODE_CREATES: std::cell::RefCell<Option<(String, MakeError)>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
@@ -2964,13 +3084,24 @@ pub async fn apply_change(
             if let Some(why) =
                 nodespace_sync::node_kinds::retired_shape(&node.node_type, &node.properties)
             {
-                let reason =
-                    format!("the row is in a shape this version of Sync does not accept: {why}");
+                let reason = refused_reason(format!(
+                    "the row is in a shape this version of Sync does not accept: {why}"
+                ));
                 if park_refused_row(ns, order_cache, &node, reason, String::new()).await {
                     return Ok(Applied::parked_row());
                 }
                 error!(node_id = %node.id, "apply: a row in a retired shape could not be parked");
                 return Err(());
+            }
+            // A schema row's parent, relationships and description are applied only when the
+            // schema is first made here: they are left out of the row's digest, so a later row
+            // changing only those looks unchanged. Said once, rather than ignored silently.
+            let extras = schema_extras_of(&node);
+            if !extras.is_empty()
+                && ns.get_node(&node.id).await.ok().flatten().is_some()
+                && first_report_of(&format!("schema-extras:{}:{}", node.id, node.version))
+            {
+                info!(node_id = %node.id, keys = ?extras, "apply: a pulled schema row carries keys that are only applied when the schema is first made here; a change to them is not applied to the schema already held");
             }
             // The custom fields and relationships the row depends on are declared before core
             // sees it; one this device cannot take over holds the row, named, and changes nothing.
@@ -3024,11 +3155,42 @@ pub async fn apply_change(
                     error!(node_id = %core.id, error = %e, "apply: node upsert refused and the row could not be parked");
                     return Err(());
                 }
+                // Core refuses the row for a reason that is the same on every attempt (the row
+                // breaks a rule of its type, or its type is not known here): retrying it would
+                // only stop the pull at it for good. It is set aside whole like the refusal
+                // above, the node is held back from every push, and the cursor goes on.
+                // It is tried again at the next session start.
+                Err(e) if is_permanent_refusal(&e) => {
+                    if park_refused_row(ns, order_cache, &node, refused_reason(&e), String::new())
+                        .await
+                    {
+                        forget_halts(&core.id);
+                        return Ok(Applied::parked_row());
+                    }
+                    error!(node_id = %core.id, error = %e, "apply: node upsert refused and the row could not be parked");
+                    return Err(());
+                }
+                // Anything else may pass on its own (the store was busy, a parent or an edge
+                // has not landed yet): the cursor holds and the row is pulled again. Only so
+                // many times in a row, though: core reports a lasting refusal (a trigger) the
+                // way it reports a busy store, so the row that has halted the pull
+                // `MAX_CONSECUTIVE_HALTS` times in a row is set aside with its last error.
                 Err(e) => {
                     error!(node_id = %core.id, error = %e, "apply: node upsert failed");
+                    let (halts, last) = note_halt(&core.id, &e.to_string());
+                    if halts >= halt_bound_for(&e) {
+                        let reason = refused_reason(format!(
+                            "not applied after {halts} tries in a row; the last error was: {last}"
+                        ));
+                        if park_refused_row(ns, order_cache, &node, reason, String::new()).await {
+                            forget_halts(&core.id);
+                            return Ok(Applied::parked_row());
+                        }
+                    }
                     return Err(());
                 }
             }
+            forget_halts(&core.id);
             // The row applied (or the local row kept its own): an entry parked for this node
             // at this version or an older one is released, with its push hold.
             unpark_applied(order_cache, [(core.id.as_str(), core.version)]).await;
@@ -5368,6 +5530,137 @@ pub(super) async fn apply_node_upsert(
     apply_node_upsert_inner(ns, id, core, cloud_version, false, None, base).await
 }
 
+/// Does `node` define a user schema with fields? Core refuses to create one with a plain create
+/// ("create it with create_schema, which checks them"), so a pulled one is made through the
+/// schema path instead.
+fn schema_carries_fields(node: &nodespace_core::Node) -> bool {
+    node.node_type == "schema"
+        && node
+            .properties
+            .get("fields")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|fields| !fields.is_empty())
+}
+
+/// The properties a schema's node row stores (`nodespace_core::models::schema_node::to_properties`).
+const STORED_SCHEMA_KEYS: [&str; 10] = [
+    "isCore",
+    "schemaVersion",
+    "fields",
+    "customFields",
+    "abstract",
+    "children",
+    "parent",
+    "titleTemplate",
+    "propertiesHeaderSummaryTemplate",
+    "contextPaths",
+];
+
+/// Create the user schema a pulled row defines through core's `create_schema`, which checks its
+/// fields and writes them as the definition. Everything `create_schema` can take is passed on:
+/// the name, fields, abstract flag, structural rules, templates, and the `extends` parent,
+/// relationships and description when the row carries them (see
+/// [`nodespace_sync::node_kinds::SCHEMA_DEFINITION_EXTRAS`]). Returns the version the local row
+/// holds.
+///
+/// A row is never applied as a reduced copy: one that carries a property `create_schema` cannot
+/// take (custom fields, context paths, an unknown key) is refused, and so is one whose stored
+/// form, read back, does not hold the same content as the workspace's row, since this device
+/// would then send the schema back changed. In that case the schema just made is removed again.
+/// A refusal of the definition comes back as an invalid update (the caller sets the row aside);
+/// a failure of the store comes back as a query failure (the cursor holds and the row is tried
+/// again).
+async fn create_schema_from_row(
+    ns: &Arc<NodeService>,
+    node: &nodespace_core::Node,
+) -> Result<i64, NodeServiceError> {
+    use nodespace_core::markdown::MarkdownError;
+    use nodespace_core::schema::{create_schema, parse_create_schema_params};
+    use nodespace_core::services::normalize_schema_id;
+
+    // `create_schema` names the schema's id from its name; a row under another id cannot be made
+    // that way, and making it under the wrong id would leave the peer's schema unreachable.
+    if normalize_schema_id(&node.content) != node.id {
+        return Err(NodeServiceError::invalid_update(format!(
+            "Schema '{}' is stored under the id '{}', which is not the id its name gives it.",
+            node.content, node.id
+        )));
+    }
+    let props = &node.properties;
+    let carried = |key: &str| {
+        STORED_SCHEMA_KEYS.contains(&key)
+            || nodespace_sync::node_kinds::SCHEMA_DEFINITION_EXTRAS.contains(&key)
+    };
+    if let Some(key) = props
+        .as_object()
+        .and_then(|map| map.keys().find(|k| !carried(k)))
+    {
+        return Err(NodeServiceError::invalid_update(format!(
+            "Schema '{}' carries '{key}', which this device cannot hold on a schema.",
+            node.content
+        )));
+    }
+    for key in ["customFields", "contextPaths"] {
+        if props
+            .get(key)
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|list| !list.is_empty())
+        {
+            return Err(NodeServiceError::invalid_update(format!(
+                "Schema '{}' carries '{key}', which core cannot take when a schema is created.",
+                node.content
+            )));
+        }
+    }
+    let mut params = serde_json::json!({
+        "name": node.content,
+        "description": props.get("description").and_then(serde_json::Value::as_str).unwrap_or(""),
+        "fields": props.get("fields").cloned().unwrap_or_else(|| serde_json::json!([])),
+        "abstract": props.get("abstract").and_then(serde_json::Value::as_bool).unwrap_or(false),
+    });
+    for (key, param) in [
+        ("extends", "extends"),
+        ("relationships", "relationships"),
+        ("children", "children"),
+        ("parent", "parent"),
+        ("titleTemplate", "title_template"),
+        (
+            "propertiesHeaderSummaryTemplate",
+            "properties_header_summary_template",
+        ),
+    ] {
+        if let Some(value) = props.get(key).filter(|v| !v.is_null()) {
+            params[param] = value.clone();
+        }
+    }
+    let refused = |e: MarkdownError| match e {
+        MarkdownError::InvalidParams(msg) => NodeServiceError::invalid_update(msg),
+        other => NodeServiceError::QueryFailed(other.to_string()),
+    };
+    let parsed = parse_create_schema_params(params).map_err(refused)?;
+    let created = create_schema(ns, parsed).await.map_err(refused)?;
+    let stored = ns
+        .get_node(&created.schema_id)
+        .await?
+        .ok_or_else(|| NodeServiceError::node_not_found(created.schema_id))?;
+    let cloud = nodespace_sync::merge::fingerprint_of_cloud_columns(
+        &node.node_type,
+        &node.content,
+        &node.properties,
+        &node.lifecycle_status,
+    );
+    if nodespace_sync::merge::fingerprint_of_node(&stored) != cloud {
+        if let Err(e) = ns.delete_node(&stored.id, stored.version).await {
+            warn!(node_id = %stored.id, error = %e, "apply: the schema made from a pulled row could not be removed again");
+        }
+        return Err(NodeServiceError::invalid_update(format!(
+            "Schema '{}' would be stored differently here than in the workspace, so this device would send it back changed.",
+            node.content
+        )));
+    }
+    Ok(stored.version)
+}
+
 /// [`apply_node_upsert`] without the stale/LWW gate: the cloud row replaces the
 /// local node unconditionally. For a conflict that has ALREADY been decided in the
 /// cloud's favour (a lost last-write-wins, or a write the database refused), where
@@ -5603,11 +5896,27 @@ async fn apply_node_upsert_inner(
             }
         }
     };
+    // Creates the row and reports the version the local row now holds. A schema that carries
+    // fields cannot be made by a plain create (core checks fields only in `create_schema`), so
+    // it goes through that path; its version is read back, since `create_schema` starts at 1.
     let write_create = |existing_props: Option<serde_json::Value>| {
         let reconciled_node = &reconciled_node;
         async move {
-            ns.maintaining_system_fields(ns.create_node(reconciled_node(existing_props.as_ref())))
-                .await
+            let node = reconciled_node(existing_props.as_ref());
+            #[cfg(test)]
+            if let Some(make) = FAIL_NODE_CREATES.with(|f| {
+                f.borrow()
+                    .as_ref()
+                    .filter(|(id, _)| *id == node.id)
+                    .map(|(_, make)| *make)
+            }) {
+                return Err(make());
+            }
+            if schema_carries_fields(&node) {
+                return create_schema_from_row(ns, &node).await;
+            }
+            ns.maintaining_system_fields(ns.create_node(node)).await?;
+            Ok(core.version)
         }
     };
     match existing_node {
@@ -5729,8 +6038,7 @@ async fn apply_node_upsert_inner(
             match write_update(existing.version, existing.clone()).await {
                 Ok(updated) => landed = updated.version,
                 Err(e) if is_node_not_found_error(&e) => {
-                    write_create(Some(existing.properties.clone())).await?;
-                    landed = core.version;
+                    landed = write_create(Some(existing.properties.clone())).await?;
                 }
                 // A seeded root edited since it was read: the edit stays, nothing is lost.
                 Err(NodeServiceError::VersionConflict { .. })
@@ -5744,8 +6052,7 @@ async fn apply_node_upsert_inner(
         // A create persists the node's own `version`, so the local row lands
         // exactly on the cloud version here.
         None => {
-            write_create(None).await?;
-            landed = core.version;
+            landed = write_create(None).await?;
         }
     }
 
@@ -19942,6 +20249,626 @@ mod tests {
         )
         .await
         .expect("a user's own field writes");
+    }
+
+    /// A pulled row, shaped as the cloud sends it.
+    fn row_at(id: &str, ty: &str, props: serde_json::Value, seq: u64) -> RemoteApply {
+        RemoteApply::NodeUpsert {
+            node: Box::new(
+                serde_json::from_value(serde_json::json!({
+                    "id": id, "node_type": ty, "content": id, "properties": props,
+                    "version": 3, "modified_at": "2099-01-01T00:00:00+00:00", "sync_seq": seq,
+                }))
+                .unwrap(),
+            ),
+        }
+    }
+
+    const REFUSED_ID: &str = "00000000-0000-4000-8000-00000000f001";
+    const LATER_ID: &str = "00000000-0000-4000-8000-00000000f002";
+
+    /// The row a peer sends for a user schema it made with `create_schema` (`definition`), with
+    /// `extra` properties added the way a row can carry them.
+    async fn peer_schema_row(
+        definition: serde_json::Value,
+        extra: serde_json::Value,
+        seq: u64,
+    ) -> RemoteApply {
+        let (peer, _dir) = test_ns().await;
+        let out = nodespace_core::schema::handle_create_schema(&peer, definition)
+            .await
+            .unwrap();
+        let stored = peer
+            .get_node(out["schemaId"].as_str().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut props = stored.properties.clone();
+        for (k, v) in extra.as_object().unwrap() {
+            props[k] = v.clone();
+        }
+        let mut row = row_at(&stored.id, "schema", props, seq);
+        if let RemoteApply::NodeUpsert { node } = &mut row {
+            node.content = stored.content.clone();
+        }
+        row
+    }
+
+    fn color_schema() -> serde_json::Value {
+        serde_json::json!({
+            "name": "rigcase",
+            "fields": [{ "name": "color", "type": "text", "protection": "user", "indexed": false }],
+        })
+    }
+
+    async fn user_schema_row(seq: u64) -> RemoteApply {
+        peer_schema_row(color_schema(), serde_json::json!({}), seq).await
+    }
+
+    /// A user-made schema that arrives with fields is made through core's schema path (a plain
+    /// create refuses it), so the device holds the schema with its fields, the row is not set
+    /// aside, and the rows behind it apply. Both the per-row and the batched page (the batched
+    /// write refuses a schema with fields, so that page goes through the per-row path whole).
+    async fn a_pulled_schema_with_fields_is_applied(batched: bool) {
+        let (apply, _dir) = parked_apply().await;
+        let (ns, pe, oc) = (&apply.ns, &apply.pending_edges, &apply.order_cache);
+        let page = vec![
+            user_schema_row(4).await,
+            row_at(LATER_ID, "text", serde_json::json!({}), 5),
+        ];
+        if batched {
+            let out = apply_node_upserts_batched(ns, pe, oc, &page).await;
+            assert!(!out.halted, "the page does not halt on the schema");
+            assert_eq!(out.applied_up_to, Some(5));
+        } else {
+            for change in page {
+                let applied = apply_change(ns, pe, oc, change).await.expect("applied");
+                assert!(!applied.parked, "the schema is applied, not set aside");
+            }
+        }
+        let schema = ns
+            .get_schema_node("rigcase")
+            .await
+            .unwrap()
+            .expect("the schema");
+        assert_eq!(schema.fields.len(), 1, "the fields arrive with it");
+        assert_eq!(schema.fields[0].name, "color");
+        assert_eq!(apply.sync_state.lock().await.parked_row_count(), 0);
+        assert!(
+            ns.get_node(LATER_ID).await.unwrap().is_some(),
+            "the row behind applies"
+        );
+        // The device can then hold an instance of the type.
+        ns.create_node(Node::new_with_id(
+            "00000000-0000-4000-8000-00000000f003".into(),
+            "rigcase".into(),
+            "x".into(),
+            serde_json::json!({}),
+        ))
+        .await
+        .expect("an instance of the pulled schema");
+    }
+
+    #[tokio::test]
+    async fn a_pulled_schema_with_fields_is_applied_per_row() {
+        a_pulled_schema_with_fields_is_applied(false).await;
+    }
+
+    #[tokio::test]
+    async fn a_pulled_schema_with_fields_is_applied_in_a_batched_page() {
+        a_pulled_schema_with_fields_is_applied(true).await;
+    }
+
+    /// The version the local schema row holds is what the apply reports, not the cloud's.
+    #[tokio::test]
+    async fn a_pulled_schema_reports_the_version_the_local_row_holds() {
+        let (apply, _dir) = parked_apply().await;
+        let (ns, pe, oc) = (&apply.ns, &apply.pending_edges, &apply.order_cache);
+        let applied = apply_change(ns, pe, oc, user_schema_row(4).await)
+            .await
+            .unwrap();
+        let held = ns.get_node("rigcase").await.unwrap().unwrap().version;
+        assert_eq!(applied.local_version, Some(held));
+    }
+
+    /// A pulled schema carrying the type it extends, a relationship, a description and fields
+    /// arrives whole: the device holds the chain, the relationship and the description, an
+    /// instance using a field inherited from the parent applies without being set aside, and the
+    /// stored row holds the same content as the cloud row, so nothing is sent back changed.
+    #[tokio::test]
+    async fn a_pulled_schema_with_an_extends_a_relationship_and_a_description_arrives_whole() {
+        let relationship = serde_json::json!({
+            "name": "related_work", "targetType": "task", "direction": "out",
+            "cardinality": "many", "reverseName": "related_to", "reverseCardinality": "many",
+        });
+        let mut definition = color_schema();
+        definition["extends"] = "task".into();
+        definition["description"] = "A case from the rig".into();
+        definition["relationships"] = serde_json::json!([relationship]);
+        // The peer's node row holds neither the parent, the relationships nor the description;
+        // a row that carries them is the one the device must not reduce.
+        let row = peer_schema_row(
+            definition,
+            serde_json::json!({
+                "extends": "task",
+                "description": "A case from the rig",
+                "relationships": [relationship],
+            }),
+            4,
+        )
+        .await;
+        let synced = row.synced_content().unwrap();
+        let (apply, _dir) = parked_apply().await;
+        let (ns, pe, oc) = (&apply.ns, &apply.pending_edges, &apply.order_cache);
+        let applied = apply_change(ns, pe, oc, row).await.expect("applied");
+        assert!(
+            !applied.parked,
+            "the schema is applied whole, not set aside"
+        );
+        let schema = ns
+            .get_schema_node("rigcase")
+            .await
+            .unwrap()
+            .expect("the schema");
+        assert_eq!(schema.extends.as_deref(), Some("task"), "the chain arrives");
+        assert_eq!(schema.relationships.len(), 1, "the relationship arrives");
+        assert_eq!(schema.relationships[0].name, "related_work");
+        assert_eq!(schema.fields[0].name, "color");
+        let kids = ns.get_children("rigcase").await.unwrap();
+        assert!(
+            kids.iter()
+                .any(|k| k.content.contains("A case from the rig")),
+            "the description arrives as the schema's subtree"
+        );
+        // The stored row re-fingerprints equal to the cloud row: it is not sent back changed.
+        let stored = ns.get_node("rigcase").await.unwrap().unwrap();
+        assert_eq!(nodespace_sync::merge::fingerprint_of_node(&stored), synced);
+        // An instance using a field inherited from `task` applies without being set aside.
+        let applied = apply_change(
+            ns,
+            pe,
+            oc,
+            row_at(
+                LATER_ID,
+                "rigcase",
+                serde_json::json!({ "task": { "status": "open" } }),
+                5,
+            ),
+        )
+        .await
+        .expect("applied");
+        assert!(!applied.parked);
+        let instance = ns.get_node(LATER_ID).await.unwrap().unwrap();
+        assert_eq!(instance.properties["task"]["status"], "open");
+        assert_eq!(apply.sync_state.lock().await.parked_row_count(), 0);
+    }
+
+    /// A schema row that carries something `create_schema` cannot take (an unknown key, custom
+    /// fields) is set aside whole rather than made as a reduced copy, and nothing is made.
+    #[tokio::test]
+    async fn a_pulled_schema_carrying_what_core_cannot_take_is_set_aside_not_reduced() {
+        for (what, extra) in [
+            ("an unknown key", serde_json::json!({ "futureKey": 1 })),
+            (
+                "custom fields",
+                serde_json::json!({ "customFields": [{ "name": "x", "type": "text", "protection": "user", "indexed": false }] }),
+            ),
+        ] {
+            let (apply, _dir) = parked_apply().await;
+            let (ns, pe, oc) = (&apply.ns, &apply.pending_edges, &apply.order_cache);
+            let row = peer_schema_row(color_schema(), extra, 4).await;
+            let applied = apply_change(ns, pe, oc, row).await.expect("settled");
+            assert!(applied.parked, "{what}: set aside");
+            let reason = apply
+                .sync_state
+                .lock()
+                .await
+                .parked_row("rigcase")
+                .unwrap()
+                .reason;
+            assert!(
+                reason.contains("cannot hold") || reason.contains("cannot take"),
+                "{what}: {reason}"
+            );
+            assert!(
+                ns.get_node("rigcase").await.unwrap().is_none(),
+                "{what}: nothing made"
+            );
+        }
+    }
+
+    /// A schema core would store differently from the workspace's row (here a field without the
+    /// friendly name every `create_schema` adds) is not kept: this device would send it back
+    /// changed. The schema just made is removed and the row is set aside.
+    #[tokio::test]
+    async fn a_pulled_schema_that_would_be_stored_differently_is_removed_and_set_aside() {
+        let (apply, _dir) = parked_apply().await;
+        let (ns, pe, oc) = (&apply.ns, &apply.pending_edges, &apply.order_cache);
+        let row = row_at(
+            "rigcase",
+            "schema",
+            serde_json::json!({
+                "isCore": false, "schemaVersion": 1,
+                "fields": [{ "name": "color", "type": "text", "protection": "user", "indexed": false }],
+            }),
+            4,
+        );
+        let applied = apply_change(ns, pe, oc, row).await.expect("settled");
+        assert!(applied.parked);
+        assert!(
+            ns.get_node("rigcase").await.unwrap().is_none(),
+            "the copy is removed again"
+        );
+    }
+
+    /// A schema row stored under an id other than its name's cannot be made through
+    /// `create_schema`: it is set aside, not retried for ever.
+    #[tokio::test]
+    async fn a_pulled_schema_under_the_wrong_id_is_set_aside() {
+        let (apply, _dir) = parked_apply().await;
+        let (ns, pe, oc) = (&apply.ns, &apply.pending_edges, &apply.order_cache);
+        let mut row = user_schema_row(4).await;
+        if let RemoteApply::NodeUpsert { node } = &mut row {
+            node.content = "Another Name".into();
+        }
+        let applied = apply_change(ns, pe, oc, row).await.expect("settled");
+        assert!(applied.parked);
+        assert!(ns.get_schema_node("another-name").await.unwrap().is_none());
+        assert!(ns.get_schema_node("rigcase").await.unwrap().is_none());
+    }
+
+    /// A row core refuses for a reason that never changes (here a task with a status its schema
+    /// does not allow) is set aside and reported; the page goes on past it, the rows behind it
+    /// apply, and nothing is held. Per-row and batched.
+    async fn a_permanently_refused_row_is_set_aside(batched: bool) {
+        let (apply, _dir) = parked_apply().await;
+        let (ns, pe, oc) = (&apply.ns, &apply.pending_edges, &apply.order_cache);
+        let page = vec![
+            row_at(
+                REFUSED_ID,
+                "task",
+                serde_json::json!({ "task": { "status": "not-a-status" } }),
+                4,
+            ),
+            row_at(LATER_ID, "text", serde_json::json!({}), 5),
+        ];
+        if batched {
+            let out = apply_node_upserts_batched(ns, pe, oc, &page).await;
+            assert!(!out.halted, "the page goes on past the refused row");
+            assert_eq!(out.applied_up_to, Some(5), "the cursor passes it");
+        } else {
+            let out = apply_page_per_row(ns, pe, oc, &page).await;
+            assert!(!out.halted);
+            assert_eq!(out.applied_up_to, Some(5));
+        }
+        assert!(ns.get_node(REFUSED_ID).await.unwrap().is_none());
+        assert!(
+            ns.get_node(LATER_ID).await.unwrap().is_some(),
+            "the later row applies"
+        );
+        let st = apply.sync_state.lock().await;
+        assert_eq!(st.parked_row_count(), 1, "the refused row is set aside");
+        assert!(st.parked_ids().contains(&REFUSED_ID.to_string()));
+        // The status pill says the row was refused and why, not that a field is missing.
+        let text = st.parked_fields_summary().unwrap();
+        assert!(text.contains("refused"), "{text}");
+        assert!(text.contains("not-a-status"), "{text}");
+        assert!(!text.contains("waiting for fields"), "{text}");
+        assert!(!text.contains("(unreadable)"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn a_permanently_refused_row_is_set_aside_per_row() {
+        a_permanently_refused_row_is_set_aside(false).await;
+    }
+
+    #[tokio::test]
+    async fn a_permanently_refused_row_is_set_aside_in_a_batched_page() {
+        a_permanently_refused_row_is_set_aside(true).await;
+    }
+
+    /// Make the create of `id` fail with `make()` while `body` runs.
+    async fn failing_create<T>(
+        id: &str,
+        make: fn() -> NodeServiceError,
+        body: impl std::future::Future<Output = T>,
+    ) -> T {
+        FAIL_NODE_CREATES.with(|f| *f.borrow_mut() = Some((id.to_string(), make)));
+        let out = body.await;
+        FAIL_NODE_CREATES.with(|f| *f.borrow_mut() = None);
+        out
+    }
+
+    /// A failure that is not a verdict on the row (a busy store, a parent not landed, a version
+    /// conflict, a node not found) is not set aside at once: the page halts in front of the row,
+    /// nothing is parked, and the same row applies on the next try.
+    #[tokio::test]
+    async fn a_transient_failure_still_halts_and_retries() {
+        let errors: [(&str, MakeError); 4] = [
+            ("a busy store", || {
+                NodeServiceError::QueryFailed("database is locked".into())
+            }),
+            ("a parent not landed", || {
+                NodeServiceError::invalid_parent("p")
+            }),
+            ("a version conflict", || {
+                NodeServiceError::version_conflict("n", 1, 2)
+            }),
+            ("a node not found", || NodeServiceError::node_not_found("n")),
+        ];
+        for (i, (what, make)) in errors.into_iter().enumerate() {
+            let id = format!("00000000-0000-4000-8000-00000000f1{i:02}");
+            let (apply, _dir) = parked_apply().await;
+            let (ns, pe, oc) = (&apply.ns, &apply.pending_edges, &apply.order_cache);
+            let page = vec![
+                row_at(&id, "text", serde_json::json!({}), 4),
+                row_at(LATER_ID, "text", serde_json::json!({}), 5),
+            ];
+            let out = failing_create(&id, make, apply_page_per_row(ns, pe, oc, &page)).await;
+            assert!(out.halted, "{what}: the page halts");
+            assert_eq!(
+                out.applied_up_to, None,
+                "{what}: the cursor stays in front of it"
+            );
+            assert_eq!(
+                apply.sync_state.lock().await.parked_row_count(),
+                0,
+                "{what}: nothing is set aside"
+            );
+            assert!(ns.get_node(&id).await.unwrap().is_none());
+
+            let out = apply_page_per_row(ns, pe, oc, &page).await;
+            assert!(!out.halted, "{what}: the retry applies the row");
+            assert_eq!(out.applied_up_to, Some(5));
+            assert!(ns.get_node(&id).await.unwrap().is_some());
+        }
+    }
+
+    /// The other verdicts on a row (an invariant rule fails, a tree rule or a hierarchy rule is
+    /// broken) are set aside at once, and the page goes on.
+    #[tokio::test]
+    async fn an_invariant_or_hierarchy_refusal_is_set_aside_and_the_page_goes_on() {
+        let errors: [(&str, MakeError); 3] = [
+            ("an invariant rule", || {
+                NodeServiceError::InvariantRuleFailed {
+                    play_id: "p".into(),
+                    rule_name: "r".into(),
+                    message: "no".into(),
+                }
+            }),
+            ("a tree rule", || {
+                nodespace_core::db::TreeInvariantViolation::must_be_root("t", None).into()
+            }),
+            ("a hierarchy rule", || {
+                NodeServiceError::HierarchyViolation("no".into())
+            }),
+        ];
+        for (i, (what, make)) in errors.into_iter().enumerate() {
+            let id = format!("00000000-0000-4000-8000-00000000f2{i:02}");
+            let (apply, _dir) = parked_apply().await;
+            let (ns, pe, oc) = (&apply.ns, &apply.pending_edges, &apply.order_cache);
+            let page = vec![
+                row_at(&id, "text", serde_json::json!({}), 4),
+                row_at(LATER_ID, "text", serde_json::json!({}), 5),
+            ];
+            let out = failing_create(&id, make, apply_page_per_row(ns, pe, oc, &page)).await;
+            assert!(!out.halted, "{what}: the page goes on");
+            assert_eq!(out.applied_up_to, Some(5));
+            assert_eq!(
+                apply.sync_state.lock().await.parked_row_count(),
+                1,
+                "{what}: set aside"
+            );
+            assert!(ns.get_node(LATER_ID).await.unwrap().is_some());
+        }
+    }
+
+    /// No row halts the pull for ever, whatever the error: one that fails
+    /// `MAX_CONSECUTIVE_HALTS` times in a row (here a store error that looks like a lasting
+    /// refusal) is set aside with its last error, the page goes on past it, and the status says
+    /// so. Before that it still halts and retries.
+    #[tokio::test]
+    async fn a_row_that_halts_the_page_too_many_times_in_a_row_is_set_aside() {
+        let id = "00000000-0000-4000-8000-00000000f301";
+        let (apply, _dir) = parked_apply().await;
+        let (ns, pe, oc) = (&apply.ns, &apply.pending_edges, &apply.order_cache);
+        let page = vec![
+            row_at(id, "text", serde_json::json!({}), 4),
+            row_at(LATER_ID, "text", serde_json::json!({}), 5),
+        ];
+        let make: fn() -> NodeServiceError =
+            || NodeServiceError::QueryFailed("trigger refused the row".into());
+        for attempt in 1..MAX_CONSECUTIVE_HALTS {
+            let out = failing_create(id, make, apply_page_per_row(ns, pe, oc, &page)).await;
+            assert!(out.halted, "attempt {attempt} still halts");
+            assert_eq!(apply.sync_state.lock().await.parked_row_count(), 0);
+        }
+        let out = failing_create(id, make, apply_page_per_row(ns, pe, oc, &page)).await;
+        assert!(
+            !out.halted,
+            "the attempt that reaches the bound sets the row aside"
+        );
+        assert_eq!(out.applied_up_to, Some(5), "and the cursor goes on");
+        assert!(ns.get_node(LATER_ID).await.unwrap().is_some());
+        let st = apply.sync_state.lock().await;
+        assert_eq!(st.parked_row_count(), 1);
+        let text = st.parked_fields_summary().unwrap();
+        assert!(text.contains("trigger refused the row"), "{text}");
+        assert!(
+            text.contains(&format!("{MAX_CONSECUTIVE_HALTS} tries")),
+            "{text}"
+        );
+    }
+
+    /// A row that applies between failures starts its count again: the failures must be in a row.
+    #[tokio::test]
+    async fn a_success_between_failures_resets_the_halt_count() {
+        let id = "00000000-0000-4000-8000-00000000f302";
+        let (apply, _dir) = parked_apply().await;
+        let (ns, pe, oc) = (&apply.ns, &apply.pending_edges, &apply.order_cache);
+        let page = vec![row_at(id, "text", serde_json::json!({}), 4)];
+        let make: fn() -> NodeServiceError =
+            || NodeServiceError::QueryFailed("database is locked".into());
+        for _ in 0..MAX_CONSECUTIVE_HALTS - 1 {
+            assert!(
+                failing_create(id, make, apply_page_per_row(ns, pe, oc, &page))
+                    .await
+                    .halted
+            );
+        }
+        assert!(
+            !apply_page_per_row(ns, pe, oc, &page).await.halted,
+            "it applies"
+        );
+        // Fresh count: failing again does not reach the bound at the first failure.
+        let (ns2, _d) = test_ns().await;
+        let out = failing_create(id, make, apply_page_per_row(&ns2, pe, oc, &page)).await;
+        assert!(out.halted);
+        assert_eq!(apply.sync_state.lock().await.parked_row_count(), 0);
+    }
+
+    /// A store that says it is locked is given longer than other failures before its row is set
+    /// aside (it clears by itself), but the bound is still there: at `MAX_CONSECUTIVE_HALTS_BUSY`
+    /// the row is set aside and the catch-up goes on.
+    #[tokio::test]
+    async fn a_busy_store_is_given_a_longer_bound_that_is_still_a_bound() {
+        assert!(
+            (MAX_CONSECUTIVE_HALTS..=100).contains(&MAX_CONSECUTIVE_HALTS_BUSY),
+            "a longer bound, but a small one"
+        );
+        let id = "00000000-0000-4000-8000-00000000f401";
+        let (apply, _dir) = parked_apply().await;
+        let (ns, pe, oc) = (&apply.ns, &apply.pending_edges, &apply.order_cache);
+        let page = vec![
+            row_at(id, "text", serde_json::json!({}), 4),
+            row_at(LATER_ID, "text", serde_json::json!({}), 5),
+        ];
+        let make: MakeError = || NodeServiceError::QueryFailed("database is locked".into());
+        for attempt in 1..MAX_CONSECUTIVE_HALTS_BUSY {
+            let out = failing_create(id, make, apply_page_per_row(ns, pe, oc, &page)).await;
+            assert!(
+                out.halted,
+                "attempt {attempt}: a busy store still halts and retries"
+            );
+            assert_eq!(
+                apply.sync_state.lock().await.parked_row_count(),
+                0,
+                "attempt {attempt}"
+            );
+        }
+        let out = failing_create(id, make, apply_page_per_row(ns, pe, oc, &page)).await;
+        assert!(!out.halted, "the bound still sets the row aside");
+        assert_eq!(out.applied_up_to, Some(5));
+        assert_eq!(apply.sync_state.lock().await.parked_row_count(), 1);
+    }
+
+    /// Only a store that says it is locked or busy gets the longer bound.
+    #[test]
+    fn only_a_locked_or_busy_store_gets_the_longer_halt_bound() {
+        let busy = NodeServiceError::QueryFailed("database is locked".into());
+        let also_busy = NodeServiceError::TransactionFailed {
+            context: "Busy".into(),
+        };
+        let other = NodeServiceError::QueryFailed("trigger refused the row".into());
+        assert_eq!(halt_bound_for(&busy), MAX_CONSECUTIVE_HALTS_BUSY);
+        assert_eq!(halt_bound_for(&also_busy), MAX_CONSECUTIVE_HALTS_BUSY);
+        assert_eq!(halt_bound_for(&other), MAX_CONSECUTIVE_HALTS);
+        assert_eq!(
+            halt_bound_for(&NodeServiceError::node_not_found("n")),
+            MAX_CONSECUTIVE_HALTS
+        );
+    }
+
+    /// When the set-aside list is full the log says plainly that the catch-up is stopped, why,
+    /// and at which row.
+    #[test]
+    fn the_full_list_error_names_the_row_and_says_the_catch_up_is_stopped() {
+        let text =
+            set_aside_list_full_message("row-17", "task", "2000 synced item(s) are refused.");
+        assert!(text.contains("catch-up is stopped"), "{text}");
+        assert!(text.contains("row-17"), "{text}");
+        assert!(
+            text.contains("list of rows it has set aside is full"),
+            "{text}"
+        );
+    }
+
+    /// A later row for a schema already held, changing only the parent, relationships or
+    /// description, is not applied (those are applied when the schema is first made); it is
+    /// noticed (the keys are listed) and the schema keeps what it holds.
+    #[tokio::test]
+    async fn a_schema_update_changing_only_the_creation_time_keys_is_noticed_and_not_applied() {
+        let mut definition = color_schema();
+        definition["extends"] = "task".into();
+        let first = peer_schema_row(definition, serde_json::json!({ "extends": "task" }), 4).await;
+        let (apply, _dir) = parked_apply().await;
+        let (ns, pe, oc) = (&apply.ns, &apply.pending_edges, &apply.order_cache);
+        apply_change(ns, pe, oc, first.clone()).await.unwrap();
+        let RemoteApply::NodeUpsert { node } = &first else {
+            unreachable!()
+        };
+        let mut changed = (**node).clone();
+        changed.properties["extends"] = "note".into();
+        changed.properties["description"] = "now described".into();
+        changed.version = 9;
+        assert_eq!(schema_extras_of(&changed), ["extends", "description"]);
+        assert!(schema_extras_of(&(**node).clone()).contains(&"extends"));
+        apply_change(
+            ns,
+            pe,
+            oc,
+            RemoteApply::NodeUpsert {
+                node: Box::new(changed),
+            },
+        )
+        .await
+        .unwrap();
+        let schema = ns.get_schema_node("rigcase").await.unwrap().unwrap();
+        assert_eq!(
+            schema.extends.as_deref(),
+            Some("task"),
+            "the held parent is kept"
+        );
+        let mut plain = (**node).clone();
+        plain.properties = serde_json::json!({ "fields": [] });
+        assert!(schema_extras_of(&plain).is_empty());
+        plain.node_type = "text".into();
+        plain.properties = serde_json::json!({ "extends": "x" });
+        assert!(schema_extras_of(&plain).is_empty(), "only schema rows");
+    }
+
+    /// Which refusals are verdicts on the row and which may pass on their own.
+    #[test]
+    fn only_verdicts_on_the_row_are_permanent_refusals() {
+        for permanent in [
+            NodeServiceError::invalid_update("x"),
+            NodeServiceError::UnknownNodeType {
+                node_type: "t".into(),
+            },
+            NodeServiceError::PlayValidationFailed { errors: "e".into() },
+            NodeServiceError::SerializationError("s".into()),
+            NodeServiceError::InvariantRuleFailed {
+                play_id: "p".into(),
+                rule_name: "r".into(),
+                message: "m".into(),
+            },
+            NodeServiceError::HierarchyViolation("h".into()),
+            nodespace_core::db::TreeInvariantViolation::must_be_root("t", None).into(),
+        ] {
+            assert!(is_permanent_refusal(&permanent), "{permanent}");
+        }
+        for transient in [
+            NodeServiceError::QueryFailed("FOREIGN KEY constraint failed".into()),
+            NodeServiceError::QueryFailed("database is locked".into()),
+            NodeServiceError::TransactionFailed {
+                context: "c".into(),
+            },
+            NodeServiceError::node_not_found("n"),
+            NodeServiceError::invalid_parent("p"),
+            NodeServiceError::version_conflict("n", 1, 2),
+        ] {
+            assert!(!is_permanent_refusal(&transient), "{transient}");
+        }
     }
 
     /// Finding for the wedge question: a row core refuses makes `apply_change` fail and the
