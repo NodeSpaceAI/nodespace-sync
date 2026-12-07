@@ -3908,6 +3908,85 @@ mod tests {
         assert_eq!(reloaded.held_tombstones(), [REPLAY_PARENT], "durable");
     }
 
+    /// A row that halts the replay again and again whatever the error says (here a store error
+    /// that looks like a lasting refusal) does not stop the catch-up for ever: the first
+    /// `MAX_CONSECUTIVE_HALTS - 1` replays halt in front of it with the cursor held, and the next
+    /// sets it aside, goes on to the row behind it and passes both.
+    #[tokio::test]
+    async fn a_replay_sets_a_row_aside_after_it_has_halted_the_catch_up_too_many_times() {
+        use crate::cloud_sync::apply::{FAIL_NODE_CREATES, MAX_CONSECUTIVE_HALTS};
+        const STUCK: &str = "00000000-0000-4000-8000-0000000009a1";
+        const BEHIND: &str = "00000000-0000-4000-8000-0000000009a2";
+        let since = format!(
+            r#"[{{"id":"{STUCK}","node_type":"text","content":"stuck","properties":{{}},"version":1,"modified_at":"2026-01-01T00:00:00Z","sync_seq":5,"is_deleted":false}},
+                {{"id":"{BEHIND}","node_type":"text","content":"behind","properties":{{}},"version":1,"modified_at":"2026-01-01T00:00:00Z","sync_seq":6,"is_deleted":false}},
+                {{"id":"00000000-0000-4000-8000-0000000009a3","node_type":"ai-chat","content":"a chat","properties":{{"agent":"a"}},"version":1,"modified_at":"2026-01-01T00:00:00Z","sync_seq":7,"is_deleted":false}}]"#
+        );
+        // (The AI chat row, with chat sync off, puts the page on the per-row path.)
+        let (ns, sync_state, config, _dir, _requests) =
+            replay_fixture(since, "[]".into(), "[]".into()).await;
+        FAIL_NODE_CREATES.with(|f| {
+            *f.borrow_mut() = Some((STUCK.to_string(), || {
+                NodeServiceError::QueryFailed("trigger refused the row".into())
+            }))
+        });
+        let mut live = LiveEdges::empty();
+        live.order_cache = Arc::new(Mutex::new(EdgeCache::persistent(&sync_state).await));
+        let (tx, _rx) = watch::channel(String::new());
+        for attempt in 1..MAX_CONSECUTIVE_HALTS {
+            let pending = run_reconnect_replay(
+                &config,
+                "jwt",
+                &ns,
+                &sync_state,
+                CycleToken::mint(),
+                &tx,
+                &live,
+            )
+            .await
+            .expect("the replay ran");
+            assert!(pending.halted, "replay {attempt} halts in front of the row");
+            assert!(
+                ns.get_node(BEHIND).await.unwrap().is_none(),
+                "nothing behind it applies"
+            );
+        }
+        let pending = run_reconnect_replay(
+            &config,
+            "jwt",
+            &ns,
+            &sync_state,
+            CycleToken::mint(),
+            &tx,
+            &live,
+        )
+        .await
+        .expect("the replay ran");
+        FAIL_NODE_CREATES.with(|f| *f.borrow_mut() = None);
+        assert!(
+            !pending.halted,
+            "the replay that reaches the bound does not halt"
+        );
+        assert_eq!(
+            pending.applied_up_to,
+            Some(7),
+            "the cursor passes both rows"
+        );
+        assert!(
+            ns.get_node(BEHIND).await.unwrap().is_some(),
+            "the row behind applies"
+        );
+        assert!(
+            ns.get_node(STUCK).await.unwrap().is_none(),
+            "the stuck row stays untouched"
+        );
+        assert_eq!(
+            sync_state.lock().await.parked_row_count(),
+            1,
+            "and is set aside"
+        );
+    }
+
     /// The buffered link carries the sender's sibling order, and the siblings' orders
     /// are in the live cache: the replay places the note by them, not at the end.
     #[tokio::test]

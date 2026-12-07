@@ -83,6 +83,11 @@ pub struct ParkedRow {
     pub node_type: String,
 }
 
+/// What a parked row's reason starts with when core refused the row itself (it breaks a rule
+/// of its type, or could not be applied after repeated tries), as opposed to waiting for a
+/// field to be declared. The status pill then names the refusal instead of asking for a field.
+pub const REFUSED_PREFIX: &str = "refused: ";
+
 /// The most rows that may wait parked. More is refused (the pull halts, loudly, with the field
 /// names in the log and on the status pill) rather than letting the set grow without bound behind
 /// a field nobody declares. Parked rows live in their own table of the node-state database (one
@@ -1967,10 +1972,12 @@ impl SyncStateManager {
             return None;
         }
         let prefix = crate::declarations::PROBLEM_PREFIX;
-        let (problems, waiting): (Vec<&ParkedRow>, Vec<&ParkedRow>) = self
+        let (refused, rest): (Vec<&ParkedRow>, Vec<&ParkedRow>) = self
             .parked
             .values()
-            .partition(|p| p.reason.starts_with(prefix));
+            .partition(|p| p.reason.starts_with(REFUSED_PREFIX));
+        let (problems, waiting): (Vec<&ParkedRow>, Vec<&ParkedRow>) =
+            rest.into_iter().partition(|p| p.reason.starts_with(prefix));
         let limited = |mut names: Vec<String>| {
             names.sort();
             names.dedup();
@@ -1999,6 +2006,26 @@ impl SyncStateManager {
             parts.push(format!(
                 "{} synced item(s) are waiting for fields this device does not have: {list}. Add each field to its type here, or change the item on a device that has the field (that device then sends its definition).",
                 waiting.len()
+            ));
+        }
+        if !refused.is_empty() {
+            let list = limited(
+                refused
+                    .iter()
+                    .map(|p| {
+                        let why: String = p
+                            .reason
+                            .trim_start_matches(REFUSED_PREFIX)
+                            .chars()
+                            .take(160)
+                            .collect();
+                        format!("{} ({why})", p.node_type)
+                    })
+                    .collect(),
+            );
+            parts.push(format!(
+                "{} synced item(s) were refused and are not applied: {list}. They stay untouched in the workspace and are tried again the next time the app starts.",
+                refused.len()
             ));
         }
         if !problems.is_empty() {
