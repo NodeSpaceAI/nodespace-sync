@@ -13574,7 +13574,9 @@ mod tests {
     ) -> nodespace_sync::pull::supabase::RemoteApply {
         let mut row = sent.clone();
         row["sync_seq"] = serde_json::json!(seq);
-        row["created_at"] = serde_json::json!("2026-12-03T14:09:37Z");
+        if row.get("created_at").is_none() {
+            row["created_at"] = serde_json::json!("2026-12-03T14:09:37Z");
+        }
         nodespace_sync::pull::supabase::RemoteApply::RelUpsert {
             rel: Box::new(serde_json::from_value(row).unwrap()),
         }
@@ -13771,7 +13773,7 @@ mod tests {
         let mut ids = children.clone();
         ids.push(heading.clone());
         let sender = parents_and_orders(&ns, &ids).await;
-        let (sent, _) =
+        let (sent, state1) =
             catch_up_links(&ns, dir.path().join("state.json"), &[&parent, &heading]).await;
 
         // A second device holds the same notes, none of them under anything yet.
@@ -13832,9 +13834,6 @@ mod tests {
         peer_row["properties"] = serde_json::json!({ "order": 99.25, "origin": "another-device" });
         let apply_ns = Arc::new(replicated_apply_service(&ns));
         let pe = Arc::new(Mutex::new(crate::cloud_sync::apply::PendingEdges::default()));
-        let state1 = Arc::new(Mutex::new(
-            SyncStateManager::load(dir.path().join("state-b.json")).unwrap(),
-        ));
         let oc: crate::cloud_sync::apply::OrderCache = Arc::new(Mutex::new(
             crate::cloud_sync::apply::EdgeCache::persistent(&state1).await,
         ));
@@ -13850,8 +13849,107 @@ mod tests {
         assert_eq!(
             after[0].2,
             Some(99.25),
-            "the peer's change to the link is applied"
+            "the peer's change to the link is applied (this device wrote the row it overwrote)"
         );
+        // This device's own, now stale, row of the link comes round again: it does not undo
+        // the peer's change.
+        let own_stale = sent
+            .iter()
+            .find(|l| l["out_node"].as_str() == Some(moved.as_str()))
+            .unwrap();
+        crate::cloud_sync::apply::apply_change(
+            &apply_ns,
+            &pe,
+            &oc,
+            link_as_delivered(own_stale, 51),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            parents_and_orders(&ns, std::slice::from_ref(moved)).await[0].2,
+            Some(99.25)
+        );
+    }
+
+    /// The daemon log says when a change from the cloud moves a note to another parent or
+    /// reorders a held link here, and says neither for this device's own link coming back.
+    #[tokio::test]
+    async fn the_log_says_when_a_cloud_change_moves_or_reorders_a_note_here() {
+        super::super::tests::libsql_first();
+        crate::test_log::keep_every_callsite_enabled();
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, parent, heading, children) = moved_and_reordered_children(dir.path()).await;
+        let (sent, state) =
+            catch_up_links(&ns, dir.path().join("state.json"), &[&parent, &heading]).await;
+        let apply_ns = Arc::new(replicated_apply_service(&ns));
+        let pe = Arc::new(Mutex::new(crate::cloud_sync::apply::PendingEdges::default()));
+        let oc: crate::cloud_sync::apply::OrderCache = Arc::new(Mutex::new(
+            crate::cloud_sync::apply::EdgeCache::persistent(&state).await,
+        ));
+        let apply = |row: serde_json::Value, seq: i64| {
+            let (apply_ns, pe, oc) = (apply_ns.clone(), pe.clone(), oc.clone());
+            async move {
+                crate::cloud_sync::apply::apply_change(
+                    &apply_ns,
+                    &pe,
+                    &oc,
+                    link_as_delivered(&row, seq),
+                )
+                .await
+                .unwrap();
+            }
+        };
+        let row_of = |child: &str| {
+            sent.iter()
+                .find(|l| l["out_node"].as_str() == Some(child))
+                .unwrap()
+                .clone()
+        };
+        let log_of = |log: &super::super::tests::Captured| {
+            String::from_utf8(log.0.lock().unwrap().clone()).unwrap()
+        };
+        let capture = || {
+            let log = super::super::tests::Captured::default();
+            let guard = tracing::subscriber::set_default(
+                tracing_subscriber::fmt()
+                    .with_writer(log.clone())
+                    .with_max_level(tracing::Level::INFO)
+                    .with_ansi(false)
+                    .finish(),
+            );
+            (log, guard)
+        };
+        const MOVED: &str = "moved a note to another parent";
+        const REORDERED: &str = "reordered a note";
+
+        // This device's own link coming back: nothing is moved or reordered, nothing logged.
+        {
+            let (log, _guard) = capture();
+            let mut own = row_of(&children[4]);
+            own["properties"]["order"] = serde_json::json!(5.5);
+            apply(own, 1).await;
+            let text = log_of(&log);
+            assert!(!text.contains(MOVED) && !text.contains(REORDERED), "{text}");
+        }
+        // Another device moves a note under the parent, and reorders another under it.
+        let (log, _guard) = capture();
+        let mut moved = row_of(&children[1]);
+        moved["in_node"] = serde_json::json!(parent);
+        moved["id"] = serde_json::json!(nodespace_sync::push::supabase::edge_id(
+            &parent,
+            &children[1],
+            "has_child"
+        ));
+        moved["properties"] = serde_json::json!({ "order": 40.5, "origin": "another-device" });
+        // The peer made the move after anything done here.
+        moved["created_at"] = serde_json::json!("2099-01-01T00:00:00Z");
+        apply(moved, 2).await;
+        let mut reordered = row_of(&children[3]);
+        reordered["properties"] = serde_json::json!({ "order": 77.5, "origin": "another-device" });
+        apply(reordered, 3).await;
+        let text = log_of(&log);
+        assert!(text.contains(MOVED), "{text}");
+        assert!(text.contains(REORDERED), "{text}");
     }
 
     /// TOCTOU guard: `plan_edge_write` decides to retire the stale P1 edge from a
