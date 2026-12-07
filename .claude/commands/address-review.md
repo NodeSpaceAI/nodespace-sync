@@ -61,7 +61,7 @@ This command is used AFTER a PR has been reviewed (typically via `/pragmatic-cod
      - 🟡 **Important**: SHOULD fix (performance, maintainability, best practices)
      - 🟢 **Suggestion**: NICE TO HAVE (style improvements, optimizations; treat `**Nit:**`-prefixed items as 🟢)
 
-4. **Extract issue number** from the current branch name (e.g., `feature/issue-5-echo-prevention` → issue #5)
+4. **Find the work item** named in the PR description, in NodeSpace (`nodespace node query --title-contains "<title>"`)
 
 ## Implementation Priority
 
@@ -215,7 +215,7 @@ EOF
    **Rationale**: [Explanation]
 
    If re-review needed: Run `/pragmatic-code-review` again.
-   If no re-review needed: The PR is ready for merge.
+   If no re-review needed: report the PR as ready for the user to decide on merging. Do not merge it.
    ```
 
 ## Output Format
@@ -237,7 +237,7 @@ EOF
 - **DO NOT** blindly implement all recommendations — use engineering judgment
 - **DO NOT** skip critical (🔴) recommendations without strong justification
 - **DO NOT** extend scope beyond addressing review feedback
-- **DO NOT** merge the PR — that's a separate decision
+- **DO NOT** merge the PR — only the user decides that, and only by confirming it explicitly
 - **DO** explain reasoning when skipping recommendations
 - **DO** follow project standards from CLAUDE.md
 - **DO** run quality checks before pushing

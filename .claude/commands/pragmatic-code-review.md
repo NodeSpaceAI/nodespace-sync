@@ -1,5 +1,5 @@
 ---
-allowed-tools: Bash(git diff:*), Bash(git log:*), Bash(git show:*), Bash(git tag:*), Bash(cargo:*), Bash(gh pr *), Bash(gh issue *)
+allowed-tools: Bash(git diff:*), Bash(git log:*), Bash(git show:*), Bash(git tag:*), Bash(cargo:*), Bash(gh pr *)
 description: Perform a comprehensive pragmatic code review of the current PR — architecture, correctness, security, and sync protocol alignment
 ---
 
@@ -50,9 +50,9 @@ git diff origin/main...HEAD
 
 ## Pre-Review Steps
 
-1. **Extract issue number** from the branch name (e.g., `feature/issue-5-echo-prevention` → issue #5).
-2. **Fetch issue requirements**: `gh issue view <issue-number> --repo NodeSpaceAI/nodespace-sync` (if an issue number was found).
-3. **Parse acceptance criteria** from the issue body (look for `- [ ]` checklist items).
+1. **Find the work item** the PR carries out: the PR description names it by title; read it in NodeSpace with `nodespace node query --title-contains "<title>"` then `nodespace node get <id>`.
+2. **Read its requirements** from that item (read only; do not edit it or any GitHub issue).
+3. **Parse acceptance criteria** from the work item (look for `- [ ]` checklist items).
 
 ## CI Pipeline Gate
 
@@ -123,7 +123,7 @@ Analyze the diff using this prioritized framework:
 
 ## Requirements Validation
 
-If an issue was found, check each acceptance criterion:
+If a work item was found, check each acceptance criterion:
 - Does the code implement it?
 - Is it testable and tested?
 - Any deviations from the spec?
@@ -135,7 +135,7 @@ If an issue was found, check each acceptance criterion:
 
 **Review Type**: [Initial Review | Re-Review]
 **PR**: #[number]
-**Issue**: #[number] (if found)
+**Work item**: [title] (if found)
 
 ### CI Pipeline Status
 - [✅ Passing | ❌ FAILING | ⏳ Pending] — name failing jobs and their errors if any.
@@ -147,7 +147,7 @@ If an issue was found, check each acceptance criterion:
 - Not addressed: Z
 - New issues found: N
 
-### Requirements Check (if issue found)
+### Requirements Check (if work item found)
 - ✅ / ❌ each acceptance criterion with its status.
 
 ### Findings
@@ -212,7 +212,7 @@ After completing the review, **AUTOMATICALLY POST TO GITHUB PR**:
 
 ## Critical Constraints
 
-- **DO NOT MERGE THE PR.** The reviewer's job ends with producing the review report and posting it to GitHub.
+- **DO NOT MERGE THE PR.** The reviewer's job ends with producing the review report and posting it on the PR. Only the user decides on merging.
 - **DO NOT CREATE LOCAL FILES.** All review output goes to GitHub PR comments only.
 - **DO post to GitHub.** Always post review comments to enable the iterative review workflow with `/address-review`.
 - **DO reference ADRs and architecture docs** when findings relate to documented decisions.
