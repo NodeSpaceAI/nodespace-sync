@@ -308,7 +308,7 @@ export function checkWorkflow(wfRaw: string, tauriMinMacos: string): Finding[] {
     const end = rest.search(/\n\s+- name:|\n  \S/);
     return end < 0 ? rest : rest.slice(0, end);
   };
-  const guarded = ['Previous release is tagged', 'Previous-release gate'].filter((n) => !stepOf(`- name: ${n}`) || /^\s+if:/m.test(stepOf(`- name: ${n}`)));
+  const guarded = ['Previous release is tagged', 'Previous-release gate', 'Import the Apple Developer certificates', 'Build the Sync app (release)', 'Dry-run the package', 'Build, sign and notarize the .pkg', 'Publish the installer to the releases repository'].filter((n) => !stepOf(`- name: ${n}`) || /^\s+if:/m.test(stepOf(`- name: ${n}`)));
   const tagAt = wf.search(/\n  tag-release:/);
   const tagIfs = (tagAt >= 0 ? wf.slice(tagAt) : '').split('\n').filter((l) => /^\s+if:/.test(l)).map((l) => l.trim());
   const tagCheck = wf.search(/check:previous-release --check-tagged/);

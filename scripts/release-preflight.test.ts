@@ -205,6 +205,9 @@ describe('workflow invariants break when the workflow does', () => {
     expect(ids(mutate('    timeout-minutes: 150\n    outputs:', '    timeout-minutes: 150\n    continue-on-error: true\n    outputs:'))).toEqual(G);
     expect(ids(mutate(gateName, gateName + '        if: ${{ false }}\n'))).toEqual(G);
     expect(ids(mutate(tagName, tagName + '        if: ${{ inputs.skip_notarization }}\n'))).toEqual(G);
+    for (const n of ['Import the Apple Developer certificates', 'Build the Sync app (release)', 'Dry-run the package (every step except signing and notarization)', 'Build, sign and notarize the .pkg', 'Publish the installer to the releases repository']) {
+      expect(ids(mutate(`      - name: ${n}\n`, `      - name: ${n}\n        if: ${'${{ inputs.skip_notarization }}'}\n`))).toEqual(G);
+    }
     expect(ids(mutate('    if: ${{ !inputs.skip_notarization }}\n', '    if: ${{ always() }}\n'))).toEqual(G);
     expect(ids(mutate('    if: ${{ !inputs.skip_notarization }}\n', ''))).toEqual(G);
     expect(ids(mutate('    if: ${{ !inputs.skip_notarization }}\n', '    if: ${{ !inputs.skip_notarization }}\n    continue-on-error: true\n'))).toEqual(G);

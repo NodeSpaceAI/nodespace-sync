@@ -183,10 +183,9 @@ jobs:
         # SHA-pinned (v4.2.4). The gate builds the previous release's tree in target-previous-release.
         uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809
         with:
-          path: |
-            target-previous-release
-            ~/.cargo/registry
-            ~/.cargo/git
+          # Only the previous tree's build output: nothing restored from the cache (not the cargo
+          # registry or git checkouts) is shared with the signed release build.
+          path: target-previous-release
           key: previous-release-gate-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
             previous-release-gate-${{ runner.os }}-
@@ -274,6 +273,7 @@ jobs:
           GH_TOKEN: ${{ secrets.RELEASES_REPO_PAT }}
           NOTARIZATION_NOTE: ${{ inputs.skip_notarization && 'Signed, NOT notarized (Apple notarization was unavailable for this build).' || 'Signed and notarized by Apple.' }}
           PREVIOUS_RELEASE_TABLE: ${{ runner.temp }}/previous-release-table.md
+          SKIP_NOTARIZATION: ${{ inputs.skip_notarization && '1' || '0' }}
         run: |
           set -euo pipefail
           pkg="$(ls target/pkg-output/*.pkg)"
@@ -299,6 +299,11 @@ jobs:
             echo "NodeSpace Sync ${version} for Apple Silicon Macs. ${NOTARIZATION_NOTE} SHA-256: ${sha}"
             echo
             echo "Built from commit ${GITHUB_SHA}."
+            if [ "$SKIP_NOTARIZATION" = "1" ]; then
+              # Read by the next release's gate: a test build is never its previous release.
+              echo
+              echo "Test build, not a real release."
+            fi
             echo
             echo "### What the previous release does with the new data"
             echo

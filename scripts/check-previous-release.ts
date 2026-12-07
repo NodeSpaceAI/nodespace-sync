@@ -35,7 +35,7 @@ import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
-  appendToTestsModule, failed, judge, packageVersion, parseFacts, parsePushFacts, parseSchemaFact, previousVersion, renderTable, resolvePreviousRef,
+  appendToTestsModule, failed, judge, packageVersion, parseFacts, parsePushFacts, parseSchemaFact, previousRealVersion, renderTable, resolvePreviousRef,
 } from "./lib/previous-release";
 
 const args = process.argv.slice(2);
@@ -55,8 +55,10 @@ async function findPrevious(): Promise<{ version: string; ref: string }> {
   const current = packageVersion(cargo);
   if (!current) throw new Error("no plain x.y.z version in the [package] table of app/Cargo.toml");
   const listed = await $`gh release list --repo ${releasesRepo} --limit 100 --json tagName --jq '.[].tagName'`.text();
-  const version = previousVersion(listed.split("\n").filter(Boolean), current);
-  if (!version) throw new Error(`no published release of ${releasesRepo} is at or below ${current}`);
+  // Test builds (notarization skipped) are published but never tagged; they are not a release to compare with.
+  const version = await previousRealVersion(listed.split("\n").filter(Boolean), current, async (v) =>
+    (await $`gh release view v${v} --repo ${releasesRepo} --json body --jq .body`.text()));
+  if (!version) throw new Error(`no published release of ${releasesRepo} is at or below ${current}, apart from test builds`);
   const tagged = await $`git -C ${root} rev-parse --verify --quiet v${version}^{commit}`.nothrow().quiet();
   const tagCommit = tagged.exitCode === 0 ? tagged.stdout.toString().trim() : null;
   const setBy = tagCommit
