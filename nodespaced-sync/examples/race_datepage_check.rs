@@ -37,6 +37,8 @@ fn mk(content: &str, parent: Option<String>, id: Option<String>, ntype: &str) ->
         properties: "{}".into(),
         collections: vec![],
         collection_ids: vec![],
+        relationships: vec![],
+        compare_skills: false,
         lifecycle_status: None,
         id,
         position: None,

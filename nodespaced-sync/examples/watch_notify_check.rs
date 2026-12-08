@@ -33,6 +33,8 @@ fn mk(content: &str, parent: Option<String>) -> CreateNodeRequest {
         properties: "{}".into(),
         collections: vec![],
         collection_ids: vec![],
+        relationships: vec![],
+        compare_skills: false,
         lifecycle_status: None,
         id: None,
         position: None,
