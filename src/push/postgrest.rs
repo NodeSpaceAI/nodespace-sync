@@ -472,6 +472,37 @@ pub fn typed_edge_answer(err: &anyhow::Error) -> Option<EdgeAnswer> {
 /// so callers can recognize it (via `anyhow` downcast), materialize the missing
 /// referenced row, and retry — e.g. a relationship edge racing ahead of its
 /// endpoint node's insert.
+/// A node under a parent was not inserted because its parent is not in the workspace
+/// yet (`insert_node_with_parent` answered `23503` on the parent link). Nothing was
+/// written: the node is never sent without its parent, so it waits until the parent
+/// has landed (the sweep pushes it again once the parent is there).
+#[derive(Debug, thiserror::Error)]
+#[error("node {node} not inserted: its parent {parent} is not in the workspace yet")]
+pub struct ParentNotInCloud {
+    pub node: String,
+    pub parent: String,
+}
+
+/// How long a workspace that answered that it has no `insert_node_with_parent` (its
+/// migration is not applied yet) is taken at its word. Within it a node under a parent
+/// is sent as before, a plain row and then its parent link; after it the function is
+/// tried again, so the atomic insert starts within a minute of the owner applying it.
+pub const CHILD_INSERT_RECHECK: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Does this answer say the workspace has no such function (its migration is not
+/// applied)? PostgREST answers an unknown function with `PGRST202`; Postgres itself
+/// with `42883` (undefined_function). Only the JSON `code` is read, exactly: the
+/// message and details of other answers carry ids, and an id may contain those digits.
+pub fn is_function_absent(status: u16, body: &str) -> bool {
+    if (200..300).contains(&status) {
+        return false;
+    }
+    serde_json::from_str::<Value>(body)
+        .ok()
+        .and_then(|v| v.get("code").and_then(Value::as_str).map(str::to_string))
+        .is_some_and(|c| c == "PGRST202" || c == "42883")
+}
+
 #[derive(Debug, thiserror::Error)]
 #[error("PostgREST write violated a foreign key: HTTP {status}: {body}")]
 pub struct FkViolation {
@@ -616,6 +647,9 @@ pub struct PostgrestWriter {
     /// stale-edge backstop needs before it retires another device's parent edge. `None`
     /// (tests, tools) answers "unknown".
     known_edges: Option<Arc<Mutex<crate::state::SyncStateManager>>>,
+    /// When the workspace last answered that it has no `insert_node_with_parent` (see
+    /// [`CHILD_INSERT_RECHECK`]). Shared by the clones of this writer.
+    child_insert_absent_at: Arc<std::sync::Mutex<Option<std::time::Instant>>>,
 }
 
 /// A request was not sent because it names an AI chat (or something under one) while
@@ -790,6 +824,7 @@ impl PostgrestWriter {
             chat_gate: ChatGate::by_type_only(),
             built_in_gate: BuiltInGate::default(),
             known_edges: None,
+            child_insert_absent_at: Arc::new(std::sync::Mutex::new(None)),
         }
     }
 
@@ -1384,17 +1419,18 @@ impl PostgrestWriter {
     ///
     /// Only a **root** is filed into a collection (ADR-059 section 2): it goes
     /// through [`Self::insert_node_with_member_of`]. A node under a `has_child`
-    /// parent is inserted as a plain row, with no `member_of` edge: its access
-    /// follows the root above it, and a membership edge on it is one local core
-    /// refuses on every pull. The `has_child` edge is pushed separately, as before.
-    /// An AI-chat family node keeps the atomic path whatever its place, because the
-    /// cloud's commit-time classification needs its private-collection edge (ADR-085).
-    ///
-    /// Until its `has_child` edge lands the row has no parent, so it is as open as any
-    /// new row; if the edge is refused the row stays that way (the old atomic insert had
-    /// the same exposure through the open default collection). A node first pushed as a
-    /// root and nested later keeps the membership it was filed with: reconciling
-    /// membership on a move is a separate change.
+    /// parent takes no `member_of` edge (its access follows the root above it, and a
+    /// membership edge on it is one local core refuses on every pull): it goes in
+    /// together with its `has_child` edge through [`Self::insert_child_node`], so the
+    /// row is never in the workspace without its parent. Sent as a plain row and given
+    /// its parent by a second write, it was readable in between by every member, a
+    /// member the parent's restricted collection excludes included. `parent_order` is
+    /// the sibling order stored on this device for the link (`None` when unknown).
+    /// An AI-chat family node keeps the atomic membership path whatever its place,
+    /// because the cloud's commit-time classification needs its private-collection
+    /// edge (ADR-085). A node first pushed as a root and nested later keeps the
+    /// membership it was filed with: reconciling membership on a move is a separate
+    /// change.
     ///
     /// A person node (a contact) is always a plain row with no membership edge,
     /// whatever its place: the atomic insert refuses every person node.
@@ -1411,6 +1447,7 @@ impl PostgrestWriter {
         collection_id: &str,
         version: i64,
         parent: &super::supabase::LocalParent,
+        parent_order: Option<f64>,
     ) -> Result<InsertNodeOutcome> {
         use super::supabase::LocalParent;
         let id = require_id(node)?;
@@ -1441,15 +1478,134 @@ impl PostgrestWriter {
                 self.insert_node_with_member_of(jwt, node, collection_id, version)
                     .await
             }
-            LocalParent::Under(_) => {
+            LocalParent::Under(parent_id) => {
                 if self.permit_node_row(node).await?.is_some() {
                     return self
                         .insert_node_with_member_of(jwt, node, collection_id, version)
                         .await;
                 }
-                self.insert_plain_node(jwt, node, version).await
+                self.insert_child_node(jwt, node, parent_id, parent_order, version)
+                    .await
             }
         }
+    }
+
+    /// Insert a node under `parent_id` together with its `has_child` edge, in one
+    /// transaction (`insert_node_with_parent`). The edge is the one the separate edge
+    /// push writes: the deterministic id, the sibling `order` and this device's name, so
+    /// that push finds it in place.
+    ///
+    /// - A parent link that is never sent (a built-in item's, the private collection's)
+    ///   leaves the row to go alone, as it always did: there is no link to carry.
+    /// - A workspace without the function (its migration not applied yet) gets the two
+    ///   writes it got before, a plain row now and the link through the edge push, and is
+    ///   asked again after [`CHILD_INSERT_RECHECK`]. Holding every note under a parent
+    ///   until the owner applies the migration would stop most notes from syncing; the
+    ///   two writes keep the window that existed before, no wider.
+    /// - A parent not in the workspace yet is [`ParentNotInCloud`]: nothing is written,
+    ///   and the node is never sent without its parent.
+    /// - `23505` is [`InsertNodeOutcome::AlreadyPresent`] (nothing written); a refusal
+    ///   of the caller's access is [`InsertNodeOutcome::RlsRejected`], for the row and
+    ///   the link alike (neither lands).
+    async fn insert_child_node(
+        &self,
+        jwt: &str,
+        node: &Value,
+        parent_id: &str,
+        parent_order: Option<f64>,
+        version: i64,
+    ) -> Result<InsertNodeOutcome> {
+        let id = require_id(node)?;
+        if !self.parent_link_is_sent(parent_id, id).await? || self.child_insert_absent() {
+            return self.insert_plain_node(jwt, node, version).await;
+        }
+        self.require_upgraded(jwt).await?;
+        Self::refuse_retired_row(node)?;
+        let row = &*self.declared(node).await?;
+        let mut properties = serde_json::Map::new();
+        if let Some(order) = parent_order {
+            properties.insert("order".to_string(), serde_json::json!(order));
+        }
+        if let Some(origin) = own_edge_origin(self.known_edges.as_ref()).await {
+            properties.insert(EDGE_ORIGIN_KEY.to_string(), Value::String(origin));
+        }
+        let args = serde_json::json!({
+            "p_node": row,
+            "p_parent_id": parent_id,
+            "p_edge_id": super::supabase::edge_id(parent_id, id, "has_child"),
+            "p_edge_properties": properties,
+        });
+        let resp = self
+            .auth(
+                self.http
+                    .post(rpc_url(&self.config.base_url, "insert_node_with_parent")),
+                jwt,
+            )
+            .header("Content-Profile", &self.config.schema)
+            .header("Prefer", "return=minimal")
+            .json(&args)
+            .send()
+            .await
+            .context("rpc insert_node_with_parent")?;
+        let status = resp.status().as_u16();
+        let body = resp.text().await.unwrap_or_default();
+        if is_unique_violation(status, &body) {
+            return Ok(InsertNodeOutcome::AlreadyPresent);
+        }
+        if is_function_absent(status, &body) {
+            if let Ok(mut at) = self.child_insert_absent_at.lock() {
+                *at = Some(std::time::Instant::now());
+            }
+            debug!(
+                node = id,
+                "the workspace has no insert_node_with_parent yet: a plain row now, its parent link afterwards"
+            );
+            return self.insert_plain_node(jwt, node, version).await;
+        }
+        match classify_insert(status, &body, version) {
+            Ok(WriteOutcome::Applied { cloud_version }) => {
+                self.echo
+                    .record_cloud_write(id, cloud_version_for_echo(version, id));
+                Ok(InsertNodeOutcome::Inserted { cloud_version })
+            }
+            Ok(WriteOutcome::NotApplied) if is_policy_refusal(&body) => {
+                Ok(InsertNodeOutcome::RlsRejected)
+            }
+            Ok(WriteOutcome::NotApplied) => Ok(InsertNodeOutcome::PermissionDenied),
+            Err(e) if e.downcast_ref::<FkViolation>().is_some() => {
+                Err(anyhow::Error::new(ParentNotInCloud {
+                    node: id.to_string(),
+                    parent: parent_id.to_string(),
+                }))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Is the workspace known, from an answer younger than [`CHILD_INSERT_RECHECK`], to
+    /// have no `insert_node_with_parent`?
+    fn child_insert_absent(&self) -> bool {
+        self.child_insert_absent_at
+            .lock()
+            .map(|at| at.is_some_and(|t| t.elapsed() < CHILD_INSERT_RECHECK))
+            .unwrap_or(false)
+    }
+
+    /// Would the edge push send the `has_child` link `parent_id -> child_id`? The same
+    /// gate [`Self::insert_relationship`] applies: `false` for a link that never leaves
+    /// the device (a built-in item's or an AI chat's, or one onto the private
+    /// collection); an endpoint the local store cannot classify yet is an error, retried.
+    async fn parent_link_is_sent(&self, parent_id: &str, child_id: &str) -> Result<bool> {
+        if let Err(e) = self.permit_edge(parent_id, child_id).await {
+            return match typed_edge_answer(&e) {
+                Some(EdgeAnswer::Withheld) => Ok(false),
+                _ => Err(e),
+            };
+        }
+        Ok(self
+            .chat_gate
+            .private_collection()
+            .is_none_or(|c| crate::chat_policy::bare(parent_id) != c))
     }
 
     /// One plain `POST nodes` row insert, classified like the atomic insert: a `23505`
@@ -3498,7 +3654,7 @@ mod tests {
                 Arc::new(EchoGuard::new()),
             );
             let out = writer
-                .insert_new_node("jwt", &node, "c-own", 1, &LocalParent::Root)
+                .insert_new_node("jwt", &node, "c-own", 1, &LocalParent::Root, None)
                 .await
                 .unwrap();
             if expected_rejected {
@@ -3819,7 +3975,7 @@ mod tests {
         let node = json!({ "id": "p1", "node_type": "person", "content": "", "version": 1,
             "properties": { "person": { "auth_status": "bound" } } });
         let out = writer
-            .insert_new_node("jwt", &node, "c-own", 1, &LocalParent::Root)
+            .insert_new_node("jwt", &node, "c-own", 1, &LocalParent::Root, None)
             .await
             .unwrap();
         assert!(matches!(out, InsertNodeOutcome::Inserted { .. }), "{out:?}");
@@ -4014,15 +4170,18 @@ mod tests {
     }
 
     /// Only a root is filed into a collection (ADR-059 section 2): a node under a
-    /// parent is a plain row insert with no membership edge, a root keeps the atomic
-    /// RPC, and a parent that could not be read is an error that sends nothing.
+    /// parent goes in with its parent link and no membership edge, a root keeps the
+    /// atomic membership RPC, and a parent that could not be read is an error that
+    /// sends nothing.
     #[tokio::test]
     async fn only_a_root_is_filed_into_a_collection() {
         use crate::push::supabase::LocalParent;
         use crate::push::test_server;
 
         let script: Arc<test_server::Script> = Arc::new(|_, path| match path {
-            "/rest/v1/rpc/insert_node_with_member_of" | "/rest/v1/nodes" => (201, String::new()),
+            "/rest/v1/rpc/insert_node_with_member_of" | "/rest/v1/rpc/insert_node_with_parent" => {
+                (201, String::new())
+            }
             _ => (500, format!("unexpected request: {path}")),
         });
         let node = json!({ "id": "n1", "node_type": "text", "content": "x", "version": 1 });
@@ -4030,7 +4189,10 @@ mod tests {
 
         for (parent, expected_path) in [
             (LocalParent::Root, "/rest/v1/rpc/insert_node_with_member_of"),
-            (LocalParent::Under("p".into()), "/rest/v1/nodes"),
+            (
+                LocalParent::Under("p".into()),
+                "/rest/v1/rpc/insert_node_with_parent",
+            ),
         ] {
             let (base, seen) = test_server::spawn(script.clone()).await;
             let writer = PostgrestWriter::new(
@@ -4040,7 +4202,7 @@ mod tests {
                 Arc::new(EchoGuard::new()),
             );
             let out = writer
-                .insert_new_node("jwt", &node, collection, 1, &parent)
+                .insert_new_node("jwt", &node, collection, 1, &parent, None)
                 .await
                 .unwrap();
             assert!(
@@ -4062,11 +4224,283 @@ mod tests {
             Arc::new(EchoGuard::new()),
         );
         let err = writer
-            .insert_new_node("jwt", &node, collection, 1, &LocalParent::Unknown)
+            .insert_new_node("jwt", &node, collection, 1, &LocalParent::Unknown, None)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("not guessing"), "{err}");
         assert!(seen.lock().unwrap().is_empty(), "nothing is sent");
+    }
+
+    /// A writer at the required level against a scripted cloud that records every request.
+    async fn child_writer(
+        script: Arc<crate::push::test_server::Script>,
+    ) -> (
+        PostgrestWriter,
+        Arc<std::sync::Mutex<Vec<String>>>,
+        Arc<std::sync::Mutex<Vec<crate::push::test_server::Recorded>>>,
+    ) {
+        let (base, seen, requests) = crate::push::test_server::spawn_recording(script).await;
+        let writer = PostgrestWriter::new(
+            PostgrestConfig::new(base, "anon", "tenant_test").with_typed_wire(
+                crate::typed_wire::TypedWire::with_level(crate::typed_wire::REQUIRED_LEVEL),
+            ),
+            Arc::new(EchoGuard::new()),
+        );
+        (writer, seen, requests)
+    }
+
+    /// A node under a parent goes in with its parent link in ONE request: the node row,
+    /// the parent, the deterministic edge id and the stored sibling order. Nothing else
+    /// is sent (no plain row, no membership).
+    #[tokio::test]
+    async fn a_child_goes_in_with_its_parent_link_in_one_request() {
+        use crate::push::supabase::LocalParent;
+
+        let script: Arc<crate::push::test_server::Script> = Arc::new(|_, path| match path {
+            "/rest/v1/rpc/insert_node_with_parent" => (200, r#""n1""#.to_string()),
+            _ => (500, format!("unexpected request: {path}")),
+        });
+        let (writer, seen, requests) = child_writer(script).await;
+        let node = json!({ "id": "n1", "node_type": "text", "content": "x", "version": 3 });
+
+        let out = writer
+            .insert_new_node(
+                "jwt",
+                &node,
+                "c-own",
+                3,
+                &LocalParent::Under("p".into()),
+                Some(2.5),
+            )
+            .await
+            .unwrap();
+
+        assert!(
+            matches!(out, InsertNodeOutcome::Inserted { cloud_version: 3 }),
+            "{out:?}"
+        );
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec!["/rest/v1/rpc/insert_node_with_parent".to_string()]
+        );
+        let body: Value = serde_json::from_str(&requests.lock().unwrap()[0].body).unwrap();
+        assert_eq!(body["p_node"]["id"], "n1");
+        assert_eq!(body["p_node"]["content"], "x");
+        assert_eq!(body["p_parent_id"], "p");
+        assert_eq!(
+            body["p_edge_id"],
+            crate::push::supabase::edge_id("p", "n1", "has_child")
+        );
+        assert_eq!(body["p_edge_properties"], json!({ "order": 2.5 }));
+    }
+
+    /// The cloud refusing the caller's access refuses the row and the link together:
+    /// `RlsRejected`, and NO second, plain insert that would put the row in the
+    /// workspace without its parent.
+    #[tokio::test]
+    async fn a_refused_child_is_not_sent_again_as_a_plain_row() {
+        use crate::push::supabase::LocalParent;
+
+        let script: Arc<crate::push::test_server::Script> = Arc::new(|_, path| {
+            match path {
+            "/rest/v1/rpc/insert_node_with_parent" => (
+                403,
+                r#"{"code":"42501","message":"not authorized to add a node under p","details":null,"hint":"access_refused"}"#
+                    .to_string(),
+            ),
+            _ => (500, format!("unexpected request: {path}")),
+        }
+        });
+        let (writer, seen, _) = child_writer(script).await;
+        let node = json!({ "id": "n1", "node_type": "text", "content": "x", "version": 1 });
+
+        let out = writer
+            .insert_new_node("jwt", &node, "", 1, &LocalParent::Under("p".into()), None)
+            .await
+            .unwrap();
+
+        assert!(matches!(out, InsertNodeOutcome::RlsRejected), "{out:?}");
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec!["/rest/v1/rpc/insert_node_with_parent".to_string()]
+        );
+    }
+
+    /// A parent that is not in the workspace yet (`23503` on the link) is
+    /// `ParentNotInCloud`: nothing else is sent, so the node never lands without its
+    /// parent; the caller offers it again once the parent is there.
+    #[tokio::test]
+    async fn a_child_whose_parent_is_not_in_the_cloud_waits_and_sends_nothing_else() {
+        use crate::push::supabase::LocalParent;
+
+        let script: Arc<crate::push::test_server::Script> = Arc::new(|_, path| {
+            match path {
+            "/rest/v1/rpc/insert_node_with_parent" => (
+                409,
+                r#"{"code":"23503","details":"Key (in_node)=(p) is not present in table \"nodes\".","hint":null,"message":"insert or update on table \"relationships\" violates foreign key constraint \"relationships_in_node_fkey\""}"#
+                    .to_string(),
+            ),
+            _ => (500, format!("unexpected request: {path}")),
+        }
+        });
+        let (writer, seen, _) = child_writer(script).await;
+        let node = json!({ "id": "n1", "node_type": "text", "content": "x", "version": 1 });
+
+        let err = writer
+            .insert_new_node("jwt", &node, "", 1, &LocalParent::Under("p".into()), None)
+            .await
+            .unwrap_err();
+
+        let waiting = err
+            .downcast_ref::<ParentNotInCloud>()
+            .unwrap_or_else(|| panic!("not ParentNotInCloud: {err:#}"));
+        assert_eq!(
+            (waiting.node.as_str(), waiting.parent.as_str()),
+            ("n1", "p")
+        );
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec!["/rest/v1/rpc/insert_node_with_parent".to_string()]
+        );
+    }
+
+    /// A workspace whose owner has not applied the migration yet has no
+    /// `insert_node_with_parent`: the node goes in as before, a plain row (its link
+    /// follows through the edge push), and for the next `CHILD_INSERT_RECHECK` the
+    /// function is not asked for again; after it, it is.
+    #[tokio::test]
+    async fn without_the_function_a_child_goes_in_as_before_and_the_function_is_asked_again_later()
+    {
+        use crate::push::supabase::LocalParent;
+
+        let script: Arc<crate::push::test_server::Script> = Arc::new(|_, path| {
+            match path {
+            "/rest/v1/rpc/insert_node_with_parent" => (
+                404,
+                r#"{"code":"PGRST202","details":null,"hint":null,"message":"Could not find the function tenant_test.insert_node_with_parent"}"#
+                    .to_string(),
+            ),
+            "/rest/v1/nodes" => (201, String::new()),
+            _ => (500, format!("unexpected request: {path}")),
+        }
+        });
+        let (writer, seen, _) = child_writer(script).await;
+        let parent = LocalParent::Under("p".into());
+        let node =
+            |id: &str| json!({ "id": id, "node_type": "text", "content": "x", "version": 1 });
+
+        for id in ["n1", "n2"] {
+            let out = writer
+                .insert_new_node("jwt", &node(id), "", 1, &parent, None)
+                .await
+                .unwrap();
+            assert!(
+                matches!(out, InsertNodeOutcome::Inserted { .. }),
+                "{id}: {out:?}"
+            );
+        }
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![
+                "/rest/v1/rpc/insert_node_with_parent".to_string(),
+                "/rest/v1/nodes".to_string(),
+                "/rest/v1/nodes".to_string(),
+            ],
+            "asked once, then plain rows while the answer holds"
+        );
+
+        // The answer has aged past the recheck: the function is asked for again.
+        *writer.child_insert_absent_at.lock().unwrap() =
+            Some(std::time::Instant::now() - CHILD_INSERT_RECHECK);
+        writer
+            .insert_new_node("jwt", &node("n3"), "", 1, &parent, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            seen.lock().unwrap()[3..],
+            [
+                "/rest/v1/rpc/insert_node_with_parent".to_string(),
+                "/rest/v1/nodes".to_string(),
+            ]
+        );
+    }
+
+    /// The cloud's answers name the parent (a refusal's message, a foreign-key's details).
+    /// A parent id that happens to contain `42883` (the undefined-function SQLSTATE) or
+    /// `PGRST202` must not read as "the function is missing": a refused child stays
+    /// refused and a child whose parent is missing waits, neither one sent as a plain row.
+    #[tokio::test]
+    async fn an_id_that_looks_like_a_missing_function_code_does_not_trigger_the_fallback() {
+        use crate::push::supabase::LocalParent;
+
+        let parent = "0f342883-1111-4111-8111-1111PGRST202";
+        let refusal = format!(
+            r#"{{"code":"42501","details":null,"hint":"access_refused","message":"not authorized to add a node under {parent}"}}"#
+        );
+        let missing_parent = format!(
+            r#"{{"code":"23503","details":"Key (in_node)=({parent}) is not present in table \"nodes\".","hint":null,"message":"insert or update on table \"relationships\" violates foreign key constraint \"relationships_in_node_fkey\""}}"#
+        );
+        let node = json!({ "id": "n1", "node_type": "text", "content": "x", "version": 1 });
+
+        for (status, body) in [(403u16, refusal), (409u16, missing_parent)] {
+            let answer = body.clone();
+            let script: Arc<crate::push::test_server::Script> =
+                Arc::new(move |_, path| match path {
+                    "/rest/v1/rpc/insert_node_with_parent" => (status, answer.clone()),
+                    _ => (201, String::new()),
+                });
+            let (writer, seen, _) = child_writer(script).await;
+
+            let out = writer
+                .insert_new_node(
+                    "jwt",
+                    &node,
+                    "",
+                    1,
+                    &LocalParent::Under(parent.into()),
+                    None,
+                )
+                .await;
+
+            match status {
+                403 => assert!(
+                    matches!(out, Ok(InsertNodeOutcome::RlsRejected)),
+                    "a refusal stays a refusal: {out:?}"
+                ),
+                _ => assert!(
+                    out.as_ref()
+                        .err()
+                        .is_some_and(|e| e.downcast_ref::<ParentNotInCloud>().is_some()),
+                    "a missing parent waits: {out:?}"
+                ),
+            }
+            assert_eq!(
+                *seen.lock().unwrap(),
+                vec!["/rest/v1/rpc/insert_node_with_parent".to_string()],
+                "nothing is sent as a plain row ({status})"
+            );
+            assert!(
+                !writer.child_insert_absent(),
+                "no fallback is cached ({status})"
+            );
+        }
+    }
+
+    #[test]
+    fn a_missing_function_is_told_apart_from_other_failures() {
+        assert!(is_function_absent(404, r#"{"code":"PGRST202"}"#));
+        assert!(is_function_absent(404, r#"{"code":"42883"}"#));
+        assert!(!is_function_absent(404, r#"{"code":"PGRST106"}"#));
+        assert!(!is_function_absent(409, r#"{"code":"23503"}"#));
+        assert!(!is_function_absent(200, r#""PGRST202""#));
+        assert!(!is_function_absent(
+            403,
+            r#"{"code":"42501","message":"not authorized to add a node under 0f342883-PGRST202"}"#
+        ));
+        assert!(
+            !is_function_absent(404, "PGRST202 42883"),
+            "not JSON: no code to read"
+        );
     }
 
     /// A contact (an unregistered person node a member created) goes in as a plain
@@ -4092,7 +4526,7 @@ mod tests {
                 Arc::new(EchoGuard::new()),
             );
             let out = writer
-                .insert_new_node("jwt", &node, "c-own", 1, &parent)
+                .insert_new_node("jwt", &node, "c-own", 1, &parent, None)
                 .await
                 .unwrap();
             assert!(
@@ -4118,7 +4552,7 @@ mod tests {
             Arc::new(EchoGuard::new()),
         );
         let out = writer
-            .insert_new_node("jwt", &node, "c-own", 1, &LocalParent::Root)
+            .insert_new_node("jwt", &node, "c-own", 1, &LocalParent::Root, None)
             .await
             .unwrap();
         assert!(matches!(out, InsertNodeOutcome::AlreadyPresent), "{out:?}");
@@ -4141,7 +4575,7 @@ mod tests {
             Arc::new(EchoGuard::new()),
         );
         let out = writer
-            .insert_new_node("jwt", &node, "c-own", 1, &LocalParent::Root)
+            .insert_new_node("jwt", &node, "c-own", 1, &LocalParent::Root, None)
             .await
             .unwrap();
         assert!(matches!(out, InsertNodeOutcome::RlsRejected), "{out:?}");
@@ -4156,7 +4590,7 @@ mod tests {
 
         let script: Arc<test_server::Script> = Arc::new(|_, path| {
             match path {
-            "/rest/v1/nodes" => (
+            "/rest/v1/rpc/insert_node_with_parent" => (
                 409,
                 r#"{"code":"23505","message":"duplicate key value violates unique constraint \"nodes_pkey\""}"#.to_string(),
             ),
@@ -4174,12 +4608,22 @@ mod tests {
         let node = json!({ "id": "n1", "node_type": "text", "content": "x", "version": 1 });
 
         let out = writer
-            .insert_new_node("jwt", &node, "c-own", 1, &LocalParent::Under("p".into()))
+            .insert_new_node(
+                "jwt",
+                &node,
+                "c-own",
+                1,
+                &LocalParent::Under("p".into()),
+                None,
+            )
             .await
             .unwrap();
 
         assert!(matches!(out, InsertNodeOutcome::AlreadyPresent), "{out:?}");
-        assert_eq!(*seen.lock().unwrap(), vec!["/rest/v1/nodes".to_string()]);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec!["/rest/v1/rpc/insert_node_with_parent".to_string()]
+        );
     }
 
     /// A collection is named only when it is non-empty and not the retired default id.
@@ -4679,7 +5123,7 @@ mod tests {
 
         let node = json!({ "id": "n-1", "node_type": "text", "content": "x", "version": 1 });
         let out = writer
-            .insert_new_node("jwt", &node, "c-1", 1, &LocalParent::Root)
+            .insert_new_node("jwt", &node, "c-1", 1, &LocalParent::Root, None)
             .await
             .unwrap();
         assert!(matches!(out, InsertNodeOutcome::AlreadyPresent), "{out:?}");
@@ -5535,7 +5979,7 @@ mod tests {
 
         let row = json!({"id": seeded, "node_type": "person", "content": "x", "version": 1});
         let e = writer
-            .insert_new_node("jwt", &row, "c-1", 1, &LocalParent::Root)
+            .insert_new_node("jwt", &row, "c-1", 1, &LocalParent::Root, None)
             .await
             .unwrap_err();
         assert!(e.downcast_ref::<BuiltInWithheld>().is_some(), "{e:#}");
@@ -5543,7 +5987,7 @@ mod tests {
 
         let row = json!({"id": own, "node_type": "person", "content": "x", "version": 1});
         writer
-            .insert_new_node("jwt", &row, "c-1", 1, &LocalParent::Root)
+            .insert_new_node("jwt", &row, "c-1", 1, &LocalParent::Root, None)
             .await
             .expect("an ordinary contact is sent");
         assert_eq!(requests.lock().unwrap().len(), 1);
@@ -5572,7 +6016,7 @@ mod tests {
         .with_chat_gate(gate);
         let row = json!({"id": "p-1", "node_type": "person", "content": "x", "version": 1});
         let e = writer
-            .insert_new_node("jwt", &row, "c-1", 1, &LocalParent::Root)
+            .insert_new_node("jwt", &row, "c-1", 1, &LocalParent::Root, None)
             .await
             .unwrap_err();
         assert!(is_withheld(&e), "{e:#}");
@@ -5819,14 +6263,14 @@ mod tests {
                 (
                     "insert_new_node",
                     writer
-                        .insert_new_node("jwt", &row, "c", 1, &LocalParent::Root)
+                        .insert_new_node("jwt", &row, "c", 1, &LocalParent::Root, None)
                         .await
                         .map(|_| ()),
                 ),
                 (
                     "insert_new_node (person)",
                     writer
-                        .insert_new_node("jwt", &person, "c", 1, &LocalParent::Root)
+                        .insert_new_node("jwt", &person, "c", 1, &LocalParent::Root, None)
                         .await
                         .map(|_| ()),
                 ),

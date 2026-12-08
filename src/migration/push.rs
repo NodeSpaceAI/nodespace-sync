@@ -99,7 +99,9 @@ pub fn first_refusal_report(id: &str) -> bool {
 }
 
 /// Push one node: a root via the atomic node+`member_of` insert into `collection`, a
-/// node under a parent as a plain row.
+/// node under a parent with its `has_child` link in one insert (a parent not in the
+/// workspace yet is a [`crate::push::postgrest::ParentNotInCloud`] error: nothing is
+/// sent, and the sweep offers the node again once the parent has landed).
 ///
 /// A `23505` duplicate-PK means a row with this id is already in cloud — reported
 /// as `AlreadyPresent` (never as a push), so a re-run after a partial push is
@@ -122,13 +124,16 @@ pub async fn push_node(
         return Ok(NodePushOutcome::AlreadyPresent);
     }
     // Only a root is filed into `collection` (ADR-059 section 2); a node under a
-    // parent is inserted without a membership edge and nests through its has_child
-    // edge, pushed afterwards. A failed parent lookup is an error, retried later.
+    // parent takes no membership edge and goes in with its has_child edge. A failed
+    // parent lookup is an error, retried later.
     let parent = LocalParent::from_lookup(ns.get_parent(&node.id).await.map(|p| p.map(|n| n.id)));
     // The collection the note is filed into on this device, so the insert files it in the
     // same transaction: sent unfiled and filed by a later write, a note of a restricted
     // collection is readable by an excluded member in between.
     let landing = crate::push::resolve_landing_collection(ns, &node.id, collection).await?;
+    // A node under a parent goes in with its parent link (the sibling order stored here),
+    // so it is never in the workspace without it.
+    let order = crate::push::local_parent_order(ns, &parent, &node.id).await;
     match writer
         .insert_new_node(
             jwt,
@@ -136,6 +141,7 @@ pub async fn push_node(
             landing.as_deref().unwrap_or_default(),
             node.version,
             &parent,
+            order,
         )
         .await
     {
@@ -1946,6 +1952,74 @@ mod tests {
             1,
             "no second, unfiled attempt"
         );
+    }
+
+    /// The sweep sends a note that sits under a parent together with its parent link, in
+    /// one request, with the sibling order stored on this device: never a plain row that
+    /// gets its parent in a later write.
+    #[tokio::test]
+    async fn the_sweep_sends_a_child_with_its_parent_link_in_one_request() {
+        use crate::push::postgrest::PostgrestConfig;
+        use crate::push::test_server;
+        use nodespace_core::{CreateNodeParams, InsertPositionOwned, SqliteStore};
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Arc::new(SqliteStore::new(dir.path().join("db")).await.unwrap());
+        let ns = NodeService::new(&mut store).await.unwrap();
+        let child = |content: &str, parent: Option<String>| CreateNodeParams {
+            id: None,
+            node_type: "text".into(),
+            content: content.into(),
+            parent_id: parent,
+            position: InsertPositionOwned::End,
+            properties: json!({}),
+            lifecycle_status: None,
+        };
+        let parent = ns
+            .create_node_with_parent(child("parent", None))
+            .await
+            .unwrap();
+        ns.create_node_with_parent(child("first", Some(parent.clone())))
+            .await
+            .unwrap();
+        let id = ns
+            .create_node_with_parent(child("second", Some(parent.clone())))
+            .await
+            .unwrap();
+        let order = ns
+            .store()
+            .get_relationship_record(&parent, &id, "has_child")
+            .await
+            .unwrap()
+            .and_then(|r| r.properties.get("order").and_then(Value::as_f64))
+            .expect("core stores an order on the link");
+        let node = ns.get_node(&id).await.unwrap().unwrap();
+
+        let script: Arc<test_server::Script> = Arc::new(|_, path| match path {
+            "/rest/v1/rpc/insert_node_with_parent" => (200, String::new()),
+            _ => (500, format!("unexpected request: {path}")),
+        });
+        let (base, seen, requests) = test_server::spawn_recording(script).await;
+        let writer = PostgrestWriter::new(
+            PostgrestConfig::new(base, "anon", "tenant_test").with_typed_wire(
+                crate::typed_wire::TypedWire::with_level(crate::typed_wire::REQUIRED_LEVEL),
+            ),
+            Arc::new(crate::echo::EchoGuard::new()),
+        );
+
+        let out = push_node(&ns, &writer, "jwt", &node, "").await.unwrap();
+
+        assert!(matches!(out, NodePushOutcome::Pushed), "{out:?}");
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec!["/rest/v1/rpc/insert_node_with_parent".to_string()]
+        );
+        let body: Value = serde_json::from_str(&requests.lock().unwrap()[0].body).unwrap();
+        assert_eq!(body["p_node"]["id"], json!(id));
+        assert_eq!(body["p_parent_id"], json!(parent));
+        assert_eq!(body["p_edge_id"], json!(edge_id(&parent, &id, "has_child")));
+        assert_eq!(body["p_edge_properties"]["order"], json!(order));
     }
 
     #[test]

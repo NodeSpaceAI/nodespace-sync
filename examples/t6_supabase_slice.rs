@@ -224,6 +224,7 @@ async fn spawn_device(
                 version: node.version,
                 local_modified_at: node.modified_at,
                 local_parent_id,
+                local_parent_order: None,
                 local_parent_edge_modified_at: None,
             }))
         }

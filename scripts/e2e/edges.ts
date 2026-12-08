@@ -9,7 +9,9 @@
 //   cx notes (and child notes) created in the restricted collection after M was excluded never reach M, and no edge row naming one is
 //      readable as M: the daemon files a new root in the one insert that creates it (a first push names the collection the note is filed in)
 //   cxs the same for notes created while O is cut off, which the connect-time sweep pushes when it is back
-//   cxc child notes under a note of the restricted collection: CURRENT BEHAVIOUR, they still reach M (plain row, then a separate parent edge); needs a cloud change
+//   cxc child notes O writes under a note of the restricted collection never reach M: the daemon sends a child and its parent link in one insert
+//       (the cloud's insert_node_with_parent); sent as a plain row and linked by a second write, M received them in between
+//   cxcs the same through the sweep: a new note in the restricted collection with children and grandchildren, made while O is cut off
 //   d  an edge M pushes into / onto a restricted collection it is no longer a member of is refused and the refusal is shown
 // Exit code: 0 all steps PASS, 1 any FAIL, 3 no FAIL but a BLOCKED step. E2E_ONLY=0,1,2,a runs only the listed steps
 // (0 to 2 are the setup); E2E_STOP_AFTER=<id> stops after one.
@@ -176,20 +178,48 @@ await step("cxs", "notes O creates in the restricted collection while it is cut 
   return `none of ${N} notes pushed after the cut reached M; the control note arrived`;
 });
 
-// A child note is a plain row plus a separate has_child edge: until the edge lands nothing restricts the row, so M can receive it.
-// CURRENT BEHAVIOUR, a gap that needs a cloud change (an atomic child insert); this step fails the day none arrives: flip it then.
-await step("cxc", "child notes O writes under a note of the restricted collection after M was excluded: CURRENT BEHAVIOUR, they reach M in the moment between the plain row and its parent edge (flip to 'none arrives' with an atomic child insert in the cloud)", "cloud", async () => {
+// A child note goes in with its parent link in one insert (the cloud's insert_node_with_parent), so nothing ever shows M the row without the
+// restricted note above it. Sent as a plain row and linked by a second write, M received it in between (3 of 3 before the change).
+const parentEdges = async (xs: string[]) => Number((await q(`select count(*)::int n from ${SCHEMA}.relationships where relationship_type = 'has_child' and out_node in (${list(xs)})`))[0].n);
+const childOf = async (d: Daemon, content: string, parentId: string) => (await d.client.call("node", "CreateNode", { nodeType: "text", content, parentId })).nodeId as string;
+async function neverReachedM(ids: string[], what: string) {
+  const control = await create(dO, "text", `control after the ${what}: unfiled, open to everyone`);
+  await until("M receives the control note (sync is alive)", async () => has(dM, control), 90000);
+  await sleep(20000);
+  const arrived = (await Promise.all(ids.map((i) => has(dM, i)))).filter(Boolean).length;
+  const readable = (await Promise.all(ids.map((i) => mCanRead(i)))).filter(Boolean).length;
+  const edgesSeen = await edgesNaming(ids);
+  if (readable || edgesSeen) throw new Error(`the cloud shows M ${readable} of the ${what} and ${edgesSeen} edge rows naming them`);
+  if (arrived) throw new Error(`${arrived} of ${ids.length} ${what} reached M, which the collection excludes`);
+  return `none of ${ids.length} ${what} reached M; M's session reads none of them and no edge row naming one; the control note arrived`;
+}
+await step("cxc", "child notes O writes under a note of the restricted collection after M was excluded never reach M (each goes in with its parent link, in one insert)", "sync", async () => {
   if (!rootIds.length) throw new Blocked("step cx did not create the restricted notes", "sync");
   const kids: string[] = [];
-  for (let i = 0; i < 3; i++) kids.push((await dO.client.call("node", "CreateNode", { nodeType: "text", content: `child of a restricted note ${i}`, parentId: rootIds[i] })).nodeId as string);
-  await until("every parent edge in the cloud", async () => Number((await q(`select count(*)::int n from ${SCHEMA}.relationships where relationship_type = 'has_child' and out_node in (${list(kids)})`))[0].n) === kids.length, 60000);
-  await sleep(20000);
-  const arrived = (await Promise.all(kids.map((i) => has(dM, i)))).filter(Boolean).length;
-  const readable = (await Promise.all(kids.map((i) => mCanRead(i)))).filter(Boolean).length;
-  const edgesSeen = await edgesNaming(kids);
-  if (readable || edgesSeen) throw new Error(`once filed, the cloud still shows M ${readable} child notes and ${edgesSeen} edge rows`);
-  if (arrived === 0) throw new Error("no child note reached M: the gap is closed, so flip this step to assert that none arrives");
-  return `${arrived} of ${kids.length} child notes reached M before their parent edge landed (once it landed, M's session reads none of them and none of their edge rows)`;
+  for (let i = 0; i < 3; i++) kids.push(await childOf(dO, `child of a restricted note ${i}`, rootIds[i]));
+  for (let i = 0; i < 2; i++) kids.push(await childOf(dO, `grandchild of a restricted note ${i}`, kids[0]));
+  await until("every child and its parent link in the cloud", async () => (await parentEdges(kids)) === kids.length, 60000);
+  return neverReachedM(kids, "child notes");
+});
+
+// The same, through the sweep: while O is cut off it creates a note in the restricted collection and a small tree under it; the connect-time
+// sweep pushes the parent and its children together (a child waits for its parent within the sweep, it is never sent alone).
+await step("cxcs", "a note and its children and grandchildren O creates in the restricted collection while it is cut off, pushed by the sweep when it is back, never reach M", "sync", async () => {
+  if (!coll) throw new Blocked("step c did not set up the restricted collection", "sync");
+  const tree: string[] = [];
+  let top = "";
+  await partition("o", true);
+  try {
+    await sleep(5000);
+    top = await create(dO, "text", "made while cut off, in the restricted collection, with children", coll);
+    for (let i = 0; i < 3; i++) tree.push(await childOf(dO, `child made while cut off ${i}`, top));
+    for (let i = 0; i < 2; i++) tree.push(await childOf(dO, `grandchild made while cut off ${i}`, tree[i]));
+    tree.push(await childOf(dO, "child of an earlier restricted note, made while cut off", rootIds[3] ?? rootIds[0]));
+    await sleep(5000);
+    if ((await Promise.all([top, ...tree].map((i) => inCloud(i)))).some(Boolean)) throw new Error("a note reached the cloud while O was cut off (the cut did not hold)");
+  } finally { await partition("o", false); }
+  await until("every note and parent link in the cloud", async () => (await inCloud(top)) && (await parentEdges(tree)) === tree.length, 150000, 1000);
+  return neverReachedM([top, ...tree], "notes pushed by the sweep");
 });
 
 await step("d", "M's edge into the restricted collection and M's edge to a note inside it are refused by the cloud and the refusal is shown on M", "cloud+sync", async () => {
