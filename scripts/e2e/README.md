@@ -59,9 +59,13 @@ variable that is mandatory. `E2E_PORT_BASE` (default 55300-55305) is needed only
   readable by every member in between and M received it.
 - `cxs`: the same through the sweep: O is cut off (`/__e2e/partition`), creates notes in the restricted collection, and the connect-time
   sweep pushes them when it is back. None reaches M. Fails on a build whose sweep sends the note unfiled.
-- `cxc`: child notes written under such a note. Current behaviour, a gap: a child goes in as a plain row and its parent edge is a second
-  write, so M receives it in between (the edge and the row are hidden from M once the edge is there). Closing it needs an atomic
-  child insert in the cloud; the step fails the day none arrives, to be flipped.
+- `cxc`: child notes (and a grandchild) written under such a note. None reaches M, and M's session reads no row or edge naming one. The daemon
+  sends a child and its parent link in one insert (the cloud's `insert_node_with_parent`, cloud migration 47); sent as a plain row and
+  linked by a second write, M received it in between (3 of 3), and the step fails on such a build or against a cloud without the migration
+  (the daemon then falls back to the two writes).
+- `cxcs`: the same through the sweep: while O is cut off it creates a note in the restricted collection with children and grandchildren
+  (and a child of an earlier restricted note); the connect-time sweep sends each child only with its parent link, after its parent. None
+  reaches M.
 - `d`: M's typed edge to a note inside the restricted collection is refused by the cloud, the refusal is shown on M's status text, and it
   is not retried more than once; M's own filing into the collection is accepted by the device and is not in the cloud (see below).
 

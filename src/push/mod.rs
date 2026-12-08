@@ -83,6 +83,31 @@ pub async fn resolve_landing_collection(
     Ok(landing_collection(configured, filed))
 }
 
+/// The sibling `order` stored on this device for the `has_child` link from `parent` to
+/// `child`: what a first push of the child sends with the link that goes in with it.
+/// `None` for a root, an unknown parent, a link without an order or a failed read (the
+/// link is then sent without one, and the edge push writes the order afterwards).
+pub async fn local_parent_order(
+    ns: &nodespace_core::NodeService,
+    parent: &supabase::LocalParent,
+    child: &str,
+) -> Option<f64> {
+    let supabase::LocalParent::Under(parent) = parent else {
+        return None;
+    };
+    ns.store()
+        .get_relationship_record(parent, child, "has_child")
+        .await
+        .ok()
+        .flatten()
+        .and_then(|record| {
+            record
+                .properties
+                .get("order")
+                .and_then(serde_json::Value::as_f64)
+        })
+}
+
 pub use postgrest::{InsertNodeOutcome, PostgrestConfig, PostgrestWriter, WriteOutcome};
 pub use supabase::{PushNode, SupabasePushConsumer};
 

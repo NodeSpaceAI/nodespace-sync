@@ -27,7 +27,7 @@ use nodespace_sync::migration::push::{
 use nodespace_sync::pull::membership::TerminalState;
 use nodespace_sync::pull::realtime::RealtimeConfig;
 use nodespace_sync::push::postgrest::{
-    CheckViolation, FkViolation, PostgrestConfig, PostgrestWriter, WriteOutcome,
+    CheckViolation, FkViolation, ParentNotInCloud, PostgrestConfig, PostgrestWriter, WriteOutcome,
 };
 use nodespace_sync::push::supabase::{
     deliver_typed_edge, deliver_typed_removal, settle_structure_outcome, LocalParent, PushNode,
@@ -2684,7 +2684,8 @@ impl PushSweepContext {
     /// Push the `has_child` link of every node whose parent link the cloud lacks.
     ///
     /// Core's bulk paths (`nodespace import`) emit one `NodeCreated` per node and no
-    /// `RelationshipCreated`, and the live push of a child is a plain row insert: the
+    /// `RelationshipCreated`; a child pushed while the workspace had no
+    /// `insert_node_with_parent` (or before it existed) went in as a plain row: the
     /// node lands and is marked synced, and nothing ever sends its link. The passes
     /// that do send links only cover nodes they push themselves in the same pass, so a
     /// node already marked synced never gets one — the workspace shows the imported
@@ -3193,39 +3194,50 @@ impl PushSweepContext {
             unsynced.retain(|id| !settled_here.contains(id));
         }
 
-        let present: Vec<(&String, &nodespace_core::Node)> = unsynced
+        // A node under a parent goes in with its parent link, so it cannot land before its
+        // parent: one pushed in the same page as its parent (the pushes of a page run at
+        // once) can find the parent missing. Those are pushed again in a further round,
+        // as long as the round before landed something; a round that lands nothing leaves
+        // the rest to the next sweep (their parents are not here to push).
+        let mut round: Vec<(&String, &nodespace_core::Node)> = unsynced
             .iter()
             .filter_map(|id| by_id.get(id).map(|n| (id, n)))
             .collect();
-        for page in present.chunks(PUSH_PAGE_SIZE) {
-            if cancel.is_cancelled() {
-                return Ok(false);
-            }
-            // Own the shared handles (cheap Arc-backed writer clone, owned jwt /
-            // collection) and `move` them into the mapping closure so it captures
-            // nothing borrowed from `self` — each task then clones its own copies, so
-            // nothing is borrowed across `buffer_unordered`.
-            let writer = self.writer.clone();
-            let collection = self.collection.clone();
-            let jwt_owned = jwt.to_string();
-            let ns_owned = self.node_service.clone();
-            // Materialise owned (id, node) pairs before streaming so the stream carries
-            // no borrowed lifetimes (avoids a higher-ranked-lifetime inference failure).
-            let owned: Vec<(String, nodespace_core::Node)> = page
-                .iter()
-                .map(|(id, n)| ((*id).clone(), (*n).clone()))
-                .collect();
-            let outcomes: Vec<(String, anyhow::Result<NodePushOutcome>)> =
-                futures::stream::iter(owned)
-                    .map(move |(id, node)| {
-                        let writer = writer.clone();
-                        let collection = collection.clone();
-                        let jwt = jwt_owned.clone();
-                        let ns = ns_owned.clone();
-                        async move {
-                            let outcome =
-                                match super::apply::ensure_local_only_chain(&ns, &node.node_type)
-                                    .await
+        loop {
+            let mut waiting_for_parent: Vec<(&String, &nodespace_core::Node)> = Vec::new();
+            let mut awaited_parents: HashSet<String> = HashSet::new();
+            let landed_before = landed.len();
+            for page in round.chunks(PUSH_PAGE_SIZE) {
+                if cancel.is_cancelled() {
+                    return Ok(false);
+                }
+                // Own the shared handles (cheap Arc-backed writer clone, owned jwt /
+                // collection) and `move` them into the mapping closure so it captures
+                // nothing borrowed from `self` — each task then clones its own copies, so
+                // nothing is borrowed across `buffer_unordered`.
+                let writer = self.writer.clone();
+                let collection = self.collection.clone();
+                let jwt_owned = jwt.to_string();
+                let ns_owned = self.node_service.clone();
+                // Materialise owned (id, node) pairs before streaming so the stream carries
+                // no borrowed lifetimes (avoids a higher-ranked-lifetime inference failure).
+                let owned: Vec<(String, nodespace_core::Node)> = page
+                    .iter()
+                    .map(|(id, n)| ((*id).clone(), (*n).clone()))
+                    .collect();
+                let outcomes: Vec<(String, anyhow::Result<NodePushOutcome>)> =
+                    futures::stream::iter(owned)
+                        .map(move |(id, node)| {
+                            let writer = writer.clone();
+                            let collection = collection.clone();
+                            let jwt = jwt_owned.clone();
+                            let ns = ns_owned.clone();
+                            async move {
+                                let outcome = match super::apply::ensure_local_only_chain(
+                                    &ns,
+                                    &node.node_type,
+                                )
+                                .await
                                 {
                                     Ok(()) => {
                                         push_node(&ns, &writer, &jwt, &node, &collection).await
@@ -3234,98 +3246,131 @@ impl PushSweepContext {
                                         Err(anyhow!("localOnly chain of {}: {e}", node.node_type))
                                     }
                                 };
-                            (id, outcome)
+                                (id, outcome)
+                            }
+                        })
+                        .buffer_unordered(PUSH_CONCURRENCY)
+                        .collect()
+                        .await;
+                for (id, res) in outcomes {
+                    match res {
+                        Ok(NodePushOutcome::Pushed) => {
+                            pushed += 1;
+                            if let Some(c) = &self.conflicts {
+                                c.rls_insert_cleared(&id).await;
+                            }
+                            if let Some(&v) = local_versions.get(&id) {
+                                synced.push((id.clone(), v, v, v));
+                            }
+                            landed.push(id.clone());
                         }
-                    })
-                    .buffer_unordered(PUSH_CONCURRENCY)
-                    .collect()
-                    .await;
-            for (id, res) in outcomes {
-                match res {
-                    Ok(NodePushOutcome::Pushed) => {
-                        pushed += 1;
-                        if let Some(c) = &self.conflicts {
-                            c.rls_insert_cleared(&id).await;
+                        // The row was already in cloud and this insert wrote NOTHING to
+                        // it (23505). The node is present — so its edges still sweep —
+                        // but whether the local content or the cloud content wins is
+                        // undecided, so it is NOT marked synced here. Reconciled below.
+                        Ok(NodePushOutcome::AlreadyPresent) => {
+                            already_present += 1;
+                            landed.push(id.clone());
+                            to_reconcile.push(id.clone());
                         }
-                        if let Some(&v) = local_versions.get(&id) {
-                            synced.push((id.clone(), v, v, v));
+                        // RLS rejected the insert — the node did NOT land. Leave it
+                        // unsynced (NOT poisoned) so a later sweep retries if access is
+                        // granted mid-session (the shared-workspace flow: an admin adds
+                        // this user to a collection). Only the genuinely-permanent CHECK
+                        // constraint below is poisoned.
+                        Ok(NodePushOutcome::RlsRejected) => {
+                            rls_rejected += 1;
+                            // The database refused this INSERT: drop the local node like
+                            // a lost-access subtree and journal it with cause `rls`
+                            // (ADR-096 §7). An inactive identity short-circuits inside.
+                            //
+                            // Only on a REPEATED refusal, at least the membership poll
+                            // later: a first one can be membership that has not propagated
+                            // yet (an admin just added this person) or a child inserted
+                            // ahead of its collection. The node stays unsynced and a later
+                            // sweep retries it. The guard is shared with the live push.
+                            //
+                            // Never a person node: it is the identity (the owner's seeded
+                            // person, ADR-037) and is not content the database can refuse.
+                            let is_person = by_id.get(&id).is_some_and(|n| {
+                                nodespace_sync::node_kinds::is_person(&n.node_type)
+                            });
+                            let repeated = match &self.conflicts {
+                                Some(c) if !is_person => c.rls_insert_may_drop(&id).await,
+                                _ => false,
+                            };
+                            if let (true, Some(conflicts), Some(node)) =
+                                (repeated, &self.conflicts, by_id.get(&id))
+                            {
+                                let edit = SupersededEdit::new(id.clone(), ConflictCause::Rls)
+                                    .losing(
+                                        Some(node.content.clone()),
+                                        Some(node.properties.clone()),
+                                        Some(node.modified_at),
+                                    );
+                                conflicts
+                                    .resolve_at_stamped(
+                                        edit,
+                                        LocalAction::DropLocal,
+                                        Some(node.version),
+                                        Some(node.created_at),
+                                    )
+                                    .await;
+                            }
                         }
-                        landed.push(id.clone());
-                    }
-                    // The row was already in cloud and this insert wrote NOTHING to
-                    // it (23505). The node is present — so its edges still sweep —
-                    // but whether the local content or the cloud content wins is
-                    // undecided, so it is NOT marked synced here. Reconciled below.
-                    Ok(NodePushOutcome::AlreadyPresent) => {
-                        already_present += 1;
-                        landed.push(id.clone());
-                        to_reconcile.push(id.clone());
-                    }
-                    // RLS rejected the insert — the node did NOT land. Leave it
-                    // unsynced (NOT poisoned) so a later sweep retries if access is
-                    // granted mid-session (the shared-workspace flow: an admin adds
-                    // this user to a collection). Only the genuinely-permanent CHECK
-                    // constraint below is poisoned.
-                    Ok(NodePushOutcome::RlsRejected) => {
-                        rls_rejected += 1;
-                        // The database refused this INSERT: drop the local node like
-                        // a lost-access subtree and journal it with cause `rls`
-                        // (ADR-096 §7). An inactive identity short-circuits inside.
-                        //
-                        // Only on a REPEATED refusal, at least the membership poll
-                        // later: a first one can be membership that has not propagated
-                        // yet (an admin just added this person) or a child inserted
-                        // ahead of its collection. The node stays unsynced and a later
-                        // sweep retries it. The guard is shared with the live push.
-                        //
-                        // Never a person node: it is the identity (the owner's seeded
-                        // person, ADR-037) and is not content the database can refuse.
-                        let is_person = by_id
-                            .get(&id)
-                            .is_some_and(|n| nodespace_sync::node_kinds::is_person(&n.node_type));
-                        let repeated = match &self.conflicts {
-                            Some(c) if !is_person => c.rls_insert_may_drop(&id).await,
-                            _ => false,
-                        };
-                        if let (true, Some(conflicts), Some(node)) =
-                            (repeated, &self.conflicts, by_id.get(&id))
-                        {
-                            let edit = SupersededEdit::new(id.clone(), ConflictCause::Rls).losing(
-                                Some(node.content.clone()),
-                                Some(node.properties.clone()),
-                                Some(node.modified_at),
-                            );
-                            conflicts
-                                .resolve_at_stamped(
-                                    edit,
-                                    LocalAction::DropLocal,
-                                    Some(node.version),
-                                    Some(node.created_at),
-                                )
-                                .await;
+                        // Its parent is not in the workspace yet (pushed in this same page, or
+                        // earlier in this round): offered again in the next round.
+                        Err(e) if e.downcast_ref::<ParentNotInCloud>().is_some() => {
+                            debug!(node = %id, error = %e, "unsynced push sweep: waits for its parent");
+                            if let Some(waiting) = e.downcast_ref::<ParentNotInCloud>() {
+                                awaited_parents.insert(waiting.parent.clone());
+                            }
+                            if let Some(pair) = by_id.get_key_value(&id) {
+                                waiting_for_parent.push(pair);
+                            }
                         }
-                    }
-                    Err(e) if is_permanent_push_rejection(&e) => {
-                        warn!(node = %id, error = %e, "unsynced push sweep: permanent rejection — poisoned for this session");
-                        newly_poisoned
-                            .push((id.clone(), local_versions.get(&id).copied().unwrap_or(0)));
-                    }
-                    Err(e) => {
-                        retry = true;
-                        if !super::note_if_jwt_expired(&self.sync_state, &format!("{e:#}")).await {
-                            warn!(node = %id, error = %e, "unsynced push sweep: node push errored — retry next sweep");
+                        Err(e) if is_permanent_push_rejection(&e) => {
+                            warn!(node = %id, error = %e, "unsynced push sweep: permanent rejection — poisoned for this session");
+                            newly_poisoned
+                                .push((id.clone(), local_versions.get(&id).copied().unwrap_or(0)));
+                        }
+                        Err(e) => {
+                            retry = true;
+                            if !super::note_if_jwt_expired(&self.sync_state, &format!("{e:#}"))
+                                .await
+                            {
+                                warn!(node = %id, error = %e, "unsynced push sweep: node push errored — retry next sweep");
+                            }
                         }
                     }
                 }
+                // Persist this page's marks before looking at the cancellation flag
+                // again. Holding them to the end of the sweep meant a cancellation threw
+                // away the record of writes that had ALREADY landed in the cloud — and
+                // the next sweep would then re-probe those rows against a stale base,
+                // read this device's own write as a foreign edit, and file the user's
+                // current text as superseded.
+                self.record_synced(&mut synced, &mut newly_poisoned, &by_id)
+                    .await;
             }
-            // Persist this page's marks before looking at the cancellation flag
-            // again. Holding them to the end of the sweep meant a cancellation threw
-            // away the record of writes that had ALREADY landed in the cloud — and
-            // the next sweep would then re-probe those rows against a stale base,
-            // read this device's own write as a foreign edit, and file the user's
-            // current text as superseded.
-            self.record_synced(&mut synced, &mut newly_poisoned, &by_id)
-                .await;
+            if waiting_for_parent.is_empty() {
+                break;
+            }
+            if landed.len() == landed_before {
+                // A parent the cloud permanently refused will not land on a retry, so a
+                // child waiting only on such parents does not keep the retry timer
+                // running (it is offered again with the next sweep, like the parent).
+                let poisoned = self.poisoned.lock().await;
+                if awaited_parents.iter().any(|p| !poisoned.contains_key(p)) {
+                    retry = true;
+                }
+                warn!(
+                    count = waiting_for_parent.len(),
+                    "unsynced push sweep: notes wait for a parent that is not in the workspace — retry next sweep"
+                );
+                break;
+            }
+            round = waiting_for_parent;
         }
 
         // Reconcile every node the cloud already held. Empty on a first sync into a
@@ -6225,6 +6270,10 @@ fn build_fetch(
             // The parent edge's own time, the evidence of which side's move is newer
             // (the node's time also moves with every text edit). A failed read is
             // "no evidence", never a guess.
+            // The order of the link to the parent, sent with the link when the node goes in
+            // under its parent (a first push carries both in one write).
+            let local_parent_order =
+                nodespace_sync::push::local_parent_order(&ns, &local_parent_id, &node_id).await;
             let local_parent_edge_modified_at =
                 nodespace_sync::push::supabase::local_parent_edge_time(
                     &ns,
@@ -6241,6 +6290,7 @@ fn build_fetch(
                 version: node.version,
                 local_modified_at: node.modified_at,
                 local_parent_id,
+                local_parent_order,
                 local_parent_edge_modified_at,
             }))
         }) as Pin<Box<dyn Future<Output = anyhow::Result<Option<PushNode>>> + Send>>
@@ -7049,8 +7099,8 @@ mod tests {
     }
 
     /// Only a root is filed into a collection (ADR-059 section 2): the sweep sends a
-    /// node under a parent as a plain row, with no membership edge, and still sends
-    /// the root through the atomic insert that files it.
+    /// node under a parent with its parent link, with no membership edge, and still
+    /// sends the root through the atomic insert that files it.
     #[tokio::test]
     async fn push_sweep_files_only_a_root_into_a_collection() {
         let dir = tempfile::tempdir().unwrap();
@@ -7095,10 +7145,75 @@ mod tests {
         );
         assert!(
             requests.iter().any(|(m, path, body)| m == "POST"
-                && path.starts_with("/rest/v1/nodes")
-                && body.contains(&child)),
-            "the child is inserted as a plain row: {requests:?}"
+                && path.starts_with("/rest/v1/rpc/insert_node_with_parent")
+                && body.contains(&child)
+                && body.contains(&root)),
+            "the child is inserted with its parent link: {requests:?}"
         );
+    }
+
+    /// A child pushed in the same page as its parent can find the parent missing (the
+    /// pushes of a page run at once): it waits and is pushed again in a further round of
+    /// the same sweep, after its parent landed. It is never sent as a plain row, and the
+    /// sweep does not ask for a retry.
+    #[tokio::test]
+    async fn push_sweep_pushes_a_child_again_once_its_parent_landed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, root) = local_node_with_edits(dir.path(), &[]).await;
+        let child = ns
+            .create_node_with_parent(nodespace_core::services::CreateNodeParams {
+                id: None,
+                node_type: "text".into(),
+                content: "a line under the root".into(),
+                parent_id: Some(root.clone()),
+                position: nodespace_core::services::InsertPositionOwned::End,
+                properties: serde_json::json!({}),
+                lifecycle_status: None,
+            })
+            .await
+            .unwrap();
+
+        // The first offer of the child finds no parent; every later one lands.
+        let child_offers = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let offers = child_offers.clone();
+        let script: Arc<CloudScript> = Arc::new(move |method, path| match method {
+            "POST" if path.starts_with("/rest/v1/rpc/insert_node_with_parent") => {
+                if offers.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                    (409, FK_IN_NODE.to_string())
+                } else {
+                    (200, String::new())
+                }
+            }
+            "POST" => (201, String::new()),
+            _ => (200, "[]".to_string()),
+        });
+        let (base, seen) = spawn_scripted_cloud(script).await;
+        let (ctx, sync_state) =
+            scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+
+        let retry = ctx
+            .push_unsynced_once("jwt", &CancellationToken::new())
+            .await
+            .unwrap();
+
+        let requests = seen.lock().unwrap().clone();
+        assert_eq!(
+            child_offers.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "offered, then offered again in the next round: {requests:?}"
+        );
+        assert!(
+            requests
+                .iter()
+                .all(|(_, path, body)| !(path.starts_with("/rest/v1/nodes")
+                    && body.contains(&child))),
+            "the child is never sent without its parent: {requests:?}"
+        );
+        assert!(
+            sync_state.lock().await.get_node_state(&child).is_some(),
+            "the child is marked synced in the same sweep"
+        );
+        assert!(!retry, "nothing is left for another attempt");
     }
 
     const MENTION_SRC: &str = "11111111-1111-4111-8111-111111111111";
@@ -9213,9 +9328,9 @@ mod tests {
         );
         assert!(
             requests.iter().any(|(m, path, body)| m == "POST"
-                && path.starts_with("/rest/v1/nodes")
+                && path.starts_with("/rest/v1/rpc/insert_node_with_parent")
                 && body.contains(&child)),
-            "its child is sent: {requests:?}"
+            "its child is sent with its parent link: {requests:?}"
         );
         assert!(
             requests.iter().any(|(m, path, body)| m == "POST"
@@ -9322,8 +9437,9 @@ mod tests {
     }
 
     /// A parent the cloud permanently refused has no row there, so its children's
-    /// edges could only fail on the foreign key: they are not attempted, and the
-    /// sweep does not ask for a retry on their account.
+    /// edges could only fail on the foreign key: they are not attempted, a child waits
+    /// (it goes only with its parent link, which the cloud refuses on the foreign key),
+    /// and the sweep does not ask for a retry on their account.
     #[tokio::test]
     async fn push_sweep_skips_the_edges_of_a_parent_that_cannot_be_pushed() {
         let dir = tempfile::tempdir().unwrap();
@@ -9348,7 +9464,12 @@ mod tests {
             .unwrap();
 
         let script: Arc<CloudScript> = Arc::new(|method, path| match method {
-            "POST" if path.starts_with("/rest/v1/relationships") => (409, FK_IN_NODE.to_string()),
+            "POST"
+                if path.starts_with("/rest/v1/relationships")
+                    || path.starts_with("/rest/v1/rpc/insert_node_with_parent") =>
+            {
+                (409, FK_IN_NODE.to_string())
+            }
             "POST" => (201, String::new()),
             _ => (200, "[]".to_string()),
         });
@@ -9365,10 +9486,17 @@ mod tests {
 
         let requests = seen.lock().unwrap().clone();
         assert!(
+            requests.iter().any(|(_, path, body)| path
+                .starts_with("/rest/v1/rpc/insert_node_with_parent")
+                && body.contains(&child)),
+            "the child is offered with its parent link: {requests:?}"
+        );
+        assert!(
             requests
                 .iter()
-                .any(|(_, path, body)| path.starts_with("/rest/v1/nodes") && body.contains(&child)),
-            "the child itself is sent: {requests:?}"
+                .all(|(_, path, body)| !(path.starts_with("/rest/v1/nodes")
+                    && body.contains(&child))),
+            "the child is never sent without its parent: {requests:?}"
         );
         assert!(
             requests.iter().all(
@@ -9965,7 +10093,8 @@ mod tests {
         let script: Arc<CloudScript> = Arc::new(|method, path| {
             match method {
             "POST" if path.starts_with("/rest/v1/rpc/insert_node_with_member_of")
-                || path == "/rest/v1/nodes" => {
+                || path == "/rest/v1/nodes"
+                || path.starts_with("/rest/v1/rpc/insert_node_with_parent") => {
                 (409, DUPLICATE_PK.to_string())
             }
             "POST" if path.starts_with("/rest/v1/relationships") => (201, String::new()),
@@ -10045,7 +10174,8 @@ mod tests {
         let script: Arc<CloudScript> = Arc::new(move |method, path| {
             match method {
             "POST" if path.starts_with("/rest/v1/rpc/insert_node_with_member_of")
-                || path == "/rest/v1/nodes" =>
+                || path == "/rest/v1/nodes"
+                || path.starts_with("/rest/v1/rpc/insert_node_with_parent") =>
             {
                 (409, DUPLICATE_PK.to_string())
             }
@@ -10186,7 +10316,8 @@ mod tests {
             match method {
             "POST"
                 if path.starts_with("/rest/v1/rpc/insert_node_with_member_of")
-                    || path == "/rest/v1/nodes" =>
+                    || path == "/rest/v1/nodes"
+                    || path.starts_with("/rest/v1/rpc/insert_node_with_parent") =>
             {
                 (409, DUPLICATE_PK.to_string())
             }
@@ -10249,7 +10380,8 @@ mod tests {
             match method {
             "POST"
                 if path.starts_with("/rest/v1/rpc/insert_node_with_member_of")
-                    || path == "/rest/v1/nodes" =>
+                    || path == "/rest/v1/nodes"
+                    || path.starts_with("/rest/v1/rpc/insert_node_with_parent") =>
             {
                 (409, DUPLICATE_PK.to_string())
             }
@@ -10295,7 +10427,8 @@ mod tests {
             match method {
             "POST"
                 if path.starts_with("/rest/v1/rpc/insert_node_with_member_of")
-                    || path == "/rest/v1/nodes" =>
+                    || path == "/rest/v1/nodes"
+                    || path.starts_with("/rest/v1/rpc/insert_node_with_parent") =>
             {
                 (409, DUPLICATE_PK.to_string())
             }
@@ -10377,7 +10510,8 @@ mod tests {
         Arc::new(move |method, path| match method {
             "POST"
                 if path.starts_with("/rest/v1/rpc/insert_node_with_member_of")
-                    || path == "/rest/v1/nodes" =>
+                    || path == "/rest/v1/nodes"
+                    || path.starts_with("/rest/v1/rpc/insert_node_with_parent") =>
             {
                 (409, DUPLICATE_PK.to_string())
             }
@@ -10876,7 +11010,8 @@ mod tests {
             let script: Arc<CloudScript> = Arc::new(move |method, path| match method {
                 "POST"
                     if path.starts_with("/rest/v1/rpc/insert_node_with_member_of")
-                        || path == "/rest/v1/nodes" =>
+                        || path == "/rest/v1/nodes"
+                        || path.starts_with("/rest/v1/rpc/insert_node_with_parent") =>
                 {
                     (409, DUPLICATE_PK.to_string())
                 }
@@ -10974,7 +11109,8 @@ mod tests {
             let script: Arc<CloudScript> = Arc::new(move |method, path| match method {
                 "POST"
                     if path.starts_with("/rest/v1/rpc/insert_node_with_member_of")
-                        || path == "/rest/v1/nodes" =>
+                        || path == "/rest/v1/nodes"
+                        || path.starts_with("/rest/v1/rpc/insert_node_with_parent") =>
                 {
                     (409, DUPLICATE_PK.to_string())
                 }
@@ -11255,7 +11391,8 @@ mod tests {
         let script: Arc<CloudScript> = Arc::new(|method, path| {
             match method {
             "POST" if path.starts_with("/rest/v1/rpc/insert_node_with_member_of")
-                || path == "/rest/v1/nodes" => {
+                || path == "/rest/v1/nodes"
+                || path.starts_with("/rest/v1/rpc/insert_node_with_parent") => {
                 (409, DUPLICATE_PK.to_string())
             }
             "POST" if path.starts_with("/rest/v1/relationships") => (201, String::new()),
@@ -11360,7 +11497,8 @@ mod tests {
             let script: Arc<CloudScript> = Arc::new(move |method, path| match method {
                 "POST"
                     if path.starts_with("/rest/v1/rpc/insert_node_with_member_of")
-                        || path == "/rest/v1/nodes" =>
+                        || path == "/rest/v1/nodes"
+                        || path.starts_with("/rest/v1/rpc/insert_node_with_parent") =>
                 {
                     (409, DUPLICATE_PK.to_string())
                 }
@@ -11490,7 +11628,8 @@ mod tests {
         let script: Arc<CloudScript> = Arc::new(move |method, path| match method {
             "POST"
                 if path.starts_with("/rest/v1/rpc/insert_node_with_member_of")
-                    || path == "/rest/v1/nodes" =>
+                    || path == "/rest/v1/nodes"
+                    || path.starts_with("/rest/v1/rpc/insert_node_with_parent") =>
             {
                 (409, DUPLICATE_PK.to_string())
             }
@@ -11625,7 +11764,8 @@ mod tests {
         let script: Arc<CloudScript> = Arc::new(|method, path| {
             match method {
             "POST" if path.starts_with("/rest/v1/rpc/insert_node_with_member_of")
-                || path == "/rest/v1/nodes" => {
+                || path == "/rest/v1/nodes"
+                || path.starts_with("/rest/v1/rpc/insert_node_with_parent") => {
                 (409, DUPLICATE_PK.to_string())
             }
             "POST" if path.starts_with("/rest/v1/relationships") => (201, String::new()),
@@ -11779,7 +11919,8 @@ mod tests {
             match method {
             "POST"
                 if path.starts_with("/rest/v1/rpc/insert_node_with_member_of")
-                    || path == "/rest/v1/nodes" =>
+                    || path == "/rest/v1/nodes"
+                    || path.starts_with("/rest/v1/rpc/insert_node_with_parent") =>
             {
                 (409, DUPLICATE_PK.to_string())
             }
@@ -11888,7 +12029,8 @@ mod tests {
         let script: Arc<CloudScript> = Arc::new(|method, path| {
             match method {
             "POST" if path.starts_with("/rest/v1/rpc/insert_node_with_member_of")
-                || path == "/rest/v1/nodes" => {
+                || path == "/rest/v1/nodes"
+                || path.starts_with("/rest/v1/rpc/insert_node_with_parent") => {
                 (409, DUPLICATE_PK.to_string())
             }
             "POST" if path.starts_with("/rest/v1/relationships") => (201, String::new()),
@@ -12037,7 +12179,8 @@ mod tests {
         let script: Arc<CloudScript> = Arc::new(move |method, path| match method {
             "POST"
                 if path.starts_with("/rest/v1/rpc/insert_node_with_member_of")
-                    || path == "/rest/v1/nodes" =>
+                    || path == "/rest/v1/nodes"
+                    || path.starts_with("/rest/v1/rpc/insert_node_with_parent") =>
             {
                 (409, DUPLICATE_PK.to_string())
             }
@@ -12160,7 +12303,8 @@ mod tests {
             match method {
                 "POST"
                     if path.starts_with("/rest/v1/rpc/insert_node_with_member_of")
-                        || path == "/rest/v1/nodes" =>
+                        || path == "/rest/v1/nodes"
+                        || path.starts_with("/rest/v1/rpc/insert_node_with_parent") =>
                 {
                     (409, DUPLICATE_PK.to_string())
                 }
@@ -12320,7 +12464,8 @@ mod tests {
         let script: Arc<CloudScript> = Arc::new(move |method, path| match method {
             "POST"
                 if path.starts_with("/rest/v1/rpc/insert_node_with_member_of")
-                    || path == "/rest/v1/nodes" =>
+                    || path == "/rest/v1/nodes"
+                    || path.starts_with("/rest/v1/rpc/insert_node_with_parent") =>
             {
                 (409, DUPLICATE_PK.to_string())
             }
@@ -12506,7 +12651,8 @@ mod tests {
         let script: Arc<CloudScript> = Arc::new(move |method, path| match method {
             "POST"
                 if path.starts_with("/rest/v1/rpc/insert_node_with_member_of")
-                    || path == "/rest/v1/nodes" =>
+                    || path == "/rest/v1/nodes"
+                    || path.starts_with("/rest/v1/rpc/insert_node_with_parent") =>
             {
                 (409, DUPLICATE_PK.to_string())
             }
@@ -12574,7 +12720,8 @@ mod tests {
         let script2: Arc<CloudScript> = Arc::new(move |method, path| match method {
             "POST"
                 if path.starts_with("/rest/v1/rpc/insert_node_with_member_of")
-                    || path == "/rest/v1/nodes" =>
+                    || path == "/rest/v1/nodes"
+                    || path.starts_with("/rest/v1/rpc/insert_node_with_parent") =>
             {
                 (409, DUPLICATE_PK.to_string())
             }
@@ -12723,7 +12870,8 @@ mod tests {
         let script: Arc<CloudScript> = Arc::new(move |method, path| match method {
             "POST"
                 if path.starts_with("/rest/v1/rpc/insert_node_with_member_of")
-                    || path == "/rest/v1/nodes" =>
+                    || path == "/rest/v1/nodes"
+                    || path.starts_with("/rest/v1/rpc/insert_node_with_parent") =>
             {
                 (409, DUPLICATE_PK.to_string())
             }
@@ -12863,7 +13011,8 @@ mod tests {
         let script: Arc<CloudScript> = Arc::new(move |method, path| match method {
             "POST"
                 if path.starts_with("/rest/v1/rpc/insert_node_with_member_of")
-                    || path == "/rest/v1/nodes" =>
+                    || path == "/rest/v1/nodes"
+                    || path.starts_with("/rest/v1/rpc/insert_node_with_parent") =>
             {
                 (409, DUPLICATE_PK.to_string())
             }
@@ -12998,7 +13147,8 @@ mod tests {
         let script: Arc<CloudScript> = Arc::new(move |method, path| {
             match method {
             "POST" if path.starts_with("/rest/v1/rpc/insert_node_with_member_of")
-                || path == "/rest/v1/nodes" => {
+                || path == "/rest/v1/nodes"
+                || path.starts_with("/rest/v1/rpc/insert_node_with_parent") => {
                 (409, DUPLICATE_PK.to_string())
             }
             "POST" if path.starts_with("/rest/v1/relationships") => (201, String::new()),
@@ -13164,7 +13314,8 @@ mod tests {
         let script: Arc<CloudScript> = Arc::new(move |method, path| match method {
             "POST"
                 if path.starts_with("/rest/v1/rpc/insert_node_with_member_of")
-                    || path == "/rest/v1/nodes" =>
+                    || path == "/rest/v1/nodes"
+                    || path.starts_with("/rest/v1/rpc/insert_node_with_parent") =>
             {
                 (409, DUPLICATE_PK.to_string())
             }
@@ -14013,7 +14164,8 @@ mod tests {
         let script: Arc<CloudScript> = Arc::new(move |method, path| match method {
             "POST"
                 if path.starts_with("/rest/v1/rpc/insert_node_with_member_of")
-                    || path == "/rest/v1/nodes" =>
+                    || path == "/rest/v1/nodes"
+                    || path.starts_with("/rest/v1/rpc/insert_node_with_parent") =>
             {
                 (409, DUPLICATE_PK.to_string())
             }
@@ -14095,7 +14247,8 @@ mod tests {
         let script: Arc<CloudScript> = Arc::new(|method, path| {
             match method {
             "POST" if path.starts_with("/rest/v1/rpc/insert_node_with_member_of")
-                || path == "/rest/v1/nodes" => {
+                || path == "/rest/v1/nodes"
+                || path.starts_with("/rest/v1/rpc/insert_node_with_parent") => {
                 (409, DUPLICATE_PK.to_string())
             }
             "POST" if path.starts_with("/rest/v1/relationships") => (201, String::new()),
@@ -14249,7 +14402,8 @@ mod tests {
         let script: Arc<CloudScript> = Arc::new(move |method, path| match method {
             "POST"
                 if path.starts_with("/rest/v1/rpc/insert_node_with_member_of")
-                    || path == "/rest/v1/nodes" =>
+                    || path == "/rest/v1/nodes"
+                    || path.starts_with("/rest/v1/rpc/insert_node_with_parent") =>
             {
                 (409, DUPLICATE_PK.to_string())
             }
@@ -14400,7 +14554,8 @@ mod tests {
         Arc::new(move |method, path| match method {
             "POST"
                 if path.starts_with("/rest/v1/rpc/insert_node_with_member_of")
-                    || path == "/rest/v1/nodes" =>
+                    || path == "/rest/v1/nodes"
+                    || path.starts_with("/rest/v1/rpc/insert_node_with_parent") =>
             {
                 (409, DUPLICATE_PK.to_string())
             }
@@ -14633,11 +14788,13 @@ mod tests {
         );
         assert!(patch.2.contains("my edit"), "{patch:?}");
         let own_old_edge = edge_id(&old_parent, &moved, "has_child");
+        // The sweep's insert of the row (with its link) is answered "already there" and
+        // writes nothing, the link included; no other write may carry the old link.
         assert!(
-            !requests
-                .iter()
-                .any(|(m, p, b)| (m == "POST" && b.contains(&own_old_edge))
-                    || (m == "DELETE" && p.starts_with("/rest/v1/relationships"))),
+            !requests.iter().any(|(m, p, b)| (m == "POST"
+                && !p.starts_with("/rest/v1/rpc/insert_node_with_parent")
+                && b.contains(&own_old_edge))
+                || (m == "DELETE" && p.starts_with("/rest/v1/relationships"))),
             "the other device's move is not undone: {requests:?}"
         );
         assert!(local.calls.lock().unwrap().is_empty());
@@ -14657,7 +14814,8 @@ mod tests {
         Arc::new(move |method, path| match method {
             "POST"
                 if path.starts_with("/rest/v1/rpc/insert_node_with_member_of")
-                    || path == "/rest/v1/nodes" =>
+                    || path == "/rest/v1/nodes"
+                    || path.starts_with("/rest/v1/rpc/insert_node_with_parent") =>
             {
                 (409, DUPLICATE_PK.to_string())
             }

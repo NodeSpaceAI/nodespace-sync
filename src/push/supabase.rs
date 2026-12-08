@@ -144,6 +144,10 @@ pub struct PushNode {
     /// AND, on a resolved structural win, the move repair below. See
     /// [`LocalParent`] for why this is not a bare `Option<String>`.
     pub local_parent_id: LocalParent,
+    /// The sibling `order` stored on this device for the link to the local parent
+    /// (`None` for a root, or when the store does not say). A first push of a node under
+    /// a parent sends it with the link, which goes in with the node.
+    pub local_parent_order: Option<f64>,
     /// The local parent `has_child` edge's own `modified_at` (`None` for a root or an
     /// unreadable edge). Together with the cloud edge's `created_at` it decides which
     /// side's move is newer; the node's own time cannot, it also moves with every text
@@ -2710,6 +2714,7 @@ where
                         collection,
                         push.version,
                         &push.local_parent_id,
+                        push.local_parent_order,
                     )
                     .await?;
                 match outcome {
@@ -2861,6 +2866,7 @@ where
                             collection,
                             push.version,
                             &push.local_parent_id,
+                            push.local_parent_order,
                         )
                         .await
                     {
@@ -3896,6 +3902,7 @@ where
                     collection,
                     push.version,
                     &push.local_parent_id,
+                    push.local_parent_order,
                 )
                 .await?
             {
@@ -4319,6 +4326,7 @@ mod tests {
                 version: 1,
                 local_modified_at: Utc::now(),
                 local_parent_id: LocalParent::Root,
+                local_parent_order: None,
                 local_parent_edge_modified_at: None,
             }))
         })
@@ -4808,6 +4816,7 @@ mod tests {
                     version: 3,
                     local_modified_at: Utc::now(),
                     local_parent_id: LocalParent::Root,
+                    local_parent_order: None,
                     local_parent_edge_modified_at: None,
                 }))
             })
@@ -4853,6 +4862,7 @@ mod tests {
                     version,
                     local_modified_at: Utc::now(),
                     local_parent_id: LocalParent::Root,
+                    local_parent_order: None,
                     local_parent_edge_modified_at: None,
                 }))
             })
@@ -4870,6 +4880,7 @@ mod tests {
                     version: 1,
                     local_modified_at: Utc::now(),
                     local_parent_id: LocalParent::Under("parent-1".into()),
+                    local_parent_order: None,
                     local_parent_edge_modified_at: None,
                 }))
             })
@@ -4877,13 +4888,14 @@ mod tests {
     }
 
     /// Only a root is filed into a collection (ADR-059 section 2): the live first push
-    /// of a node under a parent is a plain row insert, with no membership edge.
+    /// of a node under a parent goes in with its parent link in one insert, with no
+    /// membership edge and never as a plain row first.
     #[tokio::test]
-    async fn live_push_of_a_new_child_is_a_plain_insert() {
+    async fn live_push_of_a_new_child_goes_in_with_its_parent_link() {
         use crate::push::test_server;
 
         let script: Arc<test_server::Script> = Arc::new(|_, path| match path {
-            "/rest/v1/nodes" => (201, String::new()),
+            "/rest/v1/rpc/insert_node_with_parent" => (200, String::new()),
             _ => (500, format!("unexpected request: {path}")),
         });
         let (base, seen) = test_server::spawn(script).await;
@@ -4894,19 +4906,22 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(*seen.lock().unwrap(), vec!["/rest/v1/nodes".to_string()]);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec!["/rest/v1/rpc/insert_node_with_parent".to_string()]
+        );
     }
 
     /// The same rule when an edge's missing endpoint is pushed to heal an FK failure.
     #[tokio::test]
-    async fn healing_a_missing_edge_endpoint_inserts_a_child_as_a_plain_row() {
+    async fn healing_a_missing_edge_endpoint_inserts_a_child_with_its_parent_link() {
         use crate::push::test_server;
 
         let fk_body = r#"{"code":"23503","details":"Key (in_node)=(parent-1) is not present in table \"nodes\".","hint":null,"message":"insert or update on table \"relationships\" violates foreign key constraint \"relationships_in_node_fkey\""}"#;
         let script: Arc<test_server::Script> = Arc::new(move |nth, path| match (path, nth) {
             ("/rest/v1/relationships", 1) => (409, fk_body.to_string()),
             ("/rest/v1/relationships", _) => (201, String::new()),
-            ("/rest/v1/nodes", _) => (201, String::new()),
+            ("/rest/v1/rpc/insert_node_with_parent", _) => (200, String::new()),
             _ => (500, format!("unexpected request: {path}")),
         });
         let (base, seen) = test_server::spawn(script).await;
@@ -4924,7 +4939,7 @@ mod tests {
             *seen.lock().unwrap(),
             vec![
                 "/rest/v1/relationships".to_string(),
-                "/rest/v1/nodes".to_string(),
+                "/rest/v1/rpc/insert_node_with_parent".to_string(),
                 "/rest/v1/relationships".to_string(),
             ]
         );
@@ -5071,6 +5086,7 @@ mod tests {
                     version: 1,
                     local_modified_at: Utc::now(),
                     local_parent_id: LocalParent::Root,
+                    local_parent_order: None,
                     local_parent_edge_modified_at: None,
                 }))
             })
@@ -5137,6 +5153,7 @@ mod tests {
                     version: 1,
                     local_modified_at: Utc::now(),
                     local_parent_id: LocalParent::Root,
+                    local_parent_order: None,
                     local_parent_edge_modified_at: None,
                 }))
             })
@@ -6358,6 +6375,7 @@ mod tests {
                     version: 1,
                     local_modified_at: Utc::now(),
                     local_parent_id: LocalParent::Root,
+                    local_parent_order: None,
                     local_parent_edge_modified_at: None,
                 }))
             })
@@ -6387,6 +6405,7 @@ mod tests {
                     version: 1,
                     local_modified_at: Utc::now(),
                     local_parent_id: parent,
+                    local_parent_order: None,
                     local_parent_edge_modified_at: None,
                 }))
             })
@@ -8416,6 +8435,7 @@ mod tests {
                         version: 5,
                         local_modified_at: older,
                         local_parent_id: LocalParent::Root,
+                        local_parent_order: None,
                         local_parent_edge_modified_at: None,
                     }))
                 } else {
@@ -8426,6 +8446,7 @@ mod tests {
                         version: 1,
                         local_modified_at: Utc::now(),
                         local_parent_id: LocalParent::Root,
+                        local_parent_order: None,
                         local_parent_edge_modified_at: None,
                     }))
                 }
@@ -8523,6 +8544,7 @@ mod tests {
                     // The lookup FAILED (e.g. store contention) — this is NOT
                     // "the node has no parent."
                     local_parent_id: LocalParent::Unknown,
+                    local_parent_order: None,
                     local_parent_edge_modified_at: None,
                 }))
             })
@@ -8605,6 +8627,7 @@ mod tests {
                     local_modified_at: newer,
                     // The lookup SUCCEEDED and correctly found no local parent.
                     local_parent_id: LocalParent::Root,
+                    local_parent_order: None,
                     local_parent_edge_modified_at: None,
                 }))
             })
@@ -8699,6 +8722,7 @@ mod tests {
                     version: 5,
                     local_modified_at: newer,
                     local_parent_id: LocalParent::Root,
+                    local_parent_order: None,
                     local_parent_edge_modified_at: None,
                 }))
             })
@@ -8765,6 +8789,7 @@ mod tests {
                     version: 5,
                     local_modified_at: newer,
                     local_parent_id: LocalParent::Root,
+                    local_parent_order: None,
                     local_parent_edge_modified_at: None,
                 }))
             })
@@ -9072,6 +9097,7 @@ mod tests {
                     version: 5,
                     local_modified_at: newer,
                     local_parent_id: LocalParent::Under("new-parent".into()),
+                    local_parent_order: None,
                     // This device's move is the newer: after the cloud edge's creation.
                     local_parent_edge_modified_at: Some(newer),
                 }))
@@ -9164,6 +9190,7 @@ mod tests {
             version,
             local_modified_at: ts(modified_secs),
             local_parent_id: LocalParent::Root,
+            local_parent_order: None,
             local_parent_edge_modified_at: None,
         })
     }
@@ -9182,6 +9209,7 @@ mod tests {
                 version: p.version,
                 local_modified_at: p.local_modified_at,
                 local_parent_id: LocalParent::Root,
+                local_parent_order: None,
                 local_parent_edge_modified_at: None,
             });
             Box::pin(async move { Ok(node) })
@@ -9545,6 +9573,7 @@ mod tests {
                 .unwrap()
                 .with_timezone(&Utc),
             local_parent_id: LocalParent::Under(parent.into()),
+            local_parent_order: None,
             local_parent_edge_modified_at: Some(
                 DateTime::parse_from_rfc3339(edge_at)
                     .unwrap()
@@ -9673,6 +9702,7 @@ mod tests {
                 version: push.version,
                 local_modified_at: push.local_modified_at,
                 local_parent_id: push.local_parent_id.clone(),
+                local_parent_order: None,
                 local_parent_edge_modified_at: push.local_parent_edge_modified_at,
             };
             Box::pin(async move { Ok(Some(node)) })
@@ -10937,6 +10967,7 @@ mod tests {
                     version: 1,
                     local_modified_at: Utc::now(),
                     local_parent_id: LocalParent::Root,
+                    local_parent_order: None,
                     local_parent_edge_modified_at: None,
                 }))
             })
@@ -11034,6 +11065,7 @@ mod tests {
                 version: 1,
                 local_modified_at: Utc::now(),
                 local_parent_id: LocalParent::Root,
+                local_parent_order: None,
                 local_parent_edge_modified_at: None,
             }))
         })
