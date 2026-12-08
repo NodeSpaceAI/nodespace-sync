@@ -60,7 +60,7 @@ variable that is mandatory. `E2E_PORT_BASE` (default 55300-55305) is needed only
 - `cxs`: the same through the sweep: O is cut off (`/__e2e/partition`), creates notes in the restricted collection, and the connect-time
   sweep pushes them when it is back. None reaches M. Fails on a build whose sweep sends the note unfiled.
 - `cxc`: child notes (and a grandchild) written under such a note. None reaches M, and M's session reads no row or edge naming one. The daemon
-  sends a child and its parent link in one insert (the cloud's `insert_node_with_parent`, cloud migration 47); sent as a plain row and
+  sends a child and its parent link in one insert (the cloud's `insert_node_with_parent`); sent as a plain row and
   linked by a second write, M received it in between (3 of 3), and the step fails on such a build or against a cloud without the migration
   (the daemon then falls back to the two writes).
 - `cxcs`: the same through the sweep: while O is cut off it creates a note in the restricted collection with children and grandchildren
