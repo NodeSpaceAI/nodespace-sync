@@ -491,9 +491,16 @@ pub const CHILD_INSERT_RECHECK: std::time::Duration = std::time::Duration::from_
 
 /// Does this answer say the workspace has no such function (its migration is not
 /// applied)? PostgREST answers an unknown function with `PGRST202`; Postgres itself
-/// with `42883` (undefined_function).
+/// with `42883` (undefined_function). Only the JSON `code` is read, exactly: the
+/// message and details of other answers carry ids, and an id may contain those digits.
 pub fn is_function_absent(status: u16, body: &str) -> bool {
-    !(200..300).contains(&status) && (body.contains("PGRST202") || body.contains("42883"))
+    if (200..300).contains(&status) {
+        return false;
+    }
+    serde_json::from_str::<Value>(body)
+        .ok()
+        .and_then(|v| v.get("code").and_then(Value::as_str).map(str::to_string))
+        .is_some_and(|c| c == "PGRST202" || c == "42883")
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -1542,6 +1549,9 @@ impl PostgrestWriter {
             .context("rpc insert_node_with_parent")?;
         let status = resp.status().as_u16();
         let body = resp.text().await.unwrap_or_default();
+        if is_unique_violation(status, &body) {
+            return Ok(InsertNodeOutcome::AlreadyPresent);
+        }
         if is_function_absent(status, &body) {
             if let Ok(mut at) = self.child_insert_absent_at.lock() {
                 *at = Some(std::time::Instant::now());
@@ -1551,9 +1561,6 @@ impl PostgrestWriter {
                 "the workspace has no insert_node_with_parent yet: a plain row now, its parent link afterwards"
             );
             return self.insert_plain_node(jwt, node, version).await;
-        }
-        if is_unique_violation(status, &body) {
-            return Ok(InsertNodeOutcome::AlreadyPresent);
         }
         match classify_insert(status, &body, version) {
             Ok(WriteOutcome::Applied { cloud_version }) => {
@@ -4418,6 +4425,67 @@ mod tests {
         );
     }
 
+    /// The cloud's answers name the parent (a refusal's message, a foreign-key's details).
+    /// A parent id that happens to contain `42883` (the undefined-function SQLSTATE) or
+    /// `PGRST202` must not read as "the function is missing": a refused child stays
+    /// refused and a child whose parent is missing waits, neither one sent as a plain row.
+    #[tokio::test]
+    async fn an_id_that_looks_like_a_missing_function_code_does_not_trigger_the_fallback() {
+        use crate::push::supabase::LocalParent;
+
+        let parent = "0f342883-1111-4111-8111-1111PGRST202";
+        let refusal = format!(
+            r#"{{"code":"42501","details":null,"hint":"access_refused","message":"not authorized to add a node under {parent}"}}"#
+        );
+        let missing_parent = format!(
+            r#"{{"code":"23503","details":"Key (in_node)=({parent}) is not present in table \"nodes\".","hint":null,"message":"insert or update on table \"relationships\" violates foreign key constraint \"relationships_in_node_fkey\""}}"#
+        );
+        let node = json!({ "id": "n1", "node_type": "text", "content": "x", "version": 1 });
+
+        for (status, body) in [(403u16, refusal), (409u16, missing_parent)] {
+            let answer = body.clone();
+            let script: Arc<crate::push::test_server::Script> =
+                Arc::new(move |_, path| match path {
+                    "/rest/v1/rpc/insert_node_with_parent" => (status, answer.clone()),
+                    _ => (201, String::new()),
+                });
+            let (writer, seen, _) = child_writer(script).await;
+
+            let out = writer
+                .insert_new_node(
+                    "jwt",
+                    &node,
+                    "",
+                    1,
+                    &LocalParent::Under(parent.into()),
+                    None,
+                )
+                .await;
+
+            match status {
+                403 => assert!(
+                    matches!(out, Ok(InsertNodeOutcome::RlsRejected)),
+                    "a refusal stays a refusal: {out:?}"
+                ),
+                _ => assert!(
+                    out.as_ref()
+                        .err()
+                        .is_some_and(|e| e.downcast_ref::<ParentNotInCloud>().is_some()),
+                    "a missing parent waits: {out:?}"
+                ),
+            }
+            assert_eq!(
+                *seen.lock().unwrap(),
+                vec!["/rest/v1/rpc/insert_node_with_parent".to_string()],
+                "nothing is sent as a plain row ({status})"
+            );
+            assert!(
+                !writer.child_insert_absent(),
+                "no fallback is cached ({status})"
+            );
+        }
+    }
+
     #[test]
     fn a_missing_function_is_told_apart_from_other_failures() {
         assert!(is_function_absent(404, r#"{"code":"PGRST202"}"#));
@@ -4425,6 +4493,14 @@ mod tests {
         assert!(!is_function_absent(404, r#"{"code":"PGRST106"}"#));
         assert!(!is_function_absent(409, r#"{"code":"23503"}"#));
         assert!(!is_function_absent(200, r#""PGRST202""#));
+        assert!(!is_function_absent(
+            403,
+            r#"{"code":"42501","message":"not authorized to add a node under 0f342883-PGRST202"}"#
+        ));
+        assert!(
+            !is_function_absent(404, "PGRST202 42883"),
+            "not JSON: no code to read"
+        );
     }
 
     /// A contact (an unregistered person node a member created) goes in as a plain
