@@ -4,7 +4,7 @@
 //! conflict-journal recording, and the LWW/stale-echo gate that decides
 //! whether an incoming cloud upsert should actually be written locally.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -50,6 +50,11 @@ struct PendingMentions {
     /// gone, is forgotten without scanning every target.
     by_source: HashMap<String, HashSet<String>>,
     len: usize,
+    /// Links by arrival order (oldest first), so eviction at the cap is deterministic.
+    order: BTreeMap<u64, (String, String)>,
+    /// Arrival number of each link, keyed by (target, source).
+    seq_of: HashMap<(String, String), u64>,
+    next_seq: u64,
     /// Set while the buffer sits at its cap, so the warning is logged once per fill.
     warned_full: bool,
 }
@@ -59,6 +64,12 @@ impl PendingMentions {
         if let Some(sources) = self.by_target.get_mut(target) {
             if sources.remove(source) {
                 self.len -= 1;
+                if let Some(seq) = self
+                    .seq_of
+                    .remove(&(target.to_string(), source.to_string()))
+                {
+                    self.order.remove(&seq);
+                }
             }
             if sources.is_empty() {
                 self.by_target.remove(target);
@@ -84,15 +95,10 @@ impl PendingMentions {
             return;
         }
         if self.len >= MAX_PENDING_MENTIONS {
-            // Make room by dropping an arbitrary other link: the newest event is the
-            // likeliest to still matter, and a dropped link is still made by the next
-            // replay sweep or content sync of its source.
-            if let Some((t, s)) = self
-                .by_target
-                .iter()
-                .next()
-                .and_then(|(t, ss)| ss.iter().next().map(|s| (t.clone(), s.clone())))
-            {
+            // Make room by dropping the oldest link: the newest event is the likeliest
+            // to still matter, and a dropped link is still made by the next replay
+            // sweep or content sync of its source.
+            if let Some((t, s)) = self.order.values().next().cloned() {
                 self.remove_link(&t, &s);
             }
             if !self.warned_full {
@@ -111,6 +117,12 @@ impl PendingMentions {
             .entry(source.to_string())
             .or_default()
             .insert(target.to_string());
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        self.order
+            .insert(seq, (target.to_string(), source.to_string()));
+        self.seq_of
+            .insert((target.to_string(), source.to_string()), seq);
         self.len += 1;
     }
 
@@ -14133,6 +14145,10 @@ mod tests {
         assert!(!p.warned_full);
         p.add("newest", "s");
         assert!(p.warned_full, "the first overflow warns");
+        assert!(
+            !p.by_target.contains_key("t0") && p.by_target.contains_key("t1"),
+            "the oldest link is the one dropped"
+        );
         for i in 0..100 {
             p.add(&format!("n{i}"), "s");
         }
@@ -14144,6 +14160,8 @@ mod tests {
         // Both indexes agree.
         let by_source: usize = p.by_source.values().map(|t| t.len()).sum();
         assert_eq!(by_source, p.len);
+        assert_eq!(p.order.len(), p.len);
+        assert_eq!(p.seq_of.len(), p.len);
         // Draining below the cap re-arms the warning.
         let _ = p.take("newest");
         assert!(!p.warned_full);
