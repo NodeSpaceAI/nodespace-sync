@@ -138,6 +138,72 @@ const WINDOW: u64 = 1000;
 /// extra read is one window request on a replay that is otherwise already caught up.
 pub const OVERLAP: u64 = WINDOW;
 
+/// How long after a caught-up replay first re-reads the overlap at a cursor a later
+/// re-read at that cursor still has to happen.
+///
+/// A row that commits late took its number before the cursor's top row was written, so
+/// its transaction was open before the cursor reached its value and closes within the
+/// longest time a transaction stays open, far below this. Once the overlap was read at
+/// least this long after the first caught-up read at a cursor, every row below that
+/// cursor that will ever commit has committed and was read, so a replay that finds
+/// nothing above the same cursor reads only the position. Measured on the monotonic
+/// clock, which does not count a machine's sleep, so it can only wait longer.
+const OVERLAP_SETTLE: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// One table's overlap re-reads at a cursor with nothing above it.
+struct OverlapRead {
+    cursor: u64,
+    first: std::time::Instant,
+    settled: bool,
+}
+
+/// Overlap re-reads by table (the request URL, which names the table) and schema,
+/// for this process. Lost on a restart, which only costs one more read.
+fn overlap_reads() -> std::sync::MutexGuard<'static, std::collections::HashMap<String, OverlapRead>>
+{
+    static READS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, OverlapRead>>,
+    > = std::sync::OnceLock::new();
+    READS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn overlap_key(url: &str, schema: &str) -> String {
+    format!("{schema} {url}")
+}
+
+/// Whether the overlap below `cursor` has settled (see [`OVERLAP_SETTLE`]), so a replay
+/// with nothing above `cursor` need not read it again.
+fn overlap_settled(url: &str, schema: &str, cursor: u64) -> bool {
+    overlap_reads()
+        .get(&overlap_key(url, schema))
+        .is_some_and(|r| r.cursor == cursor && r.settled)
+}
+
+/// Record a completed overlap read at `cursor` with nothing above it, at `now`.
+fn note_overlap_read(url: &str, schema: &str, cursor: u64, now: std::time::Instant) {
+    let mut reads = overlap_reads();
+    let read = reads
+        .entry(overlap_key(url, schema))
+        .or_insert(OverlapRead {
+            cursor,
+            first: now,
+            settled: false,
+        });
+    if read.cursor != cursor {
+        *read = OverlapRead {
+            cursor,
+            first: now,
+            settled: false,
+        };
+    }
+    if now.saturating_duration_since(read.first) >= OVERLAP_SETTLE {
+        read.settled = true;
+    }
+}
+
 /// Hard ceiling on windows per replay. `sync_seq` is sparse (a sequence value is
 /// consumed per write, and `node_sync_seq` is bumped on every relationship change
 /// via trigger), so the span can exceed the live-row count — but never by the
@@ -291,6 +357,12 @@ pub async fn replay_nodes_since(
     if max_seq <= start {
         return Ok((Vec::new(), cursor));
     }
+    // Nothing above the cursor: once the overlap below it has settled, the position
+    // check was the whole replay.
+    let caught_up = cursor.filter(|c| max_seq <= *c);
+    if caught_up.is_some_and(|c| overlap_settled(&url, schema, c)) {
+        return Ok((Vec::new(), cursor));
+    }
     let mut applies = Vec::new();
     // The cursor to return is the highest seq we ACTUALLY fetched — never the probe
     // max. A row visible to the DESC probe can be concealed (RLS depends on other
@@ -338,6 +410,9 @@ pub async fn replay_nodes_since(
         // The whole window `(lo, hi]` was scanned, so advance past it. `hi` strictly
         // increases (WINDOW ≥ 1), so this always terminates at `max_seq`.
         lo = hi;
+    }
+    if let Some(c) = caught_up {
+        note_overlap_read(&url, schema, c, std::time::Instant::now());
     }
     // Never below the cursor passed in: a re-read of rows below it must not rewind it.
     Ok((applies, applied_max.max(cursor)))
@@ -457,6 +532,12 @@ pub async fn replay_relationships_since(
     if max_seq <= start {
         return Ok((Vec::new(), cursor));
     }
+    // Nothing above the cursor: once the overlap below it has settled, the position
+    // check was the whole replay.
+    let caught_up = cursor.filter(|c| max_seq <= *c);
+    if caught_up.is_some_and(|c| overlap_settled(&url, schema, c)) {
+        return Ok((Vec::new(), cursor));
+    }
     let mut applies = Vec::new();
     // Return the highest seq actually fetched, not the probe max — a relationship's
     // RLS visibility depends on OTHER rows (its endpoints' reachability / collection
@@ -514,6 +595,9 @@ pub async fn replay_relationships_since(
                 .map(|rel| RemoteApply::RelUpsert { rel: Box::new(rel) }),
         );
         lo = hi;
+    }
+    if let Some(c) = caught_up {
+        note_overlap_read(&url, schema, c, std::time::Instant::now());
     }
     // Never below the cursor passed in: a re-read of rows below it must not rewind it.
     Ok((applies, applied_max.max(cursor)))
@@ -1148,6 +1232,91 @@ mod tests {
             .unwrap();
         assert_eq!(ids_of(&applies), ["a", "b"]);
         assert_eq!(cursor, Some(10), "the re-read never rewinds the cursor");
+    }
+
+    /// A device that is caught up re-reads the overlap below its cursor until one read
+    /// came at least [`OVERLAP_SETTLE`] after the first: by then every row below the
+    /// cursor that will ever commit has. After that a reconnect with nothing new in the
+    /// cloud asks for the position only, for nodes and relationships alike; the first
+    /// row above the cursor brings the overlap read back.
+    #[tokio::test]
+    async fn a_caught_up_replay_reads_only_the_position_once_the_overlap_has_settled() {
+        let tenant = std::sync::Arc::new(std::sync::Mutex::new(FakeTenant::default()));
+        {
+            let mut t = tenant.lock().unwrap();
+            for seq in 1..=3 {
+                let s = t.begin();
+                t.commit(s, &format!("n{seq}"), 1);
+                t.commit_edge(s, &format!("e{seq}"), "p", &format!("c{seq}"));
+            }
+        }
+        let (base, seen) = serve_tenant(tenant.clone()).await;
+        let http = reqwest::Client::new();
+        let requests = || seen.lock().unwrap().len();
+
+        // Caught up at 3: the overlap is read (the probe and one window per table).
+        let (nodes, cursor) = replay_nodes_since(&http, &base, "anon", "t", "jwt", Some(3))
+            .await
+            .unwrap();
+        let (edges, edge_cursor) =
+            replay_relationships_since(&http, &base, "anon", "t", "jwt", Some(3))
+                .await
+                .unwrap();
+        assert_eq!((nodes.len(), edges.len()), (3, 3), "the overlap is re-read");
+        assert_eq!((cursor, edge_cursor), (Some(3), Some(3)));
+        assert_eq!(requests(), 4);
+
+        // A re-read the settle time after the first settles both tables.
+        let later = std::time::Instant::now() + OVERLAP_SETTLE;
+        note_overlap_read(&format!("{base}/rest/v1/nodes"), "t", 3, later);
+        note_overlap_read(&format!("{base}/rest/v1/relationships"), "t", 3, later);
+
+        // Nothing new: a reconnect reads the position of each table and no row.
+        let (nodes, cursor) = replay_nodes_since(&http, &base, "anon", "t", "jwt", Some(3))
+            .await
+            .unwrap();
+        let (edges, edge_cursor) =
+            replay_relationships_since(&http, &base, "anon", "t", "jwt", Some(3))
+                .await
+                .unwrap();
+        assert!(nodes.is_empty() && edges.is_empty(), "no row is read");
+        assert_eq!((cursor, edge_cursor), (Some(3), Some(3)));
+        assert_eq!(requests(), 6, "one position check per table");
+        let probes = seen.lock().unwrap()[4..].to_vec();
+        assert!(
+            probes.iter().all(|p| p.contains("limit=1")),
+            "only position checks: {probes:?}"
+        );
+
+        // A new row above the cursor reads from below the cursor again.
+        {
+            let mut t = tenant.lock().unwrap();
+            let s = t.begin();
+            t.commit(s, "n4", 1);
+        }
+        let (nodes, cursor) = replay_nodes_since(&http, &base, "anon", "t", "jwt", Some(3))
+            .await
+            .unwrap();
+        assert_eq!(nodes.len(), 4, "the overlap and the new row");
+        assert_eq!(cursor, Some(4));
+    }
+
+    #[test]
+    fn the_overlap_settles_only_on_a_read_the_settle_time_after_the_first() {
+        let (url, schema) = ("http://settle-unit/rest/v1/nodes", "t");
+        let t0 = std::time::Instant::now();
+        note_overlap_read(url, schema, 7, t0);
+        assert!(!overlap_settled(url, schema, 7), "one read settles nothing");
+        note_overlap_read(url, schema, 7, t0 + OVERLAP_SETTLE / 2);
+        assert!(!overlap_settled(url, schema, 7), "too soon after the first");
+        note_overlap_read(url, schema, 7, t0 + OVERLAP_SETTLE);
+        assert!(overlap_settled(url, schema, 7));
+        assert!(!overlap_settled(url, schema, 8), "only at that cursor");
+        assert!(!overlap_settled(url, "other", 7), "only in that schema");
+        // A new cursor starts again.
+        note_overlap_read(url, schema, 8, t0 + OVERLAP_SETTLE * 2);
+        assert!(!overlap_settled(url, schema, 8));
+        assert!(!overlap_settled(url, schema, 7));
     }
 
     /// The re-read start is `cursor - OVERLAP`, clamped at 0, and the windows still tile
