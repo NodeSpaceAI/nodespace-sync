@@ -74,6 +74,8 @@ futures = "0.3"
 # PostgREST push-path HTTP client (Supabase REST writes).
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 # Supabase Realtime (Phoenix channels) websocket transport — pull path.
+# base64 reads the expiry claim of the access token before a channel join.
+base64 = "0.22"
 tokio-tungstenite = { version = "0.24", features = ["rustls-tls-native-roots"] }
 
 [dev-dependencies]

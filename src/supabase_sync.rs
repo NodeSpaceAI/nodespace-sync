@@ -228,9 +228,14 @@ where
         // (honest) instead of falsely reporting `Connected`.
         let (tx, rx) = mpsc::channel(DEFAULT_CHANNEL_CAPACITY);
         let (established_tx, mut established_rx) = watch::channel(false);
-        let client = RealtimeClient::new(realtime)
+        let mut client = RealtimeClient::new(realtime)
             .with_established_signal(established_tx)
             .with_token_source(token_rx.clone());
+        // A join Realtime refuses for an expired token asks the daemon's refresh to
+        // run now, as a PostgREST `JWT expired` refusal does.
+        if let Some(state) = &sync_state {
+            client = client.with_expiry_report(state.clone());
+        }
         let apply_loop =
             SupabaseApplyLoop::new(rx, echo.clone(), cloud_time.clone(), apply, cancel.clone());
 
