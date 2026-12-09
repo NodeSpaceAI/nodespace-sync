@@ -496,6 +496,56 @@ pub async fn replay_nodes_by_ids(
     Ok(applies)
 }
 
+/// The `relationships` rows whose `id` is in `ids`, read by id (no cursor, no `sync_seq`
+/// filter), RLS-gated as the acting user: an edge the workspace no longer holds, or this
+/// person may not read, returns no row. Used to check edges kept waiting on this device
+/// against what the workspace holds now.
+pub async fn replay_relationships_by_ids(
+    http: &reqwest::Client,
+    base_url: &str,
+    anon_key: &str,
+    schema: &str,
+    jwt: &str,
+    ids: &[String],
+) -> Result<Vec<crate::pull::supabase::SupabaseRelationship>> {
+    let url = format!("{}/rest/v1/relationships", base_url.trim_end_matches('/'));
+    let mut rels = Vec::new();
+    for chunk in ids.chunks(ID_CHUNK) {
+        if chunk.is_empty() {
+            continue;
+        }
+        let resp = http
+            .get(&url)
+            .query(&[
+                ("id".to_string(), crate::postgrest_filter::in_filter(chunk)),
+                ("select".to_string(), REL_SELECT.to_string()),
+            ])
+            .header("apikey", anon_key)
+            .header("Authorization", format!("Bearer {jwt}"))
+            .header("Accept-Profile", schema)
+            .send()
+            .await
+            .context("GET relationships by id")?;
+        let status = resp.status().as_u16();
+        let headers = resp.headers().clone();
+        let body = resp.text().await.context("read relationships-by-id body")?;
+        if !(200..300).contains(&status) {
+            return Err(http_error(
+                "PostgREST relationships by id failed",
+                status,
+                &headers,
+                &body,
+            ));
+        }
+        let batch: Vec<crate::pull::supabase::SupabaseRelationship> = decode_batch(
+            &body,
+            &format!("decode relationships by id ({} ids asked for)", chunk.len()),
+        )?;
+        rels.extend(batch);
+    }
+    Ok(rels)
+}
+
 /// Fetch + map the relationship replay: every `relationships` row with
 /// `sync_seq > cursor`, RLS-gated as the acting user, in `sync_seq` order, paged
 /// to completion, as [`RemoteApply::RelUpsert`]s plus the max `sync_seq`.
