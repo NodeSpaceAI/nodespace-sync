@@ -101,8 +101,8 @@ const ENDED_WINDOW: Duration = Duration::from_secs(60);
 const REJOIN_BACKOFF: Duration = Duration::from_millis(100);
 
 /// A token that expires within this margin is treated as expired for a join. The
-/// daemon refreshes three minutes before expiry, so a healthy session never comes
-/// near it; it only keeps a join from going out with a token the server would
+/// daemon renews a token about two minutes before it expires, so a healthy session
+/// never comes near it; it only keeps a join from going out with a token the server would
 /// accept now and drop a moment later.
 const JOIN_EXPIRY_MARGIN: Duration = Duration::from_secs(60);
 
@@ -133,13 +133,15 @@ fn unix_now() -> i64 {
         .map_or(0, |d| d.as_secs() as i64)
 }
 
-/// Whether a refused join's response says the access token expired (Supabase
-/// answers `Token has expired N seconds ago`).
+/// Whether a refused join's reason says the access token expired: Supabase answers
+/// `Token has expired N seconds ago` (sometimes prefixed `InvalidJWTToken: `). Kept
+/// to that phrase, so any other refusal, even one that mentions something expired,
+/// keeps the bounded retry and reconnect.
 fn refused_as_expired(response: &serde_json::Value) -> bool {
     response
-        .to_string()
-        .to_ascii_lowercase()
-        .contains("expired")
+        .get("reason")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|reason| reason.to_ascii_lowercase().contains("token has expired"))
 }
 
 /// One item on the transport → apply hand-off channel.
@@ -218,6 +220,10 @@ pub struct RealtimeClient {
     /// value is used for `phx_join` and a change triggers a leave+re-join so RLS
     /// re-binds to the fresh identity. When absent, [`RealtimeConfig::jwt`] is used.
     token_rx: Option<tokio::sync::watch::Receiver<String>>,
+    /// Optional: where a join refused for an expired token is recorded, the same
+    /// record a PostgREST `JWT expired` refusal sets, so the daemon's in-session
+    /// refresh refreshes at once instead of waiting for its schedule.
+    expiry_report: Option<std::sync::Arc<tokio::sync::Mutex<crate::state::SyncStateManager>>>,
 }
 
 /// Why a single connection ended — decides reconnect vs stop.
@@ -411,7 +417,34 @@ impl RealtimeClient {
             config,
             established_tx: None,
             token_rx: None,
+            expiry_report: None,
         }
+    }
+
+    /// Record each join refused for an expired token on `sync_state` (see
+    /// [`crate::state::SyncStateManager::note_jwt_expired`]).
+    pub fn with_expiry_report(
+        mut self,
+        sync_state: std::sync::Arc<tokio::sync::Mutex<crate::state::SyncStateManager>>,
+    ) -> Self {
+        self.expiry_report = Some(sync_state);
+        self
+    }
+
+    /// Whether channels may be joined with `token` now (see
+    /// [`SessionState::joins_allowed`]). While joins are held and not every channel
+    /// is joined, the subscription does not cover the tables, so the `established`
+    /// signal is lowered (the status leaves `Connected`) and the latch reset, so the
+    /// join with the next token raises it again.
+    fn joins_ready(&self, state: &mut SessionState, token: &str) -> bool {
+        if state.joins_allowed(token) {
+            return true;
+        }
+        if !state.all_joined() {
+            state.established = false;
+            self.signal_established(false);
+        }
+        false
     }
 
     /// Attach the `established` signal: raised each time a connection has every
@@ -450,9 +483,10 @@ impl RealtimeClient {
 
     /// Wait until the token to present is not expired (see [`expired_for_join`]):
     /// returns at once for a valid token, otherwise on the next token the refresh
-    /// publishes that is valid. `false` when cancelled first. A token source that has
-    /// closed, or a fixed token, can never change, so an expired one waits for the
-    /// cancel: the session that owns it ends it.
+    /// publishes that is valid. `false` when cancelled first. The token judged is the
+    /// one the session would join with: the bus's last value, even once the bus has
+    /// closed. A closed bus, or a fixed token, can never change, so an expired one
+    /// waits for the cancel: the session that owns it ends it.
     async fn wait_for_joinable_token(&self, cancel: &CancellationToken) -> bool {
         let mut token_rx = self.token_rx.clone();
         let mut logged = false;
@@ -467,13 +501,13 @@ impl RealtimeClient {
                 logged = true;
                 info!("realtime: access token expired — waiting for the refreshed token before connecting");
             }
-            tokio::select! {
+            let changed = tokio::select! {
                 _ = cancel.cancelled() => return false,
-                changed = wait_token_change(&mut token_rx) => {
-                    if changed.is_err() {
-                        token_rx = None;
-                    }
-                }
+                changed = wait_token_change(&mut token_rx) => changed,
+            };
+            if changed.is_err() {
+                cancel.cancelled().await;
+                return false;
             }
         }
     }
@@ -573,7 +607,7 @@ impl RealtimeClient {
         let mut current_token = self.current_token(&token_rx);
 
         // Join every table channel (explicit — no auto-rejoin on reconnect).
-        if state.joins_allowed(&current_token) {
+        if self.joins_ready(&mut state, &current_token) {
             if let Err(e) =
                 drive_joins(&mut write, &self.config.schema, &current_token, &mut state).await
             {
@@ -668,7 +702,7 @@ impl RealtimeClient {
             // every channel is already Joining/Joined, and never blocks the loop.
             // Held while the token is expired: the next token on the bus wakes the
             // loop and joins.
-            if state.joins_allowed(&current_token) {
+            if self.joins_ready(&mut state, &current_token) {
                 if let Err(e) =
                     drive_joins(&mut write, &self.config.schema, &current_token, &mut state).await
                 {
@@ -786,6 +820,12 @@ impl RealtimeClient {
                             ch.state = JoinState::Left;
                             ch.join_ref = None;
                             state.refused_generation = Some(generation);
+                            if let Some(sync_state) = &self.expiry_report {
+                                if sync_state.lock().await.note_jwt_expired() {
+                                    warn!("sign-in expired: Realtime refused a join because the access token expired; refreshing it");
+                                    crate::auth::begin_signed_out_refusals();
+                                }
+                            }
                             return Step::Continue;
                         }
                         ReplyStatus::Error => {
@@ -2064,7 +2104,15 @@ mod tests {
     async fn a_join_refused_as_expired_waits_for_a_new_token_on_the_open_socket() {
         let (url, log, server) = fake_realtime_refusing(vec!["OLD".to_string()]).await;
         let (token_tx, token_rx) = watch::channel("OLD".to_string());
-        let client = client_for(&url, tables()).with_token_source(token_rx);
+        let (est_tx, est_rx) = watch::channel(false);
+        let dir = tempfile::tempdir().unwrap();
+        let sync_state = std::sync::Arc::new(tokio::sync::Mutex::new(
+            crate::state::SyncStateManager::load(dir.path().join("state.json")).unwrap(),
+        ));
+        let client = client_for(&url, tables())
+            .with_token_source(token_rx)
+            .with_established_signal(est_tx)
+            .with_expiry_report(sync_state.clone());
         let cancel = CancellationToken::new();
         let (tx, mut rx) = mpsc::channel(16);
         let run = {
@@ -2082,6 +2130,11 @@ mod tests {
             );
             assert_eq!(log.connects, 1, "the refusal did not reconnect");
         }
+        assert!(!*est_rx.borrow(), "not connected while the joins wait");
+        assert!(
+            sync_state.lock().await.jwt_expired_reported(),
+            "the refusal asks for a refresh now"
+        );
 
         token_tx
             .send("NEW".to_string())
@@ -2091,6 +2144,7 @@ mod tests {
             ["subscribed"],
             "the new token joins every channel on the same socket"
         );
+        assert!(*est_rx.borrow(), "connected once the new token joined");
         {
             let log = log.lock().unwrap();
             assert_eq!(log.connects, 1, "still the first socket");
@@ -2125,6 +2179,36 @@ mod tests {
         ));
         assert!(!refused_as_expired(&json!({ "reason": "nope" })));
         assert!(!refused_as_expired(&json!({})));
+        // Another refusal that mentions something expired is not an expired token.
+        assert!(!refused_as_expired(
+            &json!({ "reason": "Subscription expired for this project" })
+        ));
+        assert!(!refused_as_expired(
+            &json!({ "error": "Token has expired", "reason": "nope" })
+        ));
+    }
+
+    /// A refusal that is not about the token, even one that says something expired,
+    /// keeps the bounded retry: it counts toward the reconnect and holds no token.
+    #[tokio::test]
+    async fn a_refusal_that_is_not_an_expired_token_keeps_the_retry_and_reconnect() {
+        let mut sink = RecordingSink::default();
+        let mut state = SessionState::new("tenant_demo", &tables());
+        let cli = client(None);
+        let (tx, _rx) = mpsc::channel(16);
+        drive_joins(&mut sink, "tenant_demo", "TOK", &mut state)
+            .await
+            .expect("join");
+        let r0 = join_ref_of(&state, 0).unwrap();
+        let refusal = PhxMessage {
+            topic: "realtime:tenant_demo:nodes".into(),
+            event: "phx_reply".into(),
+            payload: json!({ "status": "error", "response": { "reason": "Subscription expired for this project" } }),
+            msg_ref: Some(r0),
+        };
+        cli.on_message(&mut state, refusal, &tx).await;
+        assert_eq!(attempts_of(&state, 0), 1, "counted toward the reconnect");
+        assert!(state.joins_allowed("TOK"), "the token is not held");
     }
 
     /// A refusal of a join sent with an earlier token, arriving after the token
@@ -2165,6 +2249,103 @@ mod tests {
         };
         cli.on_message(&mut state, refusal, &tx).await;
         assert!(!state.joins_allowed("NEW"), "the refused token is held");
+    }
+
+    /// Wait until `rx` reads `want`, at most a few seconds.
+    async fn signal_reads(rx: &mut watch::Receiver<bool>, want: bool) -> bool {
+        tokio::time::timeout(Duration::from_secs(5), rx.wait_for(|v| *v == want))
+            .await
+            .is_ok()
+    }
+
+    /// The status must not read `Connected` while channels wait for a token: the
+    /// `established` signal drops when a hold begins on the open socket, whether the
+    /// token on the bus is already expired by the local clock or the server refuses
+    /// it as expired, and comes back when the next token joins. Before, a hold on a
+    /// live socket left the signal raised for as long as the refresh kept failing.
+    #[tokio::test]
+    async fn the_connection_is_not_reported_while_joins_wait_for_a_token() {
+        let (url, log, server) = fake_realtime_refusing(vec!["REFUSED".to_string()]).await;
+        let (token_tx, token_rx) = watch::channel("GOOD".to_string());
+        let (est_tx, mut est_rx) = watch::channel(false);
+        let client = client_for(&url, tables())
+            .with_token_source(token_rx)
+            .with_established_signal(est_tx);
+        let cancel = CancellationToken::new();
+        let (tx, mut rx) = mpsc::channel(16);
+        let run = {
+            let cancel = cancel.clone();
+            tokio::spawn(async move { client.run(cancel, tx).await })
+        };
+        assert_eq!(labels(&drain(&mut rx, 1).await), ["subscribed"]);
+        assert!(signal_reads(&mut est_rx, true).await, "connected");
+
+        // A token the local clock says has expired: the channels leave and wait.
+        let expired = jwt_expiring_at(unix_now() - 10);
+        token_tx.send(expired.clone()).unwrap();
+        assert_eq!(labels(&drain(&mut rx, 1).await), ["lost"]);
+        assert!(
+            signal_reads(&mut est_rx, false).await,
+            "a hold on the open socket is not connected"
+        );
+
+        token_tx.send("NEW".to_string()).unwrap();
+        assert_eq!(labels(&drain(&mut rx, 1).await), ["subscribed"]);
+        assert!(signal_reads(&mut est_rx, true).await, "connected again");
+
+        // A token the server refuses as expired: the same.
+        token_tx.send("REFUSED".to_string()).unwrap();
+        assert_eq!(labels(&drain(&mut rx, 1).await), ["lost"]);
+        assert!(
+            signal_reads(&mut est_rx, false).await,
+            "a refused token is not connected"
+        );
+
+        token_tx.send("NEWER".to_string()).unwrap();
+        assert_eq!(labels(&drain(&mut rx, 1).await), ["subscribed"]);
+        assert!(signal_reads(&mut est_rx, true).await, "connected again");
+        {
+            let log = log.lock().unwrap();
+            assert_eq!(log.connects, 1, "every hold waited on the one socket");
+            assert!(
+                !log.join_tokens.contains(&expired),
+                "no join with the expired token"
+            );
+        }
+
+        cancel.cancel();
+        let _ = run.await;
+        server.abort();
+    }
+
+    /// When the token bus closes with an expired token on it, that token is still the
+    /// one a session would join with, so the client keeps waiting rather than judging
+    /// the seed token and connecting.
+    #[tokio::test]
+    async fn a_closed_bus_with_an_expired_token_does_not_connect() {
+        let (url, log, server) = fake_realtime_refusing(Vec::new()).await;
+        let (token_tx, token_rx) = watch::channel(jwt_expiring_at(unix_now() - 60));
+        drop(token_tx);
+        let client = client_for(&url, tables()).with_token_source(token_rx);
+        let cancel = CancellationToken::new();
+        let (tx, _rx) = mpsc::channel(16);
+        let run = {
+            let cancel = cancel.clone();
+            tokio::spawn(async move { client.run(cancel, tx).await })
+        };
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(
+            log.lock().unwrap().connects,
+            0,
+            "no socket for an expired token"
+        );
+        cancel.cancel();
+        tokio::time::timeout(Duration::from_secs(5), run)
+            .await
+            .expect("the wait ends on cancel")
+            .unwrap()
+            .unwrap();
+        server.abort();
     }
 
     /// Live smoke test against a real Supabase project. Ignored by default;
