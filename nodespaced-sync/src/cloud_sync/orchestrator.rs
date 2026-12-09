@@ -899,9 +899,6 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
         };
         // What the catch-up cycles below share with that live path.
         let live_edges = LiveEdges::new(apply.pending_edges.clone(), apply.order_cache.clone());
-        // Edges a catch-up stopped letting hold the relationship cursor wait in the buffer,
-        // which lives in memory: put back before anything below can land their nodes.
-        super::reconnect::restore_waiting_edges(&apply.ns, &handles.sync_state, &live_edges).await;
 
         // Rows set aside because this device does not declare a field they carry: tried
         // again now (a session start) and whenever a schema changes, so a row applies as

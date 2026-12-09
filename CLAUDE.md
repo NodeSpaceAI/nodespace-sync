@@ -150,11 +150,15 @@ singleton never leave the device. An edge is readable when both ends are readabl
 - **Edges this device cannot apply**: a missing end waits (buffer, cursor held, at most `MAX_PENDING_TYPED_EDGES`, past
   which the oldest gives up and is shown). An edge (of any kind) that still waits after `MAX_CATCH_UP_RETRIES` catch-ups
   stops holding the relationship cursor (logged once, naming it): it is kept in the `waiting_edges` table of the sync state
-  (the whole cloud row, written durably before the cursor passes it), put back in the buffer at each session start
-  (`reconnect::restore_waiting_edges`; one whose two nodes are both here already applied and is forgotten), and forgotten
-  once it leaves the buffer. Held tombstones, held hard deletes and held node refetches are retried at most
-  `MAX_CATCH_UP_RETRIES` catch-ups too (logged once), then left until a new cloud event for the node holds them again or
-  the daemon restarts. The local store refusing the edge as it stands (a relationship not declared
+  (the whole cloud row, written durably before the cursor passes it; so is a held edge that left the buffer without
+  applying, such as one the full buffer dropped). Each catch-up runs `reconnect::settle_waiting_edges` first: the first of
+  a session reads every kept edge by id from the workspace, later ones those not in the buffer. A kept edge is forgotten
+  only when the store holds it, it names a node the workspace deleted, the workspace no longer returns it (a cloud edge
+  delete leaves no tombstone), or applying the workspace's current row lands it; otherwise its row is replaced by the
+  current one and applied, which puts it back in the buffer. A failed read or apply forgets nothing. A cloud edge
+  delete (with the row or the id only) forgets the kept edge of that id and its buffered link at once. Held tombstones,
+  held hard deletes and held node refetches are retried at `MAX_CATCH_UP_RETRIES` catch-ups (logged once), then at most
+  once per `HELD_RETRY_AFTER` (15 minutes), and at once when a new cloud event for the node holds them again. The local store refusing the edge as it stands (a relationship not declared
   here yet, a target of another type) records it `refused` with its properties and the cursor passes it; it is applied
   again by `retry_refused_typed_edges` at session start, on a schema event and on the one-minute tick (a declaration
   arrives with a schema node, in either order). An error that is not an answer about the edge (busy, a failed

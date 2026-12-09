@@ -5,7 +5,7 @@
 //! resume real-time) — everything the orchestrator runs in the background
 //! right after a connection is (re-)established.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -19,10 +19,13 @@ use nodespace_sync::pull::membership::{
     is_suspicious_wholesale_loss, SuspectLoss, SUSPECT_LOSS_SPAN_MINUTES,
 };
 use nodespace_sync::pull::replay::{
-    replay_nodes_by_ids, replay_nodes_since, replay_relationships_since,
+    replay_nodes_by_ids, replay_nodes_since, replay_relationships_by_ids,
+    replay_relationships_since,
 };
 use nodespace_sync::pull::supabase::{synced_mark_version, RemoteApply, SupabaseRelationship};
-use nodespace_sync::state::{HeldItem, SyncStateManager, WaitingEdge, MAX_CATCH_UP_RETRIES};
+use nodespace_sync::state::{
+    HeldItem, SyncStateManager, WaitingEdge, HELD_RETRY_AFTER, MAX_CATCH_UP_RETRIES,
+};
 use tokio::sync::{watch, Mutex};
 use tracing::{debug, error, info, warn};
 
@@ -183,8 +186,9 @@ pub struct ReconcileWitness {
 use super::apply::{
     apply_change, apply_cold_rel_sweep_batched, apply_node_upserts_batched,
     buffered_edge_endpoints, buffered_links, cold_rel_cursor_advance, is_node_delete, link_of,
-    reconcile_mentions_sweep, settle_buffered_edges_naming, ColdRelSweep, EdgeCache, EdgeLink,
-    LiveEdges, OrderCache, PageApplyOutcome, PendingEdges, UNRESOLVED_RETRY_AFTER,
+    purge_buffered_link, reconcile_mentions_sweep, settle_buffered_edges_naming, ColdRelSweep,
+    EdgeCache, EdgeLink, LiveEdges, OrderCache, PageApplyOutcome, PendingEdges,
+    UNRESOLVED_RETRY_AFTER,
 };
 use super::status::{check_workspace_status, WorkspaceStatus};
 use super::SyncConfig;
@@ -432,8 +436,8 @@ pub async fn run_catch_up_cycle(
 /// removed locally and the note can come back after the next local edit or restart. That
 /// is accepted: a delete this device never applied does not survive the cleanup.
 /// A failed fetch, or a removal that fails for another reason, stays held. A removal tried
-/// at [`MAX_CATCH_UP_RETRIES`] catch-ups without settling is left (still held, not tried)
-/// until a new cloud event holds it again or the daemon restarts. Logs once per cycle, at
+/// at [`MAX_CATCH_UP_RETRIES`] catch-ups without settling is then tried at most once per
+/// [`HELD_RETRY_AFTER`] (still held), and at once when a new cloud event holds it again. Logs once per cycle, at
 /// warn, how many tried are still held. Returns `true` when none tried is.
 pub(super) async fn retry_held_tombstones<F, Fut>(
     ns: &Arc<NodeService>,
@@ -502,7 +506,8 @@ where
 /// cloud no longer returns (deleted, or hidden from this person) is released with
 /// nothing applied; one that fails to apply, or a failed fetch, stays held for the
 /// next cycle, up to [`MAX_CATCH_UP_RETRIES`] catch-ups that fail to apply it; after that it
-/// is left until a new cut row holds it again or the daemon restarts. Returns `true` when
+/// is tried at most once per [`HELD_RETRY_AFTER`], and at once when a new cut row holds it
+/// again. Returns `true` when
 /// nothing tried is left held.
 pub(super) async fn fetch_held_node_refetches<F, Fut>(
     ns: &Arc<NodeService>,
@@ -591,7 +596,8 @@ async fn note_held_retry_failed(
             node_id = %node_id,
             item = kind.as_str(),
             catch_ups = MAX_CATCH_UP_RETRIES,
-            "reconnect catch-up: a held item was retried at every catch-up up to the bound without settling — no longer retried until a new cloud event for it arrives or the daemon restarts"
+            retry_every_secs = HELD_RETRY_AFTER.as_secs(),
+            "reconnect catch-up: a held item was retried at every catch-up up to the bound without settling — now retried at most once per interval, or at once when a new cloud event for it arrives"
         );
     }
 }
@@ -611,7 +617,7 @@ pub(super) fn ids_with_a_live_row(rows: &[RemoteApply]) -> HashSet<String> {
 /// was re-created, or pushed from here) and the normal replay owns it; one still gone
 /// is deleted exactly as the live path would. A lookup that fails leaves everything
 /// held. A delete that fails at [`MAX_CATCH_UP_RETRIES`] catch-ups is left until a new
-/// cloud delete holds it again or the daemon restarts. Returns `true` when nothing tried is
+/// cloud delete holds it again, or [`HELD_RETRY_AFTER`] has passed since the last try. Returns `true` when nothing tried is
 /// left held.
 pub(super) async fn retry_held_hard_deletes<F, Fut>(
     ns: &Arc<NodeService>,
@@ -1302,34 +1308,40 @@ pub async fn run_reconnect_replay(
             // later cycle may come, so fetch those nodes by id now.
             // A halted replay (a failed row) still gets this: it only lands nodes the
             // edges name, through the same gated path as any pulled row.
+            // The edges kept waiting from earlier catch-ups (and earlier sessions: the buffer
+            // lives in memory) are checked against the workspace and put back in the buffer
+            // first, so the fetch below asks for their nodes too.
+            settle_waiting_edges(&http, config, jwt, ns, sync_state, live).await;
             fetch_nodes_for_buffered_edges(&http, config, jwt, ns, sync_state, live).await;
             // The gap that held the relationship cursor was those buffered edges: with
             // them attached the cursor can pass the batch, or every cycle would pull and
             // re-apply the whole batch again.
-            // (An edge dropped from a full buffer is no longer held either: that is the
-            // buffer's own oldest-first loss policy, warned about where it happens. And a
-            // concurrent live drain can hold a link between buffer and re-buffer for a
-            // moment; the window is tiny and the next cycle's sweep would re-pull it.)
             // An edge still waiting holds the cursor below it only for a bounded number of
             // catch-ups: after that it is kept as a waiting edge (it survives a restart and
             // applies when its node lands) and the cursor passes it, or one edge whose node
             // never comes would have every catch-up read every edge after it again.
+            // A held edge that left the buffer without applying here (the full buffer
+            // dropped it, or a live drain holds it for a moment) and whose node is not known
+            // deleted is kept the same way before the cursor passes it, so no edge the cursor
+            // passes lives only in memory.
             if let Some((rel_max, held)) = held_by_buffered {
                 let buffered = buffered_links(&live.pending_edges).await;
-                let still: Vec<HeldEdge> = held
-                    .into_iter()
-                    .filter(|h| buffered.contains(&h.link))
-                    .collect();
-                if still.is_empty() {
+                let (still, left): (Vec<HeldEdge>, Vec<HeldEdge>) =
+                    held.into_iter().partition(|h| buffered.contains(&h.link));
+                let left = left_unapplied(ns, live, left).await;
+                let kept_left = keep_edges(sync_state, &left).await.is_some();
+                if !kept_left {
+                    // Not on disk: the cursor stays where the sweep put it.
+                } else if still.is_empty() {
                     sync_state.lock().await.set_rel_cursor(rel_max);
                     // Every held-back edge attached: the sweep is complete after all —
                     // unless the buffer dropped an edge meanwhile, which may be one of them.
-                    edges_complete = live.pending_edges.lock().await.dropped() == dropped_before;
+                    edges_complete = left.is_empty()
+                        && live.pending_edges.lock().await.dropped() == dropped_before;
                 } else if let Some(advance) = wait_out_edges(sync_state, &still, rel_max).await {
                     sync_state.lock().await.set_rel_cursor(advance);
                 }
             }
-            forget_waiting_edges_that_left(sync_state, live).await;
             // Mentions reconciliation sweep. The node replay reconciles each node's
             // content-derived mentions as it lands, but a mention whose target has a
             // higher sync_seq than its source is applied on a later page — so at
@@ -1542,31 +1554,7 @@ async fn wait_out_edges(
     still: &[HeldEdge],
     rel_max: u64,
 ) -> Option<u64> {
-    let rows: Vec<WaitingEdge> = still
-        .iter()
-        .filter_map(|h| {
-            Some(WaitingEdge {
-                edge_id: h.rel.id.clone(),
-                rel_type: h.link.0.clone(),
-                in_node: h.link.1.clone(),
-                out_node: h.link.2.clone(),
-                seq: h.rel.sync_seq,
-                row: serde_json::to_string(&h.rel).ok()?,
-                waited: 0,
-            })
-        })
-        .collect();
-    if rows.len() != still.len() {
-        warn!("reconnect replay: an edge waiting for its node could not be recorded — the relationship cursor stays below it");
-        return None;
-    }
-    let counts = match sync_state.lock().await.note_edges_waited(&rows) {
-        Ok(counts) => counts,
-        Err(e) => {
-            warn!(error = %format!("{e:#}"), "reconnect replay: could not record the edges waiting for their nodes — the relationship cursor stays below them");
-            return None;
-        }
-    };
+    let (rows, counts) = keep_edges(sync_state, still).await?;
     let mut lowest_holding: Option<u64> = None;
     for (edge, (waited, reached)) in rows.iter().zip(counts) {
         if reached {
@@ -1587,97 +1575,218 @@ async fn wait_out_edges(
     Some(lowest_holding.map_or(rel_max, |seq| seq.saturating_sub(1)))
 }
 
-/// Forget the kept waiting edges no longer in the buffer: each applied when its node
-/// landed, or left it otherwise (its node is deleted in the workspace, the cloud deleted the
-/// edge, or the full buffer dropped it).
-async fn forget_waiting_edges_that_left(
-    sync_state: &Arc<Mutex<SyncStateManager>>,
-    live: &LiveEdges,
-) {
-    let kept = sync_state.lock().await.waiting_edges();
-    if kept.is_empty() {
-        return;
-    }
-    let buffered = buffered_links(&live.pending_edges).await;
-    let gone: Vec<String> = kept
-        .into_iter()
-        .filter(|w| {
-            !buffered.contains(&(w.rel_type.clone(), w.in_node.clone(), w.out_node.clone()))
+/// The kept record of each of `held` (see [`WaitingEdge`]).
+fn waiting_rows(held: &[HeldEdge]) -> Option<Vec<WaitingEdge>> {
+    held.iter()
+        .map(|h| {
+            Some(WaitingEdge {
+                edge_id: h.rel.id.clone(),
+                rel_type: h.link.0.clone(),
+                in_node: h.link.1.clone(),
+                out_node: h.link.2.clone(),
+                seq: h.rel.sync_seq,
+                row: serde_json::to_string(&h.rel).ok()?,
+                waited: 0,
+            })
         })
-        .map(|w| w.edge_id)
-        .collect();
-    if !gone.is_empty() {
-        sync_state.lock().await.forget_waiting_edges(&gone);
+        .collect()
+}
+
+/// Keep `held` as waiting edges, durably, counting one more catch-up for each. Returns the
+/// records and their counts; `None` when they could not be written (nothing the cursor would
+/// pass is then on disk, so the caller leaves the cursor where it is).
+async fn keep_edges(
+    sync_state: &Arc<Mutex<SyncStateManager>>,
+    held: &[HeldEdge],
+) -> Option<(Vec<WaitingEdge>, Vec<(u32, bool)>)> {
+    let Some(rows) = waiting_rows(held) else {
+        warn!("reconnect replay: an edge waiting for its node could not be recorded — the relationship cursor stays below it");
+        return None;
+    };
+    match sync_state.lock().await.note_edges_waited(&rows) {
+        Ok(counts) => Some((rows, counts)),
+        Err(e) => {
+            warn!(error = %format!("{e:#}"), "reconnect replay: could not record the edges waiting for their nodes — the relationship cursor stays below them");
+            None
+        }
     }
 }
 
-/// Put the kept waiting edges back in the buffer at a session start, before anything is
-/// pulled: the buffer lives in memory, and the relationship cursor may be past them. An
-/// edge whose two nodes are both here already applied when its node landed (it was in the
-/// buffer then) and is forgotten; the others go through the pull's apply, which buffers
-/// them again. A row that cannot be read is dropped, loudly.
-pub(super) async fn restore_waiting_edges(
+/// Of the held edges that left the buffer, those that did not apply here and do not name a
+/// node the workspace deleted: dropped from a full buffer, or held by a live drain for a
+/// moment.
+async fn left_unapplied(
+    ns: &Arc<NodeService>,
+    live: &LiveEdges,
+    left: Vec<HeldEdge>,
+) -> Vec<HeldEdge> {
+    if left.is_empty() {
+        return left;
+    }
+    let deleted: HashSet<String> = {
+        let deleted = live.deleted_in_cloud.lock().await;
+        left.iter()
+            .flat_map(|h| [&h.link.1, &h.link.2])
+            .filter(|id| deleted.contains(*id))
+            .cloned()
+            .collect()
+    };
+    let mut kept = Vec::new();
+    for h in left {
+        let (kind, from, to) = &h.link;
+        if deleted.contains(from) || deleted.contains(to) {
+            continue;
+        }
+        if !edge_applied_here(ns, kind, from, to).await {
+            kept.push(h);
+        }
+    }
+    kept
+}
+
+/// Whether this device's store holds the edge `kind` from `from` to `to` (the workspace's
+/// direction: a membership is stored the other way round here). A store that cannot be
+/// read answers "no", so the caller keeps the edge.
+async fn edge_applied_here(ns: &Arc<NodeService>, kind: &str, from: &str, to: &str) -> bool {
+    let (a, b) = if kind == "member_of" {
+        (to, from)
+    } else {
+        (from, to)
+    };
+    matches!(
+        ns.store().get_relationship_record(a, b, kind).await,
+        Ok(Some(_))
+    )
+}
+
+/// Check the kept waiting edges against the workspace and the buffer, once per catch-up.
+///
+/// The first catch-up of a session reads every kept edge by id; later ones read only those
+/// not in the buffer. A kept edge is forgotten only when it no longer needs keeping: it
+/// applied here, it names a node the workspace deleted, the workspace no longer returns it
+/// (a cloud edge delete leaves no tombstone, so this is how one made while this device was
+/// away is seen), or applying the workspace's current row now lands it. Otherwise the
+/// stored row is replaced by the workspace's current one and applied, which puts the edge
+/// back in the buffer. A failed read or apply forgets nothing: the next catch-up tries
+/// again, so a transient error never loses an edge the cursor has passed.
+async fn settle_waiting_edges(
+    http: &reqwest::Client,
+    config: &SyncConfig,
+    jwt: &str,
     ns: &Arc<NodeService>,
     sync_state: &Arc<Mutex<SyncStateManager>>,
     live: &LiveEdges,
 ) {
+    use std::sync::atomic::Ordering;
     let kept = sync_state.lock().await.waiting_edges();
     if kept.is_empty() {
+        live.waiting_checked.store(true, Ordering::SeqCst);
         return;
     }
-    let ends: Vec<String> = kept
-        .iter()
-        .flat_map(|w| [w.in_node.clone(), w.out_node.clone()])
-        .collect::<HashSet<_>>()
-        .into_iter()
-        .collect();
-    let present = match ns.store().get_nodes_by_ids(&ends).await {
-        Ok(nodes) => nodes,
-        Err(e) => {
-            warn!(error = %e, "sync session: could not tell which waiting edges can apply — they are put back at the next session start");
-            return;
-        }
-    };
-    let (mut forget, mut restored) = (Vec::new(), 0usize);
+    let first = !live.waiting_checked.load(Ordering::SeqCst);
+    let buffered = buffered_links(&live.pending_edges).await;
+    let mut forget: Vec<String> = Vec::new();
+    let mut todo: Vec<WaitingEdge> = Vec::new();
     for w in kept {
-        if present.contains_key(&w.in_node) && present.contains_key(&w.out_node) {
-            forget.push(w.edge_id);
+        let link = (w.rel_type.clone(), w.in_node.clone(), w.out_node.clone());
+        let in_buffer = buffered.contains(&link);
+        if in_buffer && !first {
             continue;
         }
-        let rel: SupabaseRelationship = match serde_json::from_str(&w.row) {
-            Ok(rel) => rel,
-            Err(e) => {
-                warn!(edge_id = %w.edge_id, kind = %w.rel_type, from = %w.in_node, to = %w.out_node, error = %e, "sync session: a kept waiting edge could not be read — dropped");
-                forget.push(w.edge_id);
-                continue;
-            }
+        let names_deleted = {
+            let deleted = live.deleted_in_cloud.lock().await;
+            deleted.contains(&w.in_node) || deleted.contains(&w.out_node)
         };
-        let apply_gate = sync_state.lock().await.apply_gate();
-        let _apply_step = apply_gate.lock().await;
-        match apply_change(
-            ns,
-            &live.pending_edges,
-            &live.order_cache,
-            RemoteApply::RelUpsert { rel: Box::new(rel) },
+        if names_deleted
+            || (!in_buffer && edge_applied_here(ns, &w.rel_type, &w.in_node, &w.out_node).await)
+        {
+            forget.push(w.edge_id);
+        } else {
+            todo.push(w);
+        }
+    }
+    let mut checked = true;
+    if !todo.is_empty() {
+        let ids: Vec<String> = todo.iter().map(|w| w.edge_id.clone()).collect();
+        match replay_relationships_by_ids(
+            http,
+            &config.base_url,
+            &config.anon_key,
+            &config.schema,
+            jwt,
+            &ids,
         )
         .await
         {
-            Ok(applied) if applied.durable => forget.push(w.edge_id),
-            Ok(_) => restored += 1,
-            Err(()) => {
-                warn!(edge_id = %w.edge_id, "sync session: a kept waiting edge could not be put back — tried again at the next session start");
+            Err(e) => {
+                checked = false;
+                if !note_cloud_refusal(sync_state, &e).await {
+                    warn!(error = %format!("{e:#}"), edges = ids.len(), "reconnect replay: could not read the kept waiting edges — kept, and read again at the next catch-up");
+                }
+            }
+            Ok(rows) => {
+                let mut current: HashMap<String, SupabaseRelationship> =
+                    rows.into_iter().map(|r| (r.id.clone(), r)).collect();
+                let (mut restored, mut gone) = (0usize, 0usize);
+                for w in todo {
+                    let Some(rel) = current.remove(&w.edge_id) else {
+                        // The workspace no longer holds it: it must never apply.
+                        purge_waiting_link(live, &w).await;
+                        forget.push(w.edge_id);
+                        gone += 1;
+                        continue;
+                    };
+                    if let Ok(row) = serde_json::to_string(&rel) {
+                        if row != w.row {
+                            sync_state
+                                .lock()
+                                .await
+                                .replace_waiting_edge_row(&w.edge_id, &row);
+                        }
+                    }
+                    let apply_gate = sync_state.lock().await.apply_gate();
+                    let _apply_step = apply_gate.lock().await;
+                    match apply_change(
+                        ns,
+                        &live.pending_edges,
+                        &live.order_cache,
+                        RemoteApply::RelUpsert { rel: Box::new(rel) },
+                    )
+                    .await
+                    {
+                        Ok(applied) if applied.durable => forget.push(w.edge_id),
+                        Ok(_) => restored += 1,
+                        Err(()) => {
+                            checked = false;
+                            warn!(edge_id = %w.edge_id, kind = %w.rel_type, from = %w.in_node, to = %w.out_node, "reconnect replay: a kept waiting edge could not be put back — kept, and tried again at the next catch-up");
+                        }
+                    }
+                }
+                if restored > 0 || gone > 0 {
+                    info!(
+                        waiting = restored,
+                        deleted_in_workspace = gone,
+                        "reconnect replay: checked the edges kept waiting for their nodes"
+                    );
+                }
             }
         }
     }
     if !forget.is_empty() {
         sync_state.lock().await.forget_waiting_edges(&forget);
     }
-    if restored > 0 {
-        info!(
-            edges = restored,
-            "sync session: put back the edges still waiting for their nodes"
-        );
+    if checked {
+        live.waiting_checked.store(true, Ordering::SeqCst);
     }
+}
+
+/// Drop the buffered link of the kept waiting edge `w`.
+async fn purge_waiting_link(live: &LiveEdges, w: &WaitingEdge) {
+    purge_buffered_link(
+        &live.pending_edges,
+        (w.rel_type.as_str(), w.in_node.as_str(), w.out_node.as_str()),
+    )
+    .await;
 }
 
 /// Persist the reconnect replay's withheld cursor advance — the ONLY place the
@@ -5191,6 +5300,8 @@ mod tests {
         url: String,
         by_id_requests: Arc<std::sync::atomic::AtomicUsize>,
         edge_window_starts: Arc<std::sync::Mutex<Vec<u64>>>,
+        edges: Arc<std::sync::Mutex<Vec<(u64, String)>>>,
+        fail_edges_by_id: Arc<std::sync::atomic::AtomicBool>,
     }
 
     impl SeqCloud {
@@ -5203,6 +5314,26 @@ mod tests {
         fn take_edge_window_starts(&self) -> Vec<u64> {
             std::mem::take(&mut *self.edge_window_starts.lock().unwrap())
         }
+
+        /// The workspace deletes the edge at `seq` (a hard delete: it is simply gone).
+        fn delete_edge(&self, seq: u64) {
+            self.edges.lock().unwrap().retain(|(s, _)| *s != seq);
+        }
+
+        /// The workspace's edge at `seq` becomes `row`.
+        fn replace_edge(&self, seq: u64, row: String) {
+            for (s, r) in self.edges.lock().unwrap().iter_mut() {
+                if *s == seq {
+                    *r = row.clone();
+                }
+            }
+        }
+
+        /// Make a read of edges by id fail (`true`) or answer (`false`).
+        fn fail_edges_by_id(&self, fail: bool) {
+            self.fail_edges_by_id
+                .store(fail, std::sync::atomic::Ordering::SeqCst);
+        }
     }
 
     async fn spawn_seq_cloud(by_id_rows: String, edges: Vec<(u64, String)>) -> SeqCloud {
@@ -5210,7 +5341,9 @@ mod tests {
         let by_id_requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let edge_window_starts = Arc::new(std::sync::Mutex::new(Vec::new()));
         let (counter, starts) = (by_id_requests.clone(), edge_window_starts.clone());
-        let edges = Arc::new(edges);
+        let edges = Arc::new(std::sync::Mutex::new(edges));
+        let fail_edges_by_id = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (shared_edges, shared_fail) = (edges.clone(), fail_edges_by_id.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
@@ -5218,7 +5351,9 @@ mod tests {
                 let Ok((mut sock, _)) = listener.accept().await else {
                     return;
                 };
-                let (by_id_rows, edges) = (by_id_rows.clone(), edges.clone());
+                let by_id_rows = by_id_rows.clone();
+                let edges = shared_edges.lock().unwrap().clone();
+                let fail = shared_fail.load(std::sync::atomic::Ordering::SeqCst);
                 let (counter, starts) = (counter.clone(), starts.clone());
                 tokio::spawn(async move {
                     let mut buf = vec![0u8; 8192];
@@ -5233,7 +5368,26 @@ mod tests {
                             .collect();
                         digits.parse().ok()
                     };
-                    let body = if first.contains("/rest/v1/nodes") {
+                    let mut status = "200 OK";
+                    let body = if first.contains("/rest/v1/relationships")
+                        && first.contains("id=in.")
+                    {
+                        // Edges read by id: those whose id the request names.
+                        if fail {
+                            status = "503 Service Unavailable";
+                            "{}".to_string()
+                        } else {
+                            let rows: Vec<String> = edges
+                                .iter()
+                                .filter(|(_, row)| {
+                                    let v: serde_json::Value = serde_json::from_str(row).unwrap();
+                                    first.contains(v["id"].as_str().unwrap())
+                                })
+                                .map(|(_, row)| row.clone())
+                                .collect();
+                            format!("[{}]", rows.join(","))
+                        }
+                    } else if first.contains("/rest/v1/nodes") {
                         if first.contains("id=in.") {
                             counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                             by_id_rows
@@ -5266,7 +5420,7 @@ mod tests {
                         "[]".to_string()
                     };
                     let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
                     );
                     let _ = sock.write_all(resp.as_bytes()).await;
@@ -5278,6 +5432,8 @@ mod tests {
             url: format!("http://{addr}"),
             by_id_requests,
             edge_window_starts,
+            edges,
+            fail_edges_by_id,
         }
     }
 
@@ -5576,21 +5732,30 @@ mod tests {
         }
     }
 
-    /// A waiting edge the cursor has passed survives a daemon restart: the new session puts
-    /// it back in the buffer, and it applies when its node lands.
-    #[tokio::test]
-    async fn a_waiting_edge_the_cursor_passed_is_applied_after_a_restart() {
-        let cloud = spawn_seq_cloud(
+    /// The edges of the restart tests: a `blocks` edge into a task the cloud never gives,
+    /// at 5000, and one that applies, at 9000.
+    async fn waiting_edge_cloud(props: &str) -> SeqCloud {
+        spawn_seq_cloud(
             "[]".into(),
             vec![
-                (
-                    5000,
-                    edge_row(TYPED_SRC, TYPED_DST, "blocks", r#"{"why":"x"}"#, 5000),
-                ),
+                (5000, edge_row(TYPED_SRC, TYPED_DST, "blocks", props, 5000)),
                 (9000, edge_row(TYPED_SRC, TYPED_OTHER, "blocks", "{}", 9000)),
             ],
         )
-        .await;
+        .await
+    }
+
+    /// Run catch-ups until the edge into the missing task no longer holds the cursor, save
+    /// the state and "restart": the state is read again and the buffer starts empty.
+    async fn wait_out_then_restart(
+        cloud: &SeqCloud,
+    ) -> (
+        Arc<NodeService>,
+        Arc<Mutex<SyncStateManager>>,
+        SyncConfig,
+        tempfile::TempDir,
+        LiveEdges,
+    ) {
         let (ns, sync_state, config, dir) = replay_fixture_on(cloud.url.clone()).await;
         make_task(&ns, TYPED_SRC).await;
         make_task(&ns, TYPED_OTHER).await;
@@ -5599,27 +5764,36 @@ mod tests {
             run_cycle(&config, &ns, &sync_state, &live).await;
         }
         assert_eq!(sync_state.lock().await.last_rel_cursor(), Some(9000));
+        assert_eq!(sync_state.lock().await.waiting_edges().len(), 1);
         sync_state.lock().await.save().unwrap();
-        drop(live);
         drop(sync_state);
-
-        // The restart: the state is read again and the buffer starts empty.
         let sync_state = Arc::new(Mutex::new(
             SyncStateManager::load(dir.path().join("state.json")).unwrap(),
         ));
         assert_eq!(sync_state.lock().await.last_rel_cursor(), Some(9000));
-        let live = LiveEdges::empty();
-        restore_waiting_edges(&ns, &sync_state, &live).await;
+        (ns, sync_state, config, dir, LiveEdges::empty())
+    }
+
+    /// A waiting edge the cursor has passed survives a daemon restart: the first catch-up of
+    /// the new session reads it from the workspace, puts its current row back in the buffer,
+    /// and it applies, with the workspace's current properties, when its node lands.
+    #[tokio::test]
+    async fn a_waiting_edge_the_cursor_passed_is_applied_after_a_restart() {
+        let cloud = waiting_edge_cloud(r#"{"why":"x"}"#).await;
+        let (ns, sync_state, config, _dir, live) = wait_out_then_restart(&cloud).await;
+        // Changed in the workspace while this device was away.
+        cloud.replace_edge(
+            5000,
+            edge_row(TYPED_SRC, TYPED_DST, "blocks", r#"{"why":"y"}"#, 5000),
+        );
+
+        run_cycle(&config, &ns, &sync_state, &live).await;
+        assert_eq!(sync_state.lock().await.last_rel_cursor(), Some(9000));
         assert_eq!(
             live.pending_edges.lock().await.len(),
             1,
             "back in the buffer"
         );
-
-        // The cursor is past it, so the catch-up does not read it again.
-        run_cycle(&config, &ns, &sync_state, &live).await;
-        assert_eq!(sync_state.lock().await.last_rel_cursor(), Some(9000));
-        assert_eq!(live.pending_edges.lock().await.len(), 1, "still waiting");
 
         apply_change(
             &ns,
@@ -5631,40 +5805,39 @@ mod tests {
         .unwrap();
         assert_eq!(
             blocks_edge_held(&ns).await,
-            Some(serde_json::json!({"why":"x"})),
-            "applied with its properties"
+            Some(serde_json::json!({"why":"y"})),
+            "applied with the workspace's current properties"
         );
         run_cycle(&config, &ns, &sync_state, &live).await;
         assert!(sync_state.lock().await.waiting_edges().is_empty());
-
-        // A restart after the edge applied puts nothing back.
-        let sync_state = Arc::new(Mutex::new(
-            SyncStateManager::load(dir.path().join("state.json")).unwrap(),
-        ));
-        let live = LiveEdges::empty();
-        restore_waiting_edges(&ns, &sync_state, &live).await;
-        assert!(live.pending_edges.lock().await.is_empty());
     }
 
-    /// A restart after the node landed and before a catch-up forgot the waiting edge: both
-    /// ends are here, so the edge applied when its node landed, and nothing is put back.
+    /// The first catch-up after a restart cannot read the kept edge (the workspace does not
+    /// answer): nothing is forgotten, although the edge is not in the buffer and the cursor is
+    /// past it. The next catch-up puts it back, and it applies when its node lands.
     #[tokio::test]
-    async fn a_waiting_edge_whose_nodes_are_both_here_is_not_put_back_after_a_restart() {
-        let cloud = spawn_seq_cloud(
-            "[]".into(),
-            vec![
-                (5000, edge_row(TYPED_SRC, TYPED_DST, "blocks", "{}", 5000)),
-                (9000, edge_row(TYPED_SRC, TYPED_OTHER, "blocks", "{}", 9000)),
-            ],
-        )
-        .await;
-        let (ns, sync_state, config, dir) = replay_fixture_on(cloud.url.clone()).await;
-        make_task(&ns, TYPED_SRC).await;
-        make_task(&ns, TYPED_OTHER).await;
-        let live = LiveEdges::empty();
-        for _ in 0..BOUND {
+    async fn a_failed_read_of_a_waiting_edge_after_a_restart_loses_nothing() {
+        let cloud = waiting_edge_cloud("{}").await;
+        let (ns, sync_state, config, _dir, live) = wait_out_then_restart(&cloud).await;
+
+        cloud.fail_edges_by_id(true);
+        for _ in 0..2 {
             run_cycle(&config, &ns, &sync_state, &live).await;
+            assert_eq!(
+                sync_state.lock().await.waiting_edges().len(),
+                1,
+                "kept while it cannot be read"
+            );
         }
+        assert!(live.pending_edges.lock().await.is_empty());
+
+        cloud.fail_edges_by_id(false);
+        run_cycle(&config, &ns, &sync_state, &live).await;
+        assert_eq!(
+            live.pending_edges.lock().await.len(),
+            1,
+            "back in the buffer"
+        );
         apply_change(
             &ns,
             &live.pending_edges,
@@ -5674,16 +5847,115 @@ mod tests {
         .await
         .unwrap();
         assert!(blocks_edge_held(&ns).await.is_some());
-        assert_eq!(sync_state.lock().await.waiting_edges().len(), 1);
-        sync_state.lock().await.save().unwrap();
+    }
 
-        let sync_state = Arc::new(Mutex::new(
-            SyncStateManager::load(dir.path().join("state.json")).unwrap(),
-        ));
-        let live = LiveEdges::empty();
-        restore_waiting_edges(&ns, &sync_state, &live).await;
-        assert!(live.pending_edges.lock().await.is_empty());
+    /// The workspace deleted the waiting edge while this device was away (a hard delete: no
+    /// row says so). The first catch-up after the restart finds it gone, forgets it, and it
+    /// never applies when its node lands.
+    #[tokio::test]
+    async fn a_waiting_edge_deleted_in_the_workspace_while_away_is_not_put_back() {
+        let cloud = waiting_edge_cloud("{}").await;
+        let (ns, sync_state, config, _dir, live) = wait_out_then_restart(&cloud).await;
+        cloud.delete_edge(5000);
+
+        run_cycle(&config, &ns, &sync_state, &live).await;
         assert!(sync_state.lock().await.waiting_edges().is_empty());
+        assert!(live.pending_edges.lock().await.is_empty());
+        apply_change(
+            &ns,
+            &live.pending_edges,
+            &live.order_cache,
+            task_upsert(TYPED_DST),
+        )
+        .await
+        .unwrap();
+        assert!(blocks_edge_held(&ns).await.is_none(), "not resurrected");
+    }
+
+    /// The node landed (both ends are here) but the edge never applied: a crash between the
+    /// node's write and the buffer's drain. The first catch-up after the restart applies it.
+    #[tokio::test]
+    async fn a_waiting_edge_whose_nodes_landed_without_it_applies_after_a_restart() {
+        let cloud = waiting_edge_cloud("{}").await;
+        let (ns, sync_state, config, _dir, live) = wait_out_then_restart(&cloud).await;
+        // The node's write, with no drain after it.
+        make_task(&ns, TYPED_DST).await;
+        assert!(blocks_edge_held(&ns).await.is_none());
+
+        run_cycle(&config, &ns, &sync_state, &live).await;
+        assert!(blocks_edge_held(&ns).await.is_some(), "applied");
+        assert!(sync_state.lock().await.waiting_edges().is_empty());
+    }
+
+    /// A parent link kept waiting is deleted by the workspace and the delete arrives as an id
+    /// only, whose endpoints this device never recorded (the link never applied). The kept
+    /// record and the buffered link go at once, so the note never lands under that parent.
+    #[tokio::test]
+    async fn an_id_only_delete_of_a_waiting_parent_link_forgets_it() {
+        const NEVER_CHILD: &str = "00000000-0000-4000-8000-0000000000d6";
+        let row = edge_row(
+            REPLAY_PARENT,
+            NEVER_CHILD,
+            "has_child",
+            r#"{"order":3.0}"#,
+            5000,
+        );
+        let cloud = spawn_seq_cloud("[]".into(), vec![(5000, row)]).await;
+        let (ns, sync_state, config, _dir) = replay_fixture_on(cloud.url.clone()).await;
+        let live = LiveEdges::new(
+            Arc::new(Mutex::new(PendingEdges::default())),
+            Arc::new(Mutex::new(EdgeCache::persistent(&sync_state).await)),
+        );
+        for _ in 0..BOUND {
+            run_cycle(&config, &ns, &sync_state, &live).await;
+        }
+        assert_eq!(sync_state.lock().await.last_rel_cursor(), Some(5000));
+        assert_eq!(sync_state.lock().await.waiting_edges().len(), 1);
+        assert_eq!(live.pending_edges.lock().await.len(), 1);
+
+        let id = nodespace_sync::push::supabase::edge_id(REPLAY_PARENT, NEVER_CHILD, "has_child");
+        cloud.delete_edge(5000);
+        apply_change(
+            &ns,
+            &live.pending_edges,
+            &live.order_cache,
+            RemoteApply::RelDeleteById { id },
+        )
+        .await
+        .unwrap();
+        assert!(sync_state.lock().await.waiting_edges().is_empty());
+        assert!(live.pending_edges.lock().await.is_empty());
+        ns.create_node(Node::new_with_id(
+            NEVER_CHILD.into(),
+            "text".into(),
+            "late".into(),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+        run_cycle(&config, &ns, &sync_state, &live).await;
+        assert!(!children_of(&ns, REPLAY_PARENT)
+            .await
+            .contains(&NEVER_CHILD.to_string()));
+    }
+
+    /// The waiting edge cannot be written to disk: the cursor never passes it, however many
+    /// catch-ups run.
+    #[tokio::test]
+    async fn a_waiting_edge_that_cannot_be_kept_keeps_holding_the_cursor() {
+        let cloud = waiting_edge_cloud("{}").await;
+        let (ns, sync_state, config, _dir) = replay_fixture_on(cloud.url.clone()).await;
+        make_task(&ns, TYPED_SRC).await;
+        make_task(&ns, TYPED_OTHER).await;
+        sync_state.lock().await.break_waiting_edges_storage();
+        let live = LiveEdges::empty();
+        for cycle in 0..BOUND + 2 {
+            run_cycle(&config, &ns, &sync_state, &live).await;
+            assert!(
+                cursor_below(sync_state.lock().await.last_rel_cursor(), 5000),
+                "catch-up {cycle}: the cursor passed an edge kept nowhere"
+            );
+        }
     }
 
     /// A from-scratch (batched) sweep defers two parent links: one to a note the cloud gives

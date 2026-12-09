@@ -105,9 +105,14 @@ pub const MAX_PARKED_BYTES: usize = 32 * 1024 * 1024;
 /// node is fetched by id at the first), and one that has not after five will not by waiting
 /// longer; while it holds, every catch-up reads the whole relationship table after it again.
 /// A waiting edge past the bound is kept (see [`SyncStateManager::note_edges_waited`]) and
-/// applied when its node lands; a held item past it is retried again only once it is held
-/// again by a new cloud event, or after a daemon restart.
+/// applied when its node lands; a held item past it is retried at most once per
+/// [`HELD_RETRY_AFTER`], and again at once when a new cloud event holds it again.
 pub const MAX_CATCH_UP_RETRIES: u32 = 5;
+
+/// How often a held item past [`MAX_CATCH_UP_RETRIES`] is still retried: a cause that lasted
+/// through the bounded retries (catch-ups can come seconds apart) may pass later, and the item
+/// must not wait for a daemon restart; once per this interval costs one fetch.
+pub const HELD_RETRY_AFTER: Duration = Duration::from_secs(15 * 60);
 
 /// A held item a catch-up retries (see [`MAX_CATCH_UP_RETRIES`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -546,9 +551,10 @@ pub struct SyncStateManager {
     /// too many to delete in the workspace (see [`Self::set_held_typed_removals`]). In memory:
     /// shown in the status text until a later reconcile judges within the cap.
     held_typed_removals: usize,
-    /// How many catch-ups retried each held item without settling it (see
-    /// [`MAX_CATCH_UP_RETRIES`]). In memory: a restart gives each another round.
-    held_retries: HashMap<(HeldItem, String), u32>,
+    /// How many catch-ups retried each held item without settling, and when the last did (see
+    /// [`MAX_CATCH_UP_RETRIES`], [`HELD_RETRY_AFTER`]). In memory: a restart gives each
+    /// another round.
+    held_retries: HashMap<(HeldItem, String), (u32, Instant)>,
     /// Deterministic cloud has_child edge id → local `(parent, child)`
     /// endpoints, loaded from the `has_child_edge_endpoints` table at startup
     /// and mirrored back to it on `save()`. Durable so a `RelDeleteById`
@@ -2706,26 +2712,38 @@ impl SyncStateManager {
         &self.state.held_tombstones
     }
 
-    /// Whether a catch-up still retries the held `kind` item `node_id`: it has not yet been
-    /// retried [`MAX_CATCH_UP_RETRIES`] times without settling.
+    /// Whether a catch-up retries the held `kind` item `node_id` now: it has been retried fewer
+    /// than [`MAX_CATCH_UP_RETRIES`] times without settling, or the last retry is at least
+    /// [`HELD_RETRY_AFTER`] ago.
     pub fn held_retry_due(&self, kind: HeldItem, node_id: &str) -> bool {
         self.held_retries
             .get(&(kind, node_id.to_owned()))
-            .is_none_or(|n| *n < MAX_CATCH_UP_RETRIES)
+            .is_none_or(|(n, at)| *n < MAX_CATCH_UP_RETRIES || at.elapsed() >= HELD_RETRY_AFTER)
     }
 
     /// A catch-up retried the held `kind` item `node_id` and it is still held. Returns `true`
-    /// when this retry was the last one (the caller says so, once).
+    /// when this retry reached the bound (the caller says so, once).
     pub fn note_held_retry_failed(&mut self, kind: HeldItem, node_id: &str) -> bool {
-        let n = self
+        let (n, at) = self
             .held_retries
             .entry((kind, node_id.to_owned()))
-            .or_insert(0);
+            .or_insert((0, Instant::now()));
+        *at = Instant::now();
         if *n >= MAX_CATCH_UP_RETRIES {
             return false;
         }
         *n += 1;
         *n == MAX_CATCH_UP_RETRIES
+    }
+
+    /// Test hook (not for production code): make every held item's last retry `by` older.
+    #[doc(hidden)]
+    pub fn age_held_retries(&mut self, by: Duration) {
+        for (_, at) in self.held_retries.values_mut() {
+            if let Some(earlier) = at.checked_sub(by) {
+                *at = earlier;
+            }
+        }
     }
 
     /// Something about the held `kind` item `node_id` changed (a new cloud event held it
@@ -2825,6 +2843,46 @@ impl SyncStateManager {
                 tracing::error!(error = %e, edge_id = %id, "a waiting edge record could not be deleted");
             }
         }
+    }
+
+    /// Replace the stored cloud row of the kept waiting edge `edge_id` (the workspace's row
+    /// read again), keeping its count.
+    pub fn replace_waiting_edge_row(&mut self, edge_id: &str, row: &str) {
+        if let Err(e) = self.conn.execute(
+            "UPDATE waiting_edges SET row = ?2 WHERE edge_id = ?1",
+            params![edge_id, row],
+        ) {
+            tracing::error!(error = %e, edge_id = %edge_id, "a waiting edge record could not be updated");
+        }
+    }
+
+    /// The kept waiting edge `edge_id`, if any.
+    pub fn waiting_edge(&self, edge_id: &str) -> Option<WaitingEdge> {
+        self.conn
+            .query_row(
+                "SELECT edge_id, rel_type, in_node, out_node, seq, row, waited FROM waiting_edges \
+                 WHERE edge_id = ?1",
+                params![edge_id],
+                |r| {
+                    Ok(WaitingEdge {
+                        edge_id: r.get(0)?,
+                        rel_type: r.get(1)?,
+                        in_node: r.get(2)?,
+                        out_node: r.get(3)?,
+                        seq: r.get(4)?,
+                        row: r.get(5)?,
+                        waited: r.get(6)?,
+                    })
+                },
+            )
+            .ok()
+    }
+
+    /// Test hook (not for production code): make the next waiting-edge write fail, as a store
+    /// that cannot be written would.
+    #[doc(hidden)]
+    pub fn break_waiting_edges_storage(&self) {
+        self.conn.execute_batch("DROP TABLE waiting_edges").unwrap();
     }
 
     /// Forget every kept waiting edge (the workspace's data left this database).

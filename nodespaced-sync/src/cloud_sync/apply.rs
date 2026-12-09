@@ -858,9 +858,33 @@ pub(super) async fn settle_buffered_edges_naming(
     before - buf.len()
 }
 
+/// The workspace deleted the edge `edge_id`: forget it if it is kept waiting (see the sync
+/// state's `waiting_edges`), and drop its buffered link, so it never applies. The id names
+/// the link through the kept record, so this works for every kind, whether or not the
+/// edge's endpoints were ever recorded here.
+async fn forget_waiting_edge_deleted(
+    order_cache: &OrderCache,
+    pending_edges: &Arc<Mutex<PendingEdges>>,
+    edge_id: &str,
+) {
+    let durable = order_cache.lock().await.durable_handle();
+    let Some(sync_state) = durable else {
+        return;
+    };
+    let kept = sync_state.lock().await.waiting_edge(edge_id);
+    if let Some(w) = kept {
+        purge_buffered_link(
+            pending_edges,
+            (w.rel_type.as_str(), w.in_node.as_str(), w.out_node.as_str()),
+        )
+        .await;
+        sync_state.lock().await.forget_waiting_edges(&[w.edge_id]);
+    }
+}
+
 /// Drop the buffered edge for `link`, if any: the cloud has since deleted that edge, so
 /// the landing of its missing endpoint must not create it. Reports whether one was held.
-async fn purge_buffered_link(
+pub(super) async fn purge_buffered_link(
     pending_edges: &Arc<Mutex<PendingEdges>>,
     link: (&str, &str, &str),
 ) -> bool {
@@ -1072,6 +1096,10 @@ pub struct LiveEdges {
     /// waiting, and the node is not asked for again this session when an edge re-read in
     /// the overlap window names it again.
     pub deleted_in_cloud: Arc<Mutex<HashSet<String>>>,
+    /// Whether a catch-up this session has checked every kept waiting edge against the
+    /// workspace (see `reconnect::settle_waiting_edges`): until then the next one reads them
+    /// all by id, puts the ones still there back in the buffer and forgets the rest.
+    pub waiting_checked: Arc<std::sync::atomic::AtomicBool>,
     /// What catch-up cycles found new since [`Self::take_pulled`] last looked: nodes
     /// and edges past the highest sync_seq a cycle saw before. A
     /// bulk change is still being written to the cloud while the first cycle runs, so
@@ -1106,6 +1134,7 @@ impl LiveEdges {
             order_cache,
             unresolved: Arc::new(Mutex::new(HashMap::new())),
             deleted_in_cloud: Arc::new(Mutex::new(HashSet::new())),
+            waiting_checked: Arc::default(),
             pulled: Arc::default(),
             last_node_max: Arc::default(),
             last_rel_max: Arc::default(),
@@ -3053,6 +3082,17 @@ pub async fn apply_change(
     if change.touches_device_local_state() {
         debug!(id = %change.id(), "apply: skipped, the settings node and its edges stay on the device");
         return Ok(Applied::no_node(true));
+    }
+    // A cloud edge delete leaves no tombstone: an edge kept waiting under that id must go
+    // now, whatever else the delete does, or it would be put back and applied later.
+    match &change {
+        RemoteApply::RelDelete { rel } => {
+            forget_waiting_edge_deleted(order_cache, pending_edges, &rel.id).await
+        }
+        RemoteApply::RelDeleteById { id } => {
+            forget_waiting_edge_deleted(order_cache, pending_edges, id).await
+        }
+        _ => {}
     }
     // The extension's own schemas and what is filed under them are created by every
     // install itself; the cloud copy never replaces or removes the local one.
@@ -17199,6 +17239,21 @@ mod tests {
         assert_eq!(apply.sync_state.lock().await.held_hard_deletes(), [JID]);
         assert!(apply.ns.get_node(JID).await.unwrap().is_some());
 
+        // Past the bound it is still tried, once per interval: a cause that lasted through
+        // the quick retries is not left until a restart.
+        apply
+            .sync_state
+            .lock()
+            .await
+            .age_held_retries(nodespace_sync::state::HELD_RETRY_AFTER);
+        retry().await;
+        retry().await;
+        assert_eq!(
+            asked.load(std::sync::atomic::Ordering::SeqCst),
+            MAX_CATCH_UP_RETRIES + 1,
+            "one more try after the interval, then none until the next"
+        );
+
         // A new cloud delete of the node: held again, and retried again.
         with_task_journal(blocked.clone(), async {
             apply
@@ -17210,7 +17265,7 @@ mod tests {
         retry().await;
         assert_eq!(
             asked.load(std::sync::atomic::Ordering::SeqCst),
-            MAX_CATCH_UP_RETRIES + 1
+            MAX_CATCH_UP_RETRIES + 2
         );
     }
 
@@ -17342,7 +17397,7 @@ mod tests {
         let text = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
         let left: Vec<&str> = text
             .lines()
-            .filter(|l| l.contains("no longer retried"))
+            .filter(|l| l.contains("up to the bound without settling"))
             .collect();
         assert_eq!(left.len(), 1, "logged once: {text}");
         assert!(left[0].contains(&root), "names the node: {}", left[0]);
