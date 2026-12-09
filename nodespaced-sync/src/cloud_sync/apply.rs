@@ -845,6 +845,22 @@ pub(super) async fn buffered_edge_endpoints(
     ids
 }
 
+/// Drop every buffered edge that names one of `gone`: nodes the cloud holds as deleted,
+/// so the edge can never attach (a delete wins over a concurrent edit). Reports how many
+/// were dropped. Not a loss at the cap: the buffer's dropped count is left alone.
+pub(super) async fn settle_buffered_edges_naming(
+    pending_edges: &Arc<Mutex<PendingEdges>>,
+    gone: &HashSet<String>,
+) -> usize {
+    if gone.is_empty() {
+        return 0;
+    }
+    let mut buf = pending_edges.lock().await;
+    let before = buf.len();
+    buf.retain(|held| !held.references(gone));
+    before - buf.len()
+}
+
 /// Drop the buffered edge for `link`, if any: the cloud has since deleted that edge, so
 /// the landing of its missing endpoint must not create it. Reports whether one was held.
 async fn purge_buffered_link(
@@ -1054,6 +1070,11 @@ pub struct LiveEdges {
     /// They are asked for again only after [`UNRESOLVED_RETRY_AFTER`], so a buffer
     /// full of edges to them costs no repeated fetch.
     pub unresolved: Arc<Mutex<HashMap<String, std::time::Instant>>>,
+    /// Nodes a catch-up asked the cloud for by id (to let buffered edges apply) that came
+    /// back deleted. An edge naming one can never attach, so it is settled instead of
+    /// waiting, and the node is not asked for again this session when an edge re-read in
+    /// the overlap window names it again.
+    pub deleted_in_cloud: Arc<Mutex<HashSet<String>>>,
     /// What catch-up cycles found new since [`Self::take_pulled`] last looked: nodes
     /// and edges past the highest sync_seq a cycle saw before. A
     /// bulk change is still being written to the cloud while the first cycle runs, so
@@ -1087,6 +1108,7 @@ impl LiveEdges {
             pending_edges,
             order_cache,
             unresolved: Arc::new(Mutex::new(HashMap::new())),
+            deleted_in_cloud: Arc::new(Mutex::new(HashSet::new())),
             pulled: Arc::default(),
             last_node_max: Arc::default(),
             last_rel_max: Arc::default(),
