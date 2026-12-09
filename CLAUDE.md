@@ -148,7 +148,13 @@ singleton never leave the device. An edge is readable when both ends are readabl
   whose `sync_seq` is unchanged is not pulled again, so the edge may stay gone here until it changes. Access refusals are offered
   again once per connect (from `run`, never from a pass).
 - **Edges this device cannot apply**: a missing end waits (buffer, cursor held, at most `MAX_PENDING_TYPED_EDGES`, past
-  which the oldest gives up and is shown). The local store refusing the edge as it stands (a relationship not declared
+  which the oldest gives up and is shown). An edge (of any kind) that still waits after `MAX_CATCH_UP_RETRIES` catch-ups
+  stops holding the relationship cursor (logged once, naming it): it is kept in the `waiting_edges` table of the sync state
+  (the whole cloud row, written durably before the cursor passes it), put back in the buffer at each session start
+  (`reconnect::restore_waiting_edges`; one whose two nodes are both here already applied and is forgotten), and forgotten
+  once it leaves the buffer. Held tombstones, held hard deletes and held node refetches are retried at most
+  `MAX_CATCH_UP_RETRIES` catch-ups too (logged once), then left until a new cloud event for the node holds them again or
+  the daemon restarts. The local store refusing the edge as it stands (a relationship not declared
   here yet, a target of another type) records it `refused` with its properties and the cursor passes it; it is applied
   again by `retry_refused_typed_edges` at session start, on a schema event and on the one-minute tick (a declaration
   arrives with a schema node, in either order). An error that is not an answer about the edge (busy, a failed
@@ -157,7 +163,7 @@ singleton never leave the device. An edge is readable when both ends are readabl
   ever. After that the edge is recorded as not applied with a shown notice, the cursor moves on and the tick retries it.
 - **Pull**: `apply_typed_edge` makes the edge through the Sync-tagged service (so nothing is pushed back) and replaces the
   properties of one already held. An edge that beats its endpoint waits in the pending-edge buffer (`PendingEdge::Typed`,
-  keyed by kind and ends) and the cursor is held until the node lands.
+  keyed by kind and ends) and the cursor is held until the node lands, for a bounded number of catch-ups (see above).
 - **Deletes**: a local removal is sent by id (live path), or recorded `removal_owed` and sent by the sweep. A cloud removal
   (realtime, with the full row or the id only) removes the local edge and its record.
 - **Removals while a device was offline** (`reconcile_typed_edge_removals`, run at connect before the sweep offers edges, like

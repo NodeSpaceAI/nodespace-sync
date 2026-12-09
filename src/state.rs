@@ -99,6 +99,57 @@ pub const MAX_PARKED_ROWS: usize = 2000;
 /// row that would take the total past this is refused like the 2001st.
 pub const MAX_PARKED_BYTES: usize = 32 * 1024 * 1024;
 
+/// How many catch-ups an edge waiting for its node may hold the relationship cursor, and how
+/// many catch-ups retry a held tombstone, held hard delete or held node refetch, before it is
+/// left. Five: an edge that beats its node normally attaches within a catch-up or two (the
+/// node is fetched by id at the first), and one that has not after five will not by waiting
+/// longer; while it holds, every catch-up reads the whole relationship table after it again.
+/// A waiting edge past the bound is kept (see [`SyncStateManager::note_edges_waited`]) and
+/// applied when its node lands; a held item past it is retried again only once it is held
+/// again by a new cloud event, or after a daemon restart.
+pub const MAX_CATCH_UP_RETRIES: u32 = 5;
+
+/// A held item a catch-up retries (see [`MAX_CATCH_UP_RETRIES`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HeldItem {
+    /// A cloud tombstone the tenant's access check refused to remove here.
+    Tombstone,
+    /// A cloud hard delete whose local removal was held back.
+    HardDelete,
+    /// A cut live row to fetch whole by id.
+    NodeRefetch,
+}
+
+impl HeldItem {
+    /// What the item is, for the log.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            HeldItem::Tombstone => "held tombstone",
+            HeldItem::HardDelete => "held hard delete",
+            HeldItem::NodeRefetch => "held node refetch",
+        }
+    }
+}
+
+/// A pulled edge that waited through [`MAX_CATCH_UP_RETRIES`] catch-ups or fewer for a node
+/// this device does not hold, kept in the `waiting_edges` table so it is put back in the
+/// buffer after a restart (see [`SyncStateManager::note_edges_waited`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WaitingEdge {
+    /// The cloud edge id.
+    pub edge_id: String,
+    pub rel_type: String,
+    pub in_node: String,
+    pub out_node: String,
+    /// The cloud row's `sync_seq`.
+    pub seq: i64,
+    /// The whole cloud row, serialized.
+    pub row: String,
+    /// How many catch-ups it has held the relationship cursor, at most
+    /// [`MAX_CATCH_UP_RETRIES`]: at the bound it no longer holds it.
+    pub waited: u32,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct SyncStateData {
     /// Cursor position in the cloud change stream.
@@ -495,6 +546,9 @@ pub struct SyncStateManager {
     /// too many to delete in the workspace (see [`Self::set_held_typed_removals`]). In memory:
     /// shown in the status text until a later reconcile judges within the cap.
     held_typed_removals: usize,
+    /// How many catch-ups retried each held item without settling it (see
+    /// [`MAX_CATCH_UP_RETRIES`]). In memory: a restart gives each another round.
+    held_retries: HashMap<(HeldItem, String), u32>,
     /// Deterministic cloud has_child edge id → local `(parent, child)`
     /// endpoints, loaded from the `has_child_edge_endpoints` table at startup
     /// and mirrored back to it on `save()`. Durable so a `RelDeleteById`
@@ -699,6 +753,7 @@ impl SyncStateManager {
             intake_pending: Arc::new(AtomicUsize::new(0)),
             unconfirmed_roots: Arc::new(std::sync::Mutex::new(unconfirmed)),
             held_typed_removals: 0,
+            held_retries: HashMap::new(),
             edges_by_node: index_edges_by_node(&edge_endpoints),
             edge_endpoints,
             edges_dirty: HashSet::new(),
@@ -1582,6 +1637,8 @@ impl SyncStateManager {
         self.state.held_hard_deletes.clear();
         self.state.held_node_refetches.clear();
         self.drop_held_tombstones();
+        self.held_retries.clear();
+        self.clear_waiting_edges();
         // A delete queued for the old database would tombstone, for everyone, a note the
         // restored database holds again.
         self.state.pending_deletes.clear();
@@ -2333,6 +2390,8 @@ impl SyncStateManager {
         self.state.held_hard_deletes.clear();
         self.state.held_node_refetches.clear();
         self.drop_held_tombstones();
+        self.held_retries.clear();
+        self.clear_waiting_edges();
         self.pull_gap_open = false;
         self.subscription_covering = false;
         self.failed_live_apply_floor = None;
@@ -2556,6 +2615,7 @@ impl SyncStateManager {
     pub fn hold_hard_delete(&mut self, node_id: &str) {
         if !self.state.held_hard_deletes.iter().any(|id| id == node_id) {
             self.state.held_hard_deletes.push(node_id.to_owned());
+            self.rearm_held_retries(HeldItem::HardDelete, node_id);
         }
     }
 
@@ -2563,6 +2623,7 @@ impl SyncStateManager {
     /// cloud holds the row again).
     pub fn release_hard_delete(&mut self, node_id: &str) {
         self.state.held_hard_deletes.retain(|id| id != node_id);
+        self.rearm_held_retries(HeldItem::HardDelete, node_id);
     }
 
     /// Node ids whose cloud hard delete is still to be applied here, oldest first.
@@ -2580,12 +2641,14 @@ impl SyncStateManager {
             .any(|id| id == node_id)
         {
             self.state.held_node_refetches.push(node_id.to_owned());
+            self.rearm_held_retries(HeldItem::NodeRefetch, node_id);
         }
     }
 
     /// The held node was fetched whole (or the cloud no longer has it).
     pub fn release_node_refetch(&mut self, node_id: &str) {
         self.state.held_node_refetches.retain(|id| id != node_id);
+        self.rearm_held_retries(HeldItem::NodeRefetch, node_id);
     }
 
     /// Node ids still to be fetched by id, oldest first.
@@ -2600,6 +2663,7 @@ impl SyncStateManager {
         self.dropped_held_removals.retain(|id| id != node_id);
         if !self.state.held_tombstones.iter().any(|id| id == node_id) {
             self.state.held_tombstones.push(node_id.to_owned());
+            self.rearm_held_retries(HeldItem::Tombstone, node_id);
         }
     }
 
@@ -2607,6 +2671,7 @@ impl SyncStateManager {
     /// or gone).
     pub fn release_tombstone(&mut self, node_id: &str) {
         self.state.held_tombstones.retain(|id| id != node_id);
+        self.rearm_held_retries(HeldItem::Tombstone, node_id);
     }
 
     /// Empty the held list, remembering the removals so their journal groups are released
@@ -2639,6 +2704,134 @@ impl SyncStateManager {
     /// Node ids whose cloud tombstone is still to be applied here, oldest first.
     pub fn held_tombstones(&self) -> &[String] {
         &self.state.held_tombstones
+    }
+
+    /// Whether a catch-up still retries the held `kind` item `node_id`: it has not yet been
+    /// retried [`MAX_CATCH_UP_RETRIES`] times without settling.
+    pub fn held_retry_due(&self, kind: HeldItem, node_id: &str) -> bool {
+        self.held_retries
+            .get(&(kind, node_id.to_owned()))
+            .is_none_or(|n| *n < MAX_CATCH_UP_RETRIES)
+    }
+
+    /// A catch-up retried the held `kind` item `node_id` and it is still held. Returns `true`
+    /// when this retry was the last one (the caller says so, once).
+    pub fn note_held_retry_failed(&mut self, kind: HeldItem, node_id: &str) -> bool {
+        let n = self
+            .held_retries
+            .entry((kind, node_id.to_owned()))
+            .or_insert(0);
+        if *n >= MAX_CATCH_UP_RETRIES {
+            return false;
+        }
+        *n += 1;
+        *n == MAX_CATCH_UP_RETRIES
+    }
+
+    /// Something about the held `kind` item `node_id` changed (a new cloud event held it
+    /// again, or it was released): the catch-ups retry it again from the start.
+    pub fn rearm_held_retries(&mut self, kind: HeldItem, node_id: &str) {
+        self.held_retries.remove(&(kind, node_id.to_owned()));
+    }
+
+    /// Record that each of `edges` (pulled edges still waiting for a node) held the
+    /// relationship cursor through one more catch-up, keeping the whole row, and return each
+    /// edge's count (at most [`MAX_CATCH_UP_RETRIES`]) and whether this catch-up brought it
+    /// to the bound. Written durably (`synchronous=FULL`) in one transaction before this
+    /// returns: the caller lets the cursor, which lives in the fsynced state file, pass an
+    /// edge at the bound, and the edge must then be on disk. `Err` when nothing could be
+    /// written; the caller then lets none pass.
+    pub fn note_edges_waited(
+        &mut self,
+        edges: &[WaitingEdge],
+    ) -> Result<Vec<(u32, bool)>, anyhow::Error> {
+        if edges.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.conn
+            .pragma_update(None, "synchronous", "FULL")
+            .context("failed to make the waiting edge write durable")?;
+        let written = (|| -> Result<Vec<(u32, bool)>, anyhow::Error> {
+            let tx = self.conn.unchecked_transaction()?;
+            let mut counts = Vec::with_capacity(edges.len());
+            for edge in edges {
+                let before: u32 = tx
+                    .query_row(
+                        "SELECT waited FROM waiting_edges WHERE edge_id = ?1",
+                        params![edge.edge_id],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(0);
+                let now = (before + 1).min(MAX_CATCH_UP_RETRIES);
+                tx.execute(
+                    "INSERT OR REPLACE INTO waiting_edges \
+                     (edge_id, rel_type, in_node, out_node, seq, row, waited) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![
+                        edge.edge_id,
+                        edge.rel_type,
+                        edge.in_node,
+                        edge.out_node,
+                        edge.seq,
+                        edge.row,
+                        now
+                    ],
+                )?;
+                counts.push((
+                    now,
+                    before < MAX_CATCH_UP_RETRIES && now == MAX_CATCH_UP_RETRIES,
+                ));
+            }
+            tx.commit()?;
+            Ok(counts)
+        })();
+        let restored = self.conn.pragma_update(None, "synchronous", "NORMAL");
+        let counts = written.context("failed to record the waiting edges")?;
+        restored.context("failed to restore the connection's synchronous setting")?;
+        Ok(counts)
+    }
+
+    /// Every kept waiting edge (see [`Self::note_edges_waited`]), lowest `sync_seq` first.
+    pub fn waiting_edges(&self) -> Vec<WaitingEdge> {
+        let Ok(mut stmt) = self.conn.prepare(
+            "SELECT edge_id, rel_type, in_node, out_node, seq, row, waited FROM waiting_edges \
+             ORDER BY seq, edge_id",
+        ) else {
+            return Vec::new();
+        };
+        let Ok(rows) = stmt.query_map([], |r| {
+            Ok(WaitingEdge {
+                edge_id: r.get(0)?,
+                rel_type: r.get(1)?,
+                in_node: r.get(2)?,
+                out_node: r.get(3)?,
+                seq: r.get(4)?,
+                row: r.get(5)?,
+                waited: r.get(6)?,
+            })
+        }) else {
+            return Vec::new();
+        };
+        rows.filter_map(Result::ok).collect()
+    }
+
+    /// Forget the kept waiting edges `edge_ids`: each applied, or left the buffer.
+    pub fn forget_waiting_edges(&mut self, edge_ids: &[String]) {
+        for id in edge_ids {
+            if let Err(e) = self
+                .conn
+                .execute("DELETE FROM waiting_edges WHERE edge_id = ?1", params![id])
+            {
+                tracing::error!(error = %e, edge_id = %id, "a waiting edge record could not be deleted");
+            }
+        }
+    }
+
+    /// Forget every kept waiting edge (the workspace's data left this database).
+    fn clear_waiting_edges(&mut self) {
+        if let Err(e) = self.conn.execute("DELETE FROM waiting_edges", []) {
+            tracing::error!(error = %e, "the waiting edge records could not be cleared");
+        }
     }
 
     /// Park a collection removal made here: `member` left `collection`, and the cloud
@@ -3514,6 +3707,15 @@ fn open_node_table(db_path: &Path) -> Result<Connection, anyhow::Error> {
             bytes   INTEGER NOT NULL,
             body    TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS waiting_edges (
+            edge_id  TEXT PRIMARY KEY,
+            rel_type TEXT NOT NULL,
+            in_node  TEXT NOT NULL,
+            out_node TEXT NOT NULL,
+            seq      INTEGER NOT NULL,
+            row      TEXT NOT NULL,
+            waited   INTEGER NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS pushed_edits (
             node_id       TEXT PRIMARY KEY,
             content       TEXT NOT NULL,
@@ -4385,6 +4587,70 @@ mod tests {
             back.edges_by_node.is_empty(),
             "a reset leaves no index entries"
         );
+    }
+
+    /// A waiting edge's count rises once per catch-up up to the bound, which is reported
+    /// once; the record survives a fresh load and goes with the workspace's data.
+    #[test]
+    fn waiting_edges_count_to_the_bound_survive_a_load_and_go_with_a_reset() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sync_state.json");
+        let edge = WaitingEdge {
+            edge_id: "e1".into(),
+            rel_type: "blocks".into(),
+            in_node: "a".into(),
+            out_node: "b".into(),
+            seq: 7,
+            row: "{}".into(),
+            waited: 0,
+        };
+        let mut mgr = SyncStateManager::load(path.clone()).unwrap();
+        let mut reached = Vec::new();
+        for _ in 0..MAX_CATCH_UP_RETRIES + 2 {
+            let counts = mgr.note_edges_waited(std::slice::from_ref(&edge)).unwrap();
+            reached.push(counts[0]);
+        }
+        let expected: Vec<(u32, bool)> = (1..=MAX_CATCH_UP_RETRIES + 2)
+            .map(|n| {
+                let now = n.min(MAX_CATCH_UP_RETRIES);
+                (now, n == MAX_CATCH_UP_RETRIES)
+            })
+            .collect();
+        assert_eq!(reached, expected);
+        drop(mgr);
+
+        let mut mgr = SyncStateManager::load(path).unwrap();
+        let kept = mgr.waiting_edges();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].waited, MAX_CATCH_UP_RETRIES);
+        assert_eq!((kept[0].in_node.as_str(), kept[0].seq), ("a", 7));
+        mgr.reset_workspace_data();
+        assert!(mgr.waiting_edges().is_empty());
+    }
+
+    /// A held item is retried up to the bound (the last retry reported once), and a new hold
+    /// after a release starts again.
+    #[test]
+    fn held_retries_stop_at_the_bound_and_restart_when_held_anew() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut mgr = SyncStateManager::load(dir.path().join("sync_state.json")).unwrap();
+        mgr.hold_tombstone("n");
+        let mut last = Vec::new();
+        while mgr.held_retry_due(HeldItem::Tombstone, "n") {
+            last.push(mgr.note_held_retry_failed(HeldItem::Tombstone, "n"));
+        }
+        assert_eq!(last.len() as u32, MAX_CATCH_UP_RETRIES);
+        assert_eq!(last.iter().filter(|b| **b).count(), 1);
+        assert!(*last.last().unwrap());
+        mgr.hold_tombstone("n");
+        assert!(
+            !mgr.held_retry_due(HeldItem::Tombstone, "n"),
+            "held again while held: no change"
+        );
+        assert!(mgr.held_retry_due(HeldItem::HardDelete, "n"), "per kind");
+        mgr.release_tombstone("n");
+        mgr.hold_tombstone("n");
+        assert!(mgr.held_retry_due(HeldItem::Tombstone, "n"));
     }
 
     /// A has_child edge id → endpoints mapping recorded and saved by one

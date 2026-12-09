@@ -15,7 +15,7 @@ use nodespace_core::{InsertPosition, NodeService, NodeServiceError, NodeUpdate};
 use nodespace_sync::chat_policy::{is_chat_family_type, ChatGate, Subject};
 use nodespace_sync::conflict_journal::{ConflictCause, ConflictJournal, SupersededEdit};
 use nodespace_sync::pull::supabase::{synced_mark_version, ApplySupabase, RemoteApply};
-use nodespace_sync::state::{PushedEdit, SyncStateManager, TypedEdge, TypedEdgeState};
+use nodespace_sync::state::{HeldItem, PushedEdit, SyncStateManager, TypedEdge, TypedEdgeState};
 
 use super::retained_text::RetainedTextReader;
 use tokio::sync::{Mutex, Notify};
@@ -804,20 +804,17 @@ pub(super) fn link_of(change: &RemoteApply) -> Option<EdgeLink> {
     }
 }
 
-/// Whether the buffer still holds any of `links` (see [`link_of`]).
-pub(super) async fn buffer_holds_any(
-    pending_edges: &Arc<Mutex<PendingEdges>>,
-    links: &[EdgeLink],
-) -> bool {
-    let wanted: HashSet<(&str, &str, &str)> = links
-        .iter()
-        .map(|(k, a, b)| (k.as_str(), a.as_str(), b.as_str()))
-        .collect();
+/// The link of every buffered edge (see [`link_of`]).
+pub(super) async fn buffered_links(pending_edges: &Arc<Mutex<PendingEdges>>) -> HashSet<EdgeLink> {
     pending_edges
         .lock()
         .await
         .iter()
-        .any(|e| wanted.contains(&e.link_key()))
+        .map(|e| {
+            let (kind, from, to) = e.link_key();
+            (kind.to_string(), from.to_string(), to.to_string())
+        })
+        .collect()
 }
 
 /// Every node the buffered edges name, each once: the nodes a catch-up can fetch to
@@ -1950,6 +1947,8 @@ impl ApplySupabase for DaemonApply {
                     // applies it once the subtree can be journaled.
                     let mut st = sync_state.lock().await;
                     st.hold_hard_delete(id);
+                    // A new cloud event for it: the catch-ups retry it from the start.
+                    st.rearm_held_retries(HeldItem::HardDelete, id);
                     if let Err(e) = st.save() {
                         warn!(node_id = %id, error = %e, "pull: could not persist the held hard delete");
                     }
@@ -2006,6 +2005,7 @@ impl ApplySupabase for DaemonApply {
             // catch-up tries it again.
             if applied.held_tombstone {
                 st.hold_tombstone(&change_id);
+                st.rearm_held_retries(HeldItem::Tombstone, &change_id);
                 if let Err(e) = st.save() {
                     warn!(node_id = %change_id, error = %e, "pull: could not persist the held tombstone");
                 }
@@ -2065,6 +2065,7 @@ impl ApplySupabase for DaemonApply {
                 None => {
                     if let Some(id) = &node_id {
                         st.hold_node_refetch(id);
+                        st.rearm_held_retries(HeldItem::NodeRefetch, id);
                         if let Err(e) = st.save() {
                             warn!(node_id = %id, error = %e, "pull: could not persist the held node refetch");
                         }
@@ -12249,13 +12250,11 @@ mod tests {
         .await
         .unwrap();
         assert!(!applied.durable, "the cursor is held while the edge waits");
-        assert!(
-            buffer_holds_any(
-                &pe,
-                &[("blocks".to_string(), TASK_A.to_string(), TASK_B.to_string())]
-            )
-            .await
-        );
+        assert!(buffered_links(&pe).await.contains(&(
+            "blocks".to_string(),
+            TASK_A.to_string(),
+            TASK_B.to_string()
+        )));
         assert!(held_props(&ns, TASK_A, "blocks", TASK_B).await.is_none());
 
         make_node(&ns, TASK_B, "task").await;
@@ -17161,6 +17160,205 @@ mod tests {
         );
     }
 
+    /// A held hard delete that cannot be applied is retried at a bounded number of
+    /// catch-ups, then left (still held, not asked about again) until a new cloud delete of
+    /// the node holds it again.
+    #[tokio::test]
+    async fn a_held_hard_delete_is_retried_a_bounded_number_of_times() {
+        use nodespace_sync::state::MAX_CATCH_UP_RETRIES;
+        let (apply, dir) = daemon_apply(0).await;
+        local_text(&apply.ns, JID, "my unsent edit").await;
+        apply.sync_state.lock().await.hold_hard_delete(JID);
+        let live = live_edges_of(&apply);
+        let asked = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let blocked = blocked_journal(dir.path());
+        let retry = || {
+            let (ns, st, live, asked) = (
+                apply.ns.clone(),
+                apply.sync_state.clone(),
+                live.clone(),
+                asked.clone(),
+            );
+            with_task_journal(blocked.clone(), async move {
+                super::super::reconnect::retry_held_hard_deletes(&ns, &st, &live, |_| async move {
+                    asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Ok(HashSet::new())
+                })
+                .await
+            })
+        };
+
+        for _ in 0..MAX_CATCH_UP_RETRIES + 3 {
+            retry().await;
+        }
+        assert_eq!(
+            asked.load(std::sync::atomic::Ordering::SeqCst),
+            MAX_CATCH_UP_RETRIES,
+            "asked about at the bounded number of catch-ups only"
+        );
+        assert_eq!(apply.sync_state.lock().await.held_hard_deletes(), [JID]);
+        assert!(apply.ns.get_node(JID).await.unwrap().is_some());
+
+        // A new cloud delete of the node: held again, and retried again.
+        with_task_journal(blocked.clone(), async {
+            apply
+                .apply(RemoteApply::NodeDelete { id: JID.into() })
+                .await
+                .unwrap();
+        })
+        .await;
+        retry().await;
+        assert_eq!(
+            asked.load(std::sync::atomic::Ordering::SeqCst),
+            MAX_CATCH_UP_RETRIES + 1
+        );
+    }
+
+    /// A cut row whose by-id fetch keeps failing to apply is retried at a bounded number of
+    /// catch-ups, then left until a new cut row holds it again.
+    #[tokio::test]
+    async fn a_held_node_refetch_is_retried_a_bounded_number_of_times() {
+        use nodespace_sync::state::MAX_CATCH_UP_RETRIES;
+        let (apply, _dir) = daemon_apply(500).await;
+        apply.refetch_node(400, Some(JID.to_string())).await;
+        let live = live_edges_of(&apply);
+        let asked = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let fetch = || {
+            let asked = asked.clone();
+            move |_ids: Vec<String>| async move {
+                asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(vec![node_upsert_with_content(JID, "the whole row")])
+            }
+        };
+        for _ in 0..MAX_CATCH_UP_RETRIES + 3 {
+            failing_create(
+                JID,
+                || NodeServiceError::QueryFailed("database is locked".into()),
+                super::super::reconnect::fetch_held_node_refetches(
+                    &apply.ns,
+                    &apply.sync_state,
+                    &live,
+                    fetch(),
+                ),
+            )
+            .await;
+        }
+        assert_eq!(
+            asked.load(std::sync::atomic::Ordering::SeqCst),
+            MAX_CATCH_UP_RETRIES
+        );
+        assert_eq!(apply.sync_state.lock().await.held_node_refetches(), [JID]);
+
+        // A new cut row for the node holds it again: the next catch-up fetches and lands it.
+        apply.refetch_node(450, Some(JID.to_string())).await;
+        assert!(
+            super::super::reconnect::fetch_held_node_refetches(
+                &apply.ns,
+                &apply.sync_state,
+                &live,
+                fetch(),
+            )
+            .await
+        );
+        assert_eq!(
+            apply.ns.get_node(JID).await.unwrap().unwrap().content,
+            "the whole row"
+        );
+        assert!(apply
+            .sync_state
+            .lock()
+            .await
+            .held_node_refetches()
+            .is_empty());
+    }
+
+    /// A held tombstone the tenant keeps refusing is retried at a bounded number of
+    /// catch-ups; the last retry is logged once, naming the node; then it is left until the
+    /// tombstone arrives again, after which it is retried and, once allowed, applied.
+    #[tokio::test]
+    async fn a_held_tombstone_is_retried_a_bounded_number_of_times_and_logged_once() {
+        use nodespace_sync::state::MAX_CATCH_UP_RETRIES;
+        #[derive(Clone, Default)]
+        struct LogBuf(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for LogBuf {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuf {
+            type Writer = LogBuf;
+            fn make_writer(&'a self) -> LogBuf {
+                self.clone()
+            }
+        }
+        crate::test_log::keep_every_callsite_enabled();
+        let (apply, dir) = daemon_apply(0).await;
+        let (root, ..) = tree(&apply.ns).await;
+        let tenant = switchable_gate(&apply.ns).await;
+        apply.sync_state.lock().await.hold_tombstone(&root);
+        let journal = test_journal(dir.path());
+        let live = live_edges_of(&apply);
+        let logs = LogBuf::default();
+        let _guard = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_writer(logs.clone())
+                .with_ansi(false)
+                .with_max_level(tracing::Level::WARN)
+                .finish(),
+        );
+        let asked = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let retry = || {
+            let (ns, st, live, asked, root) = (
+                apply.ns.clone(),
+                apply.sync_state.clone(),
+                live.clone(),
+                asked.clone(),
+                root.clone(),
+            );
+            with_task_journal(journal.clone(), async move {
+                super::super::reconnect::retry_held_tombstones(&ns, &st, &live, |_| async move {
+                    asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Ok(vec![tombstone(&root, 4, 10)])
+                })
+                .await
+            })
+        };
+
+        for _ in 0..MAX_CATCH_UP_RETRIES + 3 {
+            retry().await;
+        }
+        assert_eq!(
+            asked.load(std::sync::atomic::Ordering::SeqCst),
+            MAX_CATCH_UP_RETRIES
+        );
+        assert_eq!(
+            apply.sync_state.lock().await.held_tombstones(),
+            std::slice::from_ref(&root)
+        );
+        let text = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        let left: Vec<&str> = text
+            .lines()
+            .filter(|l| l.contains("no longer retried"))
+            .collect();
+        assert_eq!(left.len(), 1, "logged once: {text}");
+        assert!(left[0].contains(&root), "names the node: {}", left[0]);
+
+        // The tombstone arrives again (still refused): retried again, and applied once the
+        // tenant allows it.
+        with_task_journal(journal.clone(), async {
+            apply.apply(tombstone(&root, 5, 20)).await.unwrap();
+        })
+        .await;
+        tenant.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(retry().await);
+        assert!(apply.ns.get_node(&root).await.unwrap().is_none());
+        assert!(apply.sync_state.lock().await.held_tombstones().is_empty());
+    }
+
     /// The catch-up logs ONCE per cycle, at warn, how many removals stay held, however
     /// many there are.
     #[tokio::test]
@@ -18232,15 +18430,11 @@ mod tests {
                 "{name}: the gate holds back the child once both were seen"
             );
             assert!(
-                !buffer_holds_any(
-                    &pe,
-                    &[(
-                        "has_child".to_string(),
-                        CLOUD_CHAT.to_string(),
-                        child.to_string()
-                    )]
-                )
-                .await,
+                !buffered_links(&pe).await.contains(&(
+                    "has_child".to_string(),
+                    CLOUD_CHAT.to_string(),
+                    child.to_string()
+                )),
                 "{name}: the chat's edge does not wait in the buffer for a parent that never lands"
             );
             // A later cloud edit is withheld.

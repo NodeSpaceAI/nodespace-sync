@@ -107,7 +107,7 @@ impl SupabaseNode {
 }
 
 /// A cloud `relationships` row (has_child / member_of edge).
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SupabaseRelationship {
     pub id: String,
     pub in_node: String,
