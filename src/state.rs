@@ -893,8 +893,9 @@ impl SyncStateManager {
                         (node_id, last_synced_cloud_version, confirmed_local_version, \
                          incoming_from_cloud, converged_local_version, \
                          synced_content, synced_cloud_version, pending_move, \
-                         local_parent, local_parent_since, incoming_content) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) \
+                         local_parent, local_parent_since, incoming_content, \
+                         first_contact_hold) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12) \
                      ON CONFLICT(node_id) DO UPDATE SET \
                         last_synced_cloud_version = excluded.last_synced_cloud_version, \
                         confirmed_local_version   = excluded.confirmed_local_version, \
@@ -905,7 +906,8 @@ impl SyncStateManager {
                         pending_move              = excluded.pending_move, \
                         local_parent              = excluded.local_parent, \
                         local_parent_since        = excluded.local_parent_since, \
-                        incoming_content          = excluded.incoming_content",
+                        incoming_content          = excluded.incoming_content, \
+                        first_contact_hold        = excluded.first_contact_hold",
                     params![
                         node.node_id,
                         node.last_synced_cloud_version as i64,
@@ -918,6 +920,7 @@ impl SyncStateManager {
                         node.local_parent,
                         node.local_parent_since.map(|at| at.to_rfc3339()),
                         node.incoming_content,
+                        node.first_contact_hold as i64,
                     ],
                 )
                 .context("failed to upsert node sync state row")?;
@@ -3128,6 +3131,7 @@ impl SyncStateManager {
             .entry(node_id.to_owned())
             .or_insert_with(|| NodeSyncState::new(node_id));
         entry.confirmed_local_version = landed_local_version;
+        entry.first_contact_hold = false;
         entry.incoming_from_cloud = false;
         entry.incoming_content = None;
         self.mark_dirty(node_id);
@@ -3144,6 +3148,11 @@ impl SyncStateManager {
             .or_insert_with(|| NodeSyncState::new(node_id));
         if local_version > entry.confirmed_local_version {
             entry.confirmed_local_version = local_version;
+        }
+        // A push of the row as it stood at a first-contact yield, or of a later edit, put
+        // this device's text in the workspace: nothing is held back any more.
+        if local_version >= entry.converged_local_version {
+            entry.first_contact_hold = false;
         }
         // The write-ahead flag is NOT touched: a push acknowledgement for an older
         // snapshot can arrive while a pull is mid-write, and only the pull's own
@@ -3178,8 +3187,8 @@ impl SyncStateManager {
     /// set aside is not selected again, across a restart too; `fingerprint` and
     /// `cloud_version` identify the workspace's row (the fingerprint is of the
     /// WORKSPACE's content, not of the device's row), the base a later field-wise merge
-    /// compares both sides against. The confirmed version is not raised, which is what
-    /// [`Self::first_contact_text_held_back`] reads. The sweep mark is only ever raised. Unlike
+    /// compares both sides against. The confirmed version is not raised; the hold is
+    /// marked (see [`Self::first_contact_text_held_back`]). The sweep mark is only ever raised. Unlike
     /// [`Self::mark_synced`] it does not claim that the device holds the cloud's text, so
     /// the record a lost local delete is recovered from is left alone.
     pub fn record_first_contact_base(
@@ -3200,19 +3209,20 @@ impl SyncStateManager {
         if local_version > entry.converged_local_version {
             entry.converged_local_version = local_version;
         }
+        entry.first_contact_hold = true;
         self.record_synced_content(node_id, fingerprint, cloud_version);
     }
 
     /// Does this device hold text for `node_id` that the workspace does not have, after a
     /// push sweep yielded the node to the workspace's row at first contact
     /// ([`Self::record_first_contact_base`])? That yield records the workspace's row as the
-    /// base and the device's version as converged, but confirms nothing: the device's row
-    /// still holds its own text. A later push or a pull landing the workspace's row
-    /// confirms the row at or past that version, and the hold ends.
+    /// base and marks the hold; the device's row still holds its own text. A push of the
+    /// root acknowledged at or past the yield ([`Self::confirm_local`]) or a pull landing
+    /// the workspace's row ([`Self::confirm_landed`]) ends it.
     pub fn first_contact_text_held_back(&self, node_id: &str) -> bool {
-        self.nodes.get(node_id).is_some_and(|n| {
-            n.synced_content.is_some() && n.converged_local_version > n.confirmed_local_version
-        })
+        self.nodes
+            .get(node_id)
+            .is_some_and(|n| n.first_contact_hold)
     }
 
     /// Record the content (see [`crate::merge::content_fingerprint`]) this device and
@@ -3787,7 +3797,8 @@ fn open_node_table(db_path: &Path) -> Result<Connection, anyhow::Error> {
             pending_move              INTEGER NOT NULL DEFAULT 0,
             local_parent              TEXT,
             local_parent_since        TEXT,
-            incoming_content          TEXT
+            incoming_content          TEXT,
+            first_contact_hold        INTEGER NOT NULL DEFAULT 0
         );
         CREATE TABLE IF NOT EXISTS has_child_edge_endpoints (
             edge_id   TEXT PRIMARY KEY,
@@ -3854,6 +3865,7 @@ fn open_node_table(db_path: &Path) -> Result<Connection, anyhow::Error> {
         ("local_parent", "TEXT"),
         ("local_parent_since", "TEXT"),
         ("incoming_content", "TEXT"),
+        ("first_contact_hold", "INTEGER NOT NULL DEFAULT 0"),
     ] {
         if !have.iter().any(|c| c == col) {
             conn.execute(
@@ -4135,7 +4147,8 @@ fn read_node_table(conn: &Connection) -> Result<HashMap<String, NodeSyncState>, 
             "SELECT node_id, last_synced_cloud_version, confirmed_local_version, \
                     incoming_from_cloud, converged_local_version, \
                     synced_content, synced_cloud_version, pending_move, \
-                    local_parent, local_parent_since, incoming_content \
+                    local_parent, local_parent_since, incoming_content, \
+                    first_contact_hold \
              FROM node_sync_state",
         )
         .context("failed to prepare node_sync_state read")?;
@@ -4153,6 +4166,7 @@ fn read_node_table(conn: &Connection) -> Result<HashMap<String, NodeSyncState>, 
             let local_parent: Option<String> = row.get(8)?;
             let local_parent_since: Option<String> = row.get(9)?;
             let incoming_content: Option<String> = row.get(10)?;
+            let first_contact_hold: i64 = row.get(11)?;
             Ok((
                 node_id,
                 last_synced_cloud_version,
@@ -4165,6 +4179,7 @@ fn read_node_table(conn: &Connection) -> Result<HashMap<String, NodeSyncState>, 
                 local_parent,
                 local_parent_since,
                 incoming_content,
+                first_contact_hold,
             ))
         })
         .context("failed to query node_sync_state")?;
@@ -4183,6 +4198,7 @@ fn read_node_table(conn: &Connection) -> Result<HashMap<String, NodeSyncState>, 
             local_parent,
             local_parent_since,
             incoming_content,
+            first_contact_hold,
         ) = row.context("failed to read node_sync_state row")?;
         nodes.insert(
             node_id.clone(),
@@ -4196,6 +4212,7 @@ fn read_node_table(conn: &Connection) -> Result<HashMap<String, NodeSyncState>, 
                 synced_content,
                 synced_cloud_version: synced_cloud_version.max(0) as u64,
                 pending_move: pending_move != 0,
+                first_contact_hold: first_contact_hold != 0,
                 local_parent,
                 local_parent_since: local_parent_since
                     .and_then(|at| DateTime::parse_from_rfc3339(&at).ok())
@@ -5919,6 +5936,51 @@ mod tests {
     /// even though its local counter reads above the sweep mark (the two counters are
     /// independent). The "confirmed" version, which a write that still owes a structural
     /// retry also records, does not hide a row.
+    /// The first-contact hold is set only by the yield that records it, never inferred
+    /// from version numbers: a node marked converged with a recorded base and no push
+    /// confirmed at that version (a local type conversion) is not held back. The hold
+    /// survives a restart, and ends with a push acknowledged at or past the yield or a
+    /// pull landing the workspace's row.
+    #[test]
+    fn the_first_contact_hold_is_explicit_persists_and_ends_with_a_push_or_a_landing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sync_state.json");
+        let mut mgr = SyncStateManager::load(path.clone()).unwrap();
+        mgr.confirm_local("converted", 1);
+        mgr.mark_converged("converted", 3);
+        mgr.record_synced_content("converted", "fp".into(), 3);
+        assert!(!mgr.first_contact_text_held_back("converted"));
+
+        mgr.confirm_local("root", 1);
+        mgr.record_first_contact_base("root", 2, 2, "fp-workspace".into(), 5);
+        mgr.confirm_local("landed", 1);
+        mgr.record_first_contact_base("landed", 2, 2, "fp-workspace".into(), 5);
+        assert!(mgr.first_contact_text_held_back("root"));
+        mgr.save().unwrap();
+        mgr.flush_node_marks().unwrap();
+        drop(mgr);
+
+        let mut mgr = SyncStateManager::load(path).unwrap();
+        assert!(
+            mgr.first_contact_text_held_back("root"),
+            "kept across a restart"
+        );
+        assert!(!mgr.first_contact_text_held_back("converted"));
+        mgr.confirm_local("root", 1);
+        assert!(
+            mgr.first_contact_text_held_back("root"),
+            "an acknowledgement older than the yield does not end it"
+        );
+        mgr.confirm_local("root", 3);
+        assert!(!mgr.first_contact_text_held_back("root"), "a push ends it");
+        assert!(mgr.first_contact_text_held_back("landed"));
+        mgr.confirm_landed("landed", 3);
+        assert!(
+            !mgr.first_contact_text_held_back("landed"),
+            "a landing ends it"
+        );
+    }
+
     #[test]
     fn find_unsynced_nodes_skips_a_row_the_sweep_found_equal_to_the_cloud() {
         let dir = tempdir().unwrap();

@@ -3406,14 +3406,15 @@ impl PushSweepContext {
                 .await;
             for (id, outcome) in outcomes {
                 match outcome {
-                    // Written. Record the sync point at the version the CLOUD row
-                    // now holds — and separately record the LOCAL version this pass
-                    // pushed, because the two counters are independent. The cloud
-                    // lands at `cloud + 1`, which for a device that edited through a
-                    // long outage is still far below its local counter, so
-                    // `find_unsynced_nodes` would hand the node straight back and the
-                    // next trigger would re-push identical content one cloud version
-                    // at a time until the two counters met.
+                    // Written. The two counters are independent, so both are recorded:
+                    // the sync mark as the lower of the cloud version the row now holds and
+                    // the LOCAL version this pass pushed, and the pushed local version as
+                    // settled for this session and confirmed. The cloud lands at
+                    // `cloud + 1`, which for a device that edited through a long outage is
+                    // still far below its local counter; without the settled local version
+                    // the next trigger would re-push identical content. A cloud row ahead
+                    // of the local counter must not set the mark above the local version,
+                    // or the person's next edits are not offered to the sweep again.
                     ReconcileOutcome::Pushed(v) => {
                         reconcile_pushed += 1;
                         if let Some(&local_v) = local_versions.get(&id) {
@@ -3422,8 +3423,8 @@ impl PushSweepContext {
                                 .await
                                 .insert(id.clone(), local_v);
                         }
-                        // The mark is the cloud's counter; the confirmed version is the
-                        // LOCAL snapshot that was pushed (the two are independent).
+                        // The mark is the lower of the two counters (below); the confirmed
+                        // version is the LOCAL snapshot that was pushed.
                         let local_v = local_versions.get(&id).copied().unwrap_or(0);
                         // The cloud held this note and now holds this device's text: an
                         // edit pushed here, kept on this device (#793).

@@ -2261,6 +2261,15 @@ where
         }
     }
 
+    /// Is `node_id` a built-in root held back at a first-contact yield? See
+    /// [`SyncStateManager::first_contact_text_held_back`]. No sync-state handle: no.
+    async fn first_contact_held_back(&self, node_id: &str) -> bool {
+        let Some(state) = &self.sync_state else {
+            return false;
+        };
+        state.lock().await.first_contact_text_held_back(node_id)
+    }
+
     /// Has `node_id` ever landed a confirmed push? See [`node_has_prior_sync`]
     /// for what counts. No sync-state handle (tests / a session without one)
     /// can't distinguish create-race from delete, so it defaults to "not
@@ -2736,6 +2745,19 @@ where
         let v = push.version;
         if v >= 0 && self.echo.is_local_echo(&node_id, v as u64) {
             debug!(node_id, version = v, "supabase push skip: L2 local-echo");
+            return Ok(());
+        }
+
+        // A built-in root yielded to the workspace's row at first contact still holds the
+        // person's own text, and this device never held the workspace's. Writing the edit
+        // here would replace the workspace's text with no copy of it anywhere, so the edit
+        // is left to the sweep, which saves that text on this device before its write.
+        if self.first_contact_held_back(&node_id).await {
+            debug!(
+                node_id,
+                "supabase push skip: built-in root held back at first contact — left to the sweep"
+            );
+            self.note_push_failed();
             return Ok(());
         }
 
@@ -4951,6 +4973,96 @@ mod tests {
                     local_parent_edge_modified_at: None,
                 }))
             })
+        }
+    }
+
+    /// A resolver for an edit of a seeded built-in root at local `version`.
+    fn seeded_root_edit(version: i64) -> impl Fn(String) -> GateFut + Send + Sync + 'static {
+        move |id: String| -> GateFut {
+            Box::pin(async move {
+                Ok(Some(PushNode {
+                    row: json!({
+                        "id": id, "node_type": "text", "content": "the person's later edit",
+                        "properties": {"_seed": {"key": "k"}}, "version": version
+                    }),
+                    expected_cloud_version: Some(version - 1),
+                    collection_id: None,
+                    version,
+                    local_modified_at: Utc::now(),
+                    local_parent_id: LocalParent::Root,
+                    local_parent_order: None,
+                    local_parent_edge_modified_at: None,
+                }))
+            })
+        }
+    }
+
+    /// A built-in root yielded to the workspace's row at first contact (the device never
+    /// held the workspace's text): the person's next edit is not written by the live push,
+    /// whose OCC write or conflict re-push would replace the workspace's text with no copy
+    /// of it. It is left to the sweep, which saves that text first, and the sweep is asked
+    /// to run. Workspace row behind, tied with and ahead of the edit's base: no request at
+    /// all, so none of the live write paths is reached. Once the hold ends, the live push
+    /// writes the root again.
+    #[tokio::test]
+    async fn live_push_leaves_a_root_held_back_at_first_contact_to_the_sweep() {
+        use crate::push::test_server;
+
+        // Local root at v3 when the sweep yielded; the edit after it is v4 (base 3).
+        for workspace_version in [2_u64, 3, 9] {
+            let dir = tempfile::tempdir().unwrap();
+            let state = Arc::new(Mutex::new(
+                SyncStateManager::load(dir.path().join("state.json")).unwrap(),
+            ));
+            state.lock().await.record_first_contact_base(
+                "root-1",
+                workspace_version.min(3),
+                3,
+                "fp-workspace".into(),
+                workspace_version,
+            );
+            // Every write would land, so a request reaching the cloud is the loss.
+            let script: Arc<test_server::Script> = Arc::new(move |_, path| {
+                if path.starts_with("/rest/v1/nodes") {
+                    (200, format!(r#"[{{"version":{}}}]"#, workspace_version + 1))
+                } else {
+                    (200, "[]".to_string())
+                }
+            });
+            let (base, seen) = test_server::spawn(script).await;
+            let mut consumer =
+                test_consumer_with_state(&base, seeded_root_edit(4), Some(state.clone()));
+            let sweep_asked = Arc::new(Notify::new());
+            consumer.push_failed = Some(sweep_asked.clone());
+
+            consumer
+                .handle_node_upsert("root-1".into(), None)
+                .await
+                .unwrap();
+
+            assert!(
+                seen.lock().unwrap().is_empty(),
+                "workspace v{workspace_version}: nothing is written over the workspace's text: {:?}",
+                seen.lock().unwrap()
+            );
+            assert!(
+                tokio::time::timeout(Duration::from_millis(100), sweep_asked.notified())
+                    .await
+                    .is_ok(),
+                "workspace v{workspace_version}: the sweep is asked to take the edit"
+            );
+            assert!(state.lock().await.first_contact_text_held_back("root-1"));
+
+            // The sweep's push ends the hold; the live push then writes as usual.
+            state.lock().await.confirm_local("root-1", 4);
+            consumer
+                .handle_node_upsert("root-1".into(), None)
+                .await
+                .unwrap();
+            assert!(
+                !seen.lock().unwrap().is_empty(),
+                "workspace v{workspace_version}: after the hold the live push writes"
+            );
         }
     }
 
