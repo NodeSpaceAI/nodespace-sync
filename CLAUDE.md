@@ -368,8 +368,12 @@ row keeps its own. So the sync state keeps one number in each space and never mi
   It is also the evidence that this device has synced the node at all (`> 0`).
 - **Cloud version of the common content** (`synced_cloud_version`, recorded with `synced_content` by
   `record_synced_content`): the cloud's own number of the row whose content this device and the cloud last held in
-  common. Never lowered. (The roots seeded at bind record their local version here, as no cloud number is known;
-  that is never above the base the local counter implies, so the rule below never uses it.)
+  common. Never lowered. Two writers record a number that is not the cloud's, both harmless because neither is
+  ever above the base the local counter implies, so the rule below never uses it:
+  - the roots seeded at bind record their local version, as no cloud number is known;
+  - the type conversion of a settled node that has no recorded content (`sync_types`, the legacy subtypes) records
+    the sweep mark, which is at most the local version before the conversion, while the conversion itself moves the
+    local version one past it.
 - **Live write's base** (`SupabasePushConsumer::occ_base`): `synced_cloud_version` for an edit made since that
   content was confirmed here (`push.version > confirmed_local_version`, with `confirmed_local_version > 0`) when it is
   above the base the local counter implies (`local version - 1`). Otherwise it is the local counter. Each write
