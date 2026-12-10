@@ -546,6 +546,89 @@ pub async fn replay_relationships_by_ids(
     Ok(rels)
 }
 
+/// Which end of an edge [`relationships_by_end`] reads by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EdgeEnd {
+    /// `in_node`: the source (a `has_child` parent, a `member_of` collection).
+    In,
+    /// `out_node`: the target (a `has_child` child, a `member_of` member).
+    Out,
+}
+
+/// The `relationships` rows whose `in_node` (or `out_node`) is one of `ids`, of one of
+/// `types` when given, RLS-gated as the acting user: an edge the person may not read
+/// (one end hidden by a restriction) returns no row. No cursor and no `sync_seq` filter:
+/// it reads what the workspace holds now, in chunks of the by-id read's size.
+#[allow(clippy::too_many_arguments)]
+pub async fn relationships_by_end(
+    http: &reqwest::Client,
+    base_url: &str,
+    anon_key: &str,
+    schema: &str,
+    jwt: &str,
+    end: EdgeEnd,
+    ids: &[String],
+    types: Option<&[&str]>,
+) -> Result<Vec<crate::pull::supabase::SupabaseRelationship>> {
+    let url = format!("{}/rest/v1/relationships", base_url.trim_end_matches('/'));
+    let column = match end {
+        EdgeEnd::In => "in_node",
+        EdgeEnd::Out => "out_node",
+    };
+    let mut rels = Vec::new();
+    for chunk in ids.chunks(ID_CHUNK) {
+        if chunk.is_empty() {
+            continue;
+        }
+        let mut query = vec![
+            (
+                column.to_string(),
+                crate::postgrest_filter::in_filter(chunk),
+            ),
+            ("select".to_string(), REL_SELECT.to_string()),
+        ];
+        if let Some(types) = types {
+            let types: Vec<String> = types.iter().map(|t| t.to_string()).collect();
+            query.push((
+                "relationship_type".to_string(),
+                crate::postgrest_filter::in_filter(&types),
+            ));
+        }
+        let resp = http
+            .get(&url)
+            .query(&query)
+            .header("apikey", anon_key)
+            .header("Authorization", format!("Bearer {jwt}"))
+            .header("Accept-Profile", schema)
+            .send()
+            .await
+            .context("GET relationships by end")?;
+        let status = resp.status().as_u16();
+        let headers = resp.headers().clone();
+        let body = resp
+            .text()
+            .await
+            .context("read relationships-by-end body")?;
+        if !(200..300).contains(&status) {
+            return Err(http_error(
+                "PostgREST relationships by end failed",
+                status,
+                &headers,
+                &body,
+            ));
+        }
+        let batch: Vec<crate::pull::supabase::SupabaseRelationship> = decode_batch(
+            &body,
+            &format!(
+                "decode relationships by {column} ({} ids asked for)",
+                chunk.len()
+            ),
+        )?;
+        rels.extend(batch);
+    }
+    Ok(rels)
+}
+
 /// Fetch + map the relationship replay: every `relationships` row with
 /// `sync_seq > cursor`, RLS-gated as the acting user, in `sync_seq` order, paged
 /// to completion, as [`RemoteApply::RelUpsert`]s plus the max `sync_seq`.
