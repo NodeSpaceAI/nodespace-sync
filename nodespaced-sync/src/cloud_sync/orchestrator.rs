@@ -3406,14 +3406,15 @@ impl PushSweepContext {
                 .await;
             for (id, outcome) in outcomes {
                 match outcome {
-                    // Written. Record the sync point at the version the CLOUD row
-                    // now holds — and separately record the LOCAL version this pass
-                    // pushed, because the two counters are independent. The cloud
-                    // lands at `cloud + 1`, which for a device that edited through a
-                    // long outage is still far below its local counter, so
-                    // `find_unsynced_nodes` would hand the node straight back and the
-                    // next trigger would re-push identical content one cloud version
-                    // at a time until the two counters met.
+                    // Written. The two counters are independent, so both are recorded:
+                    // the sync mark as the lower of the cloud version the row now holds and
+                    // the LOCAL version this pass pushed, and the pushed local version as
+                    // settled for this session and confirmed. The cloud lands at
+                    // `cloud + 1`, which for a device that edited through a long outage is
+                    // still far below its local counter; without the settled local version
+                    // the next trigger would re-push identical content. A cloud row ahead
+                    // of the local counter must not set the mark above the local version,
+                    // or the person's next edits are not offered to the sweep again.
                     ReconcileOutcome::Pushed(v) => {
                         reconcile_pushed += 1;
                         if let Some(&local_v) = local_versions.get(&id) {
@@ -3422,8 +3423,8 @@ impl PushSweepContext {
                                 .await
                                 .insert(id.clone(), local_v);
                         }
-                        // The mark is the cloud's counter; the confirmed version is the
-                        // LOCAL snapshot that was pushed (the two are independent).
+                        // The mark is the lower of the two counters (below); the confirmed
+                        // version is the LOCAL snapshot that was pushed.
                         let local_v = local_versions.get(&id).copied().unwrap_or(0);
                         // The cloud held this note and now holds this device's text: an
                         // edit pushed here, kept on this device (#793).
@@ -3436,14 +3437,27 @@ impl PushSweepContext {
                                 st.record_pushed_edit(&id, &node.content, &fingerprint, v);
                             }
                         }
-                        synced.push((id, v, local_v, v));
+                        // The sweep mark is the lower of the two counters, as a pull and
+                        // a found-equal row record it: a cloud row that was ahead of the
+                        // local counter (a built-in root whose workspace row went through
+                        // more versions than this device's) would otherwise mark the node
+                        // above its local version, and the person's next edits would not
+                        // be offered again until the local counter caught up.
+                        synced.push((
+                            id,
+                            nodespace_sync::pull::supabase::synced_mark_version(local_v, v),
+                            local_v,
+                            v,
+                        ));
                     }
                     // The cloud row stands. Record the local version it was yielded
                     // AT so the node stops being re-probed on every trigger, and
                     // record NO sync mark: this device did NOT adopt the cloud row,
                     // and claiming otherwise is what would later read as evidence
                     // that a local write may be rebased onto it. The pull replay's
-                    // apply is what marks this node, once it actually lands.
+                    // apply is what marks this node, once it actually lands. The one
+                    // exception is a built-in root at first contact, whose base the
+                    // reconcile itself records (`record_first_contact_base`).
                     ReconcileOutcome::CloudWins => {
                         cloud_won += 1;
                         if let Some(&local_v) = local_versions.get(&id) {
@@ -4013,7 +4027,9 @@ impl PushSweepContext {
             //    content at that cloud version: a confirmed push, or a pull apply that
             //    actually landed (or was recognised as this device's own echo). The
             //    pull no longer marks a row whose upsert the stale/LWW gate declined,
-            //    and a sweep that YIELDS to the cloud records no mark either — so a
+            //    and a sweep that YIELDS to the cloud records no mark either (except
+            //    for a built-in root at first contact, whose replaced workspace text
+            //    is saved on this device when the write lands) — so a
             //    fresh install that regenerates a deterministic id onto a peer's row
             //    arrives with `base == 0` and is caught by the first-contact guard
             //    above, not by an unearned sync point.
@@ -4055,6 +4071,15 @@ impl PushSweepContext {
         // local counter needs many edits to reach — blinding their sweep on exactly
         // the nodes that are being contested.
         let rebased_version = cloud.version.saturating_add(1);
+        // A built-in root yielded at first contact and not confirmed since: the device's
+        // row never held the workspace's text, so this write replaces text the person has
+        // not seen. It is saved on this device once the write lands, as a lost edit would be.
+        let replaces_unseen_text = nodespace_sync::built_in_policy::is_built_in_root(node)
+            && self
+                .sync_state
+                .lock()
+                .await
+                .first_contact_text_held_back(id);
         if let Err(e) =
             super::apply::ensure_local_only_chain(&self.node_service, &node.node_type).await
         {
@@ -4068,6 +4093,9 @@ impl PushSweepContext {
         {
             Ok(WriteOutcome::Applied { cloud_version }) => {
                 debug!(node = %id, cloud_version, "unsynced push sweep: offline edit rebased onto the cloud row");
+                if replaces_unseen_text {
+                    self.snapshot_replaced_workspace_text(node, &cloud);
+                }
                 // The content write carries no edge change, and the `has_child` pass
                 // that follows this sweep only INSERTS — so a move the local side won
                 // would keep the cloud's stale parent edge alongside the newly-inserted
@@ -4384,6 +4412,36 @@ impl PushSweepContext {
                 winning_modified_at,
             )
             .base(Some(node.version)),
+        );
+    }
+
+    /// Save the workspace's text of `node` that a push from this device just replaced
+    /// without the device ever holding it (a built-in root edited again after its
+    /// first-contact yield). The copy carries the workspace's row, so the person can
+    /// get it back from Saved copies.
+    fn snapshot_replaced_workspace_text(
+        &self,
+        node: &nodespace_core::Node,
+        cloud: &nodespace_sync::push::postgrest::CloudNodeProbe,
+    ) {
+        let Some(body) = &cloud.body else {
+            return;
+        };
+        if body.content.is_empty() {
+            return; // nothing to preserve
+        }
+        let mut theirs = node.clone();
+        theirs.content = body.content.clone();
+        theirs.properties = body.properties.clone();
+        theirs.modified_at = cloud.modified_at;
+        record_superseded_edit(
+            superseded_local_edit(
+                &theirs,
+                ConflictCause::Occ,
+                cloud.version.saturating_add(1),
+                node.modified_at,
+            )
+            .base(Some(cloud.version)),
         );
     }
 
@@ -10076,7 +10134,11 @@ mod tests {
     ///
     /// The sweep must instead probe the live row and rebase the offline edit onto the
     /// version the cloud actually holds — an OCC `PATCH … version=eq.<cloud>` — and
-    /// record the version that write produced, not the local one.
+    /// record the push. The sweep mark is the lower of the two counters (here the local
+    /// one, the cloud having gone past it), as a pull records it: the content the cloud
+    /// now holds is recorded as the base, so the next edit here is offered again and
+    /// pushed, where a mark at the cloud's version would hide every edit until the local
+    /// counter caught up.
     #[tokio::test]
     async fn push_sweep_rebases_an_offline_edit_onto_an_already_present_cloud_row() {
         let dir = tempfile::tempdir().unwrap();
@@ -10150,10 +10212,19 @@ mod tests {
                 .lock()
                 .await
                 .get_node_state(&id)
-                .map(|s| s.last_synced_cloud_version),
-            Some(8),
-            "recorded at the version the rebase produced — recording the local version \
-             (3) is what hid the unpushed edit from every later sweep"
+                .map(|s| (s.last_synced_cloud_version, s.synced_cloud_version)),
+            Some((3, 8)),
+            "the mark is the lower counter; the base is the row the rebase produced"
+        );
+        // The pushed edit is not offered again; the next local edit is.
+        let st = sync_state.lock().await;
+        assert!(st
+            .find_unsynced_nodes(&HashMap::from([(id.clone(), 3)]))
+            .is_empty());
+        assert_eq!(
+            st.find_unsynced_nodes(&HashMap::from([(id.clone(), 4)])),
+            vec![id.clone()],
+            "an edit made after the push is offered to the next sweep"
         );
     }
 
@@ -11607,9 +11678,193 @@ mod tests {
                 writes[0].2
             );
             assert_eq!(
-                journal.read_all().len(),
+                journal
+                    .read_all()
+                    .into_iter()
+                    .map(|e| e.losing_content.unwrap_or_default())
+                    .collect::<Vec<_>>(),
+                vec!["first edit, before the pull", "the workspace's own text"],
+                "the workspace's text the second edit replaced is saved, once"
+            );
+        }
+    }
+
+    /// Two local edits of a built-in root after its first-contact yield both reach the
+    /// workspace. The first of them replaces the workspace's text, which this device never
+    /// held: that text is saved here once, as a lost edit would be. The second is an
+    /// ordinary push over the device's own pushed text and saves nothing. While the root
+    /// is held back (after the yield, before the first push) the state says so; the push
+    /// ends it. The workspace row behind the device, tied with it and ahead of it are all
+    /// covered.
+    #[tokio::test]
+    async fn two_edits_of_a_built_in_root_after_the_first_contact_yield_both_reach_the_workspace() {
+        use nodespace_core::NodeUpdate;
+        for cloud_version in [1_i64, 2, 7] {
+            let dir = tempfile::tempdir().unwrap();
+            let (ns, _own) = local_node_with_edits(dir.path(), &[]).await;
+            let root = ns
+                .create_node_with_parent(nodespace_core::services::CreateNodeParams {
+                    id: None,
+                    node_type: "text".into(),
+                    content: "built-in root".into(),
+                    parent_id: None,
+                    position: nodespace_core::services::InsertPositionOwned::End,
+                    properties: serde_json::json!({"_seed": {"key": "k"}}),
+                    lifecycle_status: None,
+                })
+                .await
+                .unwrap();
+            let edit = |text: &'static str| {
+                let ns = ns.clone();
+                let root = root.clone();
+                async move {
+                    let current = ns.get_node(&root).await.unwrap().unwrap();
+                    ns.update_node(
+                        &root,
+                        current.version,
+                        NodeUpdate {
+                            content: Some(text.to_string()),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .unwrap()
+                }
+            };
+            edit("first edit, before the pull").await;
+            let mut theirs = ns.get_node(&root).await.unwrap().unwrap();
+            theirs.content = "the workspace's own text".into();
+            // What the workspace holds, changed by the test as each push lands.
+            let probe = Arc::new(std::sync::Mutex::new(
+                probe_body_of(&theirs, cloud_version as u64)
+                    .replace("2020-01-01T00:00:00Z", "2099-01-01T00:00:00Z"),
+            ));
+            let next_version = Arc::new(std::sync::atomic::AtomicI64::new(cloud_version + 1));
+
+            let root_in_script = root.clone();
+            let probe_in_script = probe.clone();
+            let next_in_script = next_version.clone();
+            let script: Arc<CloudScript> = Arc::new(move |method, path| match method {
+                "POST"
+                    if path.starts_with("/rest/v1/rpc/insert_node_with_member_of")
+                        || path == "/rest/v1/nodes"
+                        || path.starts_with("/rest/v1/rpc/insert_node_with_parent") =>
+                {
+                    (409, DUPLICATE_PK.to_string())
+                }
+                "POST" if path.starts_with("/rest/v1/relationships") => (201, String::new()),
+                "GET" if path.starts_with("/rest/v1/nodes") && path.contains(&root_in_script) => {
+                    (200, probe_in_script.lock().unwrap().clone())
+                }
+                "GET" => (200, "[]".to_string()),
+                "PATCH" => (
+                    200,
+                    format!(
+                        r#"[{{"version":{}}}]"#,
+                        next_in_script.load(std::sync::atomic::Ordering::SeqCst)
+                    ),
+                ),
+                _ => (500, format!("unexpected {method} {path}")),
+            });
+            let (base, seen) = spawn_scripted_cloud(script).await;
+            let (ctx, sync_state) =
+                scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+            let journal = test_journal(dir.path());
+            let wrote_root = |seen: &Arc<std::sync::Mutex<Vec<SeenRequest>>>| {
+                seen.lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|(m, p, _)| m == "PATCH" && p.contains(&format!("id=eq.{root}")))
+                    .cloned()
+                    .collect::<Vec<_>>()
+            };
+            let sweep = || {
+                let ctx = &ctx;
+                let journal = journal.clone();
+                async move {
+                    with_task_journal(journal, async {
+                        ctx.push_unsynced_once("jwt", &CancellationToken::new())
+                            .await
+                            .unwrap();
+                    })
+                    .await;
+                }
+            };
+            let saved_texts = || {
+                journal
+                    .read_all()
+                    .into_iter()
+                    .map(|e| e.losing_content.unwrap_or_default())
+                    .collect::<Vec<_>>()
+            };
+
+            // First contact: the workspace's row stands, the first edit is set aside and
+            // the root is held back.
+            sweep().await;
+            assert!(wrote_root(&seen).is_empty());
+            assert_eq!(saved_texts(), vec!["first edit, before the pull"]);
+            assert!(
+                sync_state.lock().await.first_contact_text_held_back(&root),
+                "cloud v{cloud_version}: the root is held back after the yield"
+            );
+
+            // The first edit after the yield is written at the workspace's version + 1, and
+            // the workspace's text it replaces is saved on this device.
+            let second = edit("second edit, after the yield").await;
+            sweep().await;
+            let writes = wrote_root(&seen);
+            assert_eq!(
+                writes.len(),
                 1,
-                "nothing more is set aside: the first edit stays the only record"
+                "cloud v{cloud_version}: {:?}",
+                seen.lock().unwrap()
+            );
+            assert!(writes[0].1.contains(&format!("version=eq.{cloud_version}")));
+            assert!(writes[0].2.contains("second edit, after the yield"));
+            assert_eq!(
+                saved_texts(),
+                vec!["first edit, before the pull", "the workspace's own text"],
+                "cloud v{cloud_version}: the replaced workspace text is saved once"
+            );
+            assert!(
+                !sync_state.lock().await.first_contact_text_held_back(&root),
+                "cloud v{cloud_version}: the push ends the hold"
+            );
+
+            // The workspace now holds the second edit.
+            *probe.lock().unwrap() = probe_body_of(&second, (cloud_version + 1) as u64);
+            next_version.store(cloud_version + 2, std::sync::atomic::Ordering::SeqCst);
+
+            // The second edit after the yield is an ordinary push over the device's own
+            // pushed text: written at the new workspace version + 1, nothing saved.
+            edit("third edit, after the yield").await;
+            sweep().await;
+            let writes = wrote_root(&seen);
+            assert_eq!(
+                writes.len(),
+                2,
+                "cloud v{cloud_version}: the second edit after the yield is written too: {:?}",
+                seen.lock().unwrap()
+            );
+            assert!(
+                writes[1]
+                    .1
+                    .contains(&format!("version=eq.{}", cloud_version + 1)),
+                "written against the workspace's new version: {}",
+                writes[1].1
+            );
+            assert!(
+                writes[1].2.contains("third edit, after the yield")
+                    && writes[1]
+                        .2
+                        .contains(&format!("\"version\":{}", cloud_version + 2)),
+                "written at the new version + 1 with the third edit: {}",
+                writes[1].2
+            );
+            assert_eq!(
+                saved_texts().len(),
+                2,
+                "cloud v{cloud_version}: nothing more is saved for an ordinary push"
             );
         }
     }

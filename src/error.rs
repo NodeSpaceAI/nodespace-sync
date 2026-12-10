@@ -44,7 +44,11 @@ pub struct NodeSyncState {
     ///
     /// A pull whose upsert the gate DECLINED, and a sweep that YIELDS to the cloud,
     /// therefore record nothing here: neither leaves the local row holding the cloud
-    /// content.
+    /// content. One exception: a sweep that yields a built-in root at first contact
+    /// records the workspace's row as the base
+    /// (`SyncStateManager::record_first_contact_base`), so the person's later edit of the
+    /// root is pushed; the workspace's text it replaces is saved on this device when the
+    /// push lands.
     pub last_synced_cloud_version: u64,
     /// The LOCAL row version at which this device's row held exactly the cloud's
     /// content: set when a pull landed the cloud row (the version it landed at, which
@@ -107,6 +111,14 @@ pub struct NodeSyncState {
     /// cloud shows the note under its local parent.
     #[serde(default)]
     pub pending_move: bool,
+    /// A push sweep yielded this built-in root to the workspace's row at first contact
+    /// (`SyncStateManager::record_first_contact_base`): the device's row still holds the
+    /// person's own text and has never held the workspace's. Cleared when a push of the
+    /// root is acknowledged or a pull lands the workspace's row. While set, the copy of
+    /// the person's text stays in the Saved copies list, and the next edit is left to
+    /// the sweep, which saves the workspace's text before replacing it.
+    #[serde(default)]
+    pub first_contact_hold: bool,
     /// The parent a local write last placed the note under, and when the live push saw
     /// that write. A later write under the same parent (a reorder) leaves it alone, so
     /// it keeps the time the note arrived under the parent, which core's edge time
@@ -136,6 +148,7 @@ impl NodeSyncState {
             synced_content: None,
             synced_cloud_version: 0,
             pending_move: false,
+            first_contact_hold: false,
             local_parent: None,
             local_parent_since: None,
         }
