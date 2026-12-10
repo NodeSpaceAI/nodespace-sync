@@ -1956,6 +1956,9 @@ pub async fn reconcile_membership(
         Vec::new()
     };
     let mut probe_ok = false;
+    // The probe was a clean answer that does not look like a wholesale loss: only then
+    // may the collections the person never joined be judged too (below).
+    let mut access_clean = false;
     let mut delta = match fetch_accessible_collections(
         &http,
         &config.base_url,
@@ -1974,6 +1977,7 @@ pub async fn reconcile_membership(
                 .cloned()
                 .collect();
             if !is_suspicious_wholesale_loss(&candidate, &members_accessible) {
+                access_clean = true;
                 if !hold_losses && !candidate.is_empty() && !members_accessible.is_empty() {
                     prune_foreign_private_collections(
                         ns,
@@ -2030,6 +2034,17 @@ pub async fn reconcile_membership(
     }
     if hold_losses {
         delta.lost.clear();
+    }
+    // A collection the person never joined (it was open when this device pulled it, so
+    // it is in neither `known` nor `current`) that was restricted since without them:
+    // the content under it is no longer readable to the person, and the cloud sends no
+    // delete for a row it merely hides. It goes the way of a lost collection.
+    if access_clean && !hold_losses && edges_complete {
+        for id in restricted_unjoined_collections(&http, config, jwt, ns, &known, &current).await {
+            if !delta.lost.contains(&id) {
+                delta.lost.push(id);
+            }
+        }
     }
     if delta.is_empty() {
         // Steady state (`known` already equals the accessible set), or only held losses.
@@ -2345,6 +2360,66 @@ async fn restricted_roots_only(
     .await;
     keep.extend(asked.into_iter().filter(|id| restricted.contains(id)));
     keep
+}
+
+/// The collections held on this device that the person never joined and the cloud now
+/// says are restricted: the person is not in their roster, so nothing under them is
+/// readable to the person any more (the access walk stops at the nearest restricted
+/// collection and asks for a membership of it).
+///
+/// A collection is asked about only when it is neither in `known` nor in `current` (a
+/// collection the person is or was a member of is the membership diff's business), is
+/// not the default collection and is not a private collection (the person's own reads
+/// restricted before its edge exists; another person's is the prune's business). Only an
+/// id the cloud answers `is_restricted: true` for is returned: open, no row (unreadable,
+/// or a collection the workspace does not hold yet, such as one made here and not sent)
+/// and any failure keep the collection.
+async fn restricted_unjoined_collections(
+    http: &reqwest::Client,
+    config: &SyncConfig,
+    jwt: &str,
+    ns: &Arc<NodeService>,
+    known: &[String],
+    current: &[String],
+) -> Vec<String> {
+    let rows = match ns
+        .query_nodes_by_type(nodespace_sync::node_kinds::COLLECTION, true)
+        .await
+    {
+        Ok(rows) => rows,
+        Err(e) => {
+            warn!(error = %e, "membership reconcile: could not list this device's collections — keeping them");
+            return Vec::new();
+        }
+    };
+    let asked: Vec<String> = rows
+        .into_iter()
+        .filter(|n| {
+            n.id != nodespace_sync::push::LEGACY_DEFAULT_COLLECTION_ID
+                && !known.contains(&n.id)
+                && !current.contains(&n.id)
+                && nodespace_sync::node_kinds::owner_person_id_of(&n.properties).is_none()
+        })
+        .map(|n| n.id)
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    if asked.is_empty() {
+        return Vec::new();
+    }
+    let restricted = nodespace_sync::pull::membership::fetch_restricted_collections(
+        http,
+        &config.base_url,
+        &config.anon_key,
+        &config.schema,
+        jwt,
+        &asked,
+    )
+    .await;
+    asked
+        .into_iter()
+        .filter(|id| restricted.contains(id))
+        .collect()
 }
 
 /// The collections of `known` that are roots on this device: filed under no other
@@ -7929,5 +8004,278 @@ mod tests {
                 );
         }
         assert!(seen, "the subscription does see an ordinary delete");
+    }
+
+    // ── a collection the person never joined, restricted without them since ──
+
+    /// The person is a member of collection 2 only (known). Collection 1 was open when
+    /// this device pulled it, so the person never joined it and it is not known: a
+    /// document filed into it (with a child), the owner's roster edge on it, and a link
+    /// from a document of collection 2 to the document of collection 1.
+    async fn unjoined_fixture(
+        dir: &std::path::Path,
+    ) -> (Arc<NodeService>, Arc<Mutex<SyncStateManager>>) {
+        let (ns, st) = membership_fixture(dir, &[&coll(2)]).await;
+        for n in [1, 2] {
+            ns.create_node(Node::new_with_id(
+                coll(n),
+                "collection".into(),
+                "a collection".into(),
+                serde_json::json!({}),
+            ))
+            .await
+            .unwrap();
+            ns.create_node(Node::new_with_id(
+                member_note(0, n),
+                "text".into(),
+                "filed note".into(),
+                serde_json::json!({}),
+            ))
+            .await
+            .unwrap();
+            ns.create_relationship(
+                &member_note(0, n),
+                "member_of",
+                &coll(n),
+                serde_json::json!({}),
+            )
+            .await
+            .unwrap();
+        }
+        ns.create_node(Node::new_with_id(
+            member_note(0, 3),
+            "text".into(),
+            "under the filed note".into(),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+        ns.create_parent_edge(&member_note(0, 3), &member_note(0, 1), InsertPosition::End)
+            .await
+            .unwrap();
+        ns.create_node(Node::new_with_id(
+            OTHER.into(),
+            "person".into(),
+            String::new(),
+            serde_json::json!({ "first_name": "The", "last_name": "Owner" }),
+        ))
+        .await
+        .unwrap();
+        ns.create_relationship(OTHER, "member_of", &coll(1), serde_json::json!({}))
+            .await
+            .unwrap();
+        ns.create_relationship(
+            &member_note(0, 2),
+            "mentions",
+            &member_note(0, 1),
+            serde_json::json!({}),
+        )
+        .await
+        .unwrap();
+        st.lock().await.set_bound_person_id(ME, "uid-me");
+        (ns, st)
+    }
+
+    /// The cloud of [`unjoined_fixture`]: both collection rows readable, the person a
+    /// member of collection 2 only, collection 1 answered `restricted` as given.
+    async fn unjoined_cloud(
+        restriction: Restriction,
+        calls: RestrictionCalls,
+        current: &[u8],
+    ) -> String {
+        spawn_membership_cloud_recording(
+            "active",
+            200,
+            restriction,
+            calls,
+            typed(&[1, 2]),
+            colls(current),
+            vec![],
+            vec![],
+        )
+        .await
+    }
+
+    /// Restricted without the person: after the reconnect the device holds neither the
+    /// collection, nor what was filed into it or under that, nor any edge touching them
+    /// (the owner's roster edge, the link from a document the person still reads). The
+    /// person, the collection they belong to and its document stay; nothing is pushed.
+    #[tokio::test]
+    async fn a_collection_restricted_without_the_person_leaves_the_device() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, st) = unjoined_fixture(dir.path()).await;
+        let mut push_rx = ns.subscribe_to_events();
+        let calls: RestrictionCalls = Arc::default();
+        let cloud = unjoined_cloud(
+            Restriction::Rows(vec![(coll(1), true)]),
+            calls.clone(),
+            &[2],
+        )
+        .await;
+
+        reconcile_against(cloud, &ns, &st).await;
+
+        for gone in [coll(1), member_note(0, 1), member_note(0, 3)] {
+            assert!(
+                ns.get_node(&gone).await.unwrap().is_none(),
+                "{gone} removed"
+            );
+        }
+        assert!(
+            ns.get_node(OTHER).await.unwrap().is_some(),
+            "the person stays"
+        );
+        assert!(
+            ns.store()
+                .get_node_memberships(OTHER)
+                .await
+                .unwrap()
+                .is_empty(),
+            "the roster edge on the restricted collection is gone"
+        );
+        let links = ns
+            .store()
+            .get_outgoing_mentions(&member_note(0, 2))
+            .await
+            .unwrap();
+        assert!(links.is_empty(), "the link into it is gone: {links:?}");
+        assert!(ns.get_node(&coll(2)).await.unwrap().is_some());
+        assert!(ns.get_node(&member_note(0, 2)).await.unwrap().is_some());
+        assert_eq!(st.lock().await.known_collections(), colls(&[2]));
+        assert_eq!(
+            calls.lock().unwrap().concat(),
+            colls(&[1]),
+            "only the collection never joined is asked about"
+        );
+        let mut pushed = Vec::new();
+        while let Ok(env) = push_rx.try_recv() {
+            if !nodespace_sync::echo::EchoGuard::is_own_event(
+                env.metadata.source_client_id.as_deref(),
+            ) {
+                pushed.push(format!("{:?}", env.event));
+            }
+        }
+        assert!(pushed.is_empty(), "nothing is pushed: {pushed:?}");
+        assert!(st.lock().await.pending_deletes().is_empty());
+    }
+
+    /// Text written here into the restricted collection and never sent is saved to the
+    /// conflict journal (a Saved copy) before the document goes.
+    #[tokio::test]
+    async fn unsent_text_in_a_collection_restricted_without_the_person_is_journaled() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, st) = unjoined_fixture(dir.path()).await;
+        let mine = member_note(0, 4);
+        ns.create_node(Node::new_with_id(
+            mine.clone(),
+            "text".into(),
+            "my unsent words".into(),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+        ns.create_relationship(&mine, "member_of", &coll(1), serde_json::json!({}))
+            .await
+            .unwrap();
+        let journal = Arc::new(nodespace_sync::conflict_journal::ConflictJournal::at(
+            dir.path().join("journal.jsonl"),
+            nodespace_sync::conflict_journal::ConflictJournal::DEFAULT_MAX_BYTES,
+            nodespace_sync::conflict_journal::notice_channel(),
+        ));
+        let cloud = unjoined_cloud(
+            Restriction::Rows(vec![(coll(1), true)]),
+            Arc::default(),
+            &[2],
+        )
+        .await;
+
+        super::super::apply::with_task_journal(journal.clone(), reconcile_against(cloud, &ns, &st))
+            .await;
+
+        assert!(ns.get_node(&mine).await.unwrap().is_none(), "dropped");
+        let rows = journal.read_all();
+        assert!(
+            rows.iter().any(
+                |r| r.node_id == mine && r.losing_content.as_deref() == Some("my unsent words")
+            ),
+            "the text is in the journal: {rows:?}"
+        );
+    }
+
+    /// Everything short of "restricted, and the person not in it" keeps the collection
+    /// and its content: open, no row, a failed call, the person a member (the owner who
+    /// restricted it: never asked), the local edges not complete, a failed probe.
+    #[tokio::test]
+    async fn a_collection_never_joined_is_kept_unless_restricted_without_the_person() {
+        let cases: Vec<(&str, Restriction, &[u8], bool, u16)> = vec![
+            (
+                "open",
+                Restriction::Rows(vec![(coll(1), false)]),
+                &[2],
+                true,
+                200,
+            ),
+            ("no row", Restriction::Rows(vec![]), &[2], true, 200),
+            ("404", Restriction::Http(404), &[2], true, 200),
+            ("garbage", Restriction::Garbage, &[2], true, 200),
+            (
+                "a member of it",
+                Restriction::AllRestricted,
+                &[1, 2],
+                true,
+                200,
+            ),
+            (
+                "edges incomplete",
+                Restriction::AllRestricted,
+                &[2],
+                false,
+                200,
+            ),
+            ("probe failed", Restriction::AllRestricted, &[2], true, 500),
+        ];
+        for (name, restriction, current, edges_complete, probe_http) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let (ns, st) = unjoined_fixture(dir.path()).await;
+            let cloud = spawn_membership_cloud_restriction(
+                "active",
+                probe_http,
+                restriction,
+                typed(&[1, 2]),
+                colls(current),
+                vec![],
+                vec![],
+            )
+            .await;
+
+            reconcile_against_edges(cloud, &ns, &st, edges_complete).await;
+
+            for kept in [coll(1), member_note(0, 1), member_note(0, 3)] {
+                assert!(
+                    ns.get_node(&kept).await.unwrap().is_some(),
+                    "{name}: {kept} kept"
+                );
+            }
+        }
+    }
+
+    /// A private collection is never asked about by this rule: the person's own reads
+    /// restricted before its edge exists.
+    #[tokio::test]
+    async fn a_private_collection_is_not_asked_about_as_never_joined() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, st) = unjoined_fixture(dir.path()).await;
+        private_row(&ns, MY_PRIVATE, ME).await;
+        let calls: RestrictionCalls = Arc::default();
+        let cloud = unjoined_cloud(Restriction::AllRestricted, calls.clone(), &[2]).await;
+
+        reconcile_against(cloud, &ns, &st).await;
+
+        assert!(ns.get_node(MY_PRIVATE).await.unwrap().is_some());
+        assert!(!calls
+            .lock()
+            .unwrap()
+            .concat()
+            .contains(&MY_PRIVATE.to_string()));
     }
 }
