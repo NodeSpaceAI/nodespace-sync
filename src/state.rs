@@ -3176,8 +3176,10 @@ impl SyncStateManager {
     /// counters, [`crate::pull::supabase::synced_mark_version`]); `local_version` is the
     /// local row's version at the yield, recorded as converged so the edit that was just
     /// set aside is not selected again, across a restart too; `fingerprint` and
-    /// `cloud_version` identify the workspace's row, the base a later field-wise merge
-    /// compares both sides against. The sweep mark is only ever raised. Unlike
+    /// `cloud_version` identify the workspace's row (the fingerprint is of the
+    /// WORKSPACE's content, not of the device's row), the base a later field-wise merge
+    /// compares both sides against. The confirmed version is not raised, which is what
+    /// [`Self::first_contact_text_held_back`] reads. The sweep mark is only ever raised. Unlike
     /// [`Self::mark_synced`] it does not claim that the device holds the cloud's text, so
     /// the record a lost local delete is recovered from is left alone.
     pub fn record_first_contact_base(
@@ -3199,6 +3201,18 @@ impl SyncStateManager {
             entry.converged_local_version = local_version;
         }
         self.record_synced_content(node_id, fingerprint, cloud_version);
+    }
+
+    /// Does this device hold text for `node_id` that the workspace does not have, after a
+    /// push sweep yielded the node to the workspace's row at first contact
+    /// ([`Self::record_first_contact_base`])? That yield records the workspace's row as the
+    /// base and the device's version as converged, but confirms nothing: the device's row
+    /// still holds its own text. A later push or a pull landing the workspace's row
+    /// confirms the row at or past that version, and the hold ends.
+    pub fn first_contact_text_held_back(&self, node_id: &str) -> bool {
+        self.nodes.get(node_id).is_some_and(|n| {
+            n.synced_content.is_some() && n.converged_local_version > n.confirmed_local_version
+        })
     }
 
     /// Record the content (see [`crate::merge::content_fingerprint`]) this device and

@@ -44,7 +44,11 @@ pub struct NodeSyncState {
     ///
     /// A pull whose upsert the gate DECLINED, and a sweep that YIELDS to the cloud,
     /// therefore record nothing here: neither leaves the local row holding the cloud
-    /// content.
+    /// content. One exception: a sweep that yields a built-in root at first contact
+    /// records the workspace's row as the base
+    /// (`SyncStateManager::record_first_contact_base`), so the person's later edit of the
+    /// root is pushed; the workspace's text it replaces is saved on this device when the
+    /// push lands.
     pub last_synced_cloud_version: u64,
     /// The LOCAL row version at which this device's row held exactly the cloud's
     /// content: set when a pull landed the cloud row (the version it landed at, which

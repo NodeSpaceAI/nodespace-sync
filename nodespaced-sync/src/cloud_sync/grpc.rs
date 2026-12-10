@@ -98,18 +98,30 @@ pub fn conflict_notice_to_pb(
 /// keeps nothing the note lacks, and showing it only buries the ones that do. Only a
 /// whole text that was not cut for the list counts, and only a note that exists: a
 /// deleted note's text is exactly what the copy is for.
+///
+/// A built-in root yielded to the workspace's row at first contact is the exception: the
+/// note still holds the person's text, but the workspace does not, so the copy is the
+/// only sign that the text is not shared, and it stays in the list while the root is held
+/// back (`sync_state` says so; without one nothing is known and the copy is hidden).
 async fn copy_matches_current_note(
     ns: &Arc<nodespace_core::NodeService>,
+    sync_state: Option<&Arc<tokio::sync::Mutex<nodespace_sync::state::SyncStateManager>>>,
     copy: &nodespace_sync::conflict_journal::SavedCopy,
 ) -> bool {
     use nodespace_sync::conflict_journal::KIND_SUPERSEDED_EDIT;
     if copy.kind != KIND_SUPERSEDED_EDIT || copy.cause != "occ" || copy.text_truncated {
         return false;
     }
-    matches!(
+    if !matches!(
         ns.get_node(&copy.node_id).await,
         Ok(Some(node)) if node.content == copy.text
-    )
+    ) {
+        return false;
+    }
+    match sync_state {
+        Some(st) => !st.lock().await.first_contact_text_held_back(&copy.node_id),
+        None => true,
+    }
 }
 
 /// The wire form of a journal record in the saved-copies list.
@@ -328,6 +340,14 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
         // Best effort: the list also answers signed out and after a removal wipe, when
         // there may be no database to ask, and then nothing is left out.
         let node_service = self.active_node_service_best_effort().await;
+        // That database's sync state, to keep a copy of text the workspace does not hold.
+        let sync_state = match &node_service {
+            Some(_) => self
+                .sync_state_of(&self.active_or_default_db_id().await)
+                .await
+                .ok(),
+            None => None,
+        };
         // Records already on disk from before a copy of unchanged text stopped being
         // made are left out here, not deleted: they hold nothing the note lacks, and the
         // journal itself stays append-only. The filter runs over the whole journal before
@@ -340,7 +360,7 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
         let mut hidden = 0usize;
         for copy in all.copies {
             if let Some(ns) = &node_service {
-                if copy_matches_current_note(ns, &copy).await {
+                if copy_matches_current_note(ns, sync_state.as_ref(), &copy).await {
                     hidden += 1;
                     continue;
                 }
@@ -14566,6 +14586,67 @@ mod tests {
             .unwrap()
             .into_inner();
         assert_eq!(one.copies.len(), 1);
+    }
+
+    /// A built-in root yielded to the workspace's row at first contact keeps the person's
+    /// text on the device while the workspace holds its own. The copy of that text matches
+    /// the note, but it is the only sign the text is not shared, so the list shows it while
+    /// the root is held back, and hides it again once a push confirms the row.
+    #[tokio::test]
+    async fn list_saved_copies_shows_the_copy_of_a_root_held_back_at_first_contact() {
+        use nodespace_sync::conflict_journal::{
+            notice_channel, ConflictCause, ConflictJournal, SupersededEdit,
+        };
+
+        let (svc, dir) = make_test_svc().await;
+        let ns = registry_ns(&svc, &svc.default_db_id).await;
+        let id = ns
+            .create_node(nodespace_core::Node::new(
+                "text".into(),
+                "the person's edit".into(),
+                serde_json::json!({}),
+            ))
+            .await
+            .unwrap();
+        let journal = ConflictJournal::for_user(dir.path(), "alice", notice_channel());
+        journal
+            .record(&SupersededEdit::new(&id, ConflictCause::Occ).losing(
+                Some("the person's edit".into()),
+                None,
+                None,
+            ))
+            .unwrap();
+        let shown = |svc: &CloudSyncSvc| {
+            let svc = svc.clone();
+            async move {
+                svc.list_saved_copies(Request::new(ListSavedCopiesRequest { limit: 0 }))
+                    .await
+                    .unwrap()
+                    .into_inner()
+                    .copies
+                    .len()
+            }
+        };
+        assert_eq!(shown(&svc).await, 0, "no hold recorded: the copy is hidden");
+
+        let state = svc.sync_state_of(&svc.default_db_id).await.unwrap();
+        {
+            let mut st = state.lock().await;
+            st.confirm_local(&id, 1);
+            st.record_first_contact_base(&id, 1, 2, "the workspace's row".into(), 3);
+        }
+        assert_eq!(
+            shown(&svc).await,
+            1,
+            "the root is held back: the copy is shown"
+        );
+
+        state.lock().await.confirm_local(&id, 3);
+        assert_eq!(
+            shown(&svc).await,
+            0,
+            "a push confirmed the row: hidden again"
+        );
     }
 
     /// #750: the hide filter runs before the list caps, so copies of text the note still
