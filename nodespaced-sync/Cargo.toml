@@ -73,6 +73,8 @@ serde_json = "1"
 
 [dev-dependencies]
 tempfile = "3"
+# The sync-state test hooks (a broken store, aged retry clocks) for this crate's tests.
+nodespace-sync = { path = "..", features = ["test-hooks"] }
 # Corrupts one stored row to make a local read fail.
 rusqlite = { package = "libsql-rusqlite", version = "0.33" }
 # Paused-clock tests of the five-minute suspended poll.

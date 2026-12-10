@@ -149,7 +149,8 @@ singleton never leave the device. An edge is readable when both ends are readabl
   again once per connect (from `run`, never from a pass).
 - **Edges this device cannot apply**: a missing end waits (buffer, cursor held, at most `MAX_PENDING_TYPED_EDGES`, past
   which the oldest gives up and is shown). An edge (of any kind) that still waits after `MAX_CATCH_UP_RETRIES` catch-ups
-  stops holding the relationship cursor (logged once, naming it): it is kept in the `waiting_edges` table of the sync state
+  stops holding the relationship cursor (logged once, naming it; a typed one is shown in the status text as not applied
+  until it is forgotten): it is kept in the `waiting_edges` table of the sync state
   (the whole cloud row, written durably before the cursor passes it; so is a held edge that left the buffer without
   applying, such as one the full buffer dropped). Each catch-up runs `reconnect::settle_waiting_edges` first: the first of
   a session reads every kept edge by id from the workspace, later ones those not in the buffer. A kept edge is forgotten
