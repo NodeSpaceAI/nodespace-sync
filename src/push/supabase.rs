@@ -401,7 +401,18 @@ async fn record_pushed(
         // nothing a delete elsewhere could take that the cloud did not already hold.
         let text_changed = crate::merge::fingerprint_of_row(row)
             .is_none_or(|fp| st.text_differs_from_synced(node_id, &fp));
-        st.mark_synced(node_id, cloud_version as u64);
+        // The sweep mark is the lower of the two counters, as for a pull or a sweep push:
+        // after a won conflict the cloud sits above the local counter, and a mark at the
+        // cloud's number would hide this device's next edits from the sweep until the
+        // local counter caught up. The cloud's own number is kept beside the content
+        // below (`synced_cloud_version`), which is what the next live write is keyed on.
+        st.mark_synced(
+            node_id,
+            crate::pull::supabase::synced_mark_version(
+                local_version.max(0) as u64,
+                cloud_version as u64,
+            ),
+        );
         // The cloud now holds this row's content: the base the field-wise merge
         // compares both sides against from here on.
         if let Some(fingerprint) = crate::merge::fingerprint_of_row(row) {
@@ -2215,16 +2226,24 @@ where
     /// The cloud version a live update of `id` is keyed on. `local_base` is what the
     /// local counter implies (`local.version - 1`), right while the cloud version
     /// follows the local one. It stops following once this device's edit won a
-    /// conflict: the rebase wrote one past the cloud's version and the local row kept
-    /// its own, so the cloud now sits AHEAD of the local counter. The sync state holds
-    /// that version (the confirmed push recorded it), and an update keyed on it lands
-    /// as long as no other device wrote since; keyed on `local_base` instead, every
-    /// later edit from this device would miss and go round the conflict path again.
+    /// conflict (the rebase wrote one past the cloud's version and the local row kept
+    /// its own) or a pull closed a jump of several cloud versions: the cloud then sits
+    /// AHEAD of the local counter, and an update keyed on `local_base` would miss and go
+    /// round the conflict path on every later edit.
     ///
-    /// Only for an edit made since the last confirmed sync, and only when the recorded
-    /// version is past `local_base`: otherwise the local counter is the base it always
-    /// was. A recorded version is one the cloud row held with this device's content,
-    /// so a write keyed on it cannot land over another device's edit.
+    /// The cloud's own version of the content this device and the cloud last held in
+    /// common is `synced_cloud_version` (recorded with that content by a confirmed push
+    /// or a landed pull). It is the base when the local row was edited since it held
+    /// that content (`push.version > confirmed_local_version`, with something confirmed
+    /// at all) and it is past `local_base`; otherwise the local counter is the base it
+    /// always was. A write keyed on it lands only while the cloud row still holds that
+    /// content, so it never lands over another device's edit. The sweep mark
+    /// (`last_synced_cloud_version`) cannot serve: it is the lower of the two counters.
+    ///
+    /// A built-in root yielded at first contact records the WORKSPACE's row there, which
+    /// this device never held; its live push is left to the sweep before this is reached
+    /// (`first_contact_held_back`), and the hold ends only when a push or a pull records
+    /// a version this device does hold.
     async fn occ_base(&self, id: &str, push: &PushNode, local_base: i64) -> i64 {
         let Some(state) = &self.sync_state else {
             return local_base;
@@ -2233,7 +2252,7 @@ where
         let Some(entry) = st.get_node_state(id) else {
             return local_base;
         };
-        let synced = i64::try_from(entry.last_synced_cloud_version).unwrap_or(0);
+        let synced = i64::try_from(entry.synced_cloud_version).unwrap_or(0);
         let confirmed = i64::try_from(entry.confirmed_local_version).unwrap_or(i64::MAX);
         if confirmed > 0 && push.version > confirmed && synced > local_base {
             synced
@@ -2983,9 +3002,14 @@ where
             }
         };
 
+        // The local side in the base's own counter: the version this write puts in the
+        // cloud. The base can be the cloud's recorded version, above the local counter
+        // (see `occ_base`), and it was chosen only for an edit made since, so the local
+        // side has changed past it; the raw local number would read as unchanged and a
+        // newer edit from another device as no conflict at all.
         let local_info = conflict_info(
             id,
-            push.version,
+            next_cloud_version(push.version, base),
             push.local_modified_at,
             false, // a local push is never a delete
             push.local_parent_id.for_comparison(),
@@ -7602,6 +7626,8 @@ mod tests {
 
     /// The confirmed version is the LOCAL snapshot that was pushed, never the cloud's
     /// number: after a rebase the cloud counter can sit above (or below) the local one.
+    /// The sweep mark is the lower of the two (so the next local edit reads unsynced),
+    /// and the cloud's own number is kept beside the content.
     #[tokio::test]
     async fn record_pushed_confirms_the_local_version_not_the_cloud_one() {
         use crate::state::SyncStateManager;
@@ -7611,10 +7637,13 @@ mod tests {
             SyncStateManager::load(dir.path().join("s.json")).unwrap(),
         ));
         // Rebased onto a busy cloud row: cloud v8, local snapshot v3.
-        record_pushed(&Some(state.clone()), "n1", 8, 3, &Value::Null).await;
+        let row = json!({ "id": "n1", "node_type": "text", "content": "t",
+                          "properties": {}, "lifecycle_status": "active", "version": 3 });
+        record_pushed(&Some(state.clone()), "n1", 8, 3, &row).await;
         let st = state.lock().await;
         let n = st.get_node_state("n1").unwrap();
-        assert_eq!(n.last_synced_cloud_version, 8);
+        assert_eq!(n.last_synced_cloud_version, 3);
+        assert_eq!(n.synced_cloud_version, 8);
         assert_eq!(n.confirmed_local_version, 3);
     }
 
@@ -9974,8 +10003,8 @@ mod tests {
                 .lock()
                 .await
                 .get_node_state("n1")
-                .map(|s| s.last_synced_cloud_version),
-            Some(6),
+                .map(|s| (s.last_synced_cloud_version, s.synced_cloud_version)),
+            Some((2, 6)),
             "the push is recorded"
         );
     }
@@ -10056,9 +10085,10 @@ mod tests {
                 .lock()
                 .await
                 .get_node_state("n1")
-                .map(|s| s.last_synced_cloud_version),
-            Some(6),
-            "the device holds the cloud's version after the win"
+                .map(|s| (s.last_synced_cloud_version, s.synced_cloud_version)),
+            Some((2, 6)),
+            "after the win the sweep mark is the local version and the cloud's version is \
+             kept beside the synced content"
         );
 
         // The next edit on this device.
@@ -10088,8 +10118,8 @@ mod tests {
                 .lock()
                 .await
                 .get_node_state("n1")
-                .map(|s| s.last_synced_cloud_version),
-            Some(7)
+                .map(|s| (s.last_synced_cloud_version, s.synced_cloud_version)),
+            Some((3, 7))
         );
         assert!(local.calls().is_empty() && journaled(&h).is_empty());
     }
@@ -10115,13 +10145,8 @@ mod tests {
         });
         let (base, seen) = crate::push::test_server::spawn(script).await;
         let dir = tempfile::tempdir().unwrap();
-        let state = state_synced_at_base(dir.path(), 1).await;
-        {
-            // The won conflict: the rebase landed at v6 for the local v2.
-            let mut st = state.lock().await;
-            st.mark_synced("n1", 6);
-            st.confirm_local("n1", 2);
-        }
+        // The won conflict: the rebase landed at v6 for the local v2.
+        let state = state_after_a_win(dir.path(), 2, 6).await;
         let (h, local, _journal_dir) = handling(true);
         let mut push = merge_push("local edit 2", "parent-a", "2026-01-01T00:00:00+00:00");
         push.row["version"] = json!(3);
@@ -10149,6 +10174,270 @@ mod tests {
             local.calls(),
             vec![("n1".to_string(), LocalAction::ReplaceWithCloud)]
         );
+    }
+
+    /// The sync state as a push acknowledged at cloud version `cloud` for the local
+    /// snapshot `confirmed` records it (the sweep mark at the lower of the two, the
+    /// cloud's own number beside the content). With `cloud` above `confirmed`, the state
+    /// right after this device's edit won a conflict.
+    async fn state_after_a_win(
+        dir: &std::path::Path,
+        confirmed: u64,
+        cloud: u64,
+    ) -> Arc<Mutex<SyncStateManager>> {
+        let state = state_synced_at_base(dir, 1).await;
+        {
+            let mut st = state.lock().await;
+            st.mark_synced(
+                "n1",
+                crate::pull::supabase::synced_mark_version(confirmed, cloud),
+            );
+            st.record_synced_content(
+                "n1",
+                crate::merge::content_fingerprint("text", "local edit", &json!({}), "active"),
+                cloud,
+            );
+            st.confirm_local("n1", confirmed);
+        }
+        state
+    }
+
+    /// `n1` at local `version`, an edit (`local edit 2`) whose local counter implies
+    /// the base `version - 1`.
+    fn next_edit(version: i64) -> PushNode {
+        let mut push = merge_push("local edit 2", "parent-a", "2026-01-01T00:00:00+00:00");
+        push.row["version"] = json!(version);
+        push.version = version;
+        push.expected_cloud_version = Some(version - 1);
+        push
+    }
+
+    /// The version each node PATCH sent wrote, in order.
+    fn written_versions(
+        requests: &Arc<std::sync::Mutex<Vec<crate::push::test_server::Recorded>>>,
+    ) -> Vec<i64> {
+        requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.head.starts_with("PATCH /rest/v1/nodes"))
+            .filter_map(|r| serde_json::from_str::<Value>(&r.body).ok()?["version"].as_i64())
+            .collect()
+    }
+
+    /// The query path of each node PATCH sent, in order.
+    fn patch_paths(seen: &Arc<std::sync::Mutex<Vec<String>>>) -> Vec<String> {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .filter(|p| p.starts_with("/rest/v1/nodes") && !p.contains("select="))
+            .cloned()
+            .collect()
+    }
+
+    /// The edit made right after a won conflict, whose live push fails (the cloud is
+    /// unreachable), is still offered by the sweep: the win leaves the sweep mark at the
+    /// local version, so the next local version reads unsynced. A mark at the cloud's
+    /// number would hide it until the local counter caught up.
+    #[tokio::test]
+    async fn an_edit_right_after_a_won_conflict_whose_push_fails_is_left_to_the_sweep() {
+        let (script, cloud_version) = cloud_keeping_one_row();
+        let (base, _seen) = crate::push::test_server::spawn(script).await;
+        let dir = tempfile::tempdir().unwrap();
+        let state = state_synced_at_base(dir.path(), 1).await;
+        let (h, _local, _journal_dir) = handling(true);
+
+        // The conflict, won through the live push: the rebase lands at v6.
+        let winner = merge_push("local edit", "parent-a", "2026-01-01T00:00:00+00:00");
+        consumer_with_push(&base, winner, Some(h.clone()), Some(state.clone()))
+            .handle_node_upsert("n1".into(), None)
+            .await
+            .unwrap();
+        assert_eq!(cloud_version.load(std::sync::atomic::Ordering::SeqCst), 6);
+
+        // The next edit, made while the cloud cannot be reached.
+        let unreachable: Arc<crate::push::test_server::Script> =
+            Arc::new(|_nth, _path: &str| (503, "unavailable".to_string()));
+        let (down, _seen_down) = crate::push::test_server::spawn(unreachable).await;
+        let _ = consumer_with_push(&down, next_edit(3), Some(h), Some(state.clone()))
+            .handle_node_upsert("n1".into(), None)
+            .await;
+
+        assert_eq!(
+            state
+                .lock()
+                .await
+                .find_unsynced_nodes(&HashMap::from([("n1".to_string(), 3)])),
+            vec!["n1".to_string()],
+            "the sweep offers the edit the live push could not send"
+        );
+    }
+
+    /// After a win, the retry of a zero-row write (the row did not move: our own write
+    /// may have raced it) writes past the cloud's version, never the lower local one.
+    #[tokio::test]
+    async fn after_a_win_the_retry_write_moves_the_cloud_version_on() {
+        let script: Arc<crate::push::test_server::Script> = Arc::new(|nth, path: &str| {
+            if path.starts_with("/rest/v1/nodes") && path.contains("select=") {
+                (
+                    200,
+                    r#"[{"version":6,"modified_at":"2027-01-15T08:00:10+00:00","is_deleted":false}]"#
+                        .to_string(),
+                )
+            } else if path.starts_with("/rest/v1/nodes") && nth == 1 {
+                (200, "[]".to_string())
+            } else if path.starts_with("/rest/v1/nodes") {
+                (200, r#"[{"version":7}]"#.to_string())
+            } else {
+                (500, format!("unexpected request: {path}"))
+            }
+        });
+        let (base, seen, requests) = crate::push::test_server::spawn_recording(script).await;
+        let dir = tempfile::tempdir().unwrap();
+        let state = state_after_a_win(dir.path(), 2, 6).await;
+        let (h, local, _journal_dir) = handling(true);
+        consumer_with_push(&base, next_edit(3), Some(h.clone()), Some(state))
+            .handle_node_upsert("n1".into(), None)
+            .await
+            .unwrap();
+
+        let paths = patch_paths(&seen);
+        assert_eq!(paths.len(), 2, "the write and its retry: {paths:?}");
+        assert!(
+            paths.iter().all(|p| p.contains("version=eq.6&")),
+            "{paths:?}"
+        );
+        assert_eq!(written_versions(&requests), vec![7, 7]);
+        assert!(local.calls().is_empty() && journaled(&h).is_empty());
+    }
+
+    /// After a win, the catch-up write onto a cloud row found BELOW the recorded version
+    /// writes past that row's version, never the lower local one.
+    #[tokio::test]
+    async fn after_a_win_the_catch_up_write_moves_the_cloud_version_on() {
+        let script: Arc<crate::push::test_server::Script> = Arc::new(|_nth, path: &str| {
+            if path.starts_with("/rest/v1/nodes") && path.contains("select=") {
+                (
+                    200,
+                    r#"[{"version":4,"modified_at":"2027-01-15T08:00:10+00:00","is_deleted":false}]"#
+                        .to_string(),
+                )
+            } else if path.starts_with("/rest/v1/nodes") && path.contains("version=eq.4&") {
+                (200, r#"[{"version":5}]"#.to_string())
+            } else if path.starts_with("/rest/v1/nodes") {
+                (200, "[]".to_string())
+            } else {
+                (500, format!("unexpected request: {path}"))
+            }
+        });
+        let (base, seen, requests) = crate::push::test_server::spawn_recording(script).await;
+        let dir = tempfile::tempdir().unwrap();
+        let state = state_after_a_win(dir.path(), 2, 6).await;
+        let (h, _local, _journal_dir) = handling(true);
+        consumer_with_push(&base, next_edit(3), Some(h), Some(state))
+            .handle_node_upsert("n1".into(), None)
+            .await
+            .unwrap();
+
+        let paths = patch_paths(&seen);
+        assert_eq!(paths.len(), 2, "the write and the catch-up: {paths:?}");
+        assert!(paths[0].contains("version=eq.6&"), "{paths:?}");
+        assert!(paths[1].contains("version=eq.4&"), "{paths:?}");
+        assert_eq!(written_versions(&requests), vec![7, 5]);
+    }
+
+    /// After a win, another device edits the note before this device's next edit is
+    /// pushed: the write keyed on the recorded version misses, and the probe finds the
+    /// other device's later edit. That is a conflict (the later write wins and the
+    /// loser is journaled `occ`), not a refusal by the database.
+    #[tokio::test]
+    async fn after_a_win_a_newer_edit_elsewhere_is_a_conflict_not_a_refusal() {
+        let script: Arc<crate::push::test_server::Script> = Arc::new(|_nth, path: &str| {
+            if path.starts_with("/rest/v1/nodes") && path.contains("select=") {
+                (
+                    200,
+                    r#"[{"content":"other device","properties":{},"node_type":"text","lifecycle_status":"active","version":7,"modified_at":"2027-03-01T00:00:00+00:00","is_deleted":false,"relationships":[{"in_node":"parent-a","created_at":"2025-01-15T08:00:05+00:00","sync_seq":9}]}]"#
+                        .to_string(),
+                )
+            } else if path.starts_with("/rest/v1/nodes") {
+                (200, "[]".to_string())
+            } else {
+                (500, format!("unexpected request: {path}"))
+            }
+        });
+        let (base, seen) = crate::push::test_server::spawn(script).await;
+        let dir = tempfile::tempdir().unwrap();
+        let state = state_after_a_win(dir.path(), 2, 6).await;
+        let (h, local, _journal_dir) = handling(true);
+        consumer_with_push(&base, next_edit(3), Some(h.clone()), Some(state))
+            .handle_node_upsert("n1".into(), None)
+            .await
+            .unwrap();
+
+        assert_eq!(patch_paths(&seen).len(), 1, "the later cloud edit stands");
+        let rows = journaled(&h);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].cause, ConflictCause::Occ);
+        assert_eq!(rows[0].losing_content.as_deref(), Some("local edit 2"));
+        assert_eq!(
+            local.calls(),
+            vec![("n1".to_string(), LocalAction::ReplaceWithCloud)]
+        );
+    }
+
+    /// The first write of an edit under `state`, as `(query path, written version)`, the
+    /// cloud accepting it.
+    async fn first_write(state: Arc<Mutex<SyncStateManager>>, push: PushNode) -> (String, i64) {
+        let script: Arc<crate::push::test_server::Script> = Arc::new(|_nth, path: &str| {
+            if path.starts_with("/rest/v1/nodes") && !path.contains("select=") {
+                (200, r#"[{"version":3}]"#.to_string())
+            } else {
+                (500, format!("unexpected request: {path}"))
+            }
+        });
+        let (base, seen, requests) = crate::push::test_server::spawn_recording(script).await;
+        consumer_with_push(&base, push, None, Some(state))
+            .handle_node_upsert("n1".into(), None)
+            .await
+            .unwrap();
+        (
+            patch_paths(&seen)[0].clone(),
+            written_versions(&requests)[0],
+        )
+    }
+
+    /// The cloud's recorded version is only the base for an EDIT made since the content
+    /// it holds: a snapshot at the confirmed version itself (nothing edited since) keeps
+    /// the local counter's base.
+    #[tokio::test]
+    async fn the_recorded_cloud_version_is_no_base_for_a_snapshot_not_edited_since() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state_after_a_win(dir.path(), 3, 6).await;
+        let (path, written) = first_write(state, next_edit(3)).await;
+        assert!(path.contains("version=eq.2&"), "{path}");
+        assert_eq!(written, 3);
+    }
+
+    /// Nothing confirmed on this device: the cloud's version beside the content is not
+    /// one this device's row is known to have held, so the local counter is the base.
+    #[tokio::test]
+    async fn the_recorded_cloud_version_is_no_base_with_nothing_confirmed() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(Mutex::new(
+            SyncStateManager::load(dir.path().join("s.json")).unwrap(),
+        ));
+        {
+            let mut st = state.lock().await;
+            st.mark_synced("n1", 1);
+            st.record_synced_content(
+                "n1",
+                crate::merge::content_fingerprint("text", BASE_TEXT, &json!({}), "active"),
+                6,
+            );
+        }
+        let (path, written) = first_write(state, next_edit(3)).await;
+        assert!(path.contains("version=eq.2&"), "{path}");
+        assert_eq!(written, 3);
     }
 
     /// Both devices edited the text: the merge has nothing to decide, last-writer-wins
@@ -10408,9 +10697,9 @@ mod tests {
                 .lock()
                 .await
                 .get_node_state("n1")
-                .map(|s| s.last_synced_cloud_version),
-            Some(5),
-            "synced at the cloud's own version"
+                .map(|s| (s.last_synced_cloud_version, s.synced_cloud_version)),
+            Some((2, 5)),
+            "the sweep mark is the local version, the cloud's own version is kept beside the content"
         );
     }
 

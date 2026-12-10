@@ -354,6 +354,35 @@ exists anywhere. A person carries no Sync state (the bound person is recorded in
 - On the wire a person is `person` and a collection is `collection`, the private chat collection included, with
   its owner at `properties.collection.owner_person_id` (`src/typed_wire.rs`, `src/node_kinds.rs`).
 
+### Node versions: the sweep mark and the live write's base (`src/error.rs` `NodeSyncState`)
+
+The local row's version and the cloud row's version are two independent counters. A pull lands a row at the local
+version + 1 whatever the cloud's number, and a won conflict rebases onto the cloud's version + 1 while the local
+row keeps its own. So the sync state keeps one number in each space and never mixes them:
+
+- **Sweep mark** (`last_synced_cloud_version`): always the LOWER of the two counters
+  (`pull::supabase::synced_mark_version(local, cloud)`), wherever it is recorded: a live push acknowledged
+  (`record_pushed`), a sweep push, a pull that landed. Where only the local version is known (the roots seeded at
+  bind, a seed adoption) it is that version. `find_unsynced_nodes` offers a node whose local version is
+  past it, so a mark at a cloud number above the local counter would hide this device's next edits from the sweep.
+  It is also the evidence that this device has synced the node at all (`> 0`).
+- **Cloud version of the common content** (`synced_cloud_version`, recorded with `synced_content` by
+  `record_synced_content`): the cloud's own number of the row whose content this device and the cloud last held in
+  common. Never lowered. Two writers record a number that is not the cloud's, both harmless because neither is
+  ever above the base the local counter implies, so the rule below never uses it:
+  - the roots seeded at bind record their local version, as no cloud number is known;
+  - the type conversion of a settled node that has no recorded content (`sync_types`, the legacy subtypes) records
+    the sweep mark, which is at most the local version before the conversion, while the conversion itself moves the
+    local version one past it.
+- **Live write's base** (`SupabasePushConsumer::occ_base`): `synced_cloud_version` for an edit made since that
+  content was confirmed here (`push.version > confirmed_local_version`, with `confirmed_local_version > 0`) when it is
+  above the base the local counter implies (`local version - 1`). Otherwise it is the local counter. Each write
+  carries a version past its base (`next_cloud_version`), so the cloud's number never goes backwards. The conflict
+  check compares that written version with the base, never the raw local counter.
+- **The one exception**: a built-in root yielded at first contact (`record_first_contact_base`, `first_contact_hold`)
+  records the WORKSPACE's row as the common content, which this device never held. Its live push is left to the
+  sweep, and the hold ends only when a push or a pull records a version this device does hold.
+
 ## Getting Started as an Agent
 
 ### Finding and Tracking Work

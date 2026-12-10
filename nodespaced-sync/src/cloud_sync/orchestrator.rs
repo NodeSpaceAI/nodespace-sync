@@ -13194,6 +13194,197 @@ mod tests {
         );
     }
 
+    /// This device's edit wins a conflict through the live push (the rebase lands one past
+    /// the other device's version, above the local counter); its NEXT edit is made while
+    /// the cloud cannot be reached, so its live push fails. The next sweep sends that edit,
+    /// rebased onto the cloud's version: the win must leave the sweep mark at the local
+    /// counter, or the sweep would not offer the node until the local counter caught up.
+    #[tokio::test]
+    async fn an_edit_after_a_won_conflict_whose_live_push_failed_is_sent_by_the_next_sweep() {
+        use nodespace_core::{Node, NodeUpdate, SqliteStore};
+        use nodespace_sync::built_in_policy::BuiltInGate;
+        use nodespace_sync::push::supabase::{SupabasePushConsumer, SupabasePushConsumerParams};
+
+        super::super::tests::libsql_first();
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Arc::new(
+            SqliteStore::new(dir.path().join("db"))
+                .await
+                .map_err(|e| e.to_string())
+                .unwrap(),
+        );
+        let ns = Arc::new(
+            NodeService::new(&mut store)
+                .await
+                .map_err(|e| e.to_string())
+                .unwrap(),
+        );
+        crate::sync_settings::set_sync_enabled(&ns, true)
+            .await
+            .unwrap();
+        let x = ns
+            .create_node(Node::new("text".into(), "X".into(), serde_json::json!({})))
+            .await
+            .unwrap();
+
+        // The cloud row: another device's edit at v5, written long before this device's.
+        // A write keyed on the version it holds lands one past it; while `down`, every
+        // request fails as an unreachable cloud's would.
+        struct Cloud {
+            version: i64,
+            content: String,
+            down: bool,
+        }
+        let cloud = Arc::new(std::sync::Mutex::new(Cloud {
+            version: 5,
+            content: "the other device's edit".into(),
+            down: false,
+        }));
+        let row = cloud.clone();
+        let script: Arc<CloudScript> = Arc::new(move |method, path| {
+            let mut c = row.lock().unwrap();
+            if c.down {
+                return (503, "unavailable".to_string());
+            }
+            match method {
+                "GET" if path.starts_with("/rest/v1/nodes") => (
+                    200,
+                    format!(
+                        r#"[{{"content":"{}","properties":{{}},"node_type":"text","lifecycle_status":"active","version":{},"modified_at":"2020-01-01T00:00:00+00:00","is_deleted":false,"relationships":[]}}]"#,
+                        c.content, c.version
+                    ),
+                ),
+                "PATCH" if path.starts_with("/rest/v1/nodes") => {
+                    if path.contains(&format!("version=eq.{}&", c.version)) {
+                        c.version += 1;
+                        // Only the live rebase lands before the sweep: its text.
+                        c.content = "the winning edit".into();
+                        (200, format!(r#"[{{"version":{}}}]"#, c.version))
+                    } else {
+                        (200, "[]".to_string())
+                    }
+                }
+                "POST" if path.starts_with("/rest/v1/rpc/insert_node_with_member_of") => {
+                    (409, DUPLICATE_PK.to_string())
+                }
+                "POST" => (201, String::new()),
+                _ => (200, "[]".to_string()),
+            }
+        });
+        let (base, seen) = spawn_scripted_cloud(script).await;
+        let (ctx, st) = scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        {
+            // Synced at v1 on both sides before the two devices edited.
+            let mut s = st.lock().await;
+            s.mark_synced(&x, 1);
+            s.confirm_local(&x, 1);
+            let node = ns.get_node(&x).await.unwrap().unwrap();
+            s.record_synced_content(&x, nodespace_sync::merge::fingerprint_of_node(&node), 1);
+        }
+        let (_token_tx, token_rx) = watch::channel("jwt".to_string());
+        let (_gate_tx, gate_rx) = watch::channel(true);
+        let cancel = CancellationToken::new();
+        let consumer = SupabasePushConsumer::new(SupabasePushConsumerParams {
+            rx: ns.subscribe_to_events(),
+            echo: ctx.echo.clone(),
+            cloud_time: ctx.cloud_time.clone(),
+            writer: ctx.writer.clone(),
+            token_rx,
+            sync_enabled_rx: gate_rx,
+            fetch: build_fetch(ns.clone(), String::new(), Some(st.clone())),
+            cancel: cancel.clone(),
+            sync_state: Some(st.clone()),
+            conflicts: None,
+            rls_rejection: None,
+            push_failed: None,
+            built_in_gate: BuiltInGate::new(ns.clone()),
+        });
+        let run = tokio::spawn(consumer.run());
+        let edit = |content: &'static str| {
+            let ns = ns.clone();
+            let x = x.clone();
+            async move {
+                let current = ns.get_node(&x).await.unwrap().unwrap();
+                ns.update_node(
+                    &x,
+                    current.version,
+                    NodeUpdate {
+                        content: Some(content.to_string()),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            }
+        };
+
+        // The conflict: the live write keyed on v1 misses, this device's edit is the
+        // later one, and the rebase lands at v6.
+        edit("the winning edit").await;
+        for _ in 0..200 {
+            if cloud.lock().unwrap().version == 6 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(cloud.lock().unwrap().version, 6, "the live rebase landed");
+        for _ in 0..200 {
+            if st
+                .lock()
+                .await
+                .get_node_state(&x)
+                .map(|n| n.synced_cloud_version)
+                == Some(6)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        // The next edit, made while the cloud cannot be reached: its live push fails.
+        cloud.lock().unwrap().down = true;
+        let before = seen.lock().unwrap().len();
+        edit("an edit after the win").await;
+        for _ in 0..200 {
+            if seen.lock().unwrap().len() > before {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            seen.lock().unwrap().len() > before,
+            "the live push of the edit was tried"
+        );
+        cancel.cancel();
+        let _ = run.await;
+        assert_eq!(
+            cloud.lock().unwrap().version,
+            6,
+            "the failed push wrote nothing"
+        );
+
+        // The cloud is back: the next sweep sends the edit.
+        cloud.lock().unwrap().down = false;
+        let from = seen.lock().unwrap().len();
+        ctx.push_unsynced_once("jwt", &CancellationToken::new())
+            .await
+            .unwrap();
+
+        let requests: Vec<SeenRequest> = seen.lock().unwrap()[from..].to_vec();
+        let written = requests
+            .iter()
+            .find(|(method, path, _)| {
+                method == "PATCH"
+                    && path.starts_with("/rest/v1/nodes")
+                    && path.contains("version=eq.6&")
+            })
+            .unwrap_or_else(|| panic!("the sweep sends the edit: {requests:?}"));
+        let body: serde_json::Value = serde_json::from_str(&written.2).unwrap();
+        assert_eq!(body["content"], "an edit after the win", "{body}");
+        assert_eq!(body["version"], 7, "one past the cloud's version: {body}");
+        assert_eq!(cloud.lock().unwrap().version, 7);
+    }
+
     /// The exact repro shape from the edge-delete-backstop issue: X moves from P1
     /// to P2 offline WITHOUT being edited — a pure move never bumps `nodes.version`,
     /// so X never enters `find_unsynced_nodes` and never goes through
