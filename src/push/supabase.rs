@@ -359,6 +359,15 @@ fn missing_edge_endpoint<'a>(body: &str, in_node: &'a str, out_node: &'a str) ->
     }
 }
 
+/// The version an OCC update keyed on `expected` writes: the local version, as long as
+/// it moves the cloud row on. The two counters run apart once this device's edit won a
+/// conflict (the rebase wrote one past the cloud's version, the local row kept its
+/// own), and an update that left the cloud version where it was would read as no
+/// change to every other device.
+fn next_cloud_version(local_version: i64, expected: i64) -> i64 {
+    local_version.max(expected.saturating_add(1))
+}
+
 /// Record a successful live push in sync state so the connect-heal sweep's
 /// `find_unsynced_nodes` skips this node. In-memory only — no per-push file write
 /// (that would defeat the optimization); the existing save points (cursor advance,
@@ -2203,6 +2212,36 @@ where
         .await;
     }
 
+    /// The cloud version a live update of `id` is keyed on. `local_base` is what the
+    /// local counter implies (`local.version - 1`), right while the cloud version
+    /// follows the local one. It stops following once this device's edit won a
+    /// conflict: the rebase wrote one past the cloud's version and the local row kept
+    /// its own, so the cloud now sits AHEAD of the local counter. The sync state holds
+    /// that version (the confirmed push recorded it), and an update keyed on it lands
+    /// as long as no other device wrote since; keyed on `local_base` instead, every
+    /// later edit from this device would miss and go round the conflict path again.
+    ///
+    /// Only for an edit made since the last confirmed sync, and only when the recorded
+    /// version is past `local_base`: otherwise the local counter is the base it always
+    /// was. A recorded version is one the cloud row held with this device's content,
+    /// so a write keyed on it cannot land over another device's edit.
+    async fn occ_base(&self, id: &str, push: &PushNode, local_base: i64) -> i64 {
+        let Some(state) = &self.sync_state else {
+            return local_base;
+        };
+        let st = state.lock().await;
+        let Some(entry) = st.get_node_state(id) else {
+            return local_base;
+        };
+        let synced = i64::try_from(entry.last_synced_cloud_version).unwrap_or(0);
+        let confirmed = i64::try_from(entry.confirmed_local_version).unwrap_or(i64::MAX);
+        if confirmed > 0 && push.version > confirmed && synced > local_base {
+            synced
+        } else {
+            local_base
+        }
+    }
+
     /// Tell the session's owner a write was refused by row-level security. The
     /// owner re-reads the person's workspace status: a removed or suspended identity
     /// is refused on every write, and only that status says which.
@@ -2770,10 +2809,21 @@ where
                     }
                 }
             }
-            Some(expected) => {
+            Some(local_base) => {
+                // After this device's edit won a conflict, the cloud row sits at the
+                // version the rebase wrote, past anything the local counter implies:
+                // key the write on that version, so the next edit does not miss and
+                // go round the conflict path again.
+                let expected = self.occ_base(&node_id, &push, local_base).await;
                 let outcome = self
                     .writer
-                    .update_node(&self.token(), &node_id, &push.row, expected, push.version)
+                    .update_node(
+                        &self.token(),
+                        &node_id,
+                        &push.row,
+                        expected,
+                        next_cloud_version(push.version, expected),
+                    )
                     .await?;
                 match outcome {
                     WriteOutcome::Applied { cloud_version } => {
@@ -2783,7 +2833,7 @@ where
                     // OCC miss / RLS reject / absent — probe cloud and run the
                     // ConflictResolver (T8) to rebase-and-re-push or surface a loss.
                     WriteOutcome::NotApplied => {
-                        self.resolve_update_conflict(&node_id, &push, expected)
+                        self.resolve_update_conflict(&node_id, &push, expected, local_base)
                             .await;
                     }
                 }
@@ -2808,8 +2858,12 @@ where
     /// One re-push attempt only: if the rebase also misses (cloud moved again),
     /// the next domain event or the reconciliation sweep (T10) picks it up rather
     /// than spinning here.
-    async fn resolve_update_conflict(&self, id: &str, push: &PushNode, base: i64) {
-        self.resolve_update_conflict_once(id, push, base, true)
+    ///
+    /// `base` is the cloud version the missed write was keyed on; `local_base` the
+    /// one the local counter implied (`local.version - 1`). They differ after this
+    /// device's edit won a conflict (see [`Self::occ_base`]).
+    async fn resolve_update_conflict(&self, id: &str, push: &PushNode, base: i64, local_base: i64) {
+        self.resolve_update_conflict_once(id, push, base, local_base, true)
             .await;
     }
 
@@ -2822,6 +2876,7 @@ where
         id: &str,
         push: &PushNode,
         base: i64,
+        local_base: i64,
         may_redecide: bool,
     ) {
         let cloud = match self.writer.probe_node(&self.token(), id).await {
@@ -2977,7 +3032,13 @@ where
                 if cloud.version < base {
                     match self
                         .writer
-                        .update_node(&self.token(), id, &push.row, cloud.version, push.version)
+                        .update_node(
+                            &self.token(),
+                            id,
+                            &push.row,
+                            cloud.version,
+                            next_cloud_version(push.version, cloud.version),
+                        )
                         .await
                     {
                         Ok(WriteOutcome::Applied { cloud_version }) => {
@@ -3006,7 +3067,7 @@ where
                     //
                     // Only when the local row really is past `base`: a snapshot that
                     // is not ahead of the recorded sync carries no edit to lose.
-                    if push.version <= base {
+                    if push.version <= local_base {
                         debug!(node_id = id, base, cloud_version = cloud.version, "supabase push: local snapshot not ahead of the recorded sync — nothing refused");
                         return;
                     }
@@ -3024,7 +3085,13 @@ where
                     if cloud.version == base {
                         match self
                             .writer
-                            .update_node(&self.token(), id, &push.row, cloud.version, push.version)
+                            .update_node(
+                                &self.token(),
+                                id,
+                                &push.row,
+                                cloud.version,
+                                next_cloud_version(push.version, cloud.version),
+                            )
                             .await
                         {
                             Ok(WriteOutcome::Applied { cloud_version }) => {
@@ -3053,9 +3120,9 @@ where
                             other => {
                                 debug!(node_id = id, probe = ?other.as_ref().map(|o| o.as_ref().map(|p| p.version)), "supabase push: the cloud row moved during the retry — not a refusal; deciding again against the row as it is now");
                                 if may_redecide {
-                                    Box::pin(
-                                        self.resolve_update_conflict_once(id, push, base, false),
-                                    )
+                                    Box::pin(self.resolve_update_conflict_once(
+                                        id, push, base, local_base, false,
+                                    ))
                                     .await;
                                 }
                                 return;
@@ -9798,6 +9865,177 @@ mod tests {
                 .map(|s| s.last_synced_cloud_version),
             Some(6),
             "the push is recorded"
+        );
+    }
+
+    /// A cloud that keeps one `n1` row: the probe reads it, an OCC PATCH keyed on the
+    /// version it holds lands and moves it on by one, any other PATCH matches no row. Starts at v5 with another device's text, written before
+    /// this device's edit (so this device's edit wins on the clocks).
+    fn cloud_keeping_one_row() -> (
+        Arc<crate::push::test_server::Script>,
+        Arc<std::sync::atomic::AtomicI64>,
+    ) {
+        use std::sync::atomic::{AtomicI64, Ordering};
+        let version = Arc::new(AtomicI64::new(5));
+        let v = version.clone();
+        let script: Arc<crate::push::test_server::Script> = Arc::new(move |_nth, path: &str| {
+            let current = v.load(Ordering::SeqCst);
+            if path.starts_with("/rest/v1/nodes") && path.contains("select=") {
+                (
+                    200,
+                    format!(
+                        r#"[{{"content":"cloud edit","properties":{{}},"node_type":"text","lifecycle_status":"active","version":{current},"modified_at":"2027-01-15T08:00:10+00:00","is_deleted":false,"relationships":[{{"in_node":"parent-a","created_at":"2027-01-15T08:00:05+00:00","sync_seq":9}}]}}]"#
+                    ),
+                )
+            } else if path.starts_with("/rest/v1/nodes") {
+                if path.contains(&format!("version=eq.{current}&")) {
+                    // The written version is checked on the request bodies; the row
+                    // moves on by one either way.
+                    v.store(current + 1, Ordering::SeqCst);
+                    (200, format!(r#"[{{"version":{}}}]"#, current + 1))
+                } else {
+                    (200, "[]".to_string())
+                }
+            } else {
+                (500, format!("unexpected request: {path}"))
+            }
+        });
+        (script, version)
+    }
+
+    /// This device's edit wins a conflict: the rebase moves the cloud row one past the
+    /// other device's version while the local counter stays where it was. The device's
+    /// NEXT edit must land with one write keyed on the cloud's version, not miss on the
+    /// local counter and go round the conflict path (probe, merge, rebase) again.
+    #[tokio::test]
+    async fn after_winning_a_conflict_the_next_edit_pushes_without_a_conflict() {
+        let (script, cloud_version) = cloud_keeping_one_row();
+        let (base, seen, requests) = crate::push::test_server::spawn_recording(script).await;
+        let dir = tempfile::tempdir().unwrap();
+        let state = state_synced_at_base(dir.path(), 1).await;
+        let (h, local, _journal_dir) = handling(true);
+
+        // Local v2 (an edit over the synced v1), then local v3 (the next edit).
+        let edit = Arc::new(std::sync::Mutex::new((2_i64, "local edit")));
+        let current = edit.clone();
+        let fetch = move |_id: String| -> GateFut {
+            let (version, content) = *current.lock().unwrap();
+            let mut push = merge_push(content, "parent-a", "2026-01-01T00:00:00+00:00");
+            push.row["version"] = json!(version);
+            push.version = version;
+            push.expected_cloud_version = Some(version - 1);
+            Box::pin(async move { Ok(Some(push)) })
+        };
+        let consumer = test_consumer_full(&base, fetch, Some(state.clone()), Some(h.clone()));
+
+        // The conflict: the write keyed on v1 misses, the local edit is the later one,
+        // the rebase lands at v6.
+        consumer
+            .handle_node_upsert("n1".into(), None)
+            .await
+            .unwrap();
+        assert_eq!(cloud_version.load(std::sync::atomic::Ordering::SeqCst), 6);
+        assert!(
+            local.calls().is_empty() && journaled(&h).is_empty(),
+            "the local edit won"
+        );
+        assert_eq!(
+            state
+                .lock()
+                .await
+                .get_node_state("n1")
+                .map(|s| s.last_synced_cloud_version),
+            Some(6),
+            "the device holds the cloud's version after the win"
+        );
+
+        // The next edit on this device.
+        *edit.lock().unwrap() = (3, "local edit 2");
+        let before = seen.lock().unwrap().len();
+        consumer
+            .handle_node_upsert("n1".into(), None)
+            .await
+            .unwrap();
+
+        let next: Vec<String> = seen.lock().unwrap()[before..].to_vec();
+        assert_eq!(next.len(), 1, "one write, no probe and no rebase: {next:?}");
+        assert!(
+            next[0].starts_with("/rest/v1/nodes") && next[0].contains("version=eq.6&"),
+            "the write is keyed on the cloud's v6: {next:?}"
+        );
+        let body = requests.lock().unwrap().last().unwrap().body.clone();
+        let written: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            written["version"],
+            json!(7),
+            "the write moves the cloud row on: {body}"
+        );
+        assert_eq!(cloud_version.load(std::sync::atomic::Ordering::SeqCst), 7);
+        assert_eq!(
+            state
+                .lock()
+                .await
+                .get_node_state("n1")
+                .map(|s| s.last_synced_cloud_version),
+            Some(7)
+        );
+        assert!(local.calls().is_empty() && journaled(&h).is_empty());
+    }
+
+    /// After a win the cloud sits ahead of the local counter; when the database then
+    /// refuses the device's next edit (the row stays at the version the write was keyed
+    /// on), that is still a refusal: journaled `rls` and replaced, not read as a
+    /// snapshot "not ahead of the recorded sync" because the cloud's number is higher.
+    #[tokio::test]
+    async fn after_winning_a_conflict_a_refused_next_edit_is_journaled() {
+        let script: Arc<crate::push::test_server::Script> = Arc::new(|_nth, path: &str| {
+            if path.starts_with("/rest/v1/nodes") && path.contains("select=") {
+                (
+                    200,
+                    r#"[{"version":6,"modified_at":"2027-01-15T08:00:10+00:00","is_deleted":false}]"#
+                        .to_string(),
+                )
+            } else if path.starts_with("/rest/v1/nodes") {
+                (200, "[]".to_string())
+            } else {
+                (500, format!("unexpected request: {path}"))
+            }
+        });
+        let (base, seen) = crate::push::test_server::spawn(script).await;
+        let dir = tempfile::tempdir().unwrap();
+        let state = state_synced_at_base(dir.path(), 1).await;
+        {
+            // The won conflict: the rebase landed at v6 for the local v2.
+            let mut st = state.lock().await;
+            st.mark_synced("n1", 6);
+            st.confirm_local("n1", 2);
+        }
+        let (h, local, _journal_dir) = handling(true);
+        let mut push = merge_push("local edit 2", "parent-a", "2026-01-01T00:00:00+00:00");
+        push.row["version"] = json!(3);
+        push.version = 3;
+        push.expected_cloud_version = Some(2);
+        let consumer = consumer_with_push(&base, push, Some(h.clone()), Some(state));
+
+        consumer
+            .handle_node_upsert("n1".into(), None)
+            .await
+            .unwrap();
+
+        let seen_paths = seen.lock().unwrap().clone();
+        assert!(
+            seen_paths
+                .iter()
+                .filter(|p| p.starts_with("/rest/v1/nodes") && !p.contains("select="))
+                .all(|p| p.contains("version=eq.6&")),
+            "every write is keyed on the cloud's v6: {seen_paths:?}"
+        );
+        let rows = journaled(&h);
+        assert_eq!(rows.len(), 1, "the refused edit is journaled: {rows:?}");
+        assert_eq!(rows[0].cause, ConflictCause::Rls);
+        assert_eq!(
+            local.calls(),
+            vec![("n1".to_string(), LocalAction::ReplaceWithCloud)]
         );
     }
 
