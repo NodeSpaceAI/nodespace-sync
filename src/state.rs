@@ -188,6 +188,14 @@ pub struct SyncStateData {
     #[serde(default)]
     pub known_collections: Vec<String>,
 
+    /// Collections the person never joined that the reconnect reconcile removed from
+    /// this device because the cloud answered them restricted without the person.
+    /// Kept so the removal can be undone: when one is opened again (or the person is
+    /// added to it), its content and edges are pulled again; nothing else would
+    /// re-send them, since opening a collection does not touch its content rows.
+    #[serde(default)]
+    pub restricted_away_collections: Vec<String>,
+
     /// A membership read that looked like a wholesale loss of `known_collections`,
     /// held until later reads corroborate it (then it is applied) or a normal read
     /// ends it. Durable, so a restart does not start the count again.
@@ -580,6 +588,10 @@ pub struct SyncStateManager {
     /// The membership reconcile's accessibility probe failed on its last run (a failure
     /// streak is open). In-memory only; see [`Self::note_collection_probe`].
     collection_probe_failing: bool,
+    /// Collections opened again whose pull could not be finished (a subtree deeper than
+    /// the walk goes), with the time before which they are not walked again. In memory
+    /// only: a restart tries once more.
+    reopen_deferred: HashMap<String, std::time::Instant>,
     /// Serialises "write a node's content, then record its sync point" between the
     /// pull apply and a forced replace-with-cloud: see [`Self::apply_gate`].
     /// In-memory only.
@@ -767,6 +779,7 @@ impl SyncStateManager {
             pushed_ids,
             pushed_clear_pending: false,
             collection_probe_failing: false,
+            reopen_deferred: HashMap::new(),
             apply_gate: Arc::new(tokio::sync::Mutex::new(())),
             parked: std::collections::BTreeMap::new(),
             parked_sizes: std::collections::BTreeMap::new(),
@@ -2294,6 +2307,20 @@ impl SyncStateManager {
         self.state.known_collections = collections;
     }
 
+    /// The never-joined collections the reconcile removed as restricted without the
+    /// person ([`SyncStateData::restricted_away_collections`]).
+    pub fn restricted_away_collections(&self) -> &[String] {
+        &self.state.restricted_away_collections
+    }
+
+    /// Replace the record of never-joined collections removed as restricted. Stored
+    /// sorted and deduplicated.
+    pub fn set_restricted_away_collections(&mut self, mut collections: Vec<String>) {
+        collections.sort();
+        collections.dedup();
+        self.state.restricted_away_collections = collections;
+    }
+
     /// Record how the membership reconcile's accessibility probe went. Returns true
     /// exactly when a failure opens a new streak (so it is logged once per streak); a
     /// clean probe ends the streak.
@@ -2301,6 +2328,26 @@ impl SyncStateManager {
         let opened = failed && !self.collection_probe_failing;
         self.collection_probe_failing = failed;
         opened
+    }
+
+    /// Do not walk these collections opened again before `until`.
+    pub fn defer_reopen(&mut self, ids: &[String], until: std::time::Instant) {
+        for id in ids {
+            self.reopen_deferred.insert(id.clone(), until);
+        }
+    }
+
+    /// May the collection opened again be walked at `now`? A deferral that has run out
+    /// is forgotten.
+    pub fn reopen_due(&mut self, id: &str, now: std::time::Instant) -> bool {
+        match self.reopen_deferred.get(id) {
+            Some(until) if *until > now => false,
+            Some(_) => {
+                self.reopen_deferred.remove(id);
+                true
+            }
+            None => true,
+        }
     }
 
     /// Whether the last accessibility probe failed (a failure streak is open).
@@ -2424,6 +2471,7 @@ impl SyncStateManager {
         self.state.last_sync_cursor = None;
         self.state.last_rel_cursor = None;
         self.state.known_collections.clear();
+        self.state.restricted_away_collections.clear();
         self.state.suspect_collection_loss = None;
         self.state.pending_deletes.clear();
         self.forget_all_synced_ids();
@@ -5144,6 +5192,19 @@ mod tests {
             ["c-a", "c-b"],
             "persisted across load"
         );
+    }
+
+    #[test]
+    fn restricted_away_collections_round_trip_sorted_and_deduped() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("sync_state.json");
+        let mut mgr = SyncStateManager::load(path.clone()).unwrap();
+        assert!(mgr.restricted_away_collections().is_empty());
+        mgr.set_restricted_away_collections(vec!["c-b".into(), "c-a".into(), "c-b".into()]);
+        assert_eq!(mgr.restricted_away_collections(), ["c-a", "c-b"]);
+        mgr.save().unwrap();
+        let mgr2 = SyncStateManager::load(path).unwrap();
+        assert_eq!(mgr2.restricted_away_collections(), ["c-a", "c-b"]);
     }
 
     #[test]

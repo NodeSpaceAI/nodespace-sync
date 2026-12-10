@@ -210,7 +210,27 @@ pub async fn fetch_restricted_collections(
     jwt: &str,
     candidates: &[String],
 ) -> BTreeSet<String> {
-    let mut restricted = BTreeSet::new();
+    fetch_collection_restrictions(http, base_url, anon_key, schema, jwt, candidates)
+        .await
+        .into_iter()
+        .filter(|(_, restricted)| *restricted)
+        .map(|(id, _)| id)
+        .collect()
+}
+
+/// The cloud's answer of `collection_restriction` for each of `candidates` it answered:
+/// `true` restricted, `false` open. An id with no row (unreadable, past the server cap,
+/// inactive caller) and every id of a chunk whose call failed in any way (see
+/// [`fetch_restricted_collections`]) is absent: unknown.
+pub async fn fetch_collection_restrictions(
+    http: &reqwest::Client,
+    base_url: &str,
+    anon_key: &str,
+    schema: &str,
+    jwt: &str,
+    candidates: &[String],
+) -> std::collections::BTreeMap<String, bool> {
+    let mut answers = std::collections::BTreeMap::new();
     for chunk in candidates.chunks(COLLECTION_RESTRICTION_CHUNK) {
         let args = serde_json::json!({ "p_collections": chunk });
         let answer = match call_membership_rpc(
@@ -248,13 +268,13 @@ pub async fn fetch_restricted_collections(
             );
             continue;
         };
-        restricted.extend(
+        answers.extend(
             rows.into_iter()
-                .filter(|r| r.is_restricted && chunk.contains(&r.collection_id))
-                .map(|r| r.collection_id),
+                .filter(|r| chunk.contains(&r.collection_id))
+                .map(|r| (r.collection_id, r.is_restricted)),
         );
     }
-    restricted
+    answers
 }
 
 /// Generic PostgREST call for a membership-operation RPC (M5): `POST
