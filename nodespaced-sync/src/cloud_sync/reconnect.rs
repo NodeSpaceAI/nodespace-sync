@@ -2594,7 +2594,8 @@ enum ReopenPull {
 ///
 /// A sub-collection found that the cloud answers restricted, and that the person is not
 /// a member of, is skipped with its edges: its row is readable but nothing under it is,
-/// and the next reconnect would only drop it again.
+/// and the next reconnect would only drop it again. It is put on the record (saved before
+/// anything is applied), so that when it opens in turn its content is pulled.
 async fn pull_reopened_collections(
     http: &reqwest::Client,
     config: &SyncConfig,
@@ -2694,6 +2695,18 @@ async fn pull_reopened_collections(
         .map(|(id, _)| id)
         .collect()
     };
+    if !hidden.is_empty() {
+        // On record before the collection opened again leaves it: when one of these opens
+        // later, only its own row changes, and the record is what brings its content.
+        let mut st = sync_state.lock().await;
+        let mut record = st.restricted_away_collections().to_vec();
+        record.extend(hidden.iter().cloned());
+        st.set_restricted_away_collections(record);
+        if let Err(e) = st.save() {
+            warn!(error = %e, "membership reconcile: could not record the sub-collections still restricted — the collections opened again stay on record");
+            return ReopenPull::Failed;
+        }
+    }
     nodes.retain(|change| match change {
         RemoteApply::NodeUpsert { node } => !hidden.contains(&node.id),
         _ => true,
@@ -7017,11 +7030,22 @@ mod tests {
                         // The edge rows among `rows` (those with a `relationship_type`),
                         // highest `sync_seq` first, for the probe and the window read alike.
                         "/rest/v1/relationships" => {
+                            // `id=gt.<id>` is a keyset page's lower bound, not a filter.
+                            let after: Option<String> =
+                                param("id").and_then(|v| v.strip_prefix("gt.").map(str::to_string));
+                            let later_page = after.is_some();
                             let filters: Vec<(&str, Vec<String>)> =
                                 ["in_node", "out_node", "relationship_type", "id"]
                                     .into_iter()
+                                    .filter(|k| *k != "id" || !later_page)
                                     .filter_map(|k| param(k).map(|v| (k, postgrest_values(&v))))
                                     .collect();
+                            // Deleted in the workspace once the first page was read.
+                            let deleted: Vec<String> = rows
+                                .iter()
+                                .filter_map(|r| r.get("deleted_after_first_page"))
+                                .filter_map(|v| v.as_str().map(str::to_string))
+                                .collect();
                             let mut edges: Vec<serde_json::Value> = rows
                                 .iter()
                                 .filter(|r| r.get("relationship_type").is_some())
@@ -7036,24 +7060,37 @@ mod tests {
                                 edges.sort_by_key(|r| std::cmp::Reverse(r["sync_seq"].as_i64()));
                                 serde_json::Value::Array(edges).to_string()
                             } else {
-                                // A read by an end pages like PostgREST: in `id` order, from
-                                // `offset`, at most `limit` rows and never more than the
-                                // server's `max-rows`, with the total in `Content-Range`.
+                                // A read by an end pages like PostgREST: in `id` order, after
+                                // the `id=gt.` bound, at most `limit` rows and never more than
+                                // the server's `max-rows`, with the count of what is left in
+                                // `Content-Range`.
                                 edges.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
-                                let total = edges.len();
-                                let offset: usize =
-                                    param("offset").and_then(|v| v.parse().ok()).unwrap_or(0);
+                                let left: Vec<serde_json::Value> = edges
+                                    .into_iter()
+                                    .filter(|r| {
+                                        let id = r["id"].as_str().unwrap_or_default();
+                                        after.as_deref().is_none_or(|a| id > a)
+                                            && !(later_page && deleted.iter().any(|d| d == id))
+                                    })
+                                    .collect();
+                                let total = left.len();
                                 let limit: usize = param("limit")
                                     .and_then(|v| v.parse().ok())
                                     .unwrap_or(usize::MAX)
                                     .min(max_rows);
-                                let page: Vec<serde_json::Value> =
-                                    edges.into_iter().skip(offset).take(limit).collect();
+                                let empty_later = later_page
+                                    && rows
+                                        .iter()
+                                        .any(|r| r.get("empty_after_first_page").is_some());
+                                let page: Vec<serde_json::Value> = if empty_later {
+                                    Vec::new()
+                                } else {
+                                    left.into_iter().take(limit).collect()
+                                };
                                 if !no_total {
                                     extra_headers = format!(
-                                        "Content-Range: {}-{}/{total}\r\n",
-                                        offset,
-                                        (offset + page.len()).saturating_sub(1)
+                                        "Content-Range: 0-{}/{total}\r\n",
+                                        page.len().saturating_sub(1)
                                     );
                                 }
                                 serde_json::Value::Array(page).to_string()
@@ -9121,6 +9158,110 @@ mod tests {
         assert!(
             ns.get_node(&coll(4)).await.unwrap().is_none(),
             "the still-restricted sub-collection is left out"
+        );
+        assert_eq!(
+            st.lock().await.restricted_away_collections(),
+            colls(&[4]),
+            "collection 1 leaves the record, the still-restricted sub-collection joins it"
+        );
+    }
+
+    /// An edge read the workspace changes between two pages (an edge already read is
+    /// deleted): reading by key, nothing after it is skipped.
+    #[tokio::test]
+    async fn a_reopen_pull_skips_nothing_when_an_edge_is_deleted_between_pages() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, st) = restricted_away(dir.path()).await;
+        let mut rows = reopened_rows();
+        rows.push(max_rows(1));
+        // The first edge in id order: read on the first page, gone before the second.
+        rows.push(serde_json::json!({
+            "deleted_after_first_page": "00000000-0000-4000-8000-000000000501"
+        }));
+
+        reconcile_against(
+            reopen_cloud_with(rows, open_one(), Arc::default()).await,
+            &ns,
+            &st,
+        )
+        .await;
+
+        assert_collection_one_back(&ns).await;
+        assert!(st.lock().await.restricted_away_collections().is_empty());
+    }
+
+    /// A page that comes back empty while the count says rows are left is not taken as
+    /// the end: the collection stays on record.
+    #[tokio::test]
+    async fn a_reopen_pull_with_an_empty_page_before_the_end_keeps_the_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, st) = restricted_away(dir.path()).await;
+        let mut rows = reopened_rows();
+        rows.push(max_rows(1));
+        rows.push(serde_json::json!({ "empty_after_first_page": true }));
+
+        reconcile_against(
+            reopen_cloud_with(rows, open_one(), Arc::default()).await,
+            &ns,
+            &st,
+        )
+        .await;
+
+        assert_eq!(st.lock().await.restricted_away_collections(), colls(&[1]));
+    }
+
+    /// A sub-collection made under collection 1 while it was hidden here (never on this
+    /// device), still restricted without the person when collection 1 opens: it is put on
+    /// record, so when it opens later its content arrives.
+    #[tokio::test]
+    async fn a_sub_collection_still_restricted_at_a_reopen_comes_back_when_it_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, st) = restricted_away(dir.path()).await;
+        let k_doc = member_note(0, 0x21);
+        let mut rows = reopened_rows();
+        rows.push(cloud_node(coll(4), "collection", 13));
+        rows.push(cloud_edge(5, "member_of", coll(1), coll(4), 24));
+        reconcile_against(
+            reopen_cloud_with(
+                rows,
+                Restriction::Rows(vec![(coll(1), false), (coll(4), true)]),
+                Arc::default(),
+            )
+            .await,
+            &ns,
+            &st,
+        )
+        .await;
+        assert_collection_one_back(&ns).await;
+        assert!(ns.get_node(&coll(4)).await.unwrap().is_none());
+        assert_eq!(st.lock().await.restricted_away_collections(), colls(&[4]));
+
+        // The sub-collection opens: its row and the document filed into it arrive.
+        let mut rows = reopened_rows();
+        rows.push(cloud_node(coll(4), "collection", 13));
+        rows.push(cloud_edge(5, "member_of", coll(1), coll(4), 24));
+        rows.push(cloud_node(k_doc.clone(), "text", 14));
+        rows.push(cloud_edge(6, "member_of", coll(4), k_doc.clone(), 25));
+        reconcile_against(
+            reopen_cloud_with(
+                rows,
+                Restriction::Rows(vec![(coll(1), false), (coll(4), false)]),
+                Arc::default(),
+            )
+            .await,
+            &ns,
+            &st,
+        )
+        .await;
+
+        assert!(ns.get_node(&coll(4)).await.unwrap().is_some());
+        assert!(
+            ns.get_node(&k_doc).await.unwrap().is_some(),
+            "its content arrives"
+        );
+        assert_eq!(
+            ns.store().get_node_memberships(&k_doc).await.unwrap(),
+            vec![coll(4)]
         );
         assert!(st.lock().await.restricted_away_collections().is_empty());
     }

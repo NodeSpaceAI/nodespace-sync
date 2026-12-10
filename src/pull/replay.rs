@@ -562,10 +562,12 @@ pub enum EdgeEnd {
 ///
 /// A chunk of ids can match any number of edges, and the server clamps a response to its
 /// configured `max-rows` whatever that is, so a short page proves nothing. Each chunk is
-/// read in pages in a stable order, every page asks for the exact total (`Prefer:
-/// count=exact`, answered in `Content-Range`), and the read goes on until the rows
-/// collected reach it. An answer with no total, or a page that returns nothing before the
-/// total is reached, is an error: a cut-short answer must never pass for a complete one.
+/// read in pages by key: in `id` order, each page after the last id read (`id=gt.`), so
+/// an edge deleted between two pages cannot shift a later row out of reach as an offset
+/// would. Every page asks for the exact count of what is left (`Prefer: count=exact`,
+/// answered in `Content-Range`); the chunk is done when a page holds all of it. An answer
+/// with no count, or a page that returns nothing while rows are left, is an error: a
+/// cut-short answer must never pass for a complete one.
 #[allow(clippy::too_many_arguments)]
 pub async fn relationships_by_end(
     http: &reqwest::Client,
@@ -589,7 +591,7 @@ pub async fn relationships_by_end(
         if chunk.is_empty() {
             continue;
         }
-        let mut offset = 0usize;
+        let mut after: Option<String> = None;
         loop {
             let mut query = vec![
                 (
@@ -597,11 +599,12 @@ pub async fn relationships_by_end(
                     crate::postgrest_filter::in_filter(chunk),
                 ),
                 ("select".to_string(), REL_SELECT.to_string()),
-                // A stable order, or a page boundary could repeat or skip a row.
                 ("order".to_string(), "id.asc".to_string()),
                 ("limit".to_string(), PAGE.to_string()),
-                ("offset".to_string(), offset.to_string()),
             ];
+            if let Some(last) = &after {
+                query.push(("id".to_string(), format!("gt.{last}")));
+            }
             if let Some(types) = types {
                 let types: Vec<String> = types.iter().map(|t| t.to_string()).collect();
                 query.push((
@@ -621,7 +624,7 @@ pub async fn relationships_by_end(
                 .context("GET relationships by end")?;
             let status = resp.status().as_u16();
             let headers = resp.headers().clone();
-            let total = headers
+            let left = headers
                 .get("content-range")
                 .and_then(|v| v.to_str().ok())
                 .and_then(|v| v.rsplit_once('/'))
@@ -645,20 +648,19 @@ pub async fn relationships_by_end(
                     chunk.len()
                 ),
             )?;
-            let Some(total) = total else {
-                bail!("relationships by {column}: the answer carries no total, so it cannot be told from a cut-short one");
+            let Some(left) = left else {
+                bail!("relationships by {column}: the answer carries no count, so it cannot be told from a cut-short one");
             };
             let got = batch.len();
-            rels.extend(batch);
-            offset += got;
-            if offset >= total {
+            if got >= left {
+                rels.extend(batch);
                 break;
             }
-            if got == 0 {
-                bail!(
-                    "relationships by {column}: a page came back empty at {offset} of {total} rows"
-                );
-            }
+            let Some(last) = batch.last().map(|r| r.id.clone()) else {
+                bail!("relationships by {column}: a page came back empty with {left} rows left");
+            };
+            rels.extend(batch);
+            after = Some(last);
         }
     }
     Ok(rels)

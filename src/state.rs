@@ -2330,7 +2330,6 @@ impl SyncStateManager {
         opened
     }
 
-    /// Whether the last accessibility probe failed (a failure streak is open).
     /// Do not walk these collections opened again before `until`.
     pub fn defer_reopen(&mut self, ids: &[String], until: std::time::Instant) {
         for id in ids {
@@ -2351,6 +2350,7 @@ impl SyncStateManager {
         }
     }
 
+    /// Whether the last accessibility probe failed (a failure streak is open).
     pub fn collection_probe_failing(&self) -> bool {
         self.collection_probe_failing
     }
