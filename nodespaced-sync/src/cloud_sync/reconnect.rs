@@ -5650,7 +5650,8 @@ mod tests {
     /// The lowest edge in the workspace points at a task the cloud never gives this
     /// device. It holds the edge cursor for a bounded number of catch-ups, then stops: the
     /// cursor passes the batch, later catch-ups read only the overlap window, the edge is
-    /// still waiting, the daemon says so once, and the edge applies when the task lands.
+    /// still waiting, the daemon says so once, the status text shows it as not applied, and
+    /// the edge applies, with its properties, when the task lands (and leaves the text).
     /// Run from scratch (batched sweep) and from a cursor (per-row sweep).
     #[tokio::test]
     async fn an_edge_whose_node_never_arrives_stops_holding_the_edge_cursor() {
@@ -5658,7 +5659,10 @@ mod tests {
             let cloud = spawn_seq_cloud(
                 "[]".into(),
                 vec![
-                    (5000, edge_row(TYPED_SRC, TYPED_DST, "blocks", "{}", 5000)),
+                    (
+                        5000,
+                        edge_row(TYPED_SRC, TYPED_DST, "blocks", r#"{"why":"x"}"#, 5000),
+                    ),
                     (9000, edge_row(TYPED_SRC, TYPED_OTHER, "blocks", "{}", 9000)),
                 ],
             )
@@ -5679,6 +5683,10 @@ mod tests {
                     cursor_below(sync_state.lock().await.last_rel_cursor(), 5000),
                     "{start:?}: catch-up {cycle}: the waiting edge still holds the cursor"
                 );
+                assert!(
+                    sync_state.lock().await.status_notice().is_none(),
+                    "{start:?}: catch-up {cycle}: nothing shown while it holds the cursor"
+                );
             }
             run_cycle(&config, &ns, &sync_state, &live).await;
             assert_eq!(
@@ -5688,6 +5696,13 @@ mod tests {
             );
             assert_eq!(live.pending_edges.lock().await.len(), 1, "still waiting");
             assert!(blocks_edge_held(&ns).await.is_none());
+            let notice = sync_state.lock().await.status_notice();
+            assert!(
+                notice.as_deref().is_some_and(|n| n
+                    .starts_with("1 relationship(s) between items are not applied")
+                    && n.contains("(blocks)")),
+                "{start:?}: shown as not applied: {notice:?}"
+            );
 
             cloud.take_edge_window_starts();
             for _ in 0..3 {
@@ -5723,11 +5738,19 @@ mod tests {
             )
             .await
             .unwrap();
-            assert!(blocks_edge_held(&ns).await.is_some(), "{start:?}: applied");
+            assert_eq!(
+                blocks_edge_held(&ns).await,
+                Some(serde_json::json!({"why":"x"})),
+                "{start:?}: applied with its properties"
+            );
             run_cycle(&config, &ns, &sync_state, &live).await;
             assert!(
                 sync_state.lock().await.waiting_edges().is_empty(),
                 "{start:?}: an applied edge is no longer kept as waiting"
+            );
+            assert!(
+                sync_state.lock().await.status_notice().is_none(),
+                "{start:?}: an applied edge is no longer shown"
             );
         }
     }

@@ -2106,6 +2106,37 @@ impl SyncStateManager {
         Some(parts.join(" "))
     }
 
+    /// The text for the status pill while typed edges wait past the bound for an item that has
+    /// not arrived (kept waiting edges at [`MAX_CATCH_UP_RETRIES`]: the relationship cursor has
+    /// passed them, and they are not applied). `None` when none is. A kept edge is forgotten when
+    /// it applies or can no longer apply, which takes it out of this text.
+    pub fn waiting_edges_summary(&self) -> Option<String> {
+        let mut kinds: Vec<String> = self
+            .waiting_edges()
+            .into_iter()
+            .filter(|e| {
+                e.waited >= MAX_CATCH_UP_RETRIES
+                    && crate::typed_edges::is_typed_edge(&e.in_node, &e.out_node, &e.rel_type)
+            })
+            .map(|e| e.rel_type)
+            .collect();
+        if kinds.is_empty() {
+            return None;
+        }
+        let count = kinds.len();
+        kinds.sort();
+        kinds.dedup();
+        let more = kinds.len().saturating_sub(5);
+        kinds.truncate(5);
+        let mut list = kinds.join(", ");
+        if more > 0 {
+            list.push_str(&format!(" and {more} more"));
+        }
+        Some(format!(
+            "{count} relationship(s) between items are not applied: an item each names has not arrived on this device ({list}). Each applies when its item arrives."
+        ))
+    }
+
     /// The one text for the status pill: the parked rows' and the refused edges' notices,
     /// whichever exist. `None` when there is neither.
     pub fn status_notice(&self) -> Option<String> {
@@ -2113,6 +2144,7 @@ impl SyncStateManager {
             self.sign_in_expired_summary(),
             self.parked_fields_summary(),
             self.refused_edges_summary(),
+            self.waiting_edges_summary(),
             self.held_typed_removals_summary(),
         ]
         .into_iter()
@@ -4684,6 +4716,39 @@ mod tests {
         assert_eq!((kept[0].in_node.as_str(), kept[0].seq), ("a", 7));
         mgr.reset_workspace_data();
         assert!(mgr.waiting_edges().is_empty());
+    }
+
+    /// A typed edge kept waiting is shown as not applied only once it has waited out the bound
+    /// (before that it still holds the cursor), a structural link never is, and a forgotten
+    /// edge leaves the text.
+    #[test]
+    fn a_typed_edge_waiting_past_the_bound_is_shown_until_it_is_forgotten() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut mgr = SyncStateManager::load(dir.path().join("sync_state.json")).unwrap();
+        let edge = |id: &str, kind: &str| WaitingEdge {
+            edge_id: id.into(),
+            rel_type: kind.into(),
+            in_node: "a".into(),
+            out_node: "b".into(),
+            seq: 7,
+            row: "{}".into(),
+            waited: 0,
+        };
+        let edges = [edge("e1", "blocks"), edge("e2", "has_child")];
+        for _ in 1..MAX_CATCH_UP_RETRIES {
+            mgr.note_edges_waited(&edges).unwrap();
+        }
+        assert!(mgr.status_notice().is_none(), "still holding the cursor");
+        mgr.note_edges_waited(&edges).unwrap();
+        let notice = mgr.status_notice().unwrap();
+        assert!(
+            notice.starts_with("1 relationship(s) between items are not applied"),
+            "{notice}"
+        );
+        assert!(notice.contains("(blocks)"), "{notice}");
+        assert!(!notice.contains("has_child"), "{notice}");
+        mgr.forget_waiting_edges(&["e1".into()]);
+        assert!(mgr.status_notice().is_none());
     }
 
     /// A held item is retried up to the bound (the last retry reported once), and a new hold
