@@ -2769,6 +2769,7 @@ impl SyncStateManager {
     }
 
     /// Test hook (not for production code): make every held item's last retry `by` older.
+    #[cfg(any(test, feature = "test-hooks"))]
     #[doc(hidden)]
     pub fn age_held_retries(&mut self, by: Duration) {
         for (_, at) in self.held_retries.values_mut() {
@@ -2912,6 +2913,7 @@ impl SyncStateManager {
 
     /// Test hook (not for production code): make the next waiting-edge write fail, as a store
     /// that cannot be written would.
+    #[cfg(any(test, feature = "test-hooks"))]
     #[doc(hidden)]
     pub fn break_waiting_edges_storage(&self) {
         self.conn.execute_batch("DROP TABLE waiting_edges").unwrap();

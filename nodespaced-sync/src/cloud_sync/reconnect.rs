@@ -5981,6 +5981,56 @@ mod tests {
         }
     }
 
+    /// A sweep holds back 501 typed edges waiting for tasks: the lowest, into a task the cloud
+    /// never gives, is dropped from the full buffer, and the cloud gives the other 500 tasks by
+    /// id, so every edge left still waiting has left the buffer. The cursor passes the batch
+    /// only once the dropped edge is kept on disk: when it cannot be written, the cursor stays
+    /// below it.
+    #[tokio::test]
+    async fn an_edge_dropped_from_a_full_buffer_that_cannot_be_kept_holds_the_cursor() {
+        const OTHERS: u64 = 500;
+        let other = |i: u64| format!("00000000-0000-4000-8000-{:012x}", 0xf00000 + i);
+        let tasks: Vec<String> = (0..OTHERS)
+            .map(|i| {
+                let row = task_row(&other(i));
+                row[1..row.len() - 1].to_string()
+            })
+            .collect();
+        let mut edges = vec![(100, edge_row(TYPED_SRC, TYPED_DST, "blocks", "{}", 100))];
+        edges.extend((0..OTHERS).map(|i| {
+            (
+                101 + i,
+                edge_row(TYPED_SRC, &other(i), "blocks", "{}", 101 + i),
+            )
+        }));
+        for broken in [false, true] {
+            let cloud = spawn_seq_cloud(format!("[{}]", tasks.join(",")), edges.clone()).await;
+            let (ns, sync_state, config, _dir) = replay_fixture_on(cloud.url.clone()).await;
+            make_task(&ns, TYPED_SRC).await;
+            sync_state.lock().await.set_rel_cursor(1);
+            if broken {
+                sync_state.lock().await.break_waiting_edges_storage();
+            }
+            let live = LiveEdges::empty();
+            run_cycle(&config, &ns, &sync_state, &live).await;
+
+            assert!(live.pending_edges.lock().await.is_empty(), "{broken}");
+            assert!(blocks_edge_held(&ns).await.is_none(), "{broken}");
+            let cursor = sync_state.lock().await.last_rel_cursor();
+            if broken {
+                assert!(
+                    cursor_below(cursor, 100),
+                    "the cursor passed an edge kept nowhere: {cursor:?}"
+                );
+            } else {
+                assert_eq!(cursor, Some(100 + OTHERS), "kept, so the cursor passes it");
+                let kept = sync_state.lock().await.waiting_edges();
+                assert_eq!(kept.len(), 1);
+                assert_eq!(kept[0].out_node, TYPED_DST);
+            }
+        }
+    }
+
     /// A from-scratch (batched) sweep defers two parent links: one to a note the cloud gives
     /// as deleted, one to a note it never gives. The first is settled; the second still holds
     /// the cursor below it until the bound, then the cursor passes the batch.

@@ -17,6 +17,9 @@ publish = false
 
 [features]
 default = []
+# Hooks that break the sync-state store or age its clocks, for the daemon crate's tests. Never
+# enabled in a build that ships: only the daemon's dev-dependency turns it on.
+test-hooks = []
 
 [target.'cfg(unix)'.dependencies]
 # F_FULLFSYNC (macOS) and the errno constants the conflict journal's durability flush
