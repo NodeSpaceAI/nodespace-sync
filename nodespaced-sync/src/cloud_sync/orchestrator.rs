@@ -5666,6 +5666,21 @@ impl PushSweepContext {
                 // A person's membership is the roster, changed only by the people flows.
                 Some(n) if nodespace_sync::node_kinds::is_person(&n.node_type) => {}
                 Some(_) => {
+                    // The collection is gone here: its own delete took the edge (or the
+                    // reconnect reconcile dropped a collection the person can no longer
+                    // read, keeping a document also filed elsewhere). That is not a
+                    // removal of the membership, as for a gone member.
+                    if self
+                        .node_service
+                        .get_node(&collection)
+                        .await
+                        .map_err(|e| anyhow!(e.to_string()))?
+                        .is_none()
+                    {
+                        self.forget_member_of(&collection, &member).await;
+                        forgotten = true;
+                        continue;
+                    }
                     let here = collections
                         .get_node_collections(&member)
                         .await
@@ -19414,6 +19429,35 @@ mod tests {
         );
         let edge = nodespace_sync::push::postgrest::member_of_edge_id(COLL, MEMBER);
         assert!(st.lock().await.edge_endpoints(&edge).is_none());
+    }
+
+    /// The collection end of a synced membership is gone here (the reconnect reconcile
+    /// dropped a collection the person can no longer read; the note is kept because it is
+    /// filed elsewhere too). That is not "removed here": nothing is sent and the record
+    /// is forgotten.
+    #[tokio::test]
+    async fn reconcile_forgets_a_membership_whose_collection_is_gone_here() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, _own) = local_node_with_edits(dir.path(), &[]).await;
+        let (base, seen) = spawn_scripted_cloud(membership_cloud(true, 2, r#"[{"id":"e"}]"#)).await;
+        let (ctx, st) = scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        filed_note(&ns, &st, true, true).await;
+        let coll = ns.get_node(COLL).await.unwrap().unwrap();
+        nodespace_sync::echo::replicated_apply_service(&ns)
+            .delete_node(COLL, coll.version)
+            .await
+            .unwrap();
+        assert!(ns.get_node(MEMBER).await.unwrap().is_some());
+
+        let done = ctx
+            .reconcile_member_of_removals("jwt", &CancellationToken::new())
+            .await
+            .unwrap();
+
+        assert_eq!(done.removed_in_cloud, 0);
+        assert!(deletes(&seen.lock().unwrap()).is_empty(), "nothing is sent");
+        let edge = nodespace_sync::push::postgrest::member_of_edge_id(COLL, MEMBER);
+        assert!(st.lock().await.edge_endpoints(&edge).is_none(), "forgotten");
     }
 
     /// A database holding `COLL` and a bound person `MEMBER` that is not filed in it.

@@ -188,6 +188,14 @@ pub struct SyncStateData {
     #[serde(default)]
     pub known_collections: Vec<String>,
 
+    /// Collections the person never joined that the reconnect reconcile removed from
+    /// this device because the cloud answered them restricted without the person.
+    /// Kept so the removal can be undone: when one is opened again (or the person is
+    /// added to it), its content and edges are pulled again; nothing else would
+    /// re-send them, since opening a collection does not touch its content rows.
+    #[serde(default)]
+    pub restricted_away_collections: Vec<String>,
+
     /// A membership read that looked like a wholesale loss of `known_collections`,
     /// held until later reads corroborate it (then it is applied) or a normal read
     /// ends it. Durable, so a restart does not start the count again.
@@ -2294,6 +2302,20 @@ impl SyncStateManager {
         self.state.known_collections = collections;
     }
 
+    /// The never-joined collections the reconcile removed as restricted without the
+    /// person ([`SyncStateData::restricted_away_collections`]).
+    pub fn restricted_away_collections(&self) -> &[String] {
+        &self.state.restricted_away_collections
+    }
+
+    /// Replace the record of never-joined collections removed as restricted. Stored
+    /// sorted and deduplicated.
+    pub fn set_restricted_away_collections(&mut self, mut collections: Vec<String>) {
+        collections.sort();
+        collections.dedup();
+        self.state.restricted_away_collections = collections;
+    }
+
     /// Record how the membership reconcile's accessibility probe went. Returns true
     /// exactly when a failure opens a new streak (so it is logged once per streak); a
     /// clean probe ends the streak.
@@ -2424,6 +2446,7 @@ impl SyncStateManager {
         self.state.last_sync_cursor = None;
         self.state.last_rel_cursor = None;
         self.state.known_collections.clear();
+        self.state.restricted_away_collections.clear();
         self.state.suspect_collection_loss = None;
         self.state.pending_deletes.clear();
         self.forget_all_synced_ids();
@@ -5144,6 +5167,19 @@ mod tests {
             ["c-a", "c-b"],
             "persisted across load"
         );
+    }
+
+    #[test]
+    fn restricted_away_collections_round_trip_sorted_and_deduped() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("sync_state.json");
+        let mut mgr = SyncStateManager::load(path.clone()).unwrap();
+        assert!(mgr.restricted_away_collections().is_empty());
+        mgr.set_restricted_away_collections(vec!["c-b".into(), "c-a".into(), "c-b".into()]);
+        assert_eq!(mgr.restricted_away_collections(), ["c-a", "c-b"]);
+        mgr.save().unwrap();
+        let mgr2 = SyncStateManager::load(path).unwrap();
+        assert_eq!(mgr2.restricted_away_collections(), ["c-a", "c-b"]);
     }
 
     #[test]
