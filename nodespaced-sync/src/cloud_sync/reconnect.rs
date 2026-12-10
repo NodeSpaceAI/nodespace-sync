@@ -2073,22 +2073,41 @@ pub async fn reconcile_membership(
         }
         reopened = step.reopened;
     }
+    // A collection whose last pull stopped at the walk's depth waits before it is walked again.
+    {
+        let now = std::time::Instant::now();
+        let mut st = sync_state.lock().await;
+        reopened.retain(|id| st.reopen_due(id, now));
+    }
     if !reopened.is_empty() {
-        if pull_reopened_collections(&http, config, jwt, ns, sync_state, &reopened).await {
-            let mut st = sync_state.lock().await;
-            let record: Vec<String> = st
-                .restricted_away_collections()
-                .iter()
-                .filter(|c| !reopened.contains(c))
-                .cloned()
-                .collect();
-            st.set_restricted_away_collections(record);
-            if let Err(e) = st.save() {
-                warn!(error = %e, "membership reconcile: could not save the record of restricted collections — they are pulled again next reconnect");
+        let joined: Vec<String> = known.iter().chain(current.iter()).cloned().collect();
+        match pull_reopened_collections(&http, config, jwt, ns, sync_state, &reopened, &joined)
+            .await
+        {
+            ReopenPull::Complete => {
+                let mut st = sync_state.lock().await;
+                let record: Vec<String> = st
+                    .restricted_away_collections()
+                    .iter()
+                    .filter(|c| !reopened.contains(c))
+                    .cloned()
+                    .collect();
+                st.set_restricted_away_collections(record);
+                if let Err(e) = st.save() {
+                    warn!(error = %e, "membership reconcile: could not save the record of restricted collections — they are pulled again next reconnect");
+                }
+                info!(reopened = ?reopened, "membership reconcile: pulled again the collections opened since they were restricted");
             }
-            info!(reopened = ?reopened, "membership reconcile: pulled again the collections opened since they were restricted");
-        } else {
-            warn!(reopened = reopened.len(), "membership reconcile: the collections opened again could not all be pulled — kept on record, retried next reconnect");
+            ReopenPull::TooDeep => {
+                sync_state.lock().await.defer_reopen(
+                    &reopened,
+                    std::time::Instant::now() + REOPEN_DEEP_RETRY_AFTER,
+                );
+                warn!(reopened = reopened.len(), "membership reconcile: the collections opened again are nested deeper than the walk goes — what was found is applied, kept on record, walked again later");
+            }
+            ReopenPull::Failed => {
+                warn!(reopened = reopened.len(), "membership reconcile: the collections opened again could not all be pulled — kept on record, retried next reconnect");
+            }
         }
     }
     if delta.is_empty() {
@@ -2548,6 +2567,23 @@ async fn restricted_unjoined_collections(
 /// cloud's own access walk.
 const REOPEN_WALK_DEPTH: usize = 64;
 
+/// How long a collection opened again whose subtree is deeper than the walk goes waits
+/// before it is walked again.
+const REOPEN_DEEP_RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(6 * 60 * 60);
+
+/// What [`pull_reopened_collections`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReopenPull {
+    /// Every read succeeded and every row applied: the collections leave the record.
+    Complete,
+    /// The subtree goes deeper than [`REOPEN_WALK_DEPTH`]: what was found is applied,
+    /// the collections stay on record and are not walked again for
+    /// [`REOPEN_DEEP_RETRY_AFTER`].
+    TooDeep,
+    /// A read or a row failed: the collections stay on record for the next reconnect.
+    Failed,
+}
+
 /// Pull again the content of collections removed as restricted that are open again
 /// (`ids`). The cloud's reachability answer covers only collections the person is a
 /// member of, and a from-0 re-read of everything would cost the whole workspace, so the
@@ -2556,9 +2592,9 @@ const REOPEN_WALK_DEPTH: usize = 64;
 /// walk stops there). The nodes found are read by id and applied like a gained
 /// collection's (deletes skipped), then every edge touching them is read and applied.
 ///
-/// `true` only when every read succeeded and every row applied: the caller then takes
-/// the collections off the record. Anything else keeps them on record for the next
-/// reconnect.
+/// A sub-collection found that the cloud answers restricted, and that the person is not
+/// a member of, is skipped with its edges: its row is readable but nothing under it is,
+/// and the next reconnect would only drop it again.
 async fn pull_reopened_collections(
     http: &reqwest::Client,
     config: &SyncConfig,
@@ -2566,8 +2602,10 @@ async fn pull_reopened_collections(
     ns: &Arc<NodeService>,
     sync_state: &Arc<Mutex<SyncStateManager>>,
     ids: &[String],
-) -> bool {
+    joined: &[String],
+) -> ReopenPull {
     use nodespace_sync::pull::replay::{relationships_by_end, EdgeEnd};
+    let requested = ids;
     let read = |end: EdgeEnd, ids: Vec<String>, types: Option<&'static [&'static str]>| async move {
         relationships_by_end(
             http,
@@ -2593,7 +2631,7 @@ async fn pull_reopened_collections(
                 if !repeats_open_expiry(&e) {
                     warn!(error = %format!("{e:#}"), "membership reconcile: walking a collection opened again failed");
                 }
-                return false;
+                return ReopenPull::Failed;
             }
         };
         frontier = rels
@@ -2602,14 +2640,12 @@ async fn pull_reopened_collections(
             .filter(|id| found.insert(id.clone()))
             .collect();
     }
-    if !frontier.is_empty() {
-        warn!(
-            "membership reconcile: a collection opened again is nested deeper than the walk goes"
-        );
-        return false;
+    let too_deep = !frontier.is_empty();
+    if too_deep {
+        warn!("membership reconcile: a collection opened again is nested deeper than the walk goes — applying what was found");
     }
     let ids: Vec<String> = found.into_iter().collect();
-    let nodes = match replay_nodes_by_ids(
+    let mut nodes = match replay_nodes_by_ids(
         http,
         &config.base_url,
         &config.anon_key,
@@ -2624,9 +2660,44 @@ async fn pull_reopened_collections(
             if !repeats_open_expiry(&e) {
                 warn!(error = %format!("{e:#}"), "membership reconcile: reading a collection opened again failed");
             }
-            return false;
+            return ReopenPull::Failed;
         }
     };
+    // Sub-collections still restricted without the person: their rows stay away.
+    let sub_collections: Vec<String> = nodes
+        .iter()
+        .filter_map(|change| match change {
+            RemoteApply::NodeUpsert { node }
+                if nodespace_sync::node_kinds::is_collection(&node.node_type)
+                    && !requested.contains(&node.id)
+                    && !joined.contains(&node.id) =>
+            {
+                Some(node.id.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    let hidden: HashSet<String> = if sub_collections.is_empty() {
+        HashSet::new()
+    } else {
+        nodespace_sync::pull::membership::fetch_collection_restrictions(
+            http,
+            &config.base_url,
+            &config.anon_key,
+            &config.schema,
+            jwt,
+            &sub_collections,
+        )
+        .await
+        .into_iter()
+        .filter(|(_, restricted)| *restricted)
+        .map(|(id, _)| id)
+        .collect()
+    };
+    nodes.retain(|change| match change {
+        RemoteApply::NodeUpsert { node } => !hidden.contains(&node.id),
+        _ => true,
+    });
     let mut edges = Vec::new();
     for end in [EdgeEnd::In, EdgeEnd::Out] {
         match read(end, ids.clone(), None).await {
@@ -2635,12 +2706,16 @@ async fn pull_reopened_collections(
                 if !repeats_open_expiry(&e) {
                     warn!(error = %format!("{e:#}"), "membership reconcile: reading the edges of a collection opened again failed");
                 }
-                return false;
+                return ReopenPull::Failed;
             }
         }
     }
     let mut seen_edges = HashSet::new();
-    edges.retain(|r| seen_edges.insert(r.id.clone()));
+    edges.retain(|r| {
+        seen_edges.insert(r.id.clone())
+            && !hidden.contains(&r.in_node)
+            && !hidden.contains(&r.out_node)
+    });
 
     let mut all_applied = true;
     let pending_edges = Arc::new(Mutex::new(PendingEdges::default()));
@@ -2676,7 +2751,11 @@ async fn pull_reopened_collections(
     }
     rel_batch.finish();
     reconcile_mentions_chunked(ns, &nodes, APPLY_PAGE_SIZE).await;
-    all_applied
+    match (all_applied, too_deep) {
+        (false, _) => ReopenPull::Failed,
+        (true, true) => ReopenPull::TooDeep,
+        (true, false) => ReopenPull::Complete,
+    }
 }
 
 /// The collections of `known` that are roots on this device: filed under no other
@@ -6791,6 +6870,17 @@ mod tests {
     /// Every request target (path and query) the mock received, in order.
     type RequestLog = Arc<std::sync::Mutex<Vec<String>>>;
 
+    /// A row of `rows` that clamps every edge read by an end to `n` rows, as a server's
+    /// `max-rows` does.
+    fn max_rows(n: u64) -> serde_json::Value {
+        serde_json::json!({ "max_rows": n })
+    }
+
+    /// A row of `rows` that leaves the total out of every edge read by an end.
+    fn no_total() -> serde_json::Value {
+        serde_json::json!({ "no_total": true })
+    }
+
     /// A row of `rows` that makes the mock answer 500 to every edge read by an end
     /// (`in_node` / `out_node`): a cloud failing part-way through a re-open pull.
     fn failing_edge_reads() -> serde_json::Value {
@@ -6874,10 +6964,17 @@ mod tests {
                     };
                     requests.lock().unwrap().push(target.clone());
                     let mut restriction_http = 200;
-                    let fail_by_end = (param("in_node").is_some() || param("out_node").is_some())
+                    let by_end = param("in_node").is_some() || param("out_node").is_some();
+                    let fail_by_end = by_end
                         && rows
                             .iter()
                             .any(|r| r.get("fail_edge_reads_by_end").is_some());
+                    let max_rows = rows
+                        .iter()
+                        .find_map(|r| r.get("max_rows").and_then(|v| v.as_u64()))
+                        .map_or(usize::MAX, |v| v as usize);
+                    let no_total = rows.iter().any(|r| r.get("no_total").is_some());
+                    let mut extra_headers = String::new();
                     let body = match url.path() {
                         "/rest/v1/rpc/collection_restriction" => {
                             let request = head.split("\r\n\r\n").nth(1).unwrap_or("");
@@ -6935,8 +7032,32 @@ mod tests {
                                 })
                                 .cloned()
                                 .collect();
-                            edges.sort_by_key(|r| std::cmp::Reverse(r["sync_seq"].as_i64()));
-                            serde_json::Value::Array(edges).to_string()
+                            if fail_by_end || !by_end {
+                                edges.sort_by_key(|r| std::cmp::Reverse(r["sync_seq"].as_i64()));
+                                serde_json::Value::Array(edges).to_string()
+                            } else {
+                                // A read by an end pages like PostgREST: in `id` order, from
+                                // `offset`, at most `limit` rows and never more than the
+                                // server's `max-rows`, with the total in `Content-Range`.
+                                edges.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+                                let total = edges.len();
+                                let offset: usize =
+                                    param("offset").and_then(|v| v.parse().ok()).unwrap_or(0);
+                                let limit: usize = param("limit")
+                                    .and_then(|v| v.parse().ok())
+                                    .unwrap_or(usize::MAX)
+                                    .min(max_rows);
+                                let page: Vec<serde_json::Value> =
+                                    edges.into_iter().skip(offset).take(limit).collect();
+                                if !no_total {
+                                    extra_headers = format!(
+                                        "Content-Range: {}-{}/{total}\r\n",
+                                        offset,
+                                        (offset + page.len()).saturating_sub(1)
+                                    );
+                                }
+                                serde_json::Value::Array(page).to_string()
+                            }
                         }
                         "/rest/v1/nodes" => match (param("node_type"), param("id")) {
                             (Some(_), Some(_)) if probe_http != 200 => "[]".to_string(),
@@ -6980,7 +7101,7 @@ mod tests {
                         restriction_http
                     };
                     let resp = format!(
-                        "HTTP/1.1 {code} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        "HTTP/1.1 {code} X\r\nContent-Type: application/json\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
                     );
                     let _ = sock.write_all(resp.as_bytes()).await;
@@ -8819,6 +8940,188 @@ mod tests {
 
         reconcile_against(reopen(reopened_rows()).await, &ns, &st).await;
         assert_collection_one_back(&ns).await;
+        assert!(st.lock().await.restricted_away_collections().is_empty());
+    }
+
+    /// A cloud that opened collection 1 again, answering edge reads as `rows` (plus the
+    /// mock's knobs), logging requests in `requests`.
+    async fn reopen_cloud_with(
+        rows: Vec<serde_json::Value>,
+        restriction: Restriction,
+        requests: RequestLog,
+    ) -> String {
+        spawn_membership_cloud_logged(
+            "active",
+            200,
+            restriction,
+            Arc::default(),
+            requests,
+            typed(&[1, 2]),
+            colls(&[2]),
+            vec![],
+            rows,
+        )
+        .await
+    }
+
+    fn open_one() -> Restriction {
+        Restriction::Rows(vec![(coll(1), false)])
+    }
+
+    /// The server clamps every edge read to one row: the re-open pull reads every page
+    /// and everything still arrives.
+    #[tokio::test]
+    async fn a_reopen_pull_reads_every_page_of_a_clamped_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, st) = restricted_away(dir.path()).await;
+        let mut rows = reopened_rows();
+        rows.push(max_rows(1));
+
+        reconcile_against(
+            reopen_cloud_with(rows, open_one(), Arc::default()).await,
+            &ns,
+            &st,
+        )
+        .await;
+
+        assert_collection_one_back(&ns).await;
+        assert!(st.lock().await.restricted_away_collections().is_empty());
+    }
+
+    /// An edge read whose answer carries no total cannot be told from a cut-short one: the
+    /// collection stays on record.
+    #[tokio::test]
+    async fn a_reopen_pull_without_a_total_keeps_the_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, st) = restricted_away(dir.path()).await;
+        let mut rows = reopened_rows();
+        rows.push(no_total());
+
+        reconcile_against(
+            reopen_cloud_with(rows, open_one(), Arc::default()).await,
+            &ns,
+            &st,
+        )
+        .await;
+
+        assert_eq!(st.lock().await.restricted_away_collections(), colls(&[1]));
+    }
+
+    /// A row of the re-opened collection that does not apply keeps it on record.
+    #[tokio::test]
+    async fn a_reopen_pull_with_a_row_that_does_not_apply_keeps_the_record() {
+        use super::super::apply::FAIL_NODE_CREATES;
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, st) = restricted_away(dir.path()).await;
+        FAIL_NODE_CREATES.with(|f| {
+            *f.borrow_mut() = Some((member_note(0, 1), || {
+                NodeServiceError::QueryFailed("the store is busy".into())
+            }))
+        });
+
+        reconcile_against(
+            reopen_cloud_with(reopened_rows(), open_one(), Arc::default()).await,
+            &ns,
+            &st,
+        )
+        .await;
+        FAIL_NODE_CREATES.with(|f| *f.borrow_mut() = None);
+
+        assert_eq!(st.lock().await.restricted_away_collections(), colls(&[1]));
+    }
+
+    fn deep_note(i: usize) -> String {
+        format!("00000000-0000-4000-8000-00000006{i:04x}")
+    }
+
+    /// A subtree deeper than the walk goes: what was found is applied, the collection
+    /// stays on record, and the next reconnect does not walk it again.
+    #[tokio::test]
+    async fn a_reopened_collection_deeper_than_the_walk_is_kept_on_record_and_waits() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, st) = restricted_away(dir.path()).await;
+        let depth = REOPEN_WALK_DEPTH + 2;
+        let mut rows = vec![cloud_node(coll(1), "collection", 10)];
+        for i in 0..depth {
+            rows.push(cloud_node(deep_note(i), "text", 100 + i as i64));
+            let (from, ty) = if i == 0 {
+                (coll(1), "member_of")
+            } else {
+                (deep_note(i - 1), "has_child")
+            };
+            rows.push(serde_json::json!({
+                "id": format!("00000000-0000-4000-8000-00000007{i:04x}"), "in_node": from,
+                "out_node": deep_note(i), "relationship_type": ty, "properties": {},
+                "sync_seq": 1000 + i as i64
+            }));
+        }
+        let requests: RequestLog = Arc::default();
+
+        reconcile_against(
+            reopen_cloud_with(rows.clone(), open_one(), requests.clone()).await,
+            &ns,
+            &st,
+        )
+        .await;
+
+        assert!(
+            ns.get_node(&deep_note(0)).await.unwrap().is_some(),
+            "found: applied"
+        );
+        assert_eq!(st.lock().await.restricted_away_collections(), colls(&[1]));
+        let walks = |r: &RequestLog| {
+            r.lock()
+                .unwrap()
+                .iter()
+                .filter(|t| t.contains("in_node="))
+                .count()
+        };
+        assert!(walks(&requests) >= REOPEN_WALK_DEPTH);
+
+        let again: RequestLog = Arc::default();
+        reconcile_against(
+            reopen_cloud_with(rows, open_one(), again.clone()).await,
+            &ns,
+            &st,
+        )
+        .await;
+        assert_eq!(walks(&again), 0, "not walked again before the wait is over");
+        assert_eq!(st.lock().await.restricted_away_collections(), colls(&[1]));
+    }
+
+    /// The re-opened collection holds a document also filed into a collection the person
+    /// is not in (its row is hidden; the edge into the open collection reads), and a
+    /// sub-collection still restricted without the person. Neither stops the pull: the
+    /// edge to the hidden document waits for it, the sub-collection's row is left out, and
+    /// the collection leaves the record.
+    #[tokio::test]
+    async fn a_reopen_with_a_hidden_document_and_a_restricted_sub_collection_completes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, st) = restricted_away(dir.path()).await;
+        let hidden_doc = member_note(0, 0x20);
+        let mut rows = reopened_rows();
+        rows.push(cloud_edge(4, "member_of", coll(1), hidden_doc.clone(), 23));
+        rows.push(cloud_node(coll(4), "collection", 13));
+        rows.push(cloud_edge(5, "member_of", coll(1), coll(4), 24));
+
+        reconcile_against(
+            reopen_cloud_with(
+                rows,
+                Restriction::Rows(vec![(coll(1), false), (coll(4), true)]),
+                Arc::default(),
+            )
+            .await,
+            &ns,
+            &st,
+        )
+        .await;
+
+        assert_collection_one_back(&ns).await;
+        assert!(ns.get_node(&hidden_doc).await.unwrap().is_none());
+        assert!(
+            ns.get_node(&coll(4)).await.unwrap().is_none(),
+            "the still-restricted sub-collection is left out"
+        );
         assert!(st.lock().await.restricted_away_collections().is_empty());
     }
 

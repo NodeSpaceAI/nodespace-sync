@@ -559,6 +559,13 @@ pub enum EdgeEnd {
 /// `types` when given, RLS-gated as the acting user: an edge the person may not read
 /// (one end hidden by a restriction) returns no row. No cursor and no `sync_seq` filter:
 /// it reads what the workspace holds now, in chunks of the by-id read's size.
+///
+/// A chunk of ids can match any number of edges, and the server clamps a response to its
+/// configured `max-rows` whatever that is, so a short page proves nothing. Each chunk is
+/// read in pages in a stable order, every page asks for the exact total (`Prefer:
+/// count=exact`, answered in `Content-Range`), and the read goes on until the rows
+/// collected reach it. An answer with no total, or a page that returns nothing before the
+/// total is reached, is an error: a cut-short answer must never pass for a complete one.
 #[allow(clippy::too_many_arguments)]
 pub async fn relationships_by_end(
     http: &reqwest::Client,
@@ -570,6 +577,8 @@ pub async fn relationships_by_end(
     ids: &[String],
     types: Option<&[&str]>,
 ) -> Result<Vec<crate::pull::supabase::SupabaseRelationship>> {
+    /// Rows asked for per page; the server may answer fewer.
+    const PAGE: usize = 500;
     let url = format!("{}/rest/v1/relationships", base_url.trim_end_matches('/'));
     let column = match end {
         EdgeEnd::In => "in_node",
@@ -580,51 +589,77 @@ pub async fn relationships_by_end(
         if chunk.is_empty() {
             continue;
         }
-        let mut query = vec![
-            (
-                column.to_string(),
-                crate::postgrest_filter::in_filter(chunk),
-            ),
-            ("select".to_string(), REL_SELECT.to_string()),
-        ];
-        if let Some(types) = types {
-            let types: Vec<String> = types.iter().map(|t| t.to_string()).collect();
-            query.push((
-                "relationship_type".to_string(),
-                crate::postgrest_filter::in_filter(&types),
-            ));
-        }
-        let resp = http
-            .get(&url)
-            .query(&query)
-            .header("apikey", anon_key)
-            .header("Authorization", format!("Bearer {jwt}"))
-            .header("Accept-Profile", schema)
-            .send()
-            .await
-            .context("GET relationships by end")?;
-        let status = resp.status().as_u16();
-        let headers = resp.headers().clone();
-        let body = resp
-            .text()
-            .await
-            .context("read relationships-by-end body")?;
-        if !(200..300).contains(&status) {
-            return Err(http_error(
-                "PostgREST relationships by end failed",
-                status,
-                &headers,
+        let mut offset = 0usize;
+        loop {
+            let mut query = vec![
+                (
+                    column.to_string(),
+                    crate::postgrest_filter::in_filter(chunk),
+                ),
+                ("select".to_string(), REL_SELECT.to_string()),
+                // A stable order, or a page boundary could repeat or skip a row.
+                ("order".to_string(), "id.asc".to_string()),
+                ("limit".to_string(), PAGE.to_string()),
+                ("offset".to_string(), offset.to_string()),
+            ];
+            if let Some(types) = types {
+                let types: Vec<String> = types.iter().map(|t| t.to_string()).collect();
+                query.push((
+                    "relationship_type".to_string(),
+                    crate::postgrest_filter::in_filter(&types),
+                ));
+            }
+            let resp = http
+                .get(&url)
+                .query(&query)
+                .header("apikey", anon_key)
+                .header("Authorization", format!("Bearer {jwt}"))
+                .header("Accept-Profile", schema)
+                .header("Prefer", "count=exact")
+                .send()
+                .await
+                .context("GET relationships by end")?;
+            let status = resp.status().as_u16();
+            let headers = resp.headers().clone();
+            let total = headers
+                .get("content-range")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.rsplit_once('/'))
+                .and_then(|(_, total)| total.trim().parse::<usize>().ok());
+            let body = resp
+                .text()
+                .await
+                .context("read relationships-by-end body")?;
+            if !(200..300).contains(&status) {
+                return Err(http_error(
+                    "PostgREST relationships by end failed",
+                    status,
+                    &headers,
+                    &body,
+                ));
+            }
+            let batch: Vec<crate::pull::supabase::SupabaseRelationship> = decode_batch(
                 &body,
-            ));
+                &format!(
+                    "decode relationships by {column} ({} ids asked for)",
+                    chunk.len()
+                ),
+            )?;
+            let Some(total) = total else {
+                bail!("relationships by {column}: the answer carries no total, so it cannot be told from a cut-short one");
+            };
+            let got = batch.len();
+            rels.extend(batch);
+            offset += got;
+            if offset >= total {
+                break;
+            }
+            if got == 0 {
+                bail!(
+                    "relationships by {column}: a page came back empty at {offset} of {total} rows"
+                );
+            }
         }
-        let batch: Vec<crate::pull::supabase::SupabaseRelationship> = decode_batch(
-            &body,
-            &format!(
-                "decode relationships by {column} ({} ids asked for)",
-                chunk.len()
-            ),
-        )?;
-        rels.extend(batch);
     }
     Ok(rels)
 }

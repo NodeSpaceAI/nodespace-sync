@@ -588,6 +588,10 @@ pub struct SyncStateManager {
     /// The membership reconcile's accessibility probe failed on its last run (a failure
     /// streak is open). In-memory only; see [`Self::note_collection_probe`].
     collection_probe_failing: bool,
+    /// Collections opened again whose pull could not be finished (a subtree deeper than
+    /// the walk goes), with the time before which they are not walked again. In memory
+    /// only: a restart tries once more.
+    reopen_deferred: HashMap<String, std::time::Instant>,
     /// Serialises "write a node's content, then record its sync point" between the
     /// pull apply and a forced replace-with-cloud: see [`Self::apply_gate`].
     /// In-memory only.
@@ -775,6 +779,7 @@ impl SyncStateManager {
             pushed_ids,
             pushed_clear_pending: false,
             collection_probe_failing: false,
+            reopen_deferred: HashMap::new(),
             apply_gate: Arc::new(tokio::sync::Mutex::new(())),
             parked: std::collections::BTreeMap::new(),
             parked_sizes: std::collections::BTreeMap::new(),
@@ -2326,6 +2331,26 @@ impl SyncStateManager {
     }
 
     /// Whether the last accessibility probe failed (a failure streak is open).
+    /// Do not walk these collections opened again before `until`.
+    pub fn defer_reopen(&mut self, ids: &[String], until: std::time::Instant) {
+        for id in ids {
+            self.reopen_deferred.insert(id.clone(), until);
+        }
+    }
+
+    /// May the collection opened again be walked at `now`? A deferral that has run out
+    /// is forgotten.
+    pub fn reopen_due(&mut self, id: &str, now: std::time::Instant) -> bool {
+        match self.reopen_deferred.get(id) {
+            Some(until) if *until > now => false,
+            Some(_) => {
+                self.reopen_deferred.remove(id);
+                true
+            }
+            None => true,
+        }
+    }
+
     pub fn collection_probe_failing(&self) -> bool {
         self.collection_probe_failing
     }
