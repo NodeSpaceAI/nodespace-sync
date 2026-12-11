@@ -191,6 +191,11 @@ singleton never leave the device. An edge is readable when both ends are readabl
   reply under its comment, and gives the row the sync marks of a pulled row. A comment on a node this device cannot read never
   gets its link and stays held, unshown. An edit or delete is an ordinary node update or delete; core deletes a node's comments
   with it. Comments and links refused by an earlier build apply when the parked rows are retried at the next start.
+  A comment or reply applies only with its author: the workspace stamps `created_by_person` / `modified_by_person` on every
+  node row from the writer's sign-in (the pull selects them, a push never sends them). The comment, the reply (core's
+  `create_replicated_reply`) and an edit (`record_replicated_origin`) carry them as `created_by` / `modified_by` with the times
+  the row was written. A row with no author is parked with a listed reason until it arrives again with one (the owner's
+  backfill of the comments written before the workspace recorded authors).
 
 ### Which local database a bind uses
 

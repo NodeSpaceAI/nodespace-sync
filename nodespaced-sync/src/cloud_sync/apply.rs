@@ -3190,7 +3190,32 @@ pub async fn apply_change(
             let core = node.to_core_node();
             // A comment or a reply not on this device yet is created only with the link that
             // places it: it lands with that link, or is held until it arrives.
-            let new_thread = match thread_kind(ns, &core.node_type).await {
+            let thread = thread_kind(ns, &core.node_type).await;
+            // A comment or reply is applied only with its author: one the workspace has not
+            // recorded an author for is set aside, listed, until the workspace does.
+            let authors = match thread {
+                Some(kind) => match thread_authors(&node) {
+                    Some(authors) => Some(authors),
+                    None => {
+                        if park_refused_row(
+                            ns,
+                            order_cache,
+                            &node,
+                            held_for_author_reason(kind),
+                            String::new(),
+                        )
+                        .await
+                        {
+                            warn!(node_id = %core.id, "apply: a comment or reply without its author is set aside");
+                            return Ok(Applied::parked_row());
+                        }
+                        error!(node_id = %core.id, "apply: a comment or reply without its author could not be set aside");
+                        return Err(());
+                    }
+                },
+                None => None,
+            };
+            let new_thread = match thread {
                 Some(kind) => match read_local(ns, &core.id).await {
                     Ok(None) => Some(kind),
                     Ok(Some(_)) => None,
@@ -3206,7 +3231,17 @@ pub async fn apply_change(
                 .await
                 .remove(&core.id);
             let upsert = match new_thread {
-                Some(kind) => match land_new_thread_row(ns, pending_edges, &core, kind).await {
+                Some(kind) => match land_new_thread_row(
+                    ns,
+                    pending_edges,
+                    &core,
+                    kind,
+                    authors
+                        .clone()
+                        .expect("a comment or reply row has its authors here"),
+                )
+                .await
+                {
                     ThreadLanding::Landed(landed) => Ok(UpsertApplied::Written(landed)),
                     ThreadLanding::Failed(e) => Err(e),
                     ThreadLanding::Hold => {
@@ -3226,7 +3261,17 @@ pub async fn apply_change(
                         return Err(());
                     }
                 },
-                None => apply_node_upsert(ns, &core.id, &core, core.version, base.as_ref()).await,
+                None => {
+                    let upsert =
+                        apply_node_upsert(ns, &core.id, &core, core.version, base.as_ref()).await;
+                    // A comment or reply already here takes the authors and times the workspace
+                    // holds for it: an edit's modifier, and the author of one this device
+                    // wrote and receives back.
+                    if let (Ok(_), Some(authors)) = (&upsert, authors) {
+                        record_thread_origin(ns, &core, authors).await;
+                    }
+                    upsert
+                }
             };
             match upsert {
                 Ok(UpsertApplied::Written(landed)) => {
@@ -4745,6 +4790,12 @@ async fn own_device_id(order_cache: &OrderCache) -> Option<String> {
 // created with its link through core's `create_replicated_comment`, and a reply is created
 // under its comment. A comment on a node this device cannot read never gets its link (the
 // workspace sends an edge only when both ends are readable), so it stays held, unshown.
+//
+// A comment or reply is applied only with its author: the person nodes the workspace stamps
+// on the row from the writer's sign-in (`created_by_person`, `modified_by_person`). It lands
+// with them and with the times it was written, so comments order by when they were written;
+// an edit records its modifier. A row the workspace has no author for (one written before
+// it recorded them) is set aside and listed until the row arrives again with one.
 // ---------------------------------------------------------------------------
 
 /// A row of the comment family: a comment (a root on a node through `comment_on`) or a reply
@@ -4782,6 +4833,51 @@ fn held_for_link_reason(kind: ThreadKind) -> String {
         ThreadKind::Reply => "the comment it replies to",
     };
     format!("{}{link}", nodespace_sync::state::HELD_FOR_LINK_PREFIX)
+}
+
+/// The reason a comment or reply row is set aside with while the workspace has recorded no
+/// author for it. Unlike a row held for its link, it is listed: the owner fills the authors
+/// of the comments written before the workspace recorded them, and the row then arrives
+/// again with its author.
+fn held_for_author_reason(kind: ThreadKind) -> String {
+    let what = match kind {
+        ThreadKind::Comment => "a comment",
+        ThreadKind::Reply => "a reply",
+    };
+    format!("{what} is applied only with its author, and the workspace has not recorded one")
+}
+
+/// The authors the workspace recorded for a comment or reply row: none without a creator. A
+/// row with a creator and no last modifier was last changed by its creator.
+fn thread_authors(
+    node: &nodespace_sync::pull::supabase::SupabaseNode,
+) -> Option<nodespace_core::services::ReplicatedAuthors> {
+    let created_by = node.created_by_person.clone().filter(|p| !p.is_empty())?;
+    let modified_by = node
+        .modified_by_person
+        .clone()
+        .filter(|p| !p.is_empty())
+        .unwrap_or_else(|| created_by.clone());
+    Some(nodespace_core::services::ReplicatedAuthors {
+        created_by,
+        modified_by,
+    })
+}
+
+/// Give the comment or reply `node`, already on this device, the authors and times the
+/// workspace holds for it. Writes no version and no event; a failure (an author not on this
+/// device yet) leaves the ones it had and is logged.
+async fn record_thread_origin(
+    ns: &Arc<NodeService>,
+    node: &nodespace_core::Node,
+    authors: nodespace_core::services::ReplicatedAuthors,
+) {
+    if let Err(e) = ns
+        .record_replicated_origin(&node.id, authors, node.created_at, node.modified_at)
+        .await
+    {
+        warn!(node_id = %node.id, error = %e, "apply: the authors of a comment or reply could not be recorded");
+    }
 }
 
 /// The `comment_on` link of `comment_id` waiting in the buffer: `(target, properties)`. A link
@@ -4831,23 +4927,17 @@ async fn set_aside_thread_row(
     (!node.is_deleted && thread_kind(ns, &node.node_type).await == Some(kind)).then_some(node)
 }
 
-/// Create the reply `node` under the comment `parent`, as it came from the workspace. The
+/// Create the reply `node` under the comment `parent`, as it came from the workspace, with its
+/// authors and the times it was written. The
 /// sibling order its parent link carries is applied by the caller (`apply_has_child`).
 async fn create_reply_under(
     ns: &Arc<NodeService>,
     node: &nodespace_core::Node,
     parent: &str,
+    authors: nodespace_core::services::ReplicatedAuthors,
 ) -> Result<i64, NodeServiceError> {
     let id = ns
-        .create_node_with_parent(nodespace_core::services::CreateNodeParams {
-            id: Some(node.id.clone()),
-            node_type: node.node_type.clone(),
-            content: node.content.clone(),
-            parent_id: Some(parent.to_string()),
-            position: nodespace_core::services::InsertPositionOwned::End,
-            properties: node.properties.clone(),
-            lifecycle_status: Some(node.lifecycle_status.clone()),
-        })
+        .create_replicated_reply(node.clone(), parent, authors)
         .await?;
     Ok(ns
         .get_node(&id)
@@ -4890,6 +4980,7 @@ async fn land_new_thread_row(
     pending_edges: &Arc<Mutex<PendingEdges>>,
     node: &nodespace_core::Node,
     kind: ThreadKind,
+    authors: nodespace_core::services::ReplicatedAuthors,
 ) -> ThreadLanding {
     match kind {
         ThreadKind::Comment => {
@@ -4899,7 +4990,7 @@ async fn land_new_thread_row(
             };
             let link = nodespace_sync::typed_edges::wire_properties(&properties);
             match ns
-                .create_replicated_comment(node.clone(), &target, link)
+                .create_replicated_comment(node.clone(), &target, link, authors)
                 .await
             {
                 // The link, still in the buffer, is recorded as held when the landing drains
@@ -4913,7 +5004,7 @@ async fn land_new_thread_row(
             let Some(parent) = received_reply_parent(pending_edges, &node.id).await else {
                 return ThreadLanding::Hold;
             };
-            match create_reply_under(ns, node, &parent).await {
+            match create_reply_under(ns, node, &parent, authors).await {
                 Ok(landed) => ThreadLanding::Landed(landed),
                 Err(e) if is_node_not_found_error(&e) => ThreadLanding::Hold,
                 Err(e) => ThreadLanding::Failed(e),
@@ -4991,8 +5082,13 @@ async fn apply_comment_link(
             else {
                 return TypedApply::Waiting;
             };
+            // A comment set aside without its author waits, its link with it, for the row
+            // that carries one.
+            let Some(authors) = thread_authors(&row) else {
+                return TypedApply::Waiting;
+            };
             match ns
-                .create_replicated_comment(row.to_core_node(), target, properties.clone())
+                .create_replicated_comment(row.to_core_node(), target, properties.clone(), authors)
                 .await
             {
                 Ok(_) => {
@@ -5025,7 +5121,10 @@ async fn land_held_reply(
     let Some(row) = set_aside_thread_row(ns, order_cache, child, ThreadKind::Reply).await else {
         return Ok(());
     };
-    let landed = create_reply_under(ns, &row.to_core_node(), parent).await?;
+    let Some(authors) = thread_authors(&row) else {
+        return Ok(());
+    };
+    let landed = create_reply_under(ns, &row.to_core_node(), parent, authors).await?;
     settle_landed_held_row(ns, order_cache, &row, landed).await;
     info!(reply = %child, "apply: a reply held for its comment applied under it");
     Ok(())
@@ -12578,18 +12677,46 @@ mod tests {
     const PAGE: &str = "00000000-0000-4000-8000-000000c0c001";
     const COMMENT: &str = "00000000-0000-4000-8000-000000c0c002";
     const REPLY: &str = "00000000-0000-4000-8000-000000c0c003";
+    /// The person who wrote the comments, and one who edits them.
+    const AUTHOR: &str = "00000000-0000-4000-8000-000000c0c009";
+    const EDITOR: &str = "00000000-0000-4000-8000-000000c0c00a";
 
-    /// A comment or reply row as the workspace sends it.
+    /// A comment or reply row as the workspace sends it, written by [`AUTHOR`].
     fn thread_row(id: &str, node_type: &str, content: &str, version: i64) -> RemoteApply {
+        thread_row_by(id, node_type, content, version, Some(AUTHOR), Some(AUTHOR))
+    }
+
+    /// A comment or reply row with the authors the workspace recorded for it (none for a row
+    /// written before it recorded them), written on 2 January 2026.
+    fn thread_row_by(
+        id: &str,
+        node_type: &str,
+        content: &str,
+        version: i64,
+        created_by: Option<&str>,
+        modified_by: Option<&str>,
+    ) -> RemoteApply {
         RemoteApply::NodeUpsert {
             node: Box::new(
                 serde_json::from_value(serde_json::json!({
                     "id": id, "node_type": node_type, "properties": {},
                     "content": content, "version": version, "sync_seq": 40 + version,
+                    "created_at": "2026-01-02T09:30:00Z", "modified_at": "2026-01-03T09:30:00Z",
+                    "created_by_person": created_by, "modified_by_person": modified_by,
                 }))
                 .unwrap(),
             ),
         }
+    }
+
+    /// The ids `id` reaches by `relationship` here.
+    async fn related(ns: &Arc<NodeService>, id: &str, relationship: &str) -> Vec<String> {
+        ns.get_related_nodes(id, relationship, "out")
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|n| n.id)
+            .collect()
     }
 
     fn comment_on(target: &str, link: serde_json::Value) -> RemoteApply {
@@ -12611,7 +12738,7 @@ mod tests {
         }
     }
 
-    /// A device with the page the comments are on.
+    /// A device with the page the comments are on and the two people who write them.
     async fn comment_env() -> (
         Arc<NodeService>,
         Arc<Mutex<PendingEdges>>,
@@ -12629,6 +12756,17 @@ mod tests {
             ))
             .await
             .unwrap();
+        for person in [AUTHOR, EDITOR] {
+            env.0
+                .create_node(Node::new_with_id(
+                    person.into(),
+                    "person".into(),
+                    String::new(),
+                    serde_json::json!({}),
+                ))
+                .await
+                .unwrap();
+        }
         env
     }
 
@@ -12898,6 +13036,137 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(comments_on_page(&ns).await.len(), 1);
+    }
+
+    /// A comment and its reply land with the authors and the times the workspace recorded,
+    /// and an edit from another device records its modifier.
+    #[tokio::test]
+    async fn a_comment_and_its_reply_land_with_their_authors_and_an_edit_records_its_modifier() {
+        let (ns, pe, _state, oc, _dir) = comment_env().await;
+        for change in [
+            thread_row(COMMENT, "comment", "Looks right", 1),
+            comment_on(PAGE, serde_json::json!({})),
+            thread_row_by(
+                REPLY,
+                "comment-reply",
+                "Agreed",
+                1,
+                Some(EDITOR),
+                Some(AUTHOR),
+            ),
+            reply_link(),
+        ] {
+            apply_change(&ns, &pe, &oc, change).await.unwrap();
+        }
+        assert_eq!(related(&ns, COMMENT, "created_by").await, vec![AUTHOR]);
+        assert_eq!(related(&ns, COMMENT, "modified_by").await, vec![AUTHOR]);
+        assert_eq!(related(&ns, REPLY, "created_by").await, vec![EDITOR]);
+        assert_eq!(related(&ns, REPLY, "modified_by").await, vec![AUTHOR]);
+        let thread = &ns.get_comments(PAGE).await.unwrap()[0];
+        assert_eq!(thread.authors[COMMENT].id, AUTHOR);
+        assert_eq!(thread.authors[REPLY].id, EDITOR);
+        let comment = ns.get_node(COMMENT).await.unwrap().unwrap();
+        assert_eq!(
+            comment.created_at.to_rfc3339(),
+            "2026-01-02T09:30:00+00:00",
+            "the comment keeps the time it was written"
+        );
+
+        // The editor changes the comment on another device.
+        apply_change(
+            &ns,
+            &pe,
+            &oc,
+            thread_row_by(
+                COMMENT,
+                "comment",
+                "Looks right to me",
+                2,
+                Some(AUTHOR),
+                Some(EDITOR),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(comments_on_page(&ns).await[0].1, "Looks right to me");
+        assert_eq!(related(&ns, COMMENT, "created_by").await, vec![AUTHOR]);
+        assert_eq!(related(&ns, COMMENT, "modified_by").await, vec![EDITOR]);
+    }
+
+    /// A comment the workspace has no author for is set aside and listed, not applied, and
+    /// its link waits with it; when the row arrives again with its author (the owner filled
+    /// it), the comment lands with its link and the entry is released.
+    #[tokio::test]
+    async fn a_comment_without_its_author_is_set_aside_listed_and_lands_once_it_has_one() {
+        let (ns, pe, state, oc, _dir) = comment_env().await;
+        let set_aside = apply_change(
+            &ns,
+            &pe,
+            &oc,
+            thread_row_by(COMMENT, "comment", "Looks right", 1, None, None),
+        )
+        .await
+        .unwrap();
+        assert!(set_aside.parked);
+        let entry = state.lock().await.parked_row(COMMENT).expect("set aside");
+        assert!(
+            entry.reason.contains("only with its author"),
+            "{}",
+            entry.reason
+        );
+        assert!(
+            state.lock().await.parked_fields_summary().is_some(),
+            "listed in the sync settings, unlike a comment held for its link"
+        );
+        apply_change(&ns, &pe, &oc, comment_on(PAGE, serde_json::json!({})))
+            .await
+            .unwrap();
+        assert!(
+            comments_on_page(&ns).await.is_empty(),
+            "not applied without its author"
+        );
+
+        // A reply without its author is set aside too, and its parent link waits.
+        apply_change(
+            &ns,
+            &pe,
+            &oc,
+            thread_row_by(REPLY, "comment-reply", "Agreed", 1, None, None),
+        )
+        .await
+        .unwrap();
+        assert!(state.lock().await.parked_row(REPLY).is_some());
+
+        // The backfill: the same rows again, with their author.
+        apply_change(
+            &ns,
+            &pe,
+            &oc,
+            thread_row(COMMENT, "comment", "Looks right", 1),
+        )
+        .await
+        .unwrap();
+        apply_change(
+            &ns,
+            &pe,
+            &oc,
+            thread_row(REPLY, "comment-reply", "Agreed", 1),
+        )
+        .await
+        .unwrap();
+        apply_change(&ns, &pe, &oc, reply_link()).await.unwrap();
+        assert_eq!(
+            comments_on_page(&ns).await,
+            vec![(
+                COMMENT.to_string(),
+                "Looks right".to_string(),
+                vec!["Agreed".to_string()]
+            )]
+        );
+        assert_eq!(related(&ns, COMMENT, "created_by").await, vec![AUTHOR]);
+        assert_eq!(related(&ns, REPLY, "created_by").await, vec![AUTHOR]);
+        let st = state.lock().await;
+        assert!(st.parked_row(COMMENT).is_none() && st.parked_row(REPLY).is_none());
     }
 
     /// Every kind of edge a task can hold applies from the workspace's row, with the

@@ -79,7 +79,7 @@ pub fn cloud_retry_after(err: &anyhow::Error) -> Option<std::time::Duration> {
 /// absent: it is local-only and not a cloud `nodes` column (a `select=title` would
 /// 400). Keep this in lockstep with the `nodes` table columns and `SupabaseNode`.
 pub const NODE_SELECT: &str =
-    "id,node_type,content,properties,lifecycle_status,version,created_at,modified_at,sync_seq,is_deleted";
+    "id,node_type,content,properties,lifecycle_status,version,created_at,modified_at,sync_seq,is_deleted,created_by_person,modified_by_person";
 
 /// Explicit column projection for the relationship replay — only the columns
 /// [`crate::pull::supabase::SupabaseRelationship`] deserializes. `select=*` also
