@@ -1533,6 +1533,7 @@ mod tests {
         // launchd's KeepAlive{SuccessfulExit:false} must not respawn a daemon that refused a database.
         let (tx, rx) = std::sync::mpsc::channel();
         let mismatch = nodespace_core::db::schema::SchemaMismatch {
+            level: None,
             missing_tables: vec!["x".into()],
             unexpected_tables: vec![],
             tables: vec![],

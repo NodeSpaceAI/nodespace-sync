@@ -239,6 +239,7 @@ mod tests {
     #[test]
     fn a_refused_database_still_stops_cleanly() {
         let mismatch = SchemaMismatch {
+            level: None,
             missing_tables: vec!["x".into()],
             unexpected_tables: vec![],
             tables: vec![],
