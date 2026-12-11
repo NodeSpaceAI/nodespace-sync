@@ -184,6 +184,13 @@ singleton never leave the device. An edge is readable when both ends are readabl
   evicts the replaced value through the Sync-tagged service, so nothing is pushed back, and the evicted edge's record is
   forgotten so the reconcile does not read it as removed here. Competing sources for a reverse-one relationship are those of the
   same node type (a project and a person both declare `tasks`).
+- **Comments** (`apply.rs`, the comments section): core creates a comment only together with its `comment_on` link and a reply
+  only under its comment, while the comment row and its link arrive in separate pulls, in either order. Whichever arrives first
+  waits: a comment or reply row is parked with `HELD_FOR_LINK_PREFIX` (not shown in the status text), a link waits in the
+  pending-edge buffer. The second half creates the comment with its link through core's `create_replicated_comment`, or the
+  reply under its comment, and gives the row the sync marks of a pulled row. A comment on a node this device cannot read never
+  gets its link and stays held, unshown. An edit or delete is an ordinary node update or delete; core deletes a node's comments
+  with it. Comments and links refused by an earlier build apply when the parked rows are retried at the next start.
 
 ### Which local database a bind uses
 

@@ -14,22 +14,22 @@ path = "src/main.rs"
 [dependencies]
 # Pull in core types directly, and the daemon crate for its gRPC
 # `NodeServiceImpl` so we don't duplicate the tonic ↔ core adapter.
-nodespace-core = { git = "https://github.com/NodeSpaceAI/nodespace-core.git", rev = "d7c5f1785e091050616b5334f0f2444b7aca8ac0" }
-nodespace-daemon = { git = "https://github.com/NodeSpaceAI/nodespace-core.git", rev = "d7c5f1785e091050616b5334f0f2444b7aca8ac0" }
+nodespace-core = { git = "https://github.com/NodeSpaceAI/nodespace-core.git", rev = "e1009c6a3752d4955f2973a70ed9ae9ea96693b1" }
+nodespace-daemon = { git = "https://github.com/NodeSpaceAI/nodespace-core.git", rev = "e1009c6a3752d4955f2973a70ed9ae9ea96693b1" }
 # Agent crate: PtySessionManager + GraphContextAssembler for the
 # AgentSessionService the Sync daemon must register, mirroring the community daemon.
-nodespace-agent = { git = "https://github.com/NodeSpaceAI/nodespace-core.git", rev = "d7c5f1785e091050616b5334f0f2444b7aca8ac0" }
+nodespace-agent = { git = "https://github.com/NodeSpaceAI/nodespace-core.git", rev = "e1009c6a3752d4955f2973a70ed9ae9ea96693b1" }
 # NLP engine for embedding generation: the Sync daemon loads the model and
 # runs the EmbeddingProcessor, same as the community daemon. Pinned to the same
 # core rev so the embedding-service types line up.
-nodespace-nlp-engine = { git = "https://github.com/NodeSpaceAI/nodespace-core.git", rev = "d7c5f1785e091050616b5334f0f2444b7aca8ac0" }
+nodespace-nlp-engine = { git = "https://github.com/NodeSpaceAI/nodespace-core.git", rev = "e1009c6a3752d4955f2973a70ed9ae9ea96693b1" }
 
 # In-process sync orchestrator + auth primitives.
 nodespace-sync = { path = ".." }
 
 # The shared daemon endpoint names (socket, lock, pid, marker): the same module core's
 # app dials from, so the daemon and the app cannot disagree. Same core revision.
-nodespace-proto = { git = "https://github.com/NodeSpaceAI/nodespace-core.git", rev = "d7c5f1785e091050616b5334f0f2444b7aca8ac0" }
+nodespace-proto = { git = "https://github.com/NodeSpaceAI/nodespace-core.git", rev = "e1009c6a3752d4955f2973a70ed9ae9ea96693b1" }
 
 # gRPC + async.
 tonic = "0.12"

@@ -3188,11 +3188,47 @@ pub async fn apply_change(
                 return Err(());
             }
             let core = node.to_core_node();
+            // A comment or a reply not on this device yet is created only with the link that
+            // places it: it lands with that link, or is held until it arrives.
+            let new_thread = match thread_kind(ns, &core.node_type).await {
+                Some(kind) => match read_local(ns, &core.id).await {
+                    Ok(None) => Some(kind),
+                    Ok(Some(_)) => None,
+                    Err(e) => {
+                        error!(node_id = %core.id, error = %e, "apply: the local node could not be read");
+                        return Err(());
+                    }
+                },
+                None => None,
+            };
             let mut local_retained = false;
             let base = synced_bases_of(order_cache, std::slice::from_ref(&core.id))
                 .await
                 .remove(&core.id);
-            match apply_node_upsert(ns, &core.id, &core, core.version, base.as_ref()).await {
+            let upsert = match new_thread {
+                Some(kind) => match land_new_thread_row(ns, pending_edges, &core, kind).await {
+                    ThreadLanding::Landed(landed) => Ok(UpsertApplied::Written(landed)),
+                    ThreadLanding::Failed(e) => Err(e),
+                    ThreadLanding::Hold => {
+                        if park_refused_row(
+                            ns,
+                            order_cache,
+                            &node,
+                            held_for_link_reason(kind),
+                            String::new(),
+                        )
+                        .await
+                        {
+                            debug!(node_id = %core.id, "apply: a comment or reply is held until the link that places it arrives");
+                            return Ok(Applied::parked_row());
+                        }
+                        error!(node_id = %core.id, "apply: a comment or reply waiting for its link could not be set aside");
+                        return Err(());
+                    }
+                },
+                None => apply_node_upsert(ns, &core.id, &core, core.version, base.as_ref()).await,
+            };
+            match upsert {
                 Ok(UpsertApplied::Written(landed)) => {
                     local_version = Some(landed);
                     converged = true;
@@ -3603,6 +3639,12 @@ pub async fn apply_change(
             )
             .await
             {
+                // A comment created with its link here: the replies that waited for it attach.
+                TypedApply::Applied
+                    if rel.relationship_type == nodespace_core::models::COMMENT_ON =>
+                {
+                    drain_pending_edges(ns, pending_edges, order_cache, &rel.in_node).await
+                }
                 TypedApply::Applied => {}
                 // A newer value of a one-valued relationship is held here: this older row
                 // is settled without effect (the newest wins on every device). Kept, when the
@@ -4543,6 +4585,8 @@ async fn apply_has_child(
     order: Option<f64>,
     exact: bool,
 ) -> Result<(), NodeServiceError> {
+    // A reply is created only under its comment: one held for this link lands now.
+    land_held_reply(ns, order_cache, parent, child).await?;
     let key = (parent.to_string(), child.to_string());
     // Effective order = the incoming one (remembered for later reorders / buffered
     // retries) or a previously-remembered one (a buffered edge re-applied by
@@ -4690,6 +4734,303 @@ async fn own_device_id(order_cache: &OrderCache) -> Option<String> {
     nodespace_sync::push::postgrest::own_edge_origin(durable.as_ref()).await
 }
 
+// ---------------------------------------------------------------------------
+// Comments and replies.
+//
+// Core creates a comment only together with its `comment_on` link, and a reply only under
+// its comment, while the workspace sends a node row and its links in separate pulls, in
+// either order. Whichever half arrives first waits for the other: a comment or reply row is
+// set aside, held silently (see `HELD_FOR_LINK_PREFIX`), and a link waits in the pending-edge
+// buffer like any edge whose node has not landed. When the second half arrives, the comment is
+// created with its link through core's `create_replicated_comment`, and a reply is created
+// under its comment. A comment on a node this device cannot read never gets its link (the
+// workspace sends an edge only when both ends are readable), so it stays held, unshown.
+// ---------------------------------------------------------------------------
+
+/// A row of the comment family: a comment (a root on a node through `comment_on`) or a reply
+/// (a child of a comment).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ThreadKind {
+    Comment,
+    Reply,
+}
+
+/// Which of the comment family `node_type` is, if any (a subtype counts as its base).
+async fn thread_kind(ns: &Arc<NodeService>, node_type: &str) -> Option<ThreadKind> {
+    use nodespace_core::models::CoreNodeType;
+    if ns
+        .type_is_a(node_type, CoreNodeType::Comment)
+        .await
+        .unwrap_or(false)
+    {
+        Some(ThreadKind::Comment)
+    } else if ns
+        .type_is_a(node_type, CoreNodeType::CommentReply)
+        .await
+        .unwrap_or(false)
+    {
+        Some(ThreadKind::Reply)
+    } else {
+        None
+    }
+}
+
+/// The reason a comment or reply row is held with while its link has not arrived.
+fn held_for_link_reason(kind: ThreadKind) -> String {
+    let link = match kind {
+        ThreadKind::Comment => "the node it is on",
+        ThreadKind::Reply => "the comment it replies to",
+    };
+    format!("{}{link}", nodespace_sync::state::HELD_FOR_LINK_PREFIX)
+}
+
+/// The `comment_on` link of `comment_id` waiting in the buffer: `(target, properties)`. A link
+/// recorded as not applied (refused before this build could apply a comment) is applied by
+/// `retry_refused_typed_edges`, which finds the comment held.
+async fn received_comment_link(
+    pending_edges: &Arc<Mutex<PendingEdges>>,
+    comment_id: &str,
+) -> Option<(String, serde_json::Value)> {
+    pending_edges.lock().await.iter().find_map(|e| match e {
+        PendingEdge::Typed {
+            in_node,
+            out_node,
+            kind,
+            properties,
+            ..
+        } if in_node == comment_id && kind == nodespace_core::models::COMMENT_ON => {
+            Some((out_node.clone(), properties.clone()))
+        }
+        _ => None,
+    })
+}
+
+/// The parent link of `reply_id` waiting in the buffer: the comment it replies to.
+async fn received_reply_parent(
+    pending_edges: &Arc<Mutex<PendingEdges>>,
+    reply_id: &str,
+) -> Option<String> {
+    pending_edges.lock().await.iter().find_map(|e| match e {
+        PendingEdge::HasChild { child, parent, .. } if child == reply_id => Some(parent.clone()),
+        _ => None,
+    })
+}
+
+/// The row of `id` set aside on this device when it is a `kind` row: a comment or reply held
+/// for its link, or one refused before this build could apply it.
+async fn set_aside_thread_row(
+    ns: &Arc<NodeService>,
+    order_cache: &OrderCache,
+    id: &str,
+    kind: ThreadKind,
+) -> Option<nodespace_sync::pull::supabase::SupabaseNode> {
+    let state = order_cache.lock().await.durable_handle()?;
+    let entry = state.lock().await.parked_row(id)?;
+    let node: nodespace_sync::pull::supabase::SupabaseNode =
+        serde_json::from_value(entry.row).ok()?;
+    (!node.is_deleted && thread_kind(ns, &node.node_type).await == Some(kind)).then_some(node)
+}
+
+/// Create the reply `node` under the comment `parent`, as it came from the workspace. The
+/// sibling order its parent link carries is applied by the caller (`apply_has_child`).
+async fn create_reply_under(
+    ns: &Arc<NodeService>,
+    node: &nodespace_core::Node,
+    parent: &str,
+) -> Result<i64, NodeServiceError> {
+    let id = ns
+        .create_node_with_parent(nodespace_core::services::CreateNodeParams {
+            id: Some(node.id.clone()),
+            node_type: node.node_type.clone(),
+            content: node.content.clone(),
+            parent_id: Some(parent.to_string()),
+            position: nodespace_core::services::InsertPositionOwned::End,
+            properties: node.properties.clone(),
+            lifecycle_status: Some(node.lifecycle_status.clone()),
+        })
+        .await?;
+    Ok(ns
+        .get_node(&id)
+        .await?
+        .map(|n| n.version)
+        .unwrap_or(node.version))
+}
+
+/// Record that the comment's link `comment_id -> target` is held here as the workspace holds
+/// it.
+async fn settle_comment_link(order_cache: &OrderCache, comment_id: &str, target: &str, seq: i64) {
+    record_typed_edge(
+        order_cache,
+        TypedEdge::new(
+            comment_id,
+            target,
+            nodespace_core::models::COMMENT_ON,
+            TypedEdgeState::Synced,
+        )
+        .with_seq(seq),
+    )
+    .await;
+}
+
+/// What landing a new comment or reply row did (see [`land_new_thread_row`]).
+enum ThreadLanding {
+    /// Created here, at this local version.
+    Landed(i64),
+    /// Its link has not arrived (or names a node not here): hold the row.
+    Hold,
+    /// The store answered with this error.
+    Failed(NodeServiceError),
+}
+
+/// Land a comment or reply row whose node is not on this device yet, with the link that
+/// places it if that has arrived. A comment whose link names a node not here is held, as one
+/// with no link is: the link waits for its node, and the comment with it.
+async fn land_new_thread_row(
+    ns: &Arc<NodeService>,
+    pending_edges: &Arc<Mutex<PendingEdges>>,
+    node: &nodespace_core::Node,
+    kind: ThreadKind,
+) -> ThreadLanding {
+    match kind {
+        ThreadKind::Comment => {
+            let Some((target, properties)) = received_comment_link(pending_edges, &node.id).await
+            else {
+                return ThreadLanding::Hold;
+            };
+            let link = nodespace_sync::typed_edges::wire_properties(&properties);
+            match ns
+                .create_replicated_comment(node.clone(), &target, link)
+                .await
+            {
+                // The link, still in the buffer, is recorded as held when the landing drains
+                // it (`apply_comment_link` finds the comment on its node).
+                Ok(_) => ThreadLanding::Landed(node.version),
+                Err(e) if is_node_not_found_error(&e) => ThreadLanding::Hold,
+                Err(e) => ThreadLanding::Failed(e),
+            }
+        }
+        ThreadKind::Reply => {
+            let Some(parent) = received_reply_parent(pending_edges, &node.id).await else {
+                return ThreadLanding::Hold;
+            };
+            match create_reply_under(ns, node, &parent).await {
+                Ok(landed) => ThreadLanding::Landed(landed),
+                Err(e) if is_node_not_found_error(&e) => ThreadLanding::Hold,
+                Err(e) => ThreadLanding::Failed(e),
+            }
+        }
+    }
+}
+
+/// A held comment or reply row has just been created here from the link that arrived after
+/// it: release its parked entry and give it the sync marks a pulled row gets, so the push
+/// sweep does not read it as made here, and derive its links as a landed row's are.
+async fn settle_landed_held_row(
+    ns: &Arc<NodeService>,
+    order_cache: &OrderCache,
+    node: &nodespace_sync::pull::supabase::SupabaseNode,
+    landed: i64,
+) {
+    if let Some(state) = order_cache.lock().await.durable_handle() {
+        let change = RemoteApply::NodeUpsert {
+            node: Box::new(node.clone()),
+        };
+        let content = change.synced_content();
+        let applied = Applied {
+            local_version: Some(landed),
+            converged: true,
+            ..Applied::no_node(true)
+        };
+        let mut st = state.lock().await;
+        st.unpark_row_up_to(&node.id, node.version);
+        if let Some((id, cloud_v)) = change.synced_node() {
+            mark_pulled_row(&mut st, &id, cloud_v, content, &applied);
+        }
+    }
+    reconcile_mentions_remembering(ns, order_cache, &node.id, &node.content).await;
+    resolve_pending_mentions(ns, order_cache, [&node.id]).await;
+}
+
+/// Apply the `comment_on` link `comment_id -> target`. A comment already here keeps the link
+/// it was made with: the same link is recorded as held, another one is refused (a comment
+/// moves to another node only by a merge, which is not replayed here). A comment not here is
+/// created with the link when its row is held; otherwise the link waits for it.
+async fn apply_comment_link(
+    ns: &Arc<NodeService>,
+    order_cache: &OrderCache,
+    comment_id: &str,
+    target: &str,
+    properties: &serde_json::Value,
+    seq: i64,
+) -> TypedApply {
+    let refused = |why: String| {
+        TypedApply::Refused(format!(
+            "{}: {why}",
+            nodespace_sync::state::APPLY_REFUSAL_PREFIX
+        ))
+    };
+    match read_local(ns, comment_id).await {
+        Err(_) => TypedApply::Transient,
+        Ok(Some(_)) => match ns.get_comment_target(comment_id).await {
+            Ok(on) if on.target_id == target => {
+                settle_comment_link(order_cache, comment_id, target, seq).await;
+                TypedApply::Applied
+            }
+            Ok(on) => refused(format!(
+                "the comment is on node '{}' on this device",
+                on.target_id
+            )),
+            Err(e) => match classify_typed_error(&e) {
+                TypedError::Transient => TypedApply::Transient,
+                _ => refused(e.to_string()),
+            },
+        },
+        Ok(None) => {
+            let Some(row) =
+                set_aside_thread_row(ns, order_cache, comment_id, ThreadKind::Comment).await
+            else {
+                return TypedApply::Waiting;
+            };
+            match ns
+                .create_replicated_comment(row.to_core_node(), target, properties.clone())
+                .await
+            {
+                Ok(_) => {
+                    settle_comment_link(order_cache, comment_id, target, seq).await;
+                    settle_landed_held_row(ns, order_cache, &row, row.version).await;
+                    info!(comment = %comment_id, "apply: a comment held for its link applied with it");
+                    TypedApply::Applied
+                }
+                Err(e) => match classify_typed_error(&e) {
+                    TypedError::MissingEnd => TypedApply::Waiting,
+                    TypedError::Transient => TypedApply::Transient,
+                    TypedError::Declined => refused(e.to_string()),
+                },
+            }
+        }
+    }
+}
+
+/// Before a parent link to `child` is applied: when `child` is a reply held for this link,
+/// create it under `parent` first. Errors are the create's (a missing parent waits).
+async fn land_held_reply(
+    ns: &Arc<NodeService>,
+    order_cache: &OrderCache,
+    parent: &str,
+    child: &str,
+) -> Result<(), NodeServiceError> {
+    if ns.get_node(child).await?.is_some() {
+        return Ok(());
+    }
+    let Some(row) = set_aside_thread_row(ns, order_cache, child, ThreadKind::Reply).await else {
+        return Ok(());
+    };
+    let landed = create_reply_under(ns, &row.to_core_node(), parent).await?;
+    settle_landed_held_row(ns, order_cache, &row, landed).await;
+    info!(reply = %child, "apply: a reply held for its comment applied under it");
+    Ok(())
+}
+
 /// What applying one typed edge from the workspace did.
 enum TypedApply {
     /// The edge is on this device with the workspace's properties.
@@ -4765,6 +5106,10 @@ async fn apply_typed_edge(
     seq: i64,
 ) -> TypedApply {
     let properties = nodespace_sync::typed_edges::wire_properties(properties);
+    // A comment's link is written only with its comment (see `apply_comment_link`).
+    if kind == nodespace_core::models::COMMENT_ON {
+        return apply_comment_link(ns, order_cache, in_node, out_node, &properties, seq).await;
+    }
     // A one-valued relationship (a task's assignee or project) holds one value. Two devices
     // may have set different ones, and the workspace then holds both rows: every device keeps
     // the row with the highest `sync_seq`, so they converge. A value made here and not
@@ -5243,6 +5588,8 @@ async fn drain_pending_edges_for(
     let mut failed: Vec<PendingEdge> = Vec::new();
     let mut attached = 0usize;
     let mut dropped = 0usize;
+    // Comments created here with a link that waited: their replies may wait for them.
+    let mut comments_landed: HashSet<String> = HashSet::new();
     let waiting = ready.len();
     for edge in ready {
         match &edge {
@@ -5352,7 +5699,10 @@ async fn drain_pending_edges_for(
                 {
                     TypedApply::Applied => {
                         attached += 1;
-                        debug!(kind = %kind, "apply: attached buffered typed edge after node landed")
+                        debug!(kind = %kind, "apply: attached buffered typed edge after node landed");
+                        if kind == nodespace_core::models::COMMENT_ON {
+                            comments_landed.insert(in_node.clone());
+                        }
                     }
                     TypedApply::Superseded { keep } => {
                         note_superseded(
@@ -5378,6 +5728,15 @@ async fn drain_pending_edges_for(
     }
     let still_waiting = failed.len();
     buffer_edges(&mut *pending_edges.lock().await, failed, false);
+    if !comments_landed.is_empty() {
+        Box::pin(drain_pending_edges_for(
+            ns,
+            pending_edges,
+            order_cache,
+            &comments_landed,
+        ))
+        .await;
+    }
     if attached > 0 || dropped > 0 {
         info!(
             examined = waiting,
@@ -12214,6 +12573,331 @@ mod tests {
             .into_iter()
             .find(|(n, _)| n.id == to)
             .map(|(_, props)| props)
+    }
+
+    const PAGE: &str = "00000000-0000-4000-8000-000000c0c001";
+    const COMMENT: &str = "00000000-0000-4000-8000-000000c0c002";
+    const REPLY: &str = "00000000-0000-4000-8000-000000c0c003";
+
+    /// A comment or reply row as the workspace sends it.
+    fn thread_row(id: &str, node_type: &str, content: &str, version: i64) -> RemoteApply {
+        RemoteApply::NodeUpsert {
+            node: Box::new(
+                serde_json::from_value(serde_json::json!({
+                    "id": id, "node_type": node_type, "properties": {},
+                    "content": content, "version": version, "sync_seq": 40 + version,
+                }))
+                .unwrap(),
+            ),
+        }
+    }
+
+    fn comment_on(target: &str, link: serde_json::Value) -> RemoteApply {
+        RemoteApply::RelUpsert {
+            rel: typed_row(COMMENT, target, nodespace_core::models::COMMENT_ON, link),
+        }
+    }
+
+    fn reply_link() -> RemoteApply {
+        RemoteApply::RelUpsert {
+            rel: Box::new(
+                serde_json::from_value(serde_json::json!({
+                    "id": nodespace_sync::push::supabase::edge_id(COMMENT, REPLY, "has_child"),
+                    "in_node": COMMENT, "out_node": REPLY, "relationship_type": "has_child",
+                    "properties": { "order": 1.0 }, "sync_seq": 9,
+                }))
+                .unwrap(),
+            ),
+        }
+    }
+
+    /// A device with the page the comments are on.
+    async fn comment_env() -> (
+        Arc<NodeService>,
+        Arc<Mutex<PendingEdges>>,
+        Arc<Mutex<SyncStateManager>>,
+        OrderCache,
+        tempfile::TempDir,
+    ) {
+        let env = typed_env().await;
+        env.0
+            .create_node(Node::new_with_id(
+                PAGE.into(),
+                "text".into(),
+                "The quick brown fox".into(),
+                serde_json::json!({}),
+            ))
+            .await
+            .unwrap();
+        env
+    }
+
+    /// The comments on the page as (id, text, replies' texts).
+    async fn comments_on_page(ns: &Arc<NodeService>) -> Vec<(String, String, Vec<String>)> {
+        ns.get_comments(PAGE)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|t| {
+                (
+                    t.comment.id,
+                    t.comment.content,
+                    t.replies.into_iter().map(|r| r.content).collect(),
+                )
+            })
+            .collect()
+    }
+
+    async fn link_state(state: &Arc<Mutex<SyncStateManager>>) -> Option<TypedEdgeState> {
+        let id = nodespace_sync::push::supabase::edge_id(
+            COMMENT,
+            PAGE,
+            nodespace_core::models::COMMENT_ON,
+        );
+        state.lock().await.typed_edge(&id).map(|e| e.state)
+    }
+
+    /// A comment that arrives before its link is held, silently, and is created with the link
+    /// when that arrives: on its node, synced, nothing left set aside or shown.
+    #[tokio::test]
+    async fn a_comment_that_arrives_before_its_link_is_created_with_it() {
+        let (ns, pe, state, oc, _dir) = comment_env().await;
+        let held = apply_change(
+            &ns,
+            &pe,
+            &oc,
+            thread_row(COMMENT, "comment", "Looks right", 1),
+        )
+        .await
+        .unwrap();
+        assert!(held.parked, "held until its link arrives");
+        assert!(ns.get_node(COMMENT).await.unwrap().is_none());
+        assert_eq!(
+            state.lock().await.status_notice(),
+            None,
+            "a held comment is not shown"
+        );
+
+        let applied = apply_change(&ns, &pe, &oc, comment_on(PAGE, serde_json::json!({})))
+            .await
+            .unwrap();
+        assert!(applied.durable);
+        assert_eq!(
+            comments_on_page(&ns).await,
+            vec![(COMMENT.to_string(), "Looks right".to_string(), vec![])]
+        );
+        let st = state.lock().await;
+        assert_eq!(st.parked_row_count(), 0, "the held row is released");
+        assert!(
+            st.synced_node_ids().contains(COMMENT),
+            "marked synced, so not pushed back"
+        );
+        drop(st);
+        assert_eq!(link_state(&state).await, Some(TypedEdgeState::Synced));
+    }
+
+    /// A link that arrives before its comment waits, and the comment lands with it.
+    #[tokio::test]
+    async fn a_link_that_arrives_before_its_comment_waits_and_lands_with_it() {
+        let (ns, pe, state, oc, _dir) = comment_env().await;
+        let waiting = apply_change(&ns, &pe, &oc, comment_on(PAGE, serde_json::json!({})))
+            .await
+            .unwrap();
+        assert!(!waiting.durable, "the link waits for its comment");
+        let landed = apply_change(
+            &ns,
+            &pe,
+            &oc,
+            thread_row(COMMENT, "comment", "Looks right", 2),
+        )
+        .await
+        .unwrap();
+        assert_eq!(landed.local_version, Some(2));
+        assert_eq!(comments_on_page(&ns).await.len(), 1);
+        assert!(pe.lock().await.is_empty(), "the link left the buffer");
+        assert_eq!(link_state(&state).await, Some(TypedEdgeState::Synced));
+        assert_eq!(state.lock().await.status_notice(), None);
+    }
+
+    /// A range comment keeps the words it is on.
+    #[tokio::test]
+    async fn a_range_comment_keeps_the_words_it_is_on() {
+        let (ns, pe, _state, oc, _dir) = comment_env().await;
+        let range = serde_json::json!({ "start": 4, "end": 9, "quote": "quick" });
+        apply_change(&ns, &pe, &oc, comment_on(PAGE, range))
+            .await
+            .unwrap();
+        apply_change(&ns, &pe, &oc, thread_row(COMMENT, "comment", "Which?", 1))
+            .await
+            .unwrap();
+        let thread = ns.get_comments(PAGE).await.unwrap().remove(0);
+        assert_eq!(
+            thread.range,
+            Some(nodespace_core::models::CommentRange {
+                start: 4,
+                end: 9,
+                quote: "quick".into()
+            })
+        );
+        assert!(!thread.highlight_lost);
+    }
+
+    /// A reply lands under its comment whichever arrives first, its row or its parent link; a
+    /// reply whose comment is itself held lands when the comment does.
+    #[tokio::test]
+    async fn a_reply_lands_under_its_comment_in_any_order() {
+        // Row first, then link.
+        let (ns, pe, _state, oc, _dir) = comment_env().await;
+        apply_change(&ns, &pe, &oc, thread_row(COMMENT, "comment", "Q", 1))
+            .await
+            .unwrap();
+        apply_change(&ns, &pe, &oc, comment_on(PAGE, serde_json::json!({})))
+            .await
+            .unwrap();
+        let held = apply_change(&ns, &pe, &oc, thread_row(REPLY, "comment-reply", "A", 1))
+            .await
+            .unwrap();
+        assert!(held.parked);
+        apply_change(&ns, &pe, &oc, reply_link()).await.unwrap();
+        assert_eq!(comments_on_page(&ns).await[0].2, vec!["A".to_string()]);
+
+        // Link first, then row.
+        let (ns, pe, _state, oc, _dir) = comment_env().await;
+        apply_change(&ns, &pe, &oc, thread_row(COMMENT, "comment", "Q", 1))
+            .await
+            .unwrap();
+        apply_change(&ns, &pe, &oc, comment_on(PAGE, serde_json::json!({})))
+            .await
+            .unwrap();
+        apply_change(&ns, &pe, &oc, reply_link()).await.unwrap();
+        apply_change(&ns, &pe, &oc, thread_row(REPLY, "comment-reply", "A", 1))
+            .await
+            .unwrap();
+        assert_eq!(comments_on_page(&ns).await[0].2, vec!["A".to_string()]);
+
+        // The reply and its link before the comment's link.
+        let (ns, pe, state, oc, _dir) = comment_env().await;
+        apply_change(&ns, &pe, &oc, thread_row(COMMENT, "comment", "Q", 1))
+            .await
+            .unwrap();
+        apply_change(&ns, &pe, &oc, thread_row(REPLY, "comment-reply", "A", 1))
+            .await
+            .unwrap();
+        apply_change(&ns, &pe, &oc, reply_link()).await.unwrap();
+        assert!(ns.get_node(REPLY).await.unwrap().is_none());
+        apply_change(&ns, &pe, &oc, comment_on(PAGE, serde_json::json!({})))
+            .await
+            .unwrap();
+        assert_eq!(comments_on_page(&ns).await[0].2, vec!["A".to_string()]);
+        let st = state.lock().await;
+        assert_eq!(st.parked_row_count(), 0);
+        assert!(st.synced_node_ids().contains(REPLY));
+    }
+
+    /// An edited comment applies as an edit; a comment whose node is deleted goes with it.
+    #[tokio::test]
+    async fn an_edit_applies_and_a_comment_follows_its_deleted_node() {
+        let (ns, pe, _state, oc, _dir) = comment_env().await;
+        apply_change(&ns, &pe, &oc, thread_row(COMMENT, "comment", "Draft", 1))
+            .await
+            .unwrap();
+        apply_change(&ns, &pe, &oc, comment_on(PAGE, serde_json::json!({})))
+            .await
+            .unwrap();
+        apply_change(&ns, &pe, &oc, thread_row(COMMENT, "comment", "Edited", 2))
+            .await
+            .unwrap();
+        assert_eq!(comments_on_page(&ns).await[0].1, "Edited");
+
+        apply_change(&ns, &pe, &oc, RemoteApply::NodeDelete { id: PAGE.into() })
+            .await
+            .unwrap();
+        assert!(ns.get_node(PAGE).await.unwrap().is_none());
+        assert!(
+            ns.get_node(COMMENT).await.unwrap().is_none(),
+            "the comment followed its node"
+        );
+    }
+
+    /// A comment on a node this device cannot read never gets its link (the workspace sends an
+    /// edge only when both ends are readable): it is not applied, and nothing is shown.
+    #[tokio::test]
+    async fn a_comment_on_a_node_this_device_cannot_read_is_held_unshown() {
+        let (ns, pe, state, oc, _dir) = comment_env().await;
+        let held = apply_change(&ns, &pe, &oc, thread_row(COMMENT, "comment", "Secret", 1))
+            .await
+            .unwrap();
+        assert!(held.parked && held.durable, "settled for the cursor");
+        assert!(ns.get_node(COMMENT).await.unwrap().is_none());
+        assert_eq!(
+            retry_parked_rows(&ns, &pe, &oc).await,
+            0,
+            "a start applies nothing"
+        );
+        let st = state.lock().await;
+        assert_eq!(st.status_notice(), None, "not reported");
+        assert_eq!(st.parked_row_count(), 1, "kept for the link");
+    }
+
+    /// The comments and links a device set aside before it could apply comments (the comment
+    /// refused, its link recorded as not applied) apply at the next start, and stop being shown.
+    #[tokio::test]
+    async fn comments_set_aside_before_apply_at_the_next_start() {
+        let (ns, pe, state, oc, _dir) = comment_env().await;
+        let RemoteApply::NodeUpsert { node } = thread_row(COMMENT, "comment", "Old", 3) else {
+            unreachable!()
+        };
+        assert!(
+            park_refused_row(
+                &ns,
+                &oc,
+                &node,
+                refused_reason(
+                    "Invalid update: A comment is created on a node by the comment operations"
+                ),
+                String::new(),
+            )
+            .await
+        );
+        state.lock().await.set_typed_edge(&TypedEdge::not_applied(
+            COMMENT,
+            PAGE,
+            nodespace_core::models::COMMENT_ON,
+            &format!(
+                "{}: Invalid update: 'comment_on' is written only by the comment operations",
+                nodespace_sync::state::APPLY_REFUSAL_PREFIX
+            ),
+            &serde_json::json!({}),
+        ));
+        assert!(
+            state.lock().await.status_notice().is_some(),
+            "shown before the start"
+        );
+
+        retry_parked_rows(&ns, &pe, &oc).await;
+        assert_eq!(comments_on_page(&ns).await[0].1, "Old");
+        assert_eq!(link_state(&state).await, Some(TypedEdgeState::Synced));
+        let st = state.lock().await;
+        assert_eq!(st.parked_row_count(), 0);
+        assert_eq!(st.status_notice(), None, "no longer listed");
+    }
+
+    /// A catch-up page holding a comment takes the per-row path, which holds the comment for
+    /// its link instead of failing the whole batch on it.
+    #[tokio::test]
+    async fn a_catch_up_page_with_a_comment_holds_it_for_its_link() {
+        let (ns, pe, _state, oc, _dir) = comment_env().await;
+        let page = vec![
+            upsert(TASK_A, 1, "a note", "2026-12-10T00:00:00Z", 50),
+            thread_row(COMMENT, "comment", "Q", 1),
+        ];
+        let outcome = apply_node_upserts_batched(&ns, &pe, &oc, &page).await;
+        assert!(!outcome.halted);
+        assert!(ns.get_node(TASK_A).await.unwrap().is_some());
+        apply_change(&ns, &pe, &oc, comment_on(PAGE, serde_json::json!({})))
+            .await
+            .unwrap();
+        assert_eq!(comments_on_page(&ns).await.len(), 1);
     }
 
     /// Every kind of edge a task can hold applies from the workspace's row, with the

@@ -88,6 +88,13 @@ pub struct ParkedRow {
 /// field to be declared. The status pill then names the refusal instead of asking for a field.
 pub const REFUSED_PREFIX: &str = "refused: ";
 
+/// What a parked row's reason starts with when the row is held, not refused: a comment or a
+/// reply that waits for the link that places it (a comment's `comment_on`, a reply's parent),
+/// which arrives in a later pull or, for a comment on a node this device cannot read, never.
+/// Such a row is not a problem to show: it applies when its link arrives, and the status text
+/// leaves it out.
+pub const HELD_FOR_LINK_PREFIX: &str = "held for its link: ";
+
 /// The most rows that may wait parked. More is refused (the pull halts, loudly, with the field
 /// names in the log and on the status pill) rather than letting the set grow without bound behind
 /// a field nobody declares. Parked rows live in their own table of the node-state database (one
@@ -2045,7 +2052,7 @@ impl SyncStateManager {
     }
 
     /// The text for the status pill while rows are parked: which fields to declare, as plain
-    /// identifiers (`type.field`), at most ten. `None` when nothing is parked.
+    /// identifiers (`type.field`), at most ten. `None` when nothing is parked, or only rows held for their link.
     pub fn parked_fields_summary(&self) -> Option<String> {
         if self.parked.is_empty() {
             return None;
@@ -2054,6 +2061,7 @@ impl SyncStateManager {
         let (refused, rest): (Vec<&ParkedRow>, Vec<&ParkedRow>) = self
             .parked
             .values()
+            .filter(|p| !p.reason.starts_with(HELD_FOR_LINK_PREFIX))
             .partition(|p| p.reason.starts_with(REFUSED_PREFIX));
         let (problems, waiting): (Vec<&ParkedRow>, Vec<&ParkedRow>) =
             rest.into_iter().partition(|p| p.reason.starts_with(prefix));
@@ -2119,7 +2127,8 @@ impl SyncStateManager {
                 problems.len()
             ));
         }
-        Some(parts.join(" "))
+        // Only held rows (see [`HELD_FOR_LINK_PREFIX`]): nothing to show.
+        (!parts.is_empty()).then(|| parts.join(" "))
     }
 
     /// The text for the status pill while typed edges wait past the bound for an item that has
