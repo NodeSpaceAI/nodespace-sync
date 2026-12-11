@@ -1100,6 +1100,11 @@ pub struct LiveEdges {
     /// workspace (see `reconnect::settle_waiting_edges`): until then the next one reads them
     /// all by id, puts the ones still there back in the buffer and forgets the rest.
     pub waiting_checked: Arc<std::sync::atomic::AtomicBool>,
+    /// Comment and reply rows an earlier build set aside without their author that a catch-up
+    /// has fetched again this session (see `reconnect::refetch_authorless_thread_rows`): each
+    /// is asked for once per session, so the rows past one cycle's limit get their turn and a
+    /// row the workspace still gives no author for is not asked for at every cycle.
+    pub authorless_asked: Arc<Mutex<HashSet<String>>>,
     /// What catch-up cycles found new since [`Self::take_pulled`] last looked: nodes
     /// and edges past the highest sync_seq a cycle saw before. A
     /// bulk change is still being written to the cloud while the first cycle runs, so
@@ -1135,6 +1140,7 @@ impl LiveEdges {
             unresolved: Arc::new(Mutex::new(HashMap::new())),
             deleted_in_cloud: Arc::new(Mutex::new(HashSet::new())),
             waiting_checked: Arc::default(),
+            authorless_asked: Arc::default(),
             pulled: Arc::default(),
             last_node_max: Arc::default(),
             last_rel_max: Arc::default(),
@@ -2871,6 +2877,17 @@ async fn retry_parked(
             warn!(node_id = %id, "parked row: the stored row could not be read; it stays parked");
             continue;
         };
+        // A comment or reply an earlier build set aside with no author in it cannot apply from
+        // this copy: it stays as it is until a catch-up fetches it again with its author (see
+        // `set_aside_threads_without_author`), rather than being set aside again as held here.
+        if node.created_by_person.is_none()
+            && !entry
+                .reason
+                .starts_with(nodespace_sync::state::HELD_FOR_AUTHOR_PREFIX)
+            && thread_kind(ns, &node.node_type).await.is_some()
+        {
+            continue;
+        }
         let local = match read_local(ns, &id).await {
             Ok(local) => local,
             Err(e) => {
@@ -4835,13 +4852,15 @@ async fn thread_kind(ns: &Arc<NodeService>, node_type: &str) -> Option<ThreadKin
     }
 }
 
-/// The comment and reply rows set aside here without the author the workspace now records
-/// (by a build that read no authors, or before the owner filled them in), at most `limit`:
-/// the catch-up fetches these again by id (see `reconnect::refetch_authorless_thread_rows`),
-/// since the copy set aside would be set aside again for want of its author.
+/// The comment and reply rows an earlier build set aside here with no author in them (it read
+/// none), other than those in `asked`, at most `limit`: the catch-up fetches these again by id
+/// (see `reconnect::refetch_authorless_thread_rows`), since the copy set aside would be set
+/// aside again for want of its author. A row this build held for its author is left out: the
+/// workspace sends it again through the ordinary pull once its author is filled in.
 pub(super) async fn set_aside_threads_without_author(
     ns: &Arc<NodeService>,
     order_cache: &OrderCache,
+    asked: &HashSet<String>,
     limit: usize,
 ) -> Vec<String> {
     let Some(state) = order_cache.lock().await.durable_handle() else {
@@ -4853,6 +4872,13 @@ pub(super) async fn set_aside_threads_without_author(
     for (id, entry) in parked {
         if ids.len() >= limit {
             break;
+        }
+        if asked.contains(&id)
+            || entry
+                .reason
+                .starts_with(nodespace_sync::state::HELD_FOR_AUTHOR_PREFIX)
+        {
+            continue;
         }
         let authored = entry
             .row
@@ -13218,7 +13244,7 @@ mod tests {
         );
         assert!(state.lock().await.parked_row(COMMENT).is_some());
 
-        let ids = set_aside_threads_without_author(&ns, &oc, 10).await;
+        let ids = set_aside_threads_without_author(&ns, &oc, &HashSet::new(), 10).await;
         assert_eq!(ids, vec![COMMENT.to_string()]);
         let live = super::LiveEdges::new(pe.clone(), oc.clone());
         super::super::reconnect::refetch_authorless_thread_rows(
@@ -13239,9 +13265,141 @@ mod tests {
         assert_eq!(st.parked_row_count(), 0);
         assert_eq!(st.status_notice(), None, "no longer listed");
         drop(st);
-        assert!(set_aside_threads_without_author(&ns, &oc, 10)
+        assert!(
+            set_aside_threads_without_author(&ns, &oc, &HashSet::new(), 10)
+                .await
+                .is_empty()
+        );
+    }
+
+    /// Comments an earlier build set aside without authors are each fetched again once per
+    /// session, the rows past one catch-up's limit at the next ones, and a row the workspace
+    /// still gives no author for (or does not return) is not asked for again; a row this build
+    /// held for its author is never fetched this way (the ordinary pull brings it back).
+    #[tokio::test]
+    async fn comments_set_aside_without_authors_are_each_fetched_again_once_per_session() {
+        let (ns, pe, state, oc, _dir) = comment_env().await;
+        let id = |i: usize| format!("00000000-0000-4000-8000-{i:012x}");
+        let older = 600;
+        for i in 0..older {
+            let RemoteApply::NodeUpsert { node } =
+                thread_row_by(&id(0x100 + i), "comment", "Old", 1, None, None)
+            else {
+                unreachable!()
+            };
+            assert!(
+                park_refused_row(
+                    &ns,
+                    &oc,
+                    &node,
+                    refused_reason("older build"),
+                    String::new()
+                )
+                .await
+            );
+        }
+        // Held by this build for its author.
+        apply_change(
+            &ns,
+            &pe,
+            &oc,
+            thread_row_by(COMMENT, "comment", "New", 1, None, None),
+        )
+        .await
+        .unwrap();
+        assert!(state.lock().await.parked_row(COMMENT).is_some());
+
+        let live = super::LiveEdges::new(pe.clone(), oc.clone());
+        let mut per_cycle = Vec::new();
+        let mut all_asked: Vec<String> = Vec::new();
+        for _ in 0..3 {
+            let asked = live.authorless_asked.lock().await.clone();
+            let ids = set_aside_threads_without_author(&ns, &oc, &asked, 500).await;
+            per_cycle.push(ids.len());
+            if ids.is_empty() {
+                continue;
+            }
+            let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let record = seen.clone();
+            super::super::reconnect::refetch_authorless_thread_rows(
+                &ns,
+                &state,
+                &live,
+                ids,
+                |asked| async move {
+                    record.lock().unwrap().extend(asked);
+                    // Not readable, or still without an author.
+                    Ok(vec![thread_row_by(
+                        &id(0x100),
+                        "comment",
+                        "Old",
+                        1,
+                        None,
+                        None,
+                    )])
+                },
+            )
+            .await;
+            all_asked.extend(seen.lock().unwrap().drain(..));
+        }
+        assert_eq!(per_cycle, vec![500, 100, 0], "ids asked per catch-up");
+        let distinct: HashSet<&String> = all_asked.iter().collect();
+        assert_eq!(all_asked.len(), older, "each asked once");
+        assert_eq!(distinct.len(), older);
+        assert!(
+            !all_asked.contains(&COMMENT.to_string()),
+            "this build's held row is not fetched"
+        );
+        assert_eq!(
+            state.lock().await.parked_row_count(),
+            older + 1,
+            "nothing released"
+        );
+    }
+
+    /// A comment set aside without its author that the workspace has since deleted is
+    /// released when it is fetched again.
+    #[tokio::test]
+    async fn a_comment_set_aside_without_its_author_and_deleted_since_is_released() {
+        let (ns, pe, state, oc, _dir) = comment_env().await;
+        let RemoteApply::NodeUpsert { node } =
+            thread_row_by(COMMENT, "comment", "Old", 1, None, None)
+        else {
+            unreachable!()
+        };
+        assert!(
+            park_refused_row(
+                &ns,
+                &oc,
+                &node,
+                refused_reason("older build"),
+                String::new()
+            )
             .await
-            .is_empty());
+        );
+        let live = super::LiveEdges::new(pe.clone(), oc.clone());
+        let ids = set_aside_threads_without_author(&ns, &oc, &HashSet::new(), 10).await;
+        super::super::reconnect::refetch_authorless_thread_rows(
+            &ns,
+            &state,
+            &live,
+            ids,
+            |_| async move {
+                Ok(vec![RemoteApply::NodeUpsert {
+                    node: Box::new(
+                        serde_json::from_value(serde_json::json!({
+                            "id": COMMENT, "node_type": "comment", "properties": {},
+                            "content": "Old", "version": 2, "sync_seq": 70, "is_deleted": true,
+                            "created_at": "2026-01-02T09:30:00Z", "modified_at": "2026-01-04T09:30:00Z",
+                        }))
+                        .unwrap(),
+                    ),
+                }])
+            },
+        )
+        .await;
+        assert!(state.lock().await.parked_row(COMMENT).is_none(), "released");
+        assert!(comments_on_page(&ns).await.is_empty());
     }
 
     /// The sync settings say how many comments wait for their author, in their own words.

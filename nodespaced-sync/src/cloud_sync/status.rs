@@ -2331,6 +2331,69 @@ mod tests {
         assert_eq!(db.state.lock().await.last_sync_cursor(), None);
     }
 
+    /// A workspace without cloud migration 49 refuses the node replay for the author columns:
+    /// the catch-up names it on the status pill, and a later cycle whose replay goes through
+    /// takes the notice away.
+    #[tokio::test]
+    async fn a_catch_up_names_a_missing_migration_49_until_a_replay_goes_through() {
+        use super::super::reconnect::run_catch_up_cycle;
+        let missing: Arc<Script> = Arc::new(move |p| {
+            match p {
+            MEMBERSHIPS => (200, rows(&[(A, "active")])),
+            COLLECTIONS => (200, format!(r#"["{}"]"#, uid("coll-1"))),
+            "/rest/v1/nodes" => (
+                400,
+                r#"{"code":"42703","details":null,"hint":null,"message":"column nodes.created_by_person does not exist"}"#.into(),
+            ),
+            _ => (200, "[]".into()),
+        }
+        });
+        let db = Db::new().await;
+        two_known_collections(&db).await;
+        let (progress_tx, _rx) = watch::channel(String::new());
+        let live = super::super::apply::LiveEdges::empty();
+
+        let (base, _seen) = spawn_cloud(missing).await;
+        assert!(
+            !run_catch_up_cycle(
+                &config(&base, A),
+                "jwt",
+                &db.ns,
+                &db.state,
+                &progress_tx,
+                &live
+            )
+            .await
+        );
+        let notice = db.state.lock().await.status_notice().unwrap_or_default();
+        assert!(
+            notice.contains(nodespace_sync::pull::replay::MISSING_AUTHOR_COLUMNS),
+            "{notice}"
+        );
+
+        // Once applied: the workspace's nodes are read again (none are new here).
+        let applied: Arc<Script> = Arc::new(move |p| match p {
+            MEMBERSHIPS => (200, rows(&[(A, "active")])),
+            COLLECTIONS => (200, format!(r#"["{}"]"#, uid("coll-1"))),
+            _ => (200, "[]".into()),
+        });
+        let (base, _seen) = spawn_cloud(applied).await;
+        run_catch_up_cycle(
+            &config(&base, A),
+            "jwt",
+            &db.ns,
+            &db.state,
+            &progress_tx,
+            &live,
+        )
+        .await;
+        let notice = db.state.lock().await.status_notice().unwrap_or_default();
+        assert!(
+            !notice.contains(nodespace_sync::pull::replay::MISSING_AUTHOR_COLUMNS),
+            "{notice}"
+        );
+    }
+
     // ── the running watcher ─────────────────────────────────────────────────
 
     async fn wait_for(mut cond: impl FnMut() -> bool) {

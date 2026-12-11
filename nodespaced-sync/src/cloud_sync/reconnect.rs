@@ -431,9 +431,11 @@ pub async fn run_catch_up_cycle(
     }
     // Comments and replies set aside without their author: the copy set aside cannot apply,
     // so each is fetched again; one that now carries its author applies.
+    let asked = live.authorless_asked.lock().await.clone();
     let authorless = super::apply::set_aside_threads_without_author(
         ns,
         &live.order_cache,
+        &asked,
         MAX_AUTHORLESS_REFETCH,
     )
     .await;
@@ -473,8 +475,10 @@ const MAX_AUTHORLESS_REFETCH: usize = 500;
 
 /// Fetch again, by id, the comment and reply rows `ids` set aside without their author, and
 /// apply each that now carries one (it lands, or waits for its link as any new comment does),
-/// then retry the links refused for want of them. A row still without its author, or a failed
-/// fetch, leaves the set-aside copy as it is, for the next catch-up.
+/// then retry the links refused for want of them. A row the workspace has deleted releases its
+/// set-aside copy. Once fetched, an id is not asked for again this session (see
+/// `LiveEdges::authorless_asked`): a row still without its author, or not returned, keeps its
+/// set-aside copy until the next session. A failed fetch asks again at the next catch-up.
 pub(super) async fn refetch_authorless_thread_rows<F, Fut>(
     ns: &Arc<NodeService>,
     sync_state: &Arc<Mutex<SyncStateManager>>,
@@ -492,12 +496,24 @@ pub(super) async fn refetch_authorless_thread_rows<F, Fut>(
             return;
         }
     };
+    live.authorless_asked
+        .lock()
+        .await
+        .extend(ids.iter().cloned());
     let mut applied = 0;
     for change in &rows {
         let RemoteApply::NodeUpsert { node } = change else {
             continue;
         };
-        if node.is_deleted || node.created_by_person.is_none() || !ids.contains(&node.id) {
+        if !ids.contains(&node.id) {
+            continue;
+        }
+        if node.is_deleted {
+            // Deleted in the workspace: nothing is left to apply.
+            sync_state.lock().await.unpark_row_up_to(&node.id, i64::MAX);
+            continue;
+        }
+        if node.created_by_person.is_none() {
             continue;
         }
         let apply_gate = sync_state.lock().await.apply_gate();
