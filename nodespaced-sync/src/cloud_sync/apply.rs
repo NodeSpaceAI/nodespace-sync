@@ -13357,6 +13357,79 @@ mod tests {
         );
     }
 
+    /// A catch-up whose fetch fails leaves the rows it meant to fetch to the next one, and a
+    /// row the fetch returns that it did not ask for is not applied.
+    #[tokio::test]
+    async fn a_failed_fetch_asks_again_and_an_unasked_row_is_not_applied() {
+        const OTHER: &str = "00000000-0000-4000-8000-000000c0c00c";
+        let (ns, pe, state, oc, _dir) = comment_env().await;
+        for id in [COMMENT, OTHER] {
+            let RemoteApply::NodeUpsert { node } =
+                thread_row_by(id, "comment", "Old", 1, None, None)
+            else {
+                unreachable!()
+            };
+            assert!(
+                park_refused_row(
+                    &ns,
+                    &oc,
+                    &node,
+                    refused_reason("older build"),
+                    String::new()
+                )
+                .await
+            );
+        }
+        let live = super::LiveEdges::new(pe.clone(), oc.clone());
+        let asked = || async { live.authorless_asked.lock().await.clone() };
+
+        let ids = set_aside_threads_without_author(&ns, &oc, &asked().await, 1).await;
+        assert_eq!(ids, vec![COMMENT.to_string()]);
+        super::super::reconnect::refetch_authorless_thread_rows(
+            &ns,
+            &state,
+            &live,
+            ids.clone(),
+            |_| async move { Err(anyhow::anyhow!("the cloud did not answer")) },
+        )
+        .await;
+        assert_eq!(
+            set_aside_threads_without_author(&ns, &oc, &asked().await, 1).await,
+            ids,
+            "asked again at the next catch-up"
+        );
+
+        // Asked for one row, the answer also carries another (with its author): only the one
+        // asked for is applied.
+        state.lock().await.set_typed_edge(&TypedEdge::not_applied(
+            OTHER,
+            PAGE,
+            nodespace_core::models::COMMENT_ON,
+            &format!("{}: refused", nodespace_sync::state::APPLY_REFUSAL_PREFIX),
+            &serde_json::json!({}),
+        ));
+        super::super::reconnect::refetch_authorless_thread_rows(
+            &ns,
+            &state,
+            &live,
+            ids,
+            |_| async move {
+                Ok(vec![
+                    thread_row_by(COMMENT, "comment", "Old", 1, None, None),
+                    thread_row(OTHER, "comment", "Old", 1),
+                ])
+            },
+        )
+        .await;
+        assert!(ns.get_node(OTHER).await.unwrap().is_none(), "not applied");
+        let entry = state
+            .lock()
+            .await
+            .parked_row(OTHER)
+            .expect("still set aside");
+        assert!(entry.reason.contains("older build"), "{}", entry.reason);
+    }
+
     /// A comment set aside without its author that the workspace has since deleted is
     /// released when it is fetched again.
     #[tokio::test]
