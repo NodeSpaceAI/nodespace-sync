@@ -227,11 +227,16 @@ async fn note_cloud_refusal(
     sync_state: &Arc<Mutex<SyncStateManager>>,
     err: &anyhow::Error,
 ) -> bool {
-    let expired = super::note_if_jwt_expired(sync_state, &format!("{err:#}")).await;
-    sync_state
-        .lock()
-        .await
-        .note_cloud_refusal(nodespace_sync::pull::replay::cloud_retry_after(err));
+    let text = format!("{err:#}");
+    let expired = super::note_if_jwt_expired(sync_state, &text).await;
+    let mut st = sync_state.lock().await;
+    st.note_cloud_refusal(nodespace_sync::pull::replay::cloud_retry_after(err));
+    if text.contains(nodespace_sync::pull::replay::MISSING_AUTHOR_COLUMNS) {
+        st.note_author_columns_missing(true);
+        if super::apply::first_report_of("missing-author-columns") {
+            error!("{}", nodespace_sync::pull::replay::MISSING_AUTHOR_COLUMNS);
+        }
+    }
     expired
 }
 
@@ -322,6 +327,7 @@ pub async fn run_catch_up_cycle(
         warn!("reconnect catch-up: replay failed — cursor held for the next attempt");
         return false;
     };
+    sync_state.lock().await.note_author_columns_missing(false);
     // Read before the advance is consumed: a halted replay still persists its applied
     // prefix (that work is durable and worth keeping), but must not release anything.
     let halted = pending.halted;
@@ -423,7 +429,111 @@ pub async fn run_catch_up_cycle(
             }
         }
     }
+    // Comments and replies set aside without their author: the copy set aside cannot apply,
+    // so each is fetched again; one that now carries its author applies.
+    let asked = live.authorless_asked.lock().await.clone();
+    let authorless = super::apply::set_aside_threads_without_author(
+        ns,
+        &live.order_cache,
+        &asked,
+        MAX_AUTHORLESS_REFETCH,
+    )
+    .await;
+    if !authorless.is_empty() {
+        match super::bounded_http_client() {
+            Ok(http) => {
+                refetch_authorless_thread_rows(
+                    ns,
+                    sync_state,
+                    live,
+                    authorless,
+                    |ids| async move {
+                        replay_nodes_by_ids(
+                            &http,
+                            &config.base_url,
+                            &config.anon_key,
+                            &config.schema,
+                            jwt,
+                            &ids,
+                        )
+                        .await
+                    },
+                )
+                .await;
+            }
+            Err(e) => {
+                warn!(error = %e, "comments set aside without their author: no bounded HTTP client — fetched at the next catch-up cycle");
+            }
+        }
+    }
     true
+}
+
+/// The most comment and reply rows set aside without their author fetched again in one
+/// catch-up (the rest wait for the next).
+const MAX_AUTHORLESS_REFETCH: usize = 500;
+
+/// Fetch again, by id, the comment and reply rows `ids` set aside without their author, and
+/// apply each that now carries one (it lands, or waits for its link as any new comment does),
+/// then retry the links refused for want of them. A row the workspace has deleted releases its
+/// set-aside copy. Once fetched, an id is not asked for again this session (see
+/// `LiveEdges::authorless_asked`): a row still without its author, or not returned, keeps its
+/// set-aside copy until the next session. A failed fetch asks again at the next catch-up.
+pub(super) async fn refetch_authorless_thread_rows<F, Fut>(
+    ns: &Arc<NodeService>,
+    sync_state: &Arc<Mutex<SyncStateManager>>,
+    live: &LiveEdges,
+    ids: Vec<String>,
+    fetch: F,
+) where
+    F: FnOnce(Vec<String>) -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<Vec<RemoteApply>>>,
+{
+    let rows = match fetch(ids.clone()).await {
+        Ok(rows) => rows,
+        Err(e) => {
+            warn!(error = %format!("{e:#}"), rows = ids.len(), "reconnect catch-up: cannot fetch the comments set aside without their author — tried again at the next catch-up");
+            return;
+        }
+    };
+    live.authorless_asked
+        .lock()
+        .await
+        .extend(ids.iter().cloned());
+    let mut applied = 0;
+    for change in &rows {
+        let RemoteApply::NodeUpsert { node } = change else {
+            continue;
+        };
+        if !ids.contains(&node.id) {
+            continue;
+        }
+        if node.is_deleted {
+            // Deleted in the workspace: nothing is left to apply.
+            sync_state.lock().await.unpark_row_up_to(&node.id, i64::MAX);
+            continue;
+        }
+        if node.created_by_person.is_none() {
+            continue;
+        }
+        let apply_gate = sync_state.lock().await.apply_gate();
+        let _apply_step = apply_gate.lock().await;
+        if apply_gained_row(
+            ns,
+            sync_state,
+            &live.pending_edges,
+            &live.order_cache,
+            change,
+        )
+        .await
+        {
+            applied += 1;
+        }
+    }
+    if applied > 0 {
+        super::apply::retry_refused_typed_edges(ns, &live.order_cache).await;
+        info!(applied, "reconnect catch-up: comments set aside without their author were fetched again with it");
+    }
 }
 
 /// Try again the tombstone removals the tenant's access check refused. `fetch` reads the

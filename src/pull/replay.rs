@@ -58,11 +58,28 @@ fn http_error(
         .get(reqwest::header::RETRY_AFTER)
         .and_then(|v| v.to_str().ok())
         .and_then(parse_retry_after);
+    let message = if missing_author_columns(status, body) {
+        format!("{MISSING_AUTHOR_COLUMNS} ({what}: HTTP {status}: {body})")
+    } else {
+        format!("{what}: HTTP {status}: {body}")
+    };
     anyhow::Error::new(ReplayHttpError {
         status,
         retry_after,
-        message: format!("{what}: HTTP {status}: {body}"),
+        message,
     })
+}
+
+/// What a pull says when the workspace has not had cloud migration 49 applied: the node
+/// rows are read with their authors ([`NODE_SELECT`]), which that migration adds, so every
+/// read of them is refused until the owner applies it.
+pub const MISSING_AUTHOR_COLUMNS: &str = "this workspace needs cloud migration 49 (the authors of comments): its nodes have no created_by_person / modified_by_person columns yet, so this device cannot pull until the workspace owner applies it";
+
+/// Whether a refused read says a column [`NODE_SELECT`] names for the authors does not exist.
+fn missing_author_columns(status: u16, body: &str) -> bool {
+    status == 400
+        && (body.contains("created_by_person") || body.contains("modified_by_person"))
+        && body.contains("does not exist")
 }
 
 /// The `Retry-After` a failed replay carries, if the cloud sent one.
@@ -79,7 +96,7 @@ pub fn cloud_retry_after(err: &anyhow::Error) -> Option<std::time::Duration> {
 /// absent: it is local-only and not a cloud `nodes` column (a `select=title` would
 /// 400). Keep this in lockstep with the `nodes` table columns and `SupabaseNode`.
 pub const NODE_SELECT: &str =
-    "id,node_type,content,properties,lifecycle_status,version,created_at,modified_at,sync_seq,is_deleted";
+    "id,node_type,content,properties,lifecycle_status,version,created_at,modified_at,sync_seq,is_deleted,created_by_person,modified_by_person";
 
 /// Explicit column projection for the relationship replay — only the columns
 /// [`crate::pull::supabase::SupabaseRelationship`] deserializes. `select=*` also
@@ -1606,6 +1623,21 @@ mod tests {
         assert!(
             applies.iter().any(|a| a.id() == id),
             "replay batch should contain the just-inserted node {id}"
+        );
+    }
+
+    /// A workspace without migration 49 refuses every read of its nodes for the author
+    /// columns: the error says so plainly, and any other refusal reads as before.
+    #[test]
+    fn a_workspace_without_the_author_columns_says_it_needs_migration_49() {
+        let headers = reqwest::header::HeaderMap::new();
+        let body = r#"{"code":"42703","details":null,"hint":null,"message":"column nodes.created_by_person does not exist"}"#;
+        let err = http_error("PostgREST replay failed", 400, &headers, body);
+        assert!(err.to_string().starts_with(MISSING_AUTHOR_COLUMNS), "{err}");
+        let other = r#"{"code":"42703","message":"column nodes.title does not exist"}"#;
+        assert_eq!(
+            http_error("PostgREST replay failed", 400, &headers, other).to_string(),
+            format!("PostgREST replay failed: HTTP 400: {other}")
         );
     }
 }

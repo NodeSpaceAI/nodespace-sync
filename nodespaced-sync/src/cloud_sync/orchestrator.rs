@@ -10323,6 +10323,8 @@ mod tests {
                 modified_at: ts("2020-01-01T00:00:00Z"),
                 sync_seq: 9,
                 is_deleted: true,
+                created_by_person: None,
+                modified_by_person: None,
             }),
         };
         let live = LiveEdges::new(
@@ -12005,6 +12007,8 @@ mod tests {
             modified_at: ts("2020-01-01T00:00:00Z"),
             sync_seq: 1,
             is_deleted: false,
+            created_by_person: None,
+            modified_by_person: None,
         };
         apply
             .apply(RemoteApply::NodeUpsert {
@@ -12171,6 +12175,8 @@ mod tests {
             modified_at: ts("2000-01-01T00:00:00Z"),
             sync_seq: 1,
             is_deleted: false,
+            created_by_person: None,
+            modified_by_person: None,
         };
         apply
             .apply(RemoteApply::NodeUpsert {

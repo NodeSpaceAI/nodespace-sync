@@ -69,6 +69,14 @@ pub struct SupabaseNode {
     /// UPDATE) and reconnect catch-up (as a normal `sync_seq > cursor` row).
     #[serde(default)]
     pub is_deleted: bool,
+    /// The person nodes who created and last changed the row, stamped by the workspace
+    /// from the writer's sign-in. A comment or reply is applied only with them (its
+    /// authors); other rows carry them too and do not use them yet. Never sent: the
+    /// workspace stamps them itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_by_person: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modified_by_person: Option<String>,
 }
 
 impl SupabaseNode {

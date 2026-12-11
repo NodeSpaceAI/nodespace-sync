@@ -63,12 +63,14 @@ pub const SYNC_SERVICE_CLIENT_ID: &str = "sync-service";
 /// playbook triggers on it nor runs invariant rules in the write transaction
 /// (core repairs and logs after commit instead). Core also records no author for
 /// the write: a node pulled from the cloud keeps the creator and last modifier it
-/// arrived with, and the person receiving it is recorded as neither.
+/// arrived with, and the person receiving it is recorded as neither; nor does it stamp a
+/// task's start or finish date, so a task keeps the dates its sender stamped.
 pub const REPLICATED_APPLY_WRITE_CONTEXT: nodespace_core::db::WriteContext =
     nodespace_core::db::WriteContext {
         skip_playbook_triggers: true,
         skip_invariant_rules: true,
         skip_author_links: true,
+        skip_date_stamps: true,
     };
 
 /// The ONE constructor of the Sync service's own `NodeService`: every write the
