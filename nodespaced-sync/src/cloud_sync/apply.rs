@@ -13114,7 +13114,7 @@ mod tests {
             let st = state.lock().await;
             let reason = st.parked_row(REPLY).expect("set aside").reason;
             assert!(
-                reason.contains("reply_to") && reason.contains("not upgraded"),
+                reason.contains("reply_to") && reason.contains("old shape"),
                 "says why: {reason}"
             );
             assert!(

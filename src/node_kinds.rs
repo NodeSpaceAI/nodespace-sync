@@ -33,8 +33,9 @@ pub const LEGACY_SYNC_PERSON: &str = "sync-person";
 pub const LEGACY_SYNC_COLLECTION: &str = "sync-collection";
 
 /// The type a reply had before core made a reply a comment with a `reply_to` link to the
-/// comment it answers: a `comment-reply` node under its comment. A device that has not
-/// upgraded still writes one; this build never applies it (see [`retired_shape`]).
+/// comment it answers: a `comment-reply` node under its comment. The workspace still holds the
+/// replies written before, and a device that has not upgraded still writes one; this build
+/// never applies it (see [`retired_shape`]).
 pub const RETIRED_REPLY_TYPE: &str = "comment-reply";
 
 /// The key of a collection's owner: the person a private collection belongs to.
@@ -245,11 +246,11 @@ pub fn names_an_owner(properties: &Value) -> bool {
 /// type is one of the retired subtype names, it carries a bucket of one, or it holds Sync's
 /// state under the `plugin:` prefix. A workspace at `typed_wire_level() >= 3` refuses such a
 /// row and never sends one. Or it is a reply in the shape before replies were comments
-/// ([`RETIRED_REPLY_TYPE`]), which a device that has not upgraded still writes.
+/// ([`RETIRED_REPLY_TYPE`]), which the workspace still holds and may still be sent.
 pub fn retired_shape(node_type: &str, properties: &Value) -> Option<&'static str> {
     if node_type == RETIRED_REPLY_TYPE {
         return Some(
-            "a reply from a device that has not upgraded NodeSpace; a reply is now a comment with a reply_to link",
+            "a reply in the old shape (comment-reply); a reply is now a comment with a reply_to link",
         );
     }
     if node_type == LEGACY_SYNC_PERSON || node_type == LEGACY_SYNC_COLLECTION {
