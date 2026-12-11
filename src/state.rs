@@ -95,6 +95,28 @@ pub const REFUSED_PREFIX: &str = "refused: ";
 /// leaves it out.
 pub const HELD_FOR_LINK_PREFIX: &str = "held for its link: ";
 
+/// What a parked row's reason starts with when a comment or reply is held because the
+/// workspace has recorded no author for it (a row written before the workspace recorded
+/// authors, until the owner fills them in). The status text counts these on their own.
+pub const HELD_FOR_AUTHOR_PREFIX: &str = "held for its author: ";
+
+/// Whether a parked row's reason says it is held (a comment or reply waiting for its link or
+/// its author) rather than refused or waiting for a field. Held rows have their own limits
+/// ([`MAX_HELD_ROWS`], [`MAX_HELD_BYTES`]) and never stop a pull.
+pub fn is_held_reason(reason: &str) -> bool {
+    reason.starts_with(HELD_FOR_LINK_PREFIX) || reason.starts_with(HELD_FOR_AUTHOR_PREFIX)
+}
+
+/// The most held rows (see [`is_held_reason`]) kept at once, apart from [`MAX_PARKED_ROWS`].
+/// A comment on a node this device cannot read is held for good, so the held rows can only
+/// grow: past this, the held row oldest in the workspace (lowest `sync_seq`) is dropped to
+/// make room, and the pull goes on.
+pub const MAX_HELD_ROWS: usize = 5000;
+
+/// The most bytes of held rows in all, apart from [`MAX_PARKED_BYTES`]; past it the oldest held
+/// rows are dropped as for [`MAX_HELD_ROWS`].
+pub const MAX_HELD_BYTES: usize = 32 * 1024 * 1024;
+
 /// The most rows that may wait parked. More is refused (the pull halts, loudly, with the field
 /// names in the log and on the status pill) rather than letting the set grow without bound behind
 /// a field nobody declares. Parked rows live in their own table of the node-state database (one
@@ -654,6 +676,9 @@ pub struct SyncStateManager {
     /// The cloud answered a request with "JWT expired" since the sign-in refresh last
     /// looked. In-memory only; read by the in-session refresh.
     jwt_expired_reported: bool,
+    /// The workspace refused a pull because it lacks cloud migration 49 (the author columns):
+    /// said on the status pill until a pull goes through.
+    author_columns_missing: bool,
     /// The sign-in has been refused as expired since this instant, and whether the device
     /// can renew it itself. Cleared when a refresh succeeds. In-memory only.
     sign_in_expiry: Option<SignInExpiry>,
@@ -800,6 +825,7 @@ impl SyncStateManager {
             failed_live_apply_floor: None,
             cloud_refusal: None,
             jwt_expired_reported: false,
+            author_columns_missing: false,
             sign_in_expiry: None,
             failed_live_apply_generation: 0,
             chat_setting: {
@@ -1436,6 +1462,12 @@ impl SyncStateManager {
         });
     }
 
+    /// Record whether the last pull was refused because the workspace lacks cloud migration 49
+    /// (see [`crate::pull::replay::MISSING_AUTHOR_COLUMNS`]); a pull that goes through clears it.
+    pub fn note_author_columns_missing(&mut self, missing: bool) {
+        self.author_columns_missing = missing;
+    }
+
     /// Remember that the cloud refused a request because the access token expired.
     /// Returns whether this starts an expiry (false when one is already recorded), so the
     /// caller logs it once.
@@ -2001,14 +2033,39 @@ impl SyncStateManager {
         };
         let size = serde_json::to_string(&parked)?.len();
         let replaced = self.parked_sizes.get(node_id).copied().unwrap_or(0);
-        if held.is_none() && self.parked.len() >= MAX_PARKED_ROWS
-            || self
+        let was_held = held.is_some_and(|h| is_held_reason(&h.reason));
+        let present = held.is_some();
+        let (held_rows, held_bytes) = self.held_totals();
+        if is_held_reason(reason) {
+            if size > MAX_HELD_BYTES {
+                return Ok(false);
+            }
+            // Room is made by dropping the held rows oldest in the workspace: a held row never
+            // stops the pull.
+            let (mut rows, mut bytes) = (held_rows, held_bytes);
+            if was_held {
+                rows -= 1;
+                bytes = bytes.saturating_sub(replaced);
+            }
+            while rows >= MAX_HELD_ROWS || bytes.saturating_add(size) > MAX_HELD_BYTES {
+                let Some(oldest) = self.oldest_held_row(node_id) else {
+                    break;
+                };
+                let freed = self.parked_sizes.get(&oldest).copied().unwrap_or(0);
+                tracing::warn!(node_id = %oldest, "the list of comments and replies held on this device is full: the one oldest in the workspace is dropped to make room (it is applied again only by a full catch-up)");
+                self.unpark_row_up_to(&oldest, i64::MAX);
+                rows -= 1;
+                bytes = bytes.saturating_sub(freed);
+            }
+        } else {
+            let others = self.parked.len() - held_rows - usize::from(present && !was_held);
+            let other_bytes = self
                 .parked_bytes
-                .saturating_sub(replaced)
-                .saturating_add(size)
-                > MAX_PARKED_BYTES
-        {
-            return Ok(false);
+                .saturating_sub(held_bytes)
+                .saturating_sub(if was_held { 0 } else { replaced });
+            if others >= MAX_PARKED_ROWS || other_bytes.saturating_add(size) > MAX_PARKED_BYTES {
+                return Ok(false);
+            }
         }
         self.store_parked(node_id, &parked)?;
         // A delete still pending for this id must not remove the row just stored.
@@ -2025,6 +2082,36 @@ impl SyncStateManager {
             .unwrap_or_else(|e| e.into_inner())
             .insert(node_id.to_string());
         Ok(true)
+    }
+
+    /// How many held rows (see [`is_held_reason`]) are parked, and their bytes.
+    fn held_totals(&self) -> (usize, usize) {
+        self.parked
+            .iter()
+            .filter(|(_, p)| is_held_reason(&p.reason))
+            .fold((0, 0), |(rows, bytes), (id, _)| {
+                (
+                    rows + 1,
+                    bytes + self.parked_sizes.get(id).copied().unwrap_or(0),
+                )
+            })
+    }
+
+    /// The held row oldest in the workspace (lowest `sync_seq`, then id), other than `keep`.
+    fn oldest_held_row(&self, keep: &str) -> Option<String> {
+        self.parked
+            .iter()
+            .filter(|(id, p)| id.as_str() != keep && is_held_reason(&p.reason))
+            .min_by_key(|(id, p)| {
+                (
+                    p.row
+                        .get("sync_seq")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(i64::MIN),
+                    id.as_str(),
+                )
+            })
+            .map(|(id, _)| id.clone())
     }
 
     /// How many parked-row writes were made (tests).
@@ -2052,7 +2139,8 @@ impl SyncStateManager {
     }
 
     /// The text for the status pill while rows are parked: which fields to declare, as plain
-    /// identifiers (`type.field`), at most ten. `None` when nothing is parked, or only rows held for their link.
+    /// identifiers (`type.field`), at most ten, and how many comments wait for their author.
+    /// `None` when nothing is parked, or only rows held for their link.
     pub fn parked_fields_summary(&self) -> Option<String> {
         if self.parked.is_empty() {
             return None;
@@ -2061,8 +2149,13 @@ impl SyncStateManager {
         let (refused, rest): (Vec<&ParkedRow>, Vec<&ParkedRow>) = self
             .parked
             .values()
-            .filter(|p| !p.reason.starts_with(HELD_FOR_LINK_PREFIX))
+            .filter(|p| !is_held_reason(&p.reason))
             .partition(|p| p.reason.starts_with(REFUSED_PREFIX));
+        let without_author = self
+            .parked
+            .values()
+            .filter(|p| p.reason.starts_with(HELD_FOR_AUTHOR_PREFIX))
+            .count();
         let (problems, waiting): (Vec<&ParkedRow>, Vec<&ParkedRow>) =
             rest.into_iter().partition(|p| p.reason.starts_with(prefix));
         let limited = |mut names: Vec<String>| {
@@ -2127,7 +2220,12 @@ impl SyncStateManager {
                 problems.len()
             ));
         }
-        // Only held rows (see [`HELD_FOR_LINK_PREFIX`]): nothing to show.
+        if without_author > 0 {
+            parts.push(format!(
+                "{without_author} comment(s) or reply(ies) wait for their author from the workspace and are applied once the workspace records one."
+            ));
+        }
+        // Only rows held for their link (see [`HELD_FOR_LINK_PREFIX`]): nothing to show.
         (!parts.is_empty()).then(|| parts.join(" "))
     }
 
@@ -2166,6 +2264,12 @@ impl SyncStateManager {
     /// whichever exist. `None` when there is neither.
     pub fn status_notice(&self) -> Option<String> {
         let parts: Vec<String> = [
+            self.author_columns_missing.then(|| {
+                format!(
+                    "Sync is stopped: {}.",
+                    crate::pull::replay::MISSING_AUTHOR_COLUMNS
+                )
+            }),
             self.sign_in_expired_summary(),
             self.parked_fields_summary(),
             self.refused_edges_summary(),
@@ -7237,6 +7341,68 @@ mod tests {
             mgr.park_row("n0", row, "r", 2, false, f).unwrap(),
             "an existing entry may be replaced"
         );
+    }
+
+    /// Comments and replies held for their link or author have their own limit: a full list of
+    /// other set-aside rows does not stop them, they do not fill that list, and past their own
+    /// limit the one oldest in the workspace is dropped to make room rather than stopping the pull.
+    #[test]
+    fn held_comments_have_their_own_limit_and_never_stop_the_pull() {
+        let dir = tempdir().unwrap();
+        let mut mgr = SyncStateManager::load(dir.path().join("s.json")).unwrap();
+        let f = ("", "comment");
+        let row = |seq: usize| serde_json::json!({ "sync_seq": seq });
+        let link = format!("{HELD_FOR_LINK_PREFIX}its comment_on link");
+        let author = format!("{HELD_FOR_AUTHOR_PREFIX}no author");
+        for i in 0..MAX_PARKED_ROWS {
+            assert!(mgr
+                .park_row(&format!("n{i}"), row(i), "r", 1, false, ("x", "text"))
+                .unwrap());
+        }
+        assert!(!mgr
+            .park_row("refused", row(0), "r", 1, false, ("x", "text"))
+            .unwrap());
+        for i in 0..MAX_HELD_ROWS {
+            let reason = if i % 2 == 0 { &link } else { &author };
+            assert!(mgr
+                .park_row(&format!("h{i}"), row(10 + i), reason, 1, false, f)
+                .unwrap());
+        }
+        assert_eq!(mgr.parked_row_count(), MAX_PARKED_ROWS + MAX_HELD_ROWS);
+        // One more held row: the held row oldest in the workspace goes, nothing else.
+        assert!(mgr
+            .park_row("newest", row(1_000_000), &link, 1, false, f)
+            .unwrap());
+        assert_eq!(mgr.parked_row_count(), MAX_PARKED_ROWS + MAX_HELD_ROWS);
+        assert!(
+            mgr.parked_row("h0").is_none(),
+            "the oldest held row was dropped"
+        );
+        assert!(mgr.parked_row("h1").is_some());
+        assert!(mgr.parked_row("n0").is_some(), "other set-aside rows stay");
+        // Releasing a field-waiting row makes room for another, held rows notwithstanding.
+        mgr.unpark_row_up_to("n0", 1);
+        assert!(mgr
+            .park_row("refused", row(0), "r", 1, false, ("x", "text"))
+            .unwrap());
+    }
+
+    /// A workspace without cloud migration 49 is named on the status pill until a pull goes
+    /// through.
+    #[test]
+    fn a_workspace_missing_migration_49_is_named_until_a_pull_goes_through() {
+        let dir = tempdir().unwrap();
+        let mut mgr = SyncStateManager::load(dir.path().join("s.json")).unwrap();
+        mgr.note_author_columns_missing(true);
+        assert_eq!(
+            mgr.status_notice(),
+            Some(format!(
+                "Sync is stopped: {}.",
+                crate::pull::replay::MISSING_AUTHOR_COLUMNS
+            ))
+        );
+        mgr.note_author_columns_missing(false);
+        assert_eq!(mgr.status_notice(), None);
     }
 
     /// A state file an earlier build wrote, with a parked row in it, is migrated into the table AND
