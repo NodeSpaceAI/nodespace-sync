@@ -20709,6 +20709,215 @@ mod tests {
         );
         assert!(st.lock().await.has_pending_member_removal(COLL, MEMBER));
     }
+
+    /// A reply made on one device appears on its comment on a second device of the same
+    /// workspace. Device A writes a comment on a page and a reply to it, and its live push
+    /// sends them; device B applies what A sent, with the author the workspace stamps on each
+    /// row, whichever order the rows and links arrive in. The reply is a comment with a
+    /// `reply_to` link on both devices, never a child of its comment.
+    #[tokio::test]
+    async fn a_reply_made_on_one_device_appears_on_its_comment_on_another() {
+        use nodespace_core::{Node, SqliteStore};
+        use nodespace_sync::built_in_policy::BuiltInGate;
+        use nodespace_sync::push::supabase::{SupabasePushConsumer, SupabasePushConsumerParams};
+
+        super::super::tests::libsql_first();
+        const PAGE: &str = "00000000-0000-4000-8000-0000000e0001";
+        const AUTHOR: &str = "00000000-0000-4000-8000-0000000e0009";
+        let dir_a = tempfile::tempdir().unwrap();
+        let (a, _) = local_node_with_edits(dir_a.path(), &[]).await;
+        a.create_node(Node::new_with_id(
+            PAGE.into(),
+            "text".into(),
+            "The quick brown fox".into(),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+
+        // Device A's live push, into a workspace that takes every write.
+        let script: Arc<CloudScript> = Arc::new(|method, _| match method {
+            "POST" => (201, String::new()),
+            _ => (200, "[]".to_string()),
+        });
+        let (base, seen) = spawn_scripted_cloud(script).await;
+        let (ctx, st) = scripted_sweep_ctx(&base, a.clone(), dir_a.path().join("state.json"));
+        at_edge_level(&ctx);
+        let (_token_tx, token_rx) = watch::channel("jwt".to_string());
+        let (_gate_tx, gate_rx) = watch::channel(true);
+        let cancel = CancellationToken::new();
+        let consumer = SupabasePushConsumer::new(SupabasePushConsumerParams {
+            rx: a.subscribe_to_events(),
+            echo: ctx.echo.clone(),
+            cloud_time: ctx.cloud_time.clone(),
+            writer: ctx.writer.clone(),
+            token_rx,
+            sync_enabled_rx: gate_rx,
+            fetch: build_fetch(a.clone(), String::new(), Some(st.clone())),
+            cancel: cancel.clone(),
+            sync_state: Some(st.clone()),
+            conflicts: None,
+            rls_rejection: None,
+            push_failed: None,
+            built_in_gate: BuiltInGate::new(a.clone()),
+        });
+        let run = tokio::spawn(consumer.run());
+
+        let comment = a.create_comment(PAGE, "Looks right", None).await.unwrap();
+        let reply = a.reply_to_comment(&comment, "Agreed").await.unwrap();
+        let sent_node = |id: &str| {
+            seen.lock().unwrap().iter().find_map(|(m, p, b)| {
+                let body: serde_json::Value = serde_json::from_str(b).ok()?;
+                let row = if p.starts_with("/rest/v1/rpc/insert_node") {
+                    body["p_node"].clone()
+                } else if p.starts_with("/rest/v1/nodes") {
+                    body
+                } else {
+                    return None;
+                };
+                (m == "POST" && row["id"].as_str() == Some(id)).then_some(row)
+            })
+        };
+        let sent_link = |kind: &str| {
+            relationship_posts(&seen.lock().unwrap())
+                .into_iter()
+                .find(|l| l["relationship_type"].as_str() == Some(kind))
+        };
+        for _ in 0..200 {
+            if [&comment, &reply].iter().all(|id| sent_node(id).is_some())
+                && sent_link(nodespace_core::models::COMMENT_ON).is_some()
+                && sent_link(nodespace_core::models::REPLY_TO).is_some()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        cancel.cancel();
+        let _ = run.await;
+
+        // What A sent: the reply as a comment, its `reply_to` link, and no parent link.
+        let reply_row = sent_node(&reply).expect("the reply is sent");
+        assert_eq!(reply_row["node_type"], "comment");
+        let reply_link =
+            sent_link(nodespace_core::models::REPLY_TO).expect("the reply's link is sent");
+        assert_eq!(reply_link["in_node"].as_str(), Some(reply.as_str()));
+        assert_eq!(reply_link["out_node"].as_str(), Some(comment.as_str()));
+        assert!(
+            relationship_posts(&seen.lock().unwrap())
+                .iter()
+                .all(|l| l["relationship_type"] != "has_child"
+                    || l["out_node"].as_str() != Some(reply.as_str())),
+            "the reply is sent as no one's child"
+        );
+
+        // The rows as the workspace delivers them: each stamped with its writer's person.
+        let delivered_node = |row: serde_json::Value, seq: i64| {
+            let mut row = row;
+            row["sync_seq"] = serde_json::json!(seq);
+            if row.get("created_at").is_none() {
+                row["created_at"] = row["modified_at"].clone();
+            }
+            row["created_by_person"] = serde_json::json!(AUTHOR);
+            row["modified_by_person"] = serde_json::json!(AUTHOR);
+            nodespace_sync::pull::supabase::RemoteApply::NodeUpsert {
+                node: Box::new(serde_json::from_value(row).unwrap()),
+            }
+        };
+        let nodes = || {
+            [comment.clone(), reply.clone()]
+                .into_iter()
+                .enumerate()
+                .map(|(i, id)| delivered_node(sent_node(&id).unwrap(), 20 + i as i64))
+                .collect::<Vec<_>>()
+        };
+        let links = || {
+            [
+                nodespace_core::models::COMMENT_ON,
+                nodespace_core::models::REPLY_TO,
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(i, kind)| link_as_delivered(&sent_link(kind).unwrap(), 30 + i as i64))
+            .collect::<Vec<_>>()
+        };
+        let in_order: Vec<_> = nodes().into_iter().chain(links()).collect();
+        let mut links_first: Vec<_> = links().into_iter().rev().collect();
+        links_first.extend(nodes().into_iter().rev());
+
+        for arrivals in [in_order, links_first] {
+            // Device B: a second database of the same workspace, which holds the page and
+            // knows the writer.
+            let dir_b = tempfile::tempdir().unwrap();
+            let mut store_b = Arc::new(
+                SqliteStore::new(dir_b.path().join("db"))
+                    .await
+                    .map_err(|e| e.to_string())
+                    .unwrap(),
+            );
+            let b = Arc::new(
+                NodeService::new(&mut store_b)
+                    .await
+                    .map_err(|e| e.to_string())
+                    .unwrap(),
+            );
+            for (id, node_type, content) in [
+                (AUTHOR, "person", ""),
+                (PAGE, "text", "The quick brown fox"),
+            ] {
+                b.create_node(Node::new_with_id(
+                    id.into(),
+                    node_type.into(),
+                    content.into(),
+                    serde_json::json!({}),
+                ))
+                .await
+                .unwrap();
+            }
+            let state_b = Arc::new(Mutex::new(
+                SyncStateManager::load(dir_b.path().join("state.json")).unwrap(),
+            ));
+            let apply_b = Arc::new(replicated_apply_service(&b));
+            let pe_b = Arc::new(Mutex::new(crate::cloud_sync::apply::PendingEdges::default()));
+            let oc_b: crate::cloud_sync::apply::OrderCache = Arc::new(Mutex::new(
+                crate::cloud_sync::apply::EdgeCache::persistent(&state_b).await,
+            ));
+            for change in arrivals {
+                crate::cloud_sync::apply::apply_change(&apply_b, &pe_b, &oc_b, change)
+                    .await
+                    .unwrap();
+            }
+
+            let threads = b.get_comments(PAGE).await.unwrap();
+            assert_eq!(threads.len(), 1, "the comment is on the page");
+            assert_eq!(threads[0].comment.content, "Looks right");
+            let replies: Vec<_> = threads[0]
+                .replies
+                .iter()
+                .map(|r| (r.id.clone(), r.content.clone()))
+                .collect();
+            assert_eq!(replies, vec![(reply.clone(), "Agreed".to_string())]);
+            let on_b = b.get_node(&reply).await.unwrap().unwrap();
+            assert_eq!(on_b.node_type, "comment");
+            let replied_to: Vec<_> = b
+                .get_related_nodes(&reply, nodespace_core::models::REPLY_TO, "out")
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|n| n.id)
+                .collect();
+            assert_eq!(replied_to, vec![comment.clone()]);
+            assert!(
+                b.get_parent(&reply).await.unwrap().is_none(),
+                "no one's child"
+            );
+            assert_eq!(threads[0].authors[&reply].id, AUTHOR, "with its author");
+            assert_eq!(
+                state_b.lock().await.status_notice(),
+                None,
+                "nothing refused"
+            );
+        }
+    }
 }
 
 #[cfg(test)]

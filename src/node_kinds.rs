@@ -32,6 +32,11 @@ pub const LEGACY_SYNC_PERSON: &str = "sync-person";
 /// [`LEGACY_SYNC_PERSON`]).
 pub const LEGACY_SYNC_COLLECTION: &str = "sync-collection";
 
+/// The type a reply had before core made a reply a comment with a `reply_to` link to the
+/// comment it answers: a `comment-reply` node under its comment. A device that has not
+/// upgraded still writes one; this build never applies it (see [`retired_shape`]).
+pub const RETIRED_REPLY_TYPE: &str = "comment-reply";
+
 /// The key of a collection's owner: the person a private collection belongs to.
 pub const OWNER_PERSON_ID: &str = "owner_person_id";
 
@@ -239,8 +244,14 @@ pub fn names_an_owner(properties: &Value) -> bool {
 /// Why a row is in a shape Sync no longer sends or accepts, or `None` when it is not: its
 /// type is one of the retired subtype names, it carries a bucket of one, or it holds Sync's
 /// state under the `plugin:` prefix. A workspace at `typed_wire_level() >= 3` refuses such a
-/// row and never sends one.
+/// row and never sends one. Or it is a reply in the shape before replies were comments
+/// ([`RETIRED_REPLY_TYPE`]), which a device that has not upgraded still writes.
 pub fn retired_shape(node_type: &str, properties: &Value) -> Option<&'static str> {
+    if node_type == RETIRED_REPLY_TYPE {
+        return Some(
+            "a reply from a device that has not upgraded NodeSpace; a reply is now a comment with a reply_to link",
+        );
+    }
     if node_type == LEGACY_SYNC_PERSON || node_type == LEGACY_SYNC_COLLECTION {
         return Some("a retired Sync subtype name");
     }
@@ -660,6 +671,8 @@ mod tests {
         assert_eq!(retired_shape("text", &json!(null)), None);
         assert!(retired_shape("sync-collection", &json!({})).is_some());
         assert!(retired_shape("sync-person", &json!({})).is_some());
+        assert!(retired_shape(RETIRED_REPLY_TYPE, &json!({})).is_some());
+        assert_eq!(retired_shape("comment", &json!({})), None);
         assert!(retired_shape(
             "collection",
             &json!({ "sync-collection": { "owner_person_id": "p" } })

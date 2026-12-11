@@ -89,7 +89,7 @@ pub struct ParkedRow {
 pub const REFUSED_PREFIX: &str = "refused: ";
 
 /// What a parked row's reason starts with when the row is held, not refused: a comment or a
-/// reply that waits for the link that places it (a comment's `comment_on`, a reply's parent),
+/// reply that waits for the link that places it (a comment's `comment_on`, a reply's `reply_to`),
 /// which arrives in a later pull or, for a comment on a node this device cannot read, never.
 /// Such a row is not a problem to show: it applies when its link arrives, and the status text
 /// leaves it out.

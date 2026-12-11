@@ -184,12 +184,15 @@ singleton never leave the device. An edge is readable when both ends are readabl
   evicts the replaced value through the Sync-tagged service, so nothing is pushed back, and the evicted edge's record is
   forgotten so the reconcile does not read it as removed here. Competing sources for a reverse-one relationship are those of the
   same node type (a project and a person both declare `tasks`).
-- **Comments** (`apply.rs`, the comments section): core creates a comment only together with its `comment_on` link and a reply
-  only under its comment, while the comment row and its link arrive in separate pulls, in either order. Whichever arrives first
-  waits: a comment or reply row is parked with `HELD_FOR_LINK_PREFIX` (not shown in the status text), a link waits in the
-  pending-edge buffer. The second half creates the comment with its link through core's `create_replicated_comment`, or the
-  reply under its comment, and gives the row the sync marks of a pulled row. A comment on a node this device cannot read never
-  gets its link and stays held, unshown. An edit or delete is an ordinary node update or delete; core deletes a node's comments
+- **Comments** (`apply.rs`, the comments section): a reply is a `comment` too, told apart only by its link. Core creates a
+  comment on a node only together with its `comment_on` link, and a reply only together with its `reply_to` link to the comment
+  it answers (a reply is never a child of its comment), while the row and its link arrive in separate pulls, in either order.
+  Whichever arrives first waits: a comment row is parked with `HELD_FOR_LINK_PREFIX` (not shown in the status text), a link
+  waits in the pending-edge buffer, and a reply's link waits for its comment too. The second half creates the comment with its
+  link through core's `create_replicated_comment`, or the reply with its link through `create_replicated_reply`, and gives the
+  row the sync marks of a pulled row. A comment on a node this device cannot read never gets its link and stays held, unshown,
+  with every reply to it. A reply in the old shape, a `comment-reply` row under its comment that a device which has not upgraded
+  still writes, is in a retired shape (`node_kinds::RETIRED_REPLY_TYPE`): it is set aside with a shown reason and never applied. An edit or delete is an ordinary node update or delete; core deletes a node's comments
   with it. Comments and links refused by an earlier build apply when the parked rows are retried at the next start.
   A comment or reply applies only with its author: the workspace stamps `created_by_person` / `modified_by_person` on every
   node row from the writer's sign-in (the pull selects them, a push never sends them). The comment, the reply (core's
@@ -199,8 +202,8 @@ singleton never leave the device. An edge is readable when both ends are readabl
   catch-up also fetches such set-aside rows again by id, so a comment an earlier build set aside without authors applies.
   A catch-up page holding a comment or reply takes the per-row path. Held rows (for their link or author) have their own
   limit (`MAX_HELD_ROWS`): past it the one oldest in the workspace is dropped, and they never stop a pull. The authors are
-  recorded only when the row was written or already converged, never over an edit this device kept. A reply lands at the
-  end and its parent link then puts it at the workspace's order. A workspace without cloud migration 49 refuses every node
+  recorded only when the row was written or already converged, never over an edit this device kept. Replies list in the
+  order they were written (their `created_at`), so a reply needs no place among them. A workspace without cloud migration 49 refuses every node
   read for the author columns; the pull says so (`MISSING_AUTHOR_COLUMNS`, on the status pill) and does not fall back.
 
 ### Which local database a bind uses
