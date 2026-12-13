@@ -577,8 +577,9 @@ the core file it mirrors, and has one entry in `canary/mirrors.json` (`workaroun
 `sha256`, `note`; the format is in the header of `scripts/canary.ts`). The canary hashes the
 mirrored file at the target core revision and fails, naming the entry, when it changed: a quiet
 core change that does not break the build would otherwise leave the copy stale. Registered today:
-the copied window-capability test (`app/src/window_capability_tests.rs`) and the sidecar staging loop
-of `app/build.rs`. If one bites twice, that is the signal for core to add a generic hook.
+the copied window-capability test (`app/src/window_capability_tests.rs`), the sidecar staging loop
+of `app/build.rs`, and core's gate-lock module with its tests (`scripts/gate-lock.ts`, `scripts/gate-lock.test.ts`,
+`scripts/gate-lock.race-worker.ts`). If one bites twice, that is the signal for core to add a generic hook.
 
 ### Pre-Push Test Gate
 
@@ -587,6 +588,14 @@ There is no CI runner for the Rust tests in this repo, so `.githooks/pre-push` â
 (`scripts/check-sync-frontend-imports.ts`, a fast script that needs nothing from `.core/`), then `cargo test --workspace` and then
 `cargo clippy --workspace --all-targets -- -D warnings` â€” is the only automated gate
 standing between a local change and `main`.
+
+Before anything else the gate takes the machine slot `/Users/Shared/nodespace-gate/machine.lock`, the
+lock nodespace-core's merge gate and `test:changed` take, so this gate never runs beside another heavy
+run on the machine (it uses every core, and runs beside a core gate timed both out). It queues behind
+the holder, printing who holds it; after two hours it refuses the push rather than run unserialized.
+`scripts/gate-lock.ts` is a copy of core's file, because the two must share the lockfile format and the
+queue protocol: copy it again when core changes it, never edit it here. `NODESPACE_GATE_NO_LOCK=1`
+skips the lock for someone who knowingly wants overlapping runs.
 
 The gate sets `NODESPACE_FORCE_CPU=1` in the environment of every child it starts (`gateEnv` in
 `scripts/test-gate-plan.ts`), unconditionally, so daemon tests load the embedding model on the CPU only
