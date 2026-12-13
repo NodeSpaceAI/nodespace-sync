@@ -3728,7 +3728,7 @@ dependencies = [
 
 [[package]]
 name = "nodespace-sync-app"
-version = "0.1.18"
+version = "0.1.19"
 dependencies = [
  "nodespace-app-build",
  "nodespace-app-lib",
@@ -3758,7 +3758,7 @@ dependencies = [
 
 [[package]]
 name = "nodespaced-sync"
-version = "0.1.18"
+version = "0.1.19"
 dependencies = [
  "anyhow",
  "async-trait",
