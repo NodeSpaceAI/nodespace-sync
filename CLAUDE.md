@@ -577,8 +577,9 @@ the core file it mirrors, and has one entry in `canary/mirrors.json` (`workaroun
 `sha256`, `note`; the format is in the header of `scripts/canary.ts`). The canary hashes the
 mirrored file at the target core revision and fails, naming the entry, when it changed: a quiet
 core change that does not break the build would otherwise leave the copy stale. Registered today:
-the copied window-capability test (`app/src/window_capability_tests.rs`) and the sidecar staging loop
-of `app/build.rs`. If one bites twice, that is the signal for core to add a generic hook.
+the copied window-capability test (`app/src/window_capability_tests.rs`), the sidecar staging loop
+of `app/build.rs`, and core's gate-lock module with its tests (`scripts/gate-lock.ts`, `scripts/gate-lock.test.ts`,
+`scripts/gate-lock.race-worker.ts`). If one bites twice, that is the signal for core to add a generic hook.
 
 ### Pre-Push Test Gate
 

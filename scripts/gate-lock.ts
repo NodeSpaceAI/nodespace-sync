@@ -1,5 +1,5 @@
 #!/usr/bin/env bun
-// A copy of nodespace-core's scripts/gate-lock.ts (core 3b85185e6), kept byte-for-byte apart from
+// A copy of nodespace-core's scripts/gate-lock.ts (core 275ee56db), kept byte-for-byte apart from
 // this note. Sync's pre-push gate and core's merge gates share one machine slot, so the lockfile
 // format, the queue protocol and the paths must stay identical to core's: copy the file again
 // when core changes it, never edit it here.
@@ -119,11 +119,13 @@ export const MACHINE_SLOT_WHAT = "heavy run (merge gate or test:changed Rust tie
 
 /**
  * The model lock: one chat model on the GPU at a time. Only an agent eval run
- * (scripts/eval-run.ts) and the merge gate's seam-test stage take it, so a
- * CPU-heavy test run never waits behind an eval, which does not take the
- * machine slot. An eval refuses to start while the machine slot is held, and
- * holds the model lock for at most MODEL_HOLD_CAP_MS; the gate's seam-test
- * stage waits for it longer than that, so it does not fail behind an eval.
+ * (scripts/eval-run.ts) and the merge gate's model-loading seam tests
+ * (scripts/gate-seam.ts, run only when the stack reaches a local-agent path)
+ * take it, so a CPU-heavy test run never waits behind an eval, which does not
+ * take the machine slot. An eval refuses to start while the machine slot is
+ * held, and holds the model lock for at most MODEL_HOLD_CAP_MS; the gate's
+ * model-loading seam stage waits for it longer than that, so it does not fail
+ * behind an eval.
  */
 export const MODEL_LOCK_PATH = join(SHARED_LOCK_DIR, "model.lock");
 
