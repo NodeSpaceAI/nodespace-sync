@@ -560,6 +560,12 @@ fn main() -> Result<()> {
     #[cfg(unix)]
     nodespace_daemon::stdio_log_rotation::spawn();
 
+    // Login links ACP sessions left in their homes when the last daemon stopped, removed
+    // once and before any session starts, as core's daemon does: only here, after the
+    // single-instance lock, so no test or other caller of the service assembly touches the
+    // homes of a daemon that is running.
+    nodespace_daemon::services::acp_sessions::AcpSessions::for_daemon().remove_leftover_logins();
+
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
