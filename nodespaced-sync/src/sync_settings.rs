@@ -475,6 +475,12 @@ mod tests {
             scheduler: Arc::new(nodespace_core::services::EmbeddingScheduler::new()),
             subtree_gate_factory: Arc::new(std::sync::OnceLock::new()),
             local_agent: nodespace_daemon::SharedLocalAgent::new(),
+            // No session runs here: a homes directory under the temp dir and no person home,
+            // so nothing reads the user's home.
+            acp_sessions: Arc::new(nodespace_daemon::services::acp_sessions::AcpSessions::new(
+                std::env::temp_dir().join("nodespace-sync-test-acp-homes"),
+                None,
+            )),
             extensions,
             serving_ended: tokio_util::sync::CancellationToken::new(),
         }
