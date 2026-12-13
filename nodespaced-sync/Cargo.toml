@@ -1,6 +1,6 @@
 [package]
 name = "nodespaced-sync"
-version = "0.1.18"
+version = "0.1.19"
 edition = "2021"
 description = "NodeSpace Sync daemon: composes nodespace-daemon (community) with CloudSyncService"
 publish = false
@@ -14,22 +14,22 @@ path = "src/main.rs"
 [dependencies]
 # Pull in core types directly, and the daemon crate for its gRPC
 # `NodeServiceImpl` so we don't duplicate the tonic ↔ core adapter.
-nodespace-core = { git = "https://github.com/NodeSpaceAI/nodespace-core.git", rev = "275ee56db175eb73c3056fa0c39148548f90136a" }
-nodespace-daemon = { git = "https://github.com/NodeSpaceAI/nodespace-core.git", rev = "275ee56db175eb73c3056fa0c39148548f90136a" }
+nodespace-core = { git = "https://github.com/NodeSpaceAI/nodespace-core.git", rev = "2d3edcdd6b57a12b3f3497800d2a6c20789763b8" }
+nodespace-daemon = { git = "https://github.com/NodeSpaceAI/nodespace-core.git", rev = "2d3edcdd6b57a12b3f3497800d2a6c20789763b8" }
 # Agent crate: PtySessionManager + GraphContextAssembler for the
 # AgentSessionService the Sync daemon must register, mirroring the community daemon.
-nodespace-agent = { git = "https://github.com/NodeSpaceAI/nodespace-core.git", rev = "275ee56db175eb73c3056fa0c39148548f90136a" }
+nodespace-agent = { git = "https://github.com/NodeSpaceAI/nodespace-core.git", rev = "2d3edcdd6b57a12b3f3497800d2a6c20789763b8" }
 # NLP engine for embedding generation: the Sync daemon loads the model and
 # runs the EmbeddingProcessor, same as the community daemon. Pinned to the same
 # core rev so the embedding-service types line up.
-nodespace-nlp-engine = { git = "https://github.com/NodeSpaceAI/nodespace-core.git", rev = "275ee56db175eb73c3056fa0c39148548f90136a" }
+nodespace-nlp-engine = { git = "https://github.com/NodeSpaceAI/nodespace-core.git", rev = "2d3edcdd6b57a12b3f3497800d2a6c20789763b8" }
 
 # In-process sync orchestrator + auth primitives.
 nodespace-sync = { path = ".." }
 
 # The shared daemon endpoint names (socket, lock, pid, marker): the same module core's
 # app dials from, so the daemon and the app cannot disagree. Same core revision.
-nodespace-proto = { git = "https://github.com/NodeSpaceAI/nodespace-core.git", rev = "275ee56db175eb73c3056fa0c39148548f90136a" }
+nodespace-proto = { git = "https://github.com/NodeSpaceAI/nodespace-core.git", rev = "2d3edcdd6b57a12b3f3497800d2a6c20789763b8" }
 
 # gRPC + async.
 tonic = "0.12"

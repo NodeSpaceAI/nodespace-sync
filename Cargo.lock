@@ -3490,8 +3490,8 @@ dependencies = [
 
 [[package]]
 name = "nodespace-agent"
-version = "0.3.17"
-source = "git+https://github.com/NodeSpaceAI/nodespace-core.git?rev=275ee56db175eb73c3056fa0c39148548f90136a#275ee56db175eb73c3056fa0c39148548f90136a"
+version = "0.3.18"
+source = "git+https://github.com/NodeSpaceAI/nodespace-core.git?rev=2d3edcdd6b57a12b3f3497800d2a6c20789763b8#2d3edcdd6b57a12b3f3497800d2a6c20789763b8"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3528,16 +3528,16 @@ dependencies = [
 
 [[package]]
 name = "nodespace-app-build"
-version = "0.3.17"
-source = "git+https://github.com/NodeSpaceAI/nodespace-core.git?rev=275ee56db175eb73c3056fa0c39148548f90136a#275ee56db175eb73c3056fa0c39148548f90136a"
+version = "0.3.18"
+source = "git+https://github.com/NodeSpaceAI/nodespace-core.git?rev=2d3edcdd6b57a12b3f3497800d2a6c20789763b8#2d3edcdd6b57a12b3f3497800d2a6c20789763b8"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "nodespace-app-lib"
-version = "0.3.17"
-source = "git+https://github.com/NodeSpaceAI/nodespace-core.git?rev=275ee56db175eb73c3056fa0c39148548f90136a#275ee56db175eb73c3056fa0c39148548f90136a"
+version = "0.3.18"
+source = "git+https://github.com/NodeSpaceAI/nodespace-core.git?rev=2d3edcdd6b57a12b3f3497800d2a6c20789763b8#2d3edcdd6b57a12b3f3497800d2a6c20789763b8"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -3578,8 +3578,8 @@ dependencies = [
 
 [[package]]
 name = "nodespace-core"
-version = "0.3.17"
-source = "git+https://github.com/NodeSpaceAI/nodespace-core.git?rev=275ee56db175eb73c3056fa0c39148548f90136a#275ee56db175eb73c3056fa0c39148548f90136a"
+version = "0.3.18"
+source = "git+https://github.com/NodeSpaceAI/nodespace-core.git?rev=2d3edcdd6b57a12b3f3497800d2a6c20789763b8#2d3edcdd6b57a12b3f3497800d2a6c20789763b8"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3618,8 +3618,8 @@ dependencies = [
 
 [[package]]
 name = "nodespace-daemon"
-version = "0.3.17"
-source = "git+https://github.com/NodeSpaceAI/nodespace-core.git?rev=275ee56db175eb73c3056fa0c39148548f90136a#275ee56db175eb73c3056fa0c39148548f90136a"
+version = "0.3.18"
+source = "git+https://github.com/NodeSpaceAI/nodespace-core.git?rev=2d3edcdd6b57a12b3f3497800d2a6c20789763b8#2d3edcdd6b57a12b3f3497800d2a6c20789763b8"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -3663,8 +3663,8 @@ dependencies = [
 
 [[package]]
 name = "nodespace-nlp-engine"
-version = "0.3.17"
-source = "git+https://github.com/NodeSpaceAI/nodespace-core.git?rev=275ee56db175eb73c3056fa0c39148548f90136a#275ee56db175eb73c3056fa0c39148548f90136a"
+version = "0.3.18"
+source = "git+https://github.com/NodeSpaceAI/nodespace-core.git?rev=2d3edcdd6b57a12b3f3497800d2a6c20789763b8#2d3edcdd6b57a12b3f3497800d2a6c20789763b8"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3687,8 +3687,8 @@ dependencies = [
 
 [[package]]
 name = "nodespace-proto"
-version = "0.3.17"
-source = "git+https://github.com/NodeSpaceAI/nodespace-core.git?rev=275ee56db175eb73c3056fa0c39148548f90136a#275ee56db175eb73c3056fa0c39148548f90136a"
+version = "0.3.18"
+source = "git+https://github.com/NodeSpaceAI/nodespace-core.git?rev=2d3edcdd6b57a12b3f3497800d2a6c20789763b8#2d3edcdd6b57a12b3f3497800d2a6c20789763b8"
 dependencies = [
  "prost 0.13.5",
  "protoc-bin-vendored",
@@ -3728,7 +3728,7 @@ dependencies = [
 
 [[package]]
 name = "nodespace-sync-app"
-version = "0.1.18"
+version = "0.1.19"
 dependencies = [
  "nodespace-app-build",
  "nodespace-app-lib",
@@ -3744,8 +3744,8 @@ dependencies = [
 
 [[package]]
 name = "nodespace-types"
-version = "0.3.17"
-source = "git+https://github.com/NodeSpaceAI/nodespace-core.git?rev=275ee56db175eb73c3056fa0c39148548f90136a#275ee56db175eb73c3056fa0c39148548f90136a"
+version = "0.3.18"
+source = "git+https://github.com/NodeSpaceAI/nodespace-core.git?rev=2d3edcdd6b57a12b3f3497800d2a6c20789763b8#2d3edcdd6b57a12b3f3497800d2a6c20789763b8"
 dependencies = [
  "chrono",
  "serde",
@@ -3758,7 +3758,7 @@ dependencies = [
 
 [[package]]
 name = "nodespaced-sync"
-version = "0.1.18"
+version = "0.1.19"
 dependencies = [
  "anyhow",
  "async-trait",
