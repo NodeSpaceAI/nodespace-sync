@@ -29,6 +29,14 @@
 import { $ } from "bun";
 import { fileURLToPath } from "url";
 import { IMPORT_CHECK_ARGS, gateEnv, missingPrerequisites, planGate } from "./test-gate-plan";
+import { acquireGateLock, DISABLE_ENV_VAR, formatBusyRefusal, isPidAlive, MACHINE_LOCK_PATH, MACHINE_SLOT_WHAT, registerLockRelease } from "./gate-lock";
+
+/**
+ * How long the gate waits for the machine slot before refusing the push. Core's merge gate holds
+ * the slot for up to about an hour and queues ahead of this gate, so the wait is long; past it the
+ * push is refused rather than run beside another heavy run (which is what the slot prevents).
+ */
+const MACHINE_SLOT_WAIT_CAP_MS = 2 * 60 * 60 * 1000;
 
 async function run(label: string, cmd: () => Promise<unknown>) {
   console.log(`\n▶ ${label}`);
@@ -41,6 +49,25 @@ async function run(label: string, cmd: () => Promise<unknown>) {
     process.exit(1);
   }
 }
+
+// The Rust suite runs a daemon per test with the embedding model and uses every core, as core's
+// merge gate and `test:changed` do, so it takes the machine slot they share (gate-lock.ts): heavy
+// runs on this machine queue instead of running beside one another and timing each other out.
+const machineSlot = await acquireGateLock({
+  lockPath: MACHINE_LOCK_PATH,
+  what: MACHINE_SLOT_WHAT,
+  kind: "nodespace-sync pre-push gate",
+  shared: true,
+  maxWaitMs: MACHINE_SLOT_WAIT_CAP_MS,
+  quietTimeout: true,
+});
+if (!machineSlot.held && !process.env[DISABLE_ENV_VAR]) {
+  const holder = machineSlot.lastHolder;
+  console.error(formatBusyRefusal("machine slot", holder, "push again", Date.now(), holder !== null && !isPidAlive(holder.pid)));
+  console.error("  Push blocked — the test suite did NOT run.\n");
+  process.exit(1);
+}
+registerLockRelease(machineSlot);
 
 // `--workspace` covers the `nodespaced-sync` daemon, the app crate and the app plugin, for the tests and for clippy. The app
 // crate needs core's built frontend in `.core/` to compile (see test-gate-plan.ts); without it

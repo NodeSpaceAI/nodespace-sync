@@ -588,6 +588,14 @@ There is no CI runner for the Rust tests in this repo, so `.githooks/pre-push` â
 `cargo clippy --workspace --all-targets -- -D warnings` â€” is the only automated gate
 standing between a local change and `main`.
 
+Before anything else the gate takes the machine slot `/Users/Shared/nodespace-gate/machine.lock`, the
+lock nodespace-core's merge gate and `test:changed` take, so this gate never runs beside another heavy
+run on the machine (it uses every core, and runs beside a core gate timed both out). It queues behind
+the holder, printing who holds it; after two hours it refuses the push rather than run unserialized.
+`scripts/gate-lock.ts` is a copy of core's file, because the two must share the lockfile format and the
+queue protocol: copy it again when core changes it, never edit it here. `NODESPACE_GATE_NO_LOCK=1`
+skips the lock for someone who knowingly wants overlapping runs.
+
 The gate sets `NODESPACE_FORCE_CPU=1` in the environment of every child it starts (`gateEnv` in
 `scripts/test-gate-plan.ts`), unconditionally, so daemon tests load the embedding model on the CPU only
 and never offload it to the GPU.
