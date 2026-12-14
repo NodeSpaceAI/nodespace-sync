@@ -115,8 +115,6 @@ Address review: <brief description of changes>
 - Refactored <issue 3>
 
 Addresses reviewer recommendations from PR review.
-
-Co-Authored-By: Claude Sonnet 4.6 <noreply@anthropic.com>
 EOF
 )"
 ```
