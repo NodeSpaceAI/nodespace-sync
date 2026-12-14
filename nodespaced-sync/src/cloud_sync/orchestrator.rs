@@ -2362,6 +2362,14 @@ impl PushSweepContext {
                 *reconcile_pending = true;
                 warn!(error = %e, "typed edge removal reconcile ({what}) errored — retried on the next pass");
             }
+            // Links refused at apply are checked against the workspace at the same moments,
+            // so one it lost while this device could not hear is no longer listed.
+            if let Err(e) = self
+                .forget_refused_links_the_workspace_lost(jwt, cancel)
+                .await
+            {
+                warn!(error = %e, "refused link check ({what}) errored — checked again at the next reconnect");
+            }
         }
         // Then converge any secondary memberships the live/event path missed.
         if !*reconcile_pending {
@@ -5220,6 +5228,99 @@ fn owed_removal_disposition(judgement: Option<Judgement>) -> OwedRemoval {
         Some(Judgement::Permitted) => OwedRemoval::Send,
         Some(Judgement::CouldNotClassify) => OwedRemoval::KeepOwed,
         Some(Judgement::Chat) | None => OwedRemoval::Settle,
+    }
+}
+
+/// The most links refused at apply that one reconnect asks the workspace about.
+const MAX_REFUSED_LINKS_CHECKED: usize = 500;
+
+impl PushSweepContext {
+    /// Forget the links this device refused at apply (see
+    /// [`nodespace_sync::state::TypedEdge::is_apply_refusal`]) that the workspace no longer
+    /// holds: deleted there, or an end dropped or hard-deleted, perhaps while this device was
+    /// offline. A delete of such a link reaches this device only live; missed, the record would
+    /// be listed in the sync settings and the "not synced" warning forever, and retried locally
+    /// for nothing. Only the refused ids are read, at most [`MAX_REFUSED_LINKS_CHECKED`] of
+    /// them, and only when the reconnect reconcile runs, never on every catch-up. A link the
+    /// workspace still holds stays listed; a link the workspace refused (a push refusal) is not
+    /// asked about here. Returns how many were forgotten.
+    async fn forget_refused_links_the_workspace_lost(
+        &self,
+        jwt: &str,
+        cancel: &CancellationToken,
+    ) -> anyhow::Result<usize> {
+        let refused: Vec<nodespace_sync::state::TypedEdge> = self
+            .sync_state
+            .lock()
+            .await
+            .typed_edges_in(TypedEdgeState::Refused)
+            .into_iter()
+            .filter(nodespace_sync::state::TypedEdge::is_apply_refusal)
+            .take(MAX_REFUSED_LINKS_CHECKED)
+            .collect();
+        if refused.is_empty() {
+            return Ok(0);
+        }
+        let mut asked: Vec<nodespace_sync::state::TypedEdge> = Vec::new();
+        for edge in refused {
+            if cancel.is_cancelled() {
+                return Ok(0);
+            }
+            // A link that never leaves the device (an AI chat's) is not asked about, and one
+            // whose ends cannot be classified yet waits for the next reconnect.
+            if matches!(
+                self.writer
+                    .typed_edge_permitted(&edge.in_node, &edge.out_node)
+                    .await,
+                Ok(true)
+            ) {
+                asked.push(edge);
+            }
+        }
+        if asked.is_empty() {
+            return Ok(0);
+        }
+        let keys: Vec<(String, String, String)> = asked
+            .iter()
+            .map(|e| (e.in_node.clone(), e.out_node.clone(), e.rel_type.clone()))
+            .collect();
+        let in_cloud = match self.writer.typed_edges_present(jwt, &keys).await {
+            Ok(found) => found,
+            Err(e)
+                if matches!(
+                    nodespace_sync::push::postgrest::typed_edge_answer(&e),
+                    Some(nodespace_sync::push::postgrest::EdgeAnswer::NotUpgraded)
+                ) =>
+            {
+                return Ok(0);
+            }
+            // Nothing is judged from a read that did not finish.
+            Err(e) => return Err(e),
+        };
+        let mut forgotten = 0;
+        for (edge, key) in asked.into_iter().zip(keys) {
+            if cancel.is_cancelled() {
+                break;
+            }
+            if in_cloud.contains_key(&key) {
+                continue;
+            }
+            let id = edge.id();
+            let mut st = self.sync_state.lock().await;
+            // The record as it was read: a newer delivery of the link (applied, or refused
+            // again with a new row number) since the read is not the one the workspace lost.
+            if st.typed_edge(&id).as_ref() == Some(&edge) {
+                st.forget_typed_edge(&id);
+                forgotten += 1;
+            }
+        }
+        if forgotten > 0 {
+            info!(
+                forgotten,
+                "refused links the workspace no longer holds were forgotten"
+            );
+        }
+        Ok(forgotten)
     }
 }
 
@@ -8608,6 +8709,153 @@ mod tests {
         }
         cancel.cancel();
         let _ = task.await;
+    }
+
+    /// The workspace holds `TYPED_A -[tasks]-> TYPED_B` and nothing else; a read of it fails
+    /// while `fails` is set.
+    fn refused_links_cloud(fails: Arc<std::sync::atomic::AtomicBool>) -> Arc<CloudScript> {
+        Arc::new(
+            move |method, path| match (method, path.split('?').next().unwrap_or("")) {
+                ("GET", "/rest/v1/relationships")
+                    if fails.load(std::sync::atomic::Ordering::SeqCst) =>
+                {
+                    (500, "down".to_string())
+                }
+                ("GET", "/rest/v1/relationships") => (200, cloud_row(TYPED_A, TYPED_B, "tasks", 5)),
+                _ => (200, "[]".to_string()),
+            },
+        )
+    }
+
+    /// Three refused links: two this device refused at apply (the workspace still holds the
+    /// first and lost the second), and one the workspace refused at push (it holds none).
+    async fn refused_links(
+        dir: &std::path::Path,
+        base: &str,
+    ) -> (PushSweepContext, Arc<Mutex<SyncStateManager>>, [String; 3]) {
+        const TYPED_C: &str = "00000000-0000-4000-8000-000000d00003";
+        const TYPED_D: &str = "00000000-0000-4000-8000-000000d00004";
+        let (ns, _) = local_node_with_edits(dir, &[]).await;
+        let (ctx, state) = scripted_sweep_ctx(base, ns, dir.join("state.json"));
+        at_edge_level(&ctx);
+        let not_declared = format!(
+            "{}: the relationship is not defined here",
+            nodespace_sync::state::APPLY_REFUSAL_PREFIX
+        );
+        let edges = [
+            nodespace_sync::state::TypedEdge::not_applied(
+                TYPED_A,
+                TYPED_B,
+                "tasks",
+                &not_declared,
+                &serde_json::json!({}),
+            )
+            .with_seq(5),
+            nodespace_sync::state::TypedEdge::not_applied(
+                TYPED_A,
+                TYPED_C,
+                "tasks",
+                &not_declared,
+                &serde_json::json!({}),
+            )
+            .with_seq(6),
+            nodespace_sync::state::TypedEdge::refused(TYPED_A, TYPED_D, "tasks", "not accepted"),
+        ];
+        let mut st = state.lock().await;
+        for e in &edges {
+            st.set_typed_edge(e);
+        }
+        drop(st);
+        let ids = edges.map(|e| e.id());
+        (ctx, state, ids)
+    }
+
+    /// A link refused at apply that the workspace no longer holds (deleted there, or an end
+    /// dropped, while this device could not hear) is forgotten, so the settings and the
+    /// warning stop listing it. One the workspace still holds stays, and so does a link the
+    /// workspace refused at push.
+    #[tokio::test]
+    async fn a_link_refused_at_apply_that_the_workspace_lost_is_forgotten() {
+        let dir = tempfile::tempdir().unwrap();
+        let fails = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (base, _seen) = spawn_scripted_cloud(refused_links_cloud(fails)).await;
+        let (ctx, state, [held, lost, push_refused]) = refused_links(dir.path(), &base).await;
+        assert!(state
+            .lock()
+            .await
+            .refused_edges_summary()
+            .unwrap()
+            .starts_with("3 relationship(s)"));
+
+        let forgotten = ctx
+            .forget_refused_links_the_workspace_lost("jwt", &CancellationToken::new())
+            .await
+            .unwrap();
+
+        assert_eq!(forgotten, 1);
+        let st = state.lock().await;
+        assert!(st.typed_edge(&lost).is_none(), "the lost link is forgotten");
+        assert!(
+            st.typed_edge(&held).unwrap().is_apply_refusal(),
+            "a held link stays"
+        );
+        assert_eq!(
+            st.typed_edge(&push_refused).unwrap().state,
+            TypedEdgeState::Refused,
+            "a push refusal keeps its record"
+        );
+        assert!(st
+            .refused_edges_summary()
+            .unwrap()
+            .starts_with("2 relationship(s)"));
+    }
+
+    /// A read of the workspace that does not finish judges nothing: every record stays.
+    #[tokio::test]
+    async fn a_failed_read_forgets_no_refused_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let fails = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let (base, _seen) = spawn_scripted_cloud(refused_links_cloud(fails)).await;
+        let (ctx, state, ids) = refused_links(dir.path(), &base).await;
+        assert!(ctx
+            .forget_refused_links_the_workspace_lost("jwt", &CancellationToken::new())
+            .await
+            .is_err());
+        let st = state.lock().await;
+        assert!(ids.iter().all(|id| st.typed_edge(id).is_some()));
+    }
+
+    /// The check runs with the reconnect reconcile (the connect heal and a channel re-join),
+    /// not on every pass: a pass with no reconcile owed asks nothing about refused links.
+    #[tokio::test]
+    async fn refused_links_are_checked_at_reconnect_and_not_on_every_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        let fails = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (base, seen) = spawn_scripted_cloud(refused_links_cloud(fails)).await;
+        let (ctx, state, [_, lost, _]) = refused_links(dir.path(), &base).await;
+        let asks_about_lost = |seen: &[SeenRequest]| {
+            seen.iter().any(|(m, p, _)| {
+                m == "GET" && p.starts_with("/rest/v1/relationships") && p.contains("d00003")
+            })
+        };
+
+        let mut pending = false;
+        ctx.run_pass("jwt", &CancellationToken::new(), "test", &mut pending)
+            .await;
+        assert!(
+            !asks_about_lost(&seen.lock().unwrap()),
+            "not asked on a plain pass"
+        );
+        assert!(state.lock().await.typed_edge(&lost).is_some());
+
+        let mut pending = true;
+        ctx.run_pass("jwt", &CancellationToken::new(), "test", &mut pending)
+            .await;
+        assert!(asks_about_lost(&seen.lock().unwrap()));
+        assert!(
+            state.lock().await.typed_edge(&lost).is_none(),
+            "forgotten at reconnect"
+        );
     }
 
     /// An edge hidden by lost access looks removed, but an end is no longer visible: it is not
