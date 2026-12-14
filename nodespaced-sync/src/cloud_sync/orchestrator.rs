@@ -2972,6 +2972,12 @@ impl PushSweepContext {
                     .filter(|n| !listed.contains(&n.id)),
             );
         }
+        // The listing leaves comments out too, so they are read through their links: a
+        // comment or reply written before Sync was on, or while the device was offline or
+        // signed out, is pushed like any other node, and its link by the typed edge sweep.
+        let threads =
+            nodespace_sync::built_in_policy::comment_threads_on(&self.node_service, &all).await?;
+        all.extend(threads);
         // A delete the push consumer never saw (the event broadcast skipped it) leaves the
         // cloud row live, and the note is gone from this snapshot, so nothing above can
         // find it. The record of what the cloud was seen to hold can: an id it lists that
@@ -4697,11 +4703,16 @@ impl PushSweepContext {
         if kinds.is_empty() {
             return Ok(retry);
         }
-        let all = self
+        let mut all = self
             .node_service
             .query_nodes(nodespace_sync::built_in_policy::every_local_node())
             .await
             .map_err(|e| anyhow!(e.to_string()))?;
+        // The listing leaves comments out: read them through their links, so a comment's
+        // `comment_on` and a reply's `reply_to` are offered like any other edge.
+        let threads =
+            nodespace_sync::built_in_policy::comment_threads_on(&self.node_service, &all).await?;
+        all.extend(threads);
         let types: HashMap<&str, &str> = all
             .iter()
             .map(|n| (n.id.as_str(), n.node_type.as_str()))
@@ -7588,6 +7599,194 @@ mod tests {
         assert!(relationship_posts(&seen.lock().unwrap())
             .iter()
             .any(|p| p["relationship_type"] == "blocks"));
+    }
+
+    const THREAD_PAGE: &str = "00000000-0000-4000-8000-000000d00011";
+
+    /// A page with a comment on it and a reply to that comment, all written with no push
+    /// running (before Sync was turned on, or while signed out): no event reaches the cloud.
+    /// Returns the comment's and the reply's ids.
+    async fn page_with_a_thread(ns: &Arc<NodeService>) -> (String, String) {
+        ns.create_node(nodespace_core::Node::new_with_id(
+            THREAD_PAGE.into(),
+            "text".into(),
+            "The quick brown fox".into(),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+        let comment = ns
+            .create_comment(THREAD_PAGE, "Looks right", None)
+            .await
+            .unwrap();
+        let reply = ns.reply_to_comment(&comment, "Agreed").await.unwrap();
+        (comment, reply)
+    }
+
+    /// The node rows the cloud was sent for `id`, by any write path.
+    fn comment_node_writes(requests: &[SeenRequest], id: &str) -> usize {
+        requests
+            .iter()
+            .filter(|(m, p, b)| {
+                if m == "GET" || m == "HEAD" {
+                    return false;
+                }
+                let Ok(body) = serde_json::from_str::<serde_json::Value>(b) else {
+                    return false;
+                };
+                let row = if p.starts_with("/rest/v1/rpc/") {
+                    body["p_node"].clone()
+                } else if p.starts_with("/rest/v1/nodes") {
+                    body
+                } else {
+                    return false;
+                };
+                [row.clone(), row[0].clone()]
+                    .iter()
+                    .any(|r| r["id"].as_str() == Some(id))
+                    || (p.starts_with("/rest/v1/nodes") && m == "PATCH" && p.contains(id))
+            })
+            .count()
+    }
+
+    /// A comment and a reply written before Sync was turned on are sent by the push sweep,
+    /// each as a comment with its link (`comment_on` to the page, `reply_to` to the
+    /// comment), and the next pass sends none of them again.
+    #[tokio::test]
+    async fn the_sweep_sends_a_comment_and_a_reply_written_before_sync_with_their_links() {
+        super::super::tests::libsql_first();
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, _) = local_node_with_edits(dir.path(), &[]).await;
+        let (comment, reply) = page_with_a_thread(&ns).await;
+        let script: Arc<CloudScript> = Arc::new(|method, _| match method {
+            "POST" => (201, String::new()),
+            _ => (200, "[]".to_string()),
+        });
+        let (base, seen) = spawn_scripted_cloud(script).await;
+        let (ctx, state) = scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        at_edge_level(&ctx);
+        let cancel = CancellationToken::new();
+
+        let mut pending = false;
+        ctx.run_pass("jwt", &cancel, "test", &mut pending).await;
+
+        {
+            let seen = seen.lock().unwrap();
+            for id in [&comment, &reply] {
+                assert_eq!(
+                    comment_node_writes(&seen, id),
+                    1,
+                    "{id} is sent once: {seen:?}"
+                );
+            }
+            let links = relationship_posts(&seen);
+            let link = |kind: &str| {
+                links
+                    .iter()
+                    .filter(|l| l["relationship_type"].as_str() == Some(kind))
+                    .map(|l| {
+                        (
+                            l["in_node"].as_str().unwrap().to_string(),
+                            l["out_node"].as_str().unwrap().to_string(),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(
+                link(nodespace_core::models::COMMENT_ON),
+                vec![(comment.clone(), THREAD_PAGE.to_string())],
+                "{links:?}"
+            );
+            assert_eq!(
+                link(nodespace_core::models::REPLY_TO),
+                vec![(reply.clone(), comment.clone())],
+                "{links:?}"
+            );
+        }
+        {
+            let st = state.lock().await;
+            for (from, to, kind) in [
+                (&comment, THREAD_PAGE, nodespace_core::models::COMMENT_ON),
+                (&reply, comment.as_str(), nodespace_core::models::REPLY_TO),
+            ] {
+                let id = nodespace_sync::push::supabase::edge_id(from, to, kind);
+                assert_eq!(
+                    st.typed_edge(&id).map(|e| e.state),
+                    Some(TypedEdgeState::Synced),
+                    "the {kind} link is recorded as held"
+                );
+            }
+        }
+
+        let before = seen.lock().unwrap().len();
+        ctx.run_pass("jwt", &cancel, "test", &mut pending).await;
+        let seen = seen.lock().unwrap();
+        let again = &seen[before..];
+        for id in [&comment, &reply] {
+            assert_eq!(comment_node_writes(again, id), 0, "{id} is not sent again");
+        }
+        assert!(
+            relationship_posts(again).is_empty(),
+            "no link is sent again: {again:?}"
+        );
+    }
+
+    /// A comment and a reply the workspace already holds (this device recorded them as
+    /// synced, with their links) are not sent again by the sweep.
+    #[tokio::test]
+    async fn the_sweep_does_not_send_a_comment_the_workspace_already_holds() {
+        super::super::tests::libsql_first();
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, _) = local_node_with_edits(dir.path(), &[]).await;
+        let (comment, reply) = page_with_a_thread(&ns).await;
+        let script: Arc<CloudScript> = Arc::new(|method, _| match method {
+            "POST" => (201, String::new()),
+            _ => (200, "[]".to_string()),
+        });
+        let (base, seen) = spawn_scripted_cloud(script).await;
+        let (ctx, state) = scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        at_edge_level(&ctx);
+        {
+            let mut st = state.lock().await;
+            for id in [THREAD_PAGE, comment.as_str(), reply.as_str()] {
+                let v = ns.get_node(id).await.unwrap().unwrap().version.max(0) as u64;
+                st.mark_synced(id, v);
+                st.confirm_local(id, v);
+            }
+            st.set_typed_edge(&nodespace_sync::state::TypedEdge::new(
+                &comment,
+                THREAD_PAGE,
+                nodespace_core::models::COMMENT_ON,
+                TypedEdgeState::Synced,
+            ));
+            st.set_typed_edge(&nodespace_sync::state::TypedEdge::new(
+                &reply,
+                &comment,
+                nodespace_core::models::REPLY_TO,
+                TypedEdgeState::Synced,
+            ));
+        }
+
+        let mut pending = false;
+        ctx.run_pass("jwt", &CancellationToken::new(), "test", &mut pending)
+            .await;
+
+        let seen = seen.lock().unwrap();
+        for id in [&comment, &reply] {
+            assert_eq!(
+                comment_node_writes(&seen, id),
+                0,
+                "{id} is not sent: {seen:?}"
+            );
+        }
+        assert!(
+            relationship_posts(&seen).iter().all(|l| ![
+                nodespace_core::models::COMMENT_ON,
+                nodespace_core::models::REPLY_TO
+            ]
+            .contains(&l["relationship_type"].as_str().unwrap_or(""))),
+            "no link is sent: {seen:?}"
+        );
     }
 
     /// The one place the refused-by-access edges are offered again is the start of `run`, once,

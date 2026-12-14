@@ -193,7 +193,11 @@ singleton never leave the device. An edge is readable when both ends are readabl
   row the sync marks of a pulled row. A comment on a node this device cannot read never gets its link and stays held, unshown,
   with every reply to it. A reply in the old shape, a `comment-reply` row under its comment that a device which has not upgraded
   still writes, is in a retired shape (`node_kinds::RETIRED_REPLY_TYPE`): it is set aside with a shown reason and never applied.
-  An edit or delete is an ordinary node update or delete; core deletes a node's comments with it. Comments and links refused by
+  An edit or delete is an ordinary node update or delete; core deletes a node's comments with it. On the push side a
+  comment is an ordinary node and its link an ordinary typed edge. Core's node listing leaves comments out, so the push
+  sweep and the typed edge sweep read them through their links (`built_in_policy::comment_threads_on`: the `comment_on`
+  edges into every listed node, then the `reply_to` edges into each comment found), and a comment or reply written
+  before Sync was on, offline or signed out is sent with its link like any other node. Comments and links refused by
   an earlier build apply when the parked rows are retried at the next start. A comment or reply applies only with its author:
   the workspace stamps `created_by_person` / `modified_by_person` on every node row from the writer's sign-in (the pull selects
   them, a push never sends them). The comment, the reply (core's `create_replicated_reply`) and an edit
