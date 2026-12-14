@@ -126,13 +126,15 @@ impl NodeBehavior for SyncDatabaseSettingsBehavior {
 /// behaviour of `sync-database-settings` (ADR-082 §5), and the Sync client id
 /// as a reserved one: Sync's own writer is in-process and never presents it, so
 /// any gRPC client that sends it as `x-ns-client-id` (a CLI, an agent, the app)
-/// is refused instead of being treated as the Sync service.
+/// is refused instead of being treated as the Sync service. The writes made on this device
+/// are by the person signed in to the database's workspace (see [`crate::write_author`]).
 pub fn daemon_extensions() -> DaemonExtensions {
     crate::sync_types::register(
         DaemonExtensions::none()
             .supported_extension(SYNC_EXTENSION_ID)
             .behavior(Arc::new(SyncDatabaseSettingsBehavior))
-            .reserved_client_id(nodespace_sync::echo::SYNC_SERVICE_CLIENT_ID),
+            .reserved_client_id(nodespace_sync::echo::SYNC_SERVICE_CLIENT_ID)
+            .write_author(Arc::new(crate::write_author::SignedInPerson)),
     )
 }
 
@@ -232,6 +234,8 @@ async fn write_fields_once(
     ns: &Arc<NodeService>,
     fields: &[(&str, Value)],
 ) -> Result<(), NodeServiceError> {
+    // The settings record is the daemon's: no person is its author.
+    let ns = &crate::write_author::as_the_daemon(ns);
     let node = ns.get_node(SETTINGS_NODE_ID).await?.ok_or_else(|| {
         failure(
             "cannot update sync settings",
@@ -457,7 +461,7 @@ pub fn registry_bound_schema(extensions: &BTreeMap<String, String>) -> Option<&s
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use nodespace_core::SqliteStore;
     use nodespace_daemon::{DatabaseManager, DatabaseRequiresExtensions, SharedContext};
@@ -466,7 +470,7 @@ mod tests {
     /// The daemon's shared context with no model, no environment and no network:
     /// what `build_shared_services` yields when no model file exists, built by
     /// hand so a test reads neither the user's home nor the model path.
-    fn hermetic_context(extensions: DaemonExtensions) -> SharedContext {
+    pub(crate) fn hermetic_context(extensions: DaemonExtensions) -> SharedContext {
         let (_tx, model) = tokio::sync::watch::channel(None);
         SharedContext {
             pty_manager: Arc::new(nodespace_agent::pty::PtySessionManager::new()),
@@ -486,7 +490,7 @@ mod tests {
         }
     }
 
-    async fn manager_in(dir: &Path, extensions: DaemonExtensions) -> DatabaseManager {
+    pub(crate) async fn manager_in(dir: &Path, extensions: DaemonExtensions) -> DatabaseManager {
         DatabaseManager::load(dir.join("databases.toml"), hermetic_context(extensions))
             .await
             .unwrap()
@@ -508,7 +512,7 @@ mod tests {
 
     /// A closed database file whose settings node requires `ids`, marked through
     /// the core library the way an extension marks one.
-    async fn database_requiring(dir: &Path, name: &str, ids: &[&str]) -> PathBuf {
+    pub(crate) async fn database_requiring(dir: &Path, name: &str, ids: &[&str]) -> PathBuf {
         let path = dir.join(format!("{name}.sqlite"));
         {
             let mut store = Arc::new(SqliteStore::new(path.clone()).await.unwrap());

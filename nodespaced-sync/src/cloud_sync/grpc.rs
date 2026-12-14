@@ -2308,13 +2308,9 @@ impl CloudSyncSvc {
         // sign-out returns the device to the un-provisioned state, so a *different*
         // user's next sign-in re-runs the bind step instead of the device staying
         // identified as the previous user.
-        {
-            let mut st = self.sync_state.lock().await;
-            st.clear_bound_person_id();
-            if let Err(e) = st.save() {
-                warn!(error = %e, "SignOut: persisting cleared bound_person_id failed");
-            }
-        }
+        // Every database's, not only the boot one's: the bound person is also who core
+        // records as the author of each write, and nobody is signed in now.
+        self.forget_signed_in_person().await;
         let _ = self.user_email_tx.send(String::new());
         let _ = self.workspace_tx.send(String::new());
         self.signout_tx.send_modify(|g| *g = g.wrapping_add(1));
@@ -3429,6 +3425,127 @@ mod tests {
         );
 
         svc.deactivate_locked().await; // stop the parked orchestrator task
+    }
+
+    /// Sign-out names nobody as the author of a write in ANY database: the active one when it
+    /// is not the default, and a registered one whose state is not loaded (its file is
+    /// cleared, so loading it later names nobody either).
+    #[tokio::test]
+    async fn after_sign_out_no_database_records_an_author() {
+        let (svc, dir) = make_test_svc().await;
+        let entry = svc
+            .manager
+            .create("Switched".into(), Some(dir.path().join("switched.db")))
+            .await
+            .unwrap();
+        svc.bind_tenant(entry.id.to_string(), "tenant_b".into(), "c-b".into())
+            .await
+            .unwrap();
+        assert_eq!(svc.active_or_default_db_id().await, entry.id.to_string());
+        let ns = svc
+            .manager
+            .get_or_open(&entry.id)
+            .await
+            .unwrap()
+            .node_service_grpc
+            .node_service();
+        let me = ns
+            .create_node(nodespace_core::Node::new(
+                "person".into(),
+                String::new(),
+                serde_json::json!({ "person": { "first_name": "Me" } }),
+            ))
+            .await
+            .unwrap();
+        let target = ns
+            .create_node(nodespace_core::Node::new(
+                "text".into(),
+                "a note".into(),
+                serde_json::json!({}),
+            ))
+            .await
+            .unwrap();
+        svc.sync_state_of(entry.id.as_str())
+            .await
+            .unwrap()
+            .lock()
+            .await
+            .set_bound_person_id(&me, "uid-me");
+        let authors = |id: String| {
+            let ns = ns.clone();
+            async move {
+                ns.get_related_nodes(&id, "created_by", "out")
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .map(|n| n.id)
+                    .collect::<Vec<_>>()
+            }
+        };
+        let signed_in = ns.create_comment(&target, "signed in", None).await.unwrap();
+        assert_eq!(authors(signed_in).await, vec![me.clone()], "precondition");
+
+        // A registered database whose state is on disk but not loaded.
+        let other = svc
+            .manager
+            .create("Other".into(), Some(dir.path().join("other.db")))
+            .await
+            .unwrap();
+        let other_file =
+            super::super::sync_state_path(&svc.state_root, &svc.config.user_id, other.id.as_str());
+        {
+            let mut st = SyncStateManager::load(other_file.clone()).unwrap();
+            st.set_bound_person_id(&me, "uid-me");
+            st.save().unwrap();
+        }
+
+        svc.do_sign_out().await;
+
+        let signed_out = ns
+            .create_comment(&target, "signed out", None)
+            .await
+            .unwrap();
+        assert!(
+            authors(signed_out).await.is_empty(),
+            "a write after sign-out in the switched database named the signed-out person"
+        );
+        assert_eq!(
+            SyncStateManager::load(other_file)
+                .unwrap()
+                .bound_person_id(),
+            None,
+            "a database whose state was not loaded still names the signed-out person"
+        );
+        svc.deactivate_locked().await;
+    }
+
+    /// Sign-out does not load the state of a registered database whose file is missing: that
+    /// would read the missing file as another database and drop the state's cursors and owed
+    /// work.
+    #[tokio::test]
+    async fn sign_out_keeps_the_state_of_a_database_whose_file_is_missing() {
+        let (svc, dir) = make_test_svc().await;
+        let gone = svc
+            .manager
+            .create("Gone".into(), Some(dir.path().join("gone.db")))
+            .await
+            .unwrap();
+        let file =
+            super::super::sync_state_path(&svc.state_root, &svc.config.user_id, gone.id.as_str());
+        {
+            let mut st = SyncStateManager::load(file.clone()).unwrap();
+            st.set_bound_person_id("person-me", "uid-me");
+            st.set_sync_cursor(42);
+            st.mark_pending_delete("owed");
+            st.save().unwrap();
+        }
+        std::fs::remove_file(dir.path().join("gone.db")).unwrap();
+
+        svc.do_sign_out().await;
+
+        let st = SyncStateManager::load(file).unwrap();
+        assert_eq!(st.last_sync_cursor(), Some(42), "the cursor was dropped");
+        assert_eq!(st.pending_deletes(), ["owed"], "owed work was dropped");
     }
 
     /// Implementation-notes regression (sync#464): sign-out must clear the
@@ -11362,6 +11479,91 @@ mod tests {
         svc.deactivate_locked().await;
     }
 
+    /// After a sign-out, signing in to the first workspace binds only its database; switching
+    /// to the second bound database takes its signed-in person back from the binding (same
+    /// account), so its identity and the author of its writes are the person again.
+    #[tokio::test]
+    async fn a_bound_database_switched_to_after_a_new_sign_in_has_its_person_again() {
+        use nodespace_core::extensions::WriteAuthor;
+        let worker = Arc::new(crate::auth::fake_worker::FakeWorker::start().await);
+        let (svc, dir, _pg) = svc_for_worker(&worker, "").await;
+        legacy_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
+        let second = svc
+            .manager
+            .create("Second".into(), Some(dir.path().join("second.db")))
+            .await
+            .unwrap();
+        svc.activate(second.id.to_string()).await.unwrap();
+        legacy_sign_in(&svc, &worker, "tenant_beta").await.unwrap();
+        let second_state = svc.sync_state_of(&second.id.to_string()).await.unwrap();
+        let second_file = svc.database_path(&second.id.to_string()).await.unwrap();
+
+        svc.do_sign_out().await;
+        assert_eq!(second_state.lock().await.bound_person_id(), None);
+        assert_eq!(
+            crate::write_author::SignedInPerson.author(&second_file),
+            None
+        );
+
+        svc.activate(svc.default_db_id.clone()).await.unwrap();
+        legacy_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
+        svc.activate(second.id.to_string()).await.unwrap();
+
+        assert_eq!(
+            second_state.lock().await.bound_person_id(),
+            Some("person-beta")
+        );
+        assert_eq!(
+            svc.active_bound_person_id().await.as_deref(),
+            Some("person-beta"),
+            "the identity of the switched database"
+        );
+        assert_eq!(
+            crate::write_author::SignedInPerson
+                .author(&second_file)
+                .as_deref(),
+            Some("person-beta"),
+            "the author of a write in the switched database"
+        );
+        svc.deactivate_locked().await;
+    }
+
+    /// The person is taken back only for the account the database is bound for: a session
+    /// started with another account's token leaves it signed out.
+    #[tokio::test]
+    async fn another_account_does_not_take_back_the_person() {
+        let (svc, _dir) = make_test_svc().await;
+        {
+            let mut st = svc.sync_state.lock().await;
+            st.set_bound_person_id("person-a", "uid-a");
+            st.clear_bound_person_id();
+        }
+        let signed_in_as = |uid: &'static str| TokenEntry {
+            access_token: crate::auth::fake_worker::jwt(uid, "x@example.test"),
+            refresh_token: None,
+            expires_at: Utc::now() + ChronoDuration::hours(1),
+        };
+        svc.token_store.set(signed_in_as("uid-b")).await;
+        svc.restore_signed_in_person(&svc.sync_state).await;
+        assert_eq!(svc.sync_state.lock().await.bound_person_id(), None);
+
+        svc.token_store.set(signed_in_as("uid-a")).await;
+        svc.restore_signed_in_person(&svc.sync_state).await;
+        assert_eq!(
+            svc.sync_state.lock().await.bound_person_id(),
+            Some("person-a")
+        );
+
+        // A sign-out between the session reading its token and the restore: the store is
+        // empty by the time the restore takes the state's lock, so nothing comes back.
+        let read_earlier = crate::auth::fake_worker::jwt("uid-a", "x@example.test");
+        svc.sync_state.lock().await.clear_bound_person_id();
+        svc.token_store.clear().await;
+        super::super::restore_signed_in_person(&svc.sync_state, &svc.token_store, &read_earlier)
+            .await;
+        assert_eq!(svc.sync_state.lock().await.bound_person_id(), None);
+    }
+
     // ── BindTenant ────────────────────────────────────────────────────
 
     async fn rpc_svc(
@@ -12560,6 +12762,49 @@ mod tests {
             .into_inner();
         assert_eq!(identity.email, "alice@example.test");
         drop(stream);
+        svc.deactivate_locked().await;
+    }
+
+    /// A session resumed at boot holds no access token until its first refresh, so nothing
+    /// can be restored when it starts; once the refresh lands, the session takes back the
+    /// signed-in person a sign-out cleared, for the account the database is bound for.
+    #[tokio::test]
+    async fn a_resumed_session_takes_its_person_back_after_the_first_refresh() {
+        let auth = crate::auth::fake_worker::FakeWorker::start().await;
+        let jwt = crate::auth::fake_worker::jwt("uid-alice", "alice@example.test");
+        auth.set_refresh_response(
+            "200 OK",
+            &serde_json::json!({
+                "access_token": jwt,
+                "refresh_token": "rt-rotated",
+                "expires_in": 3600,
+            })
+            .to_string(),
+        );
+        let (svc, _dir) = svc_for_auth_at(&auth, "http://127.0.0.1:1", "tenant_demo").await;
+        crate::sync_settings::set_sync_enabled(&svc.node_service, true)
+            .await
+            .unwrap();
+        {
+            let mut st = svc.sync_state.lock().await;
+            st.set_bound_person_id("person-alice", "uid-alice");
+            st.clear_bound_person_id();
+        }
+        let store = svc.secrets.store_for(&svc.config.schema);
+        crate::auth::session::save(&*store, &svc.config.user_id, "rt-saved").unwrap();
+
+        resume_saved_session_at_boot(&svc).await;
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            while svc.sync_state.lock().await.bound_person_id().is_none() {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the resumed session took its person back after the refresh");
+        assert_eq!(
+            svc.sync_state.lock().await.bound_person_id(),
+            Some("person-alice")
+        );
         svc.deactivate_locked().await;
     }
 

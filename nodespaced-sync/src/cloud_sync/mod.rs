@@ -1315,9 +1315,11 @@ pub async fn load_sync_state_for_db(
             .await
             .with_context(|| format!("create sync-state parent dir {}", parent.display()))?;
     }
-    let sync_state = Arc::new(Mutex::new(
-        SyncStateManager::load(path).context("load sync state")?,
-    ));
+    let loaded = SyncStateManager::load(path).context("load sync state")?;
+    // The writes made to the database from now on are by the person this state names as
+    // signed in.
+    crate::write_author::follow(db_file, &loaded.bound_person_handle());
+    let sync_state = Arc::new(Mutex::new(loaded));
     let db_epoch = std::fs::metadata(db_file)
         .and_then(|m| m.created().or_else(|_| m.modified()))
         .map(|t| format!("{t:?}"))
@@ -1418,6 +1420,45 @@ pub(crate) async fn remove_sync_state_files(state_root: &Path, user_id: &str, db
     }
 }
 
+/// A session on a database whose signed-in person a sign-out cleared takes it back from the
+/// binding (`local_person_id`) when `access_token` is the account the database is bound for:
+/// signing in to one workspace binds only its own database, and another bound database would
+/// otherwise run with nobody signed in. Another account never inherits the person, and a
+/// token that names no account (one not refreshed yet) restores nothing.
+///
+/// `access_token` may have been read a while ago (a session reads it before the workspace
+/// status gate), so under the state's lock the daemon's `token_store` must still hold a
+/// token of that account. Sign-out empties the store before it takes each state's lock to
+/// clear the person: either it clears the person after this, or this sees no token.
+pub(crate) async fn restore_signed_in_person(
+    sync_state: &Arc<Mutex<SyncStateManager>>,
+    token_store: &TokenStore,
+    access_token: &str,
+) {
+    let Some(uid) = identity::jwt_subject(access_token) else {
+        return;
+    };
+    let mut st = sync_state.lock().await;
+    if st.bound_person_id().is_some() || st.account_uid() != Some(uid.as_str()) {
+        return;
+    }
+    let still_signed_in = token_store
+        .current()
+        .await
+        .and_then(|t| identity::jwt_subject(&t.access_token))
+        .is_some_and(|now| now == uid);
+    if !still_signed_in {
+        return;
+    }
+    let Some(person) = st.local_person_id().map(str::to_string) else {
+        return;
+    };
+    st.set_bound_person_id(&person, &uid);
+    if let Err(e) = st.save() {
+        warn!(error = %e, "persisting the restored signed-in person failed");
+    }
+}
+
 /// The live sync state of every database: one `SyncStateManager` per database id, handed out
 /// as the same `Arc` to every caller. Each instance writes its whole file on save, so two
 /// instances of one database would let whichever saves last overwrite the other (an unbind
@@ -1465,6 +1506,11 @@ impl SyncStates {
         Ok(loaded)
     }
 
+    /// Whether `db_id`'s state is loaded.
+    pub async fn is_loaded(&self, db_id: &str) -> bool {
+        db_id == self.boot_id || self.others.lock().await.contains_key(db_id)
+    }
+
     /// Forget `db_id`'s live state, for a database whose files were deleted.
     pub async fn evict(&self, db_id: &str) {
         self.others.lock().await.remove(db_id);
@@ -1503,6 +1549,61 @@ impl CloudSyncSvc {
         let active = self.active.lock().await.as_ref().map(|a| a.db_id.clone());
         for id in self.states.prune(&registered, active.as_deref()).await {
             remove_sync_state_files(&self.state_root, &self.config.user_id, &id).await;
+        }
+    }
+
+    /// Sign-out: clear and save the signed-in person (`bound_person_id`) in the sync state
+    /// of every database, the boot one, every one loaded, and every registered one with a
+    /// state file, so no database names a person as signed in, or as the author of its
+    /// writes, until a sign-in binds one or a session starts on it with the account it is
+    /// bound for ([`Self::restore_signed_in_person`]). The binding itself
+    /// (`local_person_id`, the account) stays.
+    ///
+    /// Best effort. A state that cannot be loaded or saved is logged and skipped: a loaded
+    /// state is still cleared in memory, so it names nobody in this run, but after a
+    /// restart its file names the person again. A registered database whose file is
+    /// missing (a moved file, an unmounted drive) and whose state is not loaded is skipped:
+    /// loading it would read the missing file as another database and drop the state's
+    /// owed work, so its file keeps the person.
+    pub(crate) async fn forget_signed_in_person(&self) {
+        let mut states = vec![self.sync_state.clone()];
+        for listing in self.manager.list().await.databases {
+            let id = listing.entry.id.to_string();
+            if id == self.default_db_id {
+                continue;
+            }
+            if !self.states.is_loaded(&id).await {
+                let has_file =
+                    sync_state_path(&self.state_root, &self.config.user_id, &id).exists();
+                if !has_file || !listing.entry.path.exists() {
+                    continue;
+                }
+            }
+            match self.states.get(&id, &listing.entry.path).await {
+                Ok(state) => states.push(state),
+                Err(e) => {
+                    warn!(error = %e, database = %id, "SignOut: a database's sync state could not be loaded to clear its signed-in person");
+                }
+            }
+        }
+        for state in states {
+            let mut st = state.lock().await;
+            if st.bound_person_id().is_none() {
+                continue;
+            }
+            st.clear_bound_person_id();
+            if let Err(e) = st.save() {
+                warn!(error = %e, "SignOut: persisting a cleared bound_person_id failed");
+            }
+        }
+    }
+
+    /// [`restore_signed_in_person`] with the token the daemon holds, when a database is
+    /// switched to. A token not refreshed yet (a resumed session's) names no account, so the
+    /// session restores the person itself once it holds one.
+    pub(crate) async fn restore_signed_in_person(&self, sync_state: &Arc<Mutex<SyncStateManager>>) {
+        if let Some(token) = self.token_store.current().await {
+            restore_signed_in_person(sync_state, &self.token_store, &token.access_token).await;
         }
     }
 
@@ -1616,6 +1717,7 @@ impl CloudSyncSvc {
                         seed_resumed_session(&h, sess).await;
                     }
                 }
+                self.restore_signed_in_person(&sync_state).await;
                 let config = SyncConfig {
                     schema: schema.clone(),
                     collection,
@@ -1960,7 +2062,7 @@ impl CloudSyncSvc {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     /// A directory the file store refuses never falls back to the keychain: the
     /// selected store fails every operation, so nothing is saved and nothing resumes.
     #[cfg(all(debug_assertions, unix))]

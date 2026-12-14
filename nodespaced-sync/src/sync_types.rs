@@ -259,6 +259,9 @@ pub async fn prepare_database(
     ns: &Arc<NodeService>,
     sync_state: &Arc<Mutex<SyncStateManager>>,
 ) -> Result<Migrated, NodeServiceError> {
+    // Converting an older database's Sync state changes no one's content: the nodes keep
+    // the authors they had.
+    let ns = &crate::write_author::as_the_daemon(ns);
     let owned = ns
         .get_node(nodespace_sync::device_local::SETTINGS_NODE_ID)
         .await?
@@ -1112,6 +1115,51 @@ mod tests {
         .await
         .unwrap();
         (me, team, mine, note)
+    }
+
+    /// Converting a database that ran the subtype version is the daemon's housekeeping: with
+    /// a person signed in, the converted person and collections (another member's among
+    /// them) gain no author, while the person's own write does.
+    #[tokio::test]
+    async fn converting_an_older_database_records_no_author() {
+        crate::cloud_sync::tests::libsql_first();
+        let dir = tempfile::tempdir().unwrap();
+        let ns = bound_service(dir.path()).await;
+        let state = state_in(dir.path());
+        let (them, team, mine, _note) = legacy_database(&ns).await;
+        let signed_in = create(&ns, "person", "", json!({})).await;
+        {
+            let mut st = state.lock().await;
+            st.set_bound_person_id(&signed_in.id, "uid-me");
+            crate::write_author::follow(ns.store().path(), &st.bound_person_handle());
+        }
+        let modifier = |id: String| {
+            let ns = ns.clone();
+            async move {
+                ns.get_related_nodes(&id, "modified_by", "out")
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .map(|n| n.id)
+                    .collect::<Vec<_>>()
+            }
+        };
+
+        prepare_database(&ns, &state).await.unwrap();
+
+        for node in [&them, &team, &mine] {
+            assert_eq!(
+                type_of(&ns, &node.id).await,
+                node.node_type.trim_start_matches("sync-")
+            );
+            assert!(
+                modifier(node.id.clone()).await.is_empty(),
+                "the conversion recorded the signed-in person as the modifier of {}",
+                node.id
+            );
+        }
+        let own = create(&ns, "text", "mine", json!({})).await;
+        assert_eq!(modifier(own.id).await, vec![signed_in.id.clone()]);
     }
 
     /// A database that ran the subtype version is moved to core's types, keeping every

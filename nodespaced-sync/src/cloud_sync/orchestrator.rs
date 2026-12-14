@@ -696,6 +696,16 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
             continue;
         }
 
+        // The person a sign-out cleared comes back for the account the database is bound
+        // for, now that the token names it: a resumed session's token names none until its
+        // first refresh, so the switch alone is not enough.
+        super::restore_signed_in_person(
+            &handles.sync_state,
+            &handles.token_store,
+            &token.access_token,
+        )
+        .await;
+
         // --- Step 1.8 — retire the member's seeded person (same email = same person) ---
         // Before the workspace person is pulled, so the pull creates no duplicate-email
         // collision. The session only starts once the person has confirmed the first

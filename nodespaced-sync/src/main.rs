@@ -90,6 +90,7 @@ mod sync_settings;
 mod sync_types;
 #[cfg(test)]
 mod test_log;
+mod write_author;
 
 /// Generated proto types for `nodespace.sync.v1`.
 pub mod pb {

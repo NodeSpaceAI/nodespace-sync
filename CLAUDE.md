@@ -200,7 +200,16 @@ singleton never leave the device. An edge is readable when both ends are readabl
   before Sync was on, offline or signed out is sent with its link like any other node. Comments and links refused by
   an earlier build apply when the parked rows are retried at the next start. A comment or reply applies only with its author:
   the workspace stamps `created_by_person` / `modified_by_person` on every node row from the writer's sign-in (the pull selects
-  them, a push never sends them). The comment, the reply (core's `create_replicated_reply`) and an edit
+  them, a push never sends them). On the device that writes it, core records the author itself: the daemon names the signed-in person
+  (the sync state's bound person) as the author of every local write (`nodespaced-sync/src/write_author.rs`, core's `WriteAuthor`),
+  nobody while signed out (sign-out clears the bound person in every database's state; a session that starts on a
+  bound database with the token of the account it is bound for takes the binding's person back), and never for a change applied from
+  another device (`skip_author_links`) or for the daemon's own housekeeping (the settings record, the conversion of an older
+  database, restoring the seeded person: `write_author::as_the_daemon`). Three kinds of node keep no local author until their
+  row arrives again from the workspace (another device edits it), and nothing fills them locally: a comment this device wrote
+  before it recorded authors, a write made while signed out (the workspace stamps whoever pushes it), and a write in a bound
+  database whose sync state this daemon has not loaded yet (the default database's is loaded at start, another's when it is
+  first switched to). The comment, the reply (core's `create_replicated_reply`) and an edit
   (`record_replicated_origin`) carry them as `created_by` / `modified_by` with the times the row was written. A row with no
   author is parked (`HELD_FOR_AUTHOR_PREFIX`, counted on its own line of the status text) until it arrives again with one (the
   owner's backfill of the comments written before the workspace recorded authors); a catch-up also fetches such set-aside rows
