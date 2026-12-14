@@ -5447,7 +5447,7 @@ async fn buffer_typed_edge(
                     &out_node,
                     &kind,
                     &format!(
-                        "{}: an item it names has not arrived on this device",
+                        "{}: {END_NOT_ARRIVED}",
                         nodespace_sync::state::APPLY_REFUSAL_PREFIX
                     ),
                     &properties,
@@ -5485,6 +5485,10 @@ async fn note_superseded(
         _ => {}
     }
 }
+
+/// How the reason of an edge given up while an end had not arrived on this device ends.
+/// That end was never here, so its absence says nothing about a delete in the workspace.
+pub(crate) const END_NOT_ARRIVED: &str = "an item it names has not arrived on this device";
 
 /// The most refused typed edges applied again in one pass.
 const MAX_REFUSED_TYPED_RETRIES: usize = 500;
