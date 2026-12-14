@@ -721,11 +721,7 @@ cargo fmt
 
 #### AI Attribution Rule
 
-**NEVER include "Generated with Claude Code", "🤖", or any AI-tool attribution in commit messages, PR descriptions, PR comments, issue comments, or any other output.** The `Co-Authored-By` trailer in commits is the only acceptable attribution.
-
-```
-Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
-```
+**NEVER include any AI-tool attribution in commit messages, PR descriptions, PR comments, issue comments, or any other output.** That means no `Co-Authored-By` trailer, no "Generated with Claude Code" footer and no "🤖" line.
 
 ### Mid-Implementation Commits & Session Handoffs
 
