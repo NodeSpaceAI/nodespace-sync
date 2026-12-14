@@ -4700,8 +4700,10 @@ mod tests {
                     } else {
                         "[]".to_string()
                     };
+                    // Dated as a cloud dates its answers, with this machine's clock.
+                    let date = chrono::Utc::now().format("%a, %d %b %Y %H:%M:%S GMT");
                     let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        "HTTP/1.1 200 OK\r\nDate: {date}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
                     );
                     let _ = sock.write_all(resp.as_bytes()).await;
@@ -4885,6 +4887,72 @@ mod tests {
         st.save().unwrap();
         let reloaded = SyncStateManager::load(dir.path().join("state.json")).unwrap();
         assert_eq!(reloaded.held_tombstones(), [REPLAY_PARENT], "durable");
+    }
+
+    /// The settling read of the notes below the cursor halts on a row that committed late below
+    /// it (here a store error). The overlap must not settle: the device has waited the settle
+    /// time, but the row was not applied, so the next catch-up reads below the cursor again
+    /// and meets the row again, rather than starting at the cursor and skipping it for good.
+    #[tokio::test]
+    async fn a_note_page_that_halts_in_the_settling_read_does_not_settle_the_overlap() {
+        use crate::cloud_sync::apply::FAIL_NODE_CREATES;
+        const LATE: &str = "00000000-0000-4000-8000-0000000009b1";
+        let since = format!(
+            r#"[{{"id":"{LATE}","node_type":"text","content":"late","properties":{{}},"version":1,"modified_at":"2026-01-01T00:00:00Z","sync_seq":5,"is_deleted":false}},
+                {{"id":"00000000-0000-4000-8000-0000000009b2","node_type":"ai-chat","content":"a chat","properties":{{"agent":"a"}},"version":1,"modified_at":"2026-01-01T00:00:00Z","sync_seq":6,"is_deleted":false}}]"#
+        );
+        // (The AI chat row, with chat sync off, puts the page on the per-row path.)
+        let (ns, sync_state, config, _dir, _requests) =
+            replay_fixture(since, "[]".into(), "[]".into()).await;
+        let waited = OverlapState {
+            settled_through: None,
+            waiting: Some(nodespace_sync::pull::replay::OverlapWait {
+                cursor: 9,
+                since: chrono::Utc::now().timestamp()
+                    - nodespace_sync::pull::replay::OVERLAP_SETTLE_SECS
+                    - 60,
+            }),
+        };
+        {
+            let mut st = sync_state.lock().await;
+            st.set_sync_cursor(9);
+            st.keep_node_overlap(waited);
+        }
+        FAIL_NODE_CREATES.with(|f| {
+            *f.borrow_mut() = Some((LATE.to_string(), || {
+                NodeServiceError::QueryFailed("trigger refused the row".into())
+            }))
+        });
+        let mut live = LiveEdges::empty();
+        live.order_cache = Arc::new(Mutex::new(EdgeCache::persistent(&sync_state).await));
+        let (tx, _rx) = watch::channel(String::new());
+        let mut halts = Vec::new();
+        for _ in 0..2 {
+            let pending = run_reconnect_replay(
+                &config,
+                "jwt",
+                &ns,
+                &sync_state,
+                CycleToken::mint(),
+                &tx,
+                &live,
+            )
+            .await
+            .expect("the replay ran");
+            halts.push(pending.halted);
+            assert_eq!(
+                sync_state.lock().await.node_overlap(),
+                waited,
+                "a halted page settles nothing"
+            );
+        }
+        FAIL_NODE_CREATES.with(|f| *f.borrow_mut() = None);
+        assert_eq!(
+            halts,
+            [true, true],
+            "the next catch-up reads below the cursor again and meets the late row"
+        );
+        assert!(ns.get_node(LATE).await.unwrap().is_none());
     }
 
     /// A row that halts the replay again and again whatever the error says (here a store error

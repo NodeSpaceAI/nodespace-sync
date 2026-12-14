@@ -159,11 +159,24 @@ pub const OVERLAP: u64 = WINDOW;
 /// committed, in seconds of the cloud's clock.
 ///
 /// A row that commits late took its number before the cursor's top row was written, so its
-/// transaction was open before this device could know the cursor, and closes within the
-/// longest time a transaction stays open, far below this. A read of the overlap that starts
-/// at least this long after this device knew the cursor therefore returns every row below the
-/// cursor that will ever exist, and no later replay needs to read below it again.
+/// transaction was open before this device could know the cursor. A read of the overlap that
+/// starts at least this long after this device knew the cursor returns every row below the
+/// cursor that will ever exist, and no later replay reads below it again.
+///
+/// This is a limit, assumed and not enforced here: no transaction that writes `nodes` or
+/// `relationships` may stay open longer than this after a later write is visible. Keeping
+/// every cloud transaction, the migration and backfill runners included, well below it (by a
+/// statement or transaction timeout) is the cloud's part. A transaction that stays open longer
+/// and commits rows below a cursor a device has already settled is missed by that device's
+/// catch-up: a device online when it commits receives the rows live, and a device that settled
+/// before receives each of them only when that row is written again.
 pub const OVERLAP_SETTLE_SECS: i64 = 600;
+
+/// How far ahead of this device's clock the cloud's `Date` may be and still be believed, in
+/// seconds. One answer from a server whose clock runs far ahead would otherwise settle an
+/// overlap at once; this bounds how much earlier than [`OVERLAP_SETTLE_SECS`] a wrong clock can
+/// settle it. A `Date` further ahead is ignored, as if the answer had none (nothing settles).
+pub const MAX_CLOUD_CLOCK_AHEAD_SECS: i64 = 120;
 
 /// What a device knows about the rows below one table's replay cursor that may still commit
 /// late: kept with the cursor (per table, across catch-ups and restarts), handed to the
@@ -247,12 +260,20 @@ impl OverlapState {
     }
 }
 
-/// The cloud's clock in an answer's `Date` header, in Unix seconds. A `Date` is truncated to
-/// the second: the answer was made in that second.
+/// The cloud's clock in an answer's `Date` header, in Unix seconds, when it is believable
+/// against this device's clock (see [`believable_cloud_time`]). A `Date` is truncated to the
+/// second: the answer was made in that second.
 fn cloud_time(headers: &reqwest::header::HeaderMap) -> Option<i64> {
     let raw = headers.get(reqwest::header::DATE)?.to_str().ok()?;
     let at = chrono::DateTime::parse_from_rfc2822(raw.trim()).ok()?;
-    Some(at.timestamp())
+    believable_cloud_time(at.timestamp(), chrono::Utc::now().timestamp())
+}
+
+/// `at`, the cloud's clock, unless it is more than [`MAX_CLOUD_CLOCK_AHEAD_SECS`] ahead of
+/// `local_now`, this device's clock. A cloud clock behind this device's is believed: it can
+/// only make the overlap wait longer.
+fn believable_cloud_time(at: i64, local_now: i64) -> Option<i64> {
+    (at <= local_now.saturating_add(MAX_CLOUD_CLOCK_AHEAD_SECS)).then_some(at)
 }
 
 /// Hard ceiling on windows per replay. `sync_seq` is sparse (a sequence value is
@@ -1310,13 +1331,17 @@ mod tests {
         committed: Vec<(u64, String, i64)>,
         /// `(sync_seq, id, in_node, out_node)` of the committed `has_child` edges.
         edges: Vec<(u64, String, String, String)>,
-        /// Seconds the cloud's clock has moved on from [`FAKE_EPOCH`]; every answer is dated
+        /// Seconds the cloud's clock has moved on from [`fake_epoch`]; every answer is dated
         /// with it.
         clock: i64,
     }
 
-    /// The cloud's clock at the start of a [`FakeTenant`]'s life, Unix seconds.
-    const FAKE_EPOCH: i64 = 1_800_000_000;
+    /// The cloud's clock at the start of a [`FakeTenant`]'s life, Unix seconds: a day before
+    /// this machine's clock, so every date a test moves it to is believable.
+    fn fake_epoch() -> i64 {
+        static EPOCH: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+        *EPOCH.get_or_init(|| chrono::Utc::now().timestamp() - 86_400)
+    }
 
     impl FakeTenant {
         /// A write takes the next sequence number; its row is not visible yet.
@@ -1408,7 +1433,7 @@ mod tests {
         let script: std::sync::Arc<test_server::HeaderScript> =
             std::sync::Arc::new(move |_, path| {
                 let t = tenant.lock().unwrap();
-                let date = chrono::DateTime::from_timestamp(FAKE_EPOCH + t.clock, 0)
+                let date = chrono::DateTime::from_timestamp(fake_epoch() + t.clock, 0)
                     .unwrap()
                     .format("%a, %d %b %Y %H:%M:%S GMT")
                     .to_string();
@@ -1659,7 +1684,7 @@ mod tests {
         assert_eq!((cursor, edge_cursor), (Some(3), Some(3)));
         let waiting = Some(OverlapWait {
             cursor: 3,
-            since: FAKE_EPOCH + 1,
+            since: fake_epoch() + 1,
         });
         assert_eq!(
             (node_overlap, edge_overlap),
@@ -1744,7 +1769,7 @@ mod tests {
             node_overlap.waiting,
             Some(OverlapWait {
                 cursor: 4,
-                since: FAKE_EPOCH + 3601
+                since: fake_epoch() + 3601
             }),
             "the new cursor waits from the read that brought it"
         );
@@ -1839,7 +1864,7 @@ mod tests {
             settled_through: None,
             waiting: Some(OverlapWait { cursor, since }),
         };
-        let t0 = FAKE_EPOCH;
+        let t0 = fake_epoch();
         // A first read at a cursor waits from the second after its last answer.
         assert_eq!(
             OverlapState::default().after(Some(7), Some(7), Some(t0), Some(t0)),
@@ -1891,6 +1916,57 @@ mod tests {
             OverlapState::default().after(None, Some(4), Some(t0), Some(t0)),
             wait(4, t0 + 1)
         );
+    }
+
+    /// One answer dated far ahead of this device's clock cannot settle an overlap: such a date
+    /// is not believed, and a replay that sees it learns nothing.
+    #[test]
+    fn a_cloud_date_far_ahead_of_this_devices_clock_is_not_believed() {
+        let now = 1_797_000_000;
+        assert_eq!(believable_cloud_time(now, now), Some(now));
+        assert_eq!(believable_cloud_time(now - 3600, now), Some(now - 3600));
+        assert_eq!(
+            believable_cloud_time(now + MAX_CLOUD_CLOCK_AHEAD_SECS, now),
+            Some(now + MAX_CLOUD_CLOCK_AHEAD_SECS)
+        );
+        assert_eq!(
+            believable_cloud_time(now + MAX_CLOUD_CLOCK_AHEAD_SECS + 1, now),
+            None
+        );
+
+        // Through the header: a `Date` an hour ahead of this machine is ignored, so a wait
+        // begun a moment ago does not settle on it.
+        let ahead = chrono::Utc::now() + chrono::Duration::hours(1);
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            reqwest::header::DATE,
+            ahead
+                .format("%a, %d %b %Y %H:%M:%S GMT")
+                .to_string()
+                .parse()
+                .unwrap(),
+        );
+        assert_eq!(cloud_time(&headers), None);
+        let waiting = OverlapState {
+            settled_through: None,
+            waiting: Some(OverlapWait {
+                cursor: 7,
+                since: chrono::Utc::now().timestamp(),
+            }),
+        };
+        let began = cloud_time(&headers);
+        assert_eq!(waiting.after(Some(7), Some(7), began, began), waiting);
+        // A `Date` now is believed.
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            reqwest::header::DATE,
+            chrono::Utc::now()
+                .format("%a, %d %b %Y %H:%M:%S GMT")
+                .to_string()
+                .parse()
+                .unwrap(),
+        );
+        assert!(cloud_time(&headers).is_some());
     }
 
     #[test]
