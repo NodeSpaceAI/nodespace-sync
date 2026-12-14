@@ -799,11 +799,11 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
                 ..Default::default()
             },
         );
-        // Auto-admin bootstrap (ADR-037 §6) is handled server-side: the cloud
-        // `auto_admin_on_restrict` trigger grants the actor admin atomically when a
-        // collection flips restrictedToMembers→true. A client-side INSERT here would
-        // also be RLS-rejected for a non-admin (`can_modify_membership`), so there is
-        // no daemon-side bootstrap.
+        // The first admin of a collection is granted server-side, atomically with the
+        // restriction: the cloud makes the acting user admin when the first registered
+        // person's member_of edge appears, or when a collection is stored with a private
+        // owner. A client-side INSERT here would also be RLS-rejected for a non-admin
+        // (`can_modify_membership`), so there is no daemon-side bootstrap.
 
         // Live token bus for THIS connection. The in-session refresh task
         // (spawned below) publishes each rotation here; the realtime channel
