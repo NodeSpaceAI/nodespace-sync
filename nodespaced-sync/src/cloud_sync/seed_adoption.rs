@@ -242,6 +242,8 @@ pub(crate) async fn restore_unadopted_seed(
     ns: &Arc<NodeService>,
     sync_state: &Arc<Mutex<SyncStateManager>>,
 ) {
+    // Putting the seed back is the daemon's doing, not the signed-in person's.
+    let ns = &crate::write_author::as_the_daemon(ns);
     let (bound, seed) = {
         let st = sync_state.lock().await;
         if st.local_seed_adopted() {

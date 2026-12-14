@@ -702,6 +702,10 @@ pub struct SyncStateManager {
     /// clone of it, so a change made through [`Self::set_sync_ai_chats`] reaches the
     /// push and pull paths at once. Starts unread (blocking); `load` reads it.
     chat_setting: ChatSyncSetting,
+    /// Mirror of `state.bound_person_id` shared with the daemon's author of local writes,
+    /// which core asks inside a write transaction and which therefore reads it without
+    /// taking the state's lock.
+    bound_person: Arc<std::sync::RwLock<Option<String>>>,
 }
 
 /// The latest text this device pushed to the cloud for a note it had already synced,
@@ -795,6 +799,7 @@ impl SyncStateManager {
             private_collection: state.private_collection_id.clone(),
         };
         let unconfirmed: HashSet<String> = state.unconfirmed_roots.iter().cloned().collect();
+        let bound_person = Arc::new(std::sync::RwLock::new(state.bound_person_id.clone()));
         let mut mgr = Self {
             file_path,
             conn,
@@ -846,6 +851,7 @@ impl SyncStateManager {
                 setting.set_own_collection(own_collection.as_deref());
                 setting
             },
+            bound_person,
         };
         mgr.load_parked()?;
         Ok(mgr)
@@ -1785,6 +1791,7 @@ impl SyncStateManager {
     /// "Sign out and unbind" ends it.
     pub fn set_bound_person_id(&mut self, person_node_id: &str, uid: &str) {
         self.state.bound_person_id = Some(person_node_id.to_string());
+        self.mirror_bound_person();
         let own = crate::chat_sync::private_collection_id(person_node_id);
         self.chat_setting.set_own_collection(Some(&own));
         // A private collection recorded for another person is not this person's.
@@ -1818,7 +1825,19 @@ impl SyncStateManager {
     /// (`clear_workspace_binding`) ends the binding. Caller persists via `save`.
     pub fn clear_bound_person_id(&mut self) {
         self.state.bound_person_id = None;
+        self.mirror_bound_person();
         self.chat_setting.set_own_collection(None);
+    }
+
+    /// A shared view of the bound person ([`Self::bound_person_id`]), for a reader that
+    /// cannot take the state's lock: it follows every sign-in and sign-out.
+    pub fn bound_person_handle(&self) -> Arc<std::sync::RwLock<Option<String>>> {
+        self.bound_person.clone()
+    }
+
+    fn mirror_bound_person(&self) {
+        *self.bound_person.write().unwrap_or_else(|e| e.into_inner()) =
+            self.state.bound_person_id.clone();
     }
 
     /// The workspace display name recorded at bind, if any.

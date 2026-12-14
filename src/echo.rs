@@ -93,6 +93,20 @@ pub fn replicated_apply_service(
         .with_write_context(REPLICATED_APPLY_WRITE_CONTEXT)
 }
 
+/// `node_service` for a write the Sync daemon makes on its own account (its settings record,
+/// converting an older database's Sync state, restoring the local seeded person): core records
+/// no author for it, so a node keeps the creator and last modifier the people who wrote it gave
+/// it. The write keeps the rest of `node_service`'s write context and its client id, so it is
+/// pushed like any local write.
+pub fn unauthored_service(
+    node_service: &nodespace_core::NodeService,
+) -> nodespace_core::NodeService {
+    node_service.with_write_context(nodespace_core::db::WriteContext {
+        skip_author_links: true,
+        ..node_service.write_context()
+    })
+}
+
 /// Default TTL for echo prevention cache entries.
 ///
 /// Echoes arrive within milliseconds to seconds. Five minutes is generous and
