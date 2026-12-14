@@ -2628,7 +2628,10 @@ impl PushSweepContext {
             // should lose. The replay's completion raises `recovered`, which runs the
             // pass; this just waits another step.
             if (from_timer || from_recovered) && self.pull_is_behind().await {
-                debug!("unsynced push sweep: retry deferred until the pull side has caught up");
+                debug!(
+                    trigger = if from_timer { "timer" } else { "recovered" },
+                    "unsynced push sweep: retry deferred until the pull side has caught up"
+                );
                 // A `recovered` pass needs no timer: the replay that closes the gap
                 // raises the signal again.
                 if from_timer {
@@ -17528,36 +17531,99 @@ mod tests {
     /// edits against cloud rows whose newer content has not been pulled, and win a
     /// comparison it should lose. The timer waits; the replay finishing (`recovered`) runs
     /// the pass.
+    ///
+    /// Each step waits for the sweep's own "retry deferred" line rather than for a span of
+    /// time: the connect heal's requests are all sent before the loop defers its first
+    /// retry, so the cloud comes back only once nothing but a retry could send the change.
     #[tokio::test]
     async fn a_retry_waits_for_the_pull_gap_replay_then_the_recovery_signal_sends() {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        #[derive(Clone, Default)]
+        struct LogBuf(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for LogBuf {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuf {
+            type Writer = LogBuf;
+            fn make_writer(&'a self) -> LogBuf {
+                self.clone()
+            }
+        }
+        // The test runtime runs the sweep on this thread, so a scoped subscriber sees it.
+        crate::test_log::keep_every_callsite_enabled();
+        let logs = LogBuf::default();
+        let _guard = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_writer(logs.clone())
+                .with_ansi(false)
+                .with_max_level(tracing::Level::DEBUG)
+                .finish(),
+        );
+        let deferred = |trigger: &str| {
+            let text = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+            text.lines()
+                .filter(|l| {
+                    l.contains("retry deferred until the pull side has caught up")
+                        && l.contains(&format!("trigger=\"{trigger}\""))
+                })
+                .count()
+        };
+
         let down = Arc::new(AtomicBool::new(true));
         let posts = Arc::new(AtomicUsize::new(0));
         let script = flaky_cloud_script(down.clone(), posts.clone(), 503, "{}");
         let (rig, seen) = retry_rig(script, Duration::from_millis(400), true).await;
-        wait_for("the connect heal to fail once", 10, || {
-            posts.load(Ordering::SeqCst) >= 1
+        rig.state.lock().await.open_pull_gap();
+        // The connect heal fails against the down cloud and arms the retry timer, whose
+        // first pass finds the gap open.
+        wait_for("a retry timer pass to be deferred", 15, || {
+            deferred("timer") >= 1
         })
         .await;
-        rig.state.lock().await.open_pull_gap();
+        assert!(posts.load(Ordering::SeqCst) >= 1, "the connect heal tried");
         let before = posts.load(Ordering::SeqCst);
         // The cloud is back, but the gap is still open: timer passes must not push.
         down.store(false, Ordering::SeqCst);
-        tokio::time::sleep(Duration::from_millis(1800)).await;
-        assert_eq!(
-            posts.load(Ordering::SeqCst),
-            before,
-            "no retry pass runs while the pull side is behind"
+        let timer_passes = deferred("timer");
+        for _ in 0..1500 {
+            assert_eq!(
+                posts.load(Ordering::SeqCst),
+                before,
+                "no retry pass runs while the pull side is behind"
+            );
+            assert!(!landed(&rig, &seen));
+            if deferred("timer") >= timer_passes + 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            deferred("timer") >= timer_passes + 2,
+            "two more retry timer passes ran with the cloud back"
         );
-        assert!(!landed(&rig, &seen));
         // A recovery signal that arrives while the gap is still open waits too.
         rig.recovered.notify_one();
-        tokio::time::sleep(Duration::from_millis(400)).await;
+        for _ in 0..1500 {
+            assert!(
+                !landed(&rig, &seen),
+                "the recovery pass waits for the replay"
+            );
+            assert_eq!(posts.load(Ordering::SeqCst), before);
+            if deferred("recovered") >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         assert!(
-            !landed(&rig, &seen),
-            "the recovery pass waits for the replay"
+            deferred("recovered") >= 1,
+            "the recovery pass found the gap open and waited"
         );
-        assert_eq!(posts.load(Ordering::SeqCst), before);
         // The replay completes (the gap closes) and raises the signal again.
         {
             let mut st = rig.state.lock().await;
