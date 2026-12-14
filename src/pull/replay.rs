@@ -143,7 +143,7 @@ pub fn max_cursor(nodes: &[SupabaseNode]) -> Option<u64> {
 const WINDOW: u64 = 1000;
 
 /// How far below the cursor a node or relationship replay starts reading again, in `sync_seq`
-/// values.
+/// values, until that part of the table has settled (see [`OverlapState`]).
 ///
 /// `sync_seq` is taken from a sequence when a row is written, not when its transaction
 /// commits, so a row can become visible after a row with a higher number. A cursor that sits
@@ -155,70 +155,125 @@ const WINDOW: u64 = 1000;
 /// extra read is one window request on a replay that is otherwise already caught up.
 pub const OVERLAP: u64 = WINDOW;
 
-/// How long after a caught-up replay first re-reads the overlap at a cursor a later
-/// re-read at that cursor still has to happen.
+/// How long after this device knew a cursor every row below it that will ever commit has
+/// committed, in seconds of the cloud's clock.
 ///
-/// A row that commits late took its number before the cursor's top row was written, so
-/// its transaction was open before the cursor reached its value and closes within the
-/// longest time a transaction stays open, far below this. Once the overlap was read at
-/// least this long after the first caught-up read at a cursor, every row below that
-/// cursor that will ever commit has committed and was read, so a replay that finds
-/// nothing above the same cursor reads only the position. Measured on the monotonic
-/// clock, which does not count a machine's sleep, so it can only wait longer.
-const OVERLAP_SETTLE: std::time::Duration = std::time::Duration::from_secs(600);
+/// A row that commits late took its number before the cursor's top row was written, so its
+/// transaction was open before this device could know the cursor. A read of the overlap that
+/// starts at least this long after this device knew the cursor returns every row below the
+/// cursor that will ever exist, and no later replay reads below it again.
+///
+/// This is a limit, assumed and not enforced here: no transaction that writes `nodes` or
+/// `relationships` may stay open longer than this after a later write is visible. Keeping
+/// every cloud transaction, the migration and backfill runners included, well below it (by a
+/// statement or transaction timeout) is the cloud's part. A transaction that stays open longer
+/// and commits rows below a cursor a device has already settled is missed by that device's
+/// catch-up: a device online when it commits receives the rows live, and a device that settled
+/// before receives each of them only when that row is written again.
+pub const OVERLAP_SETTLE_SECS: i64 = 600;
 
-/// One table's overlap re-reads at a cursor with nothing above it.
-struct OverlapRead {
-    cursor: u64,
-    first: std::time::Instant,
-    settled: bool,
+/// How far ahead of this device's clock the cloud's `Date` may be and still be believed, in
+/// seconds. One answer from a server whose clock runs far ahead would otherwise settle an
+/// overlap at once; this bounds how much earlier than [`OVERLAP_SETTLE_SECS`] a wrong clock can
+/// settle it. A `Date` further ahead is ignored, as if the answer had none (nothing settles).
+pub const MAX_CLOUD_CLOCK_AHEAD_SECS: i64 = 120;
+
+/// What a device knows about the rows below one table's replay cursor that may still commit
+/// late: kept with the cursor (per table, across catch-ups and restarts), handed to the
+/// replay, and replaced by what the replay returns once every row it read has been applied.
+///
+/// Times are the cloud's clock (the `Date` of its answers), the clock the transactions run
+/// on: a sleeping device, a restart or a local clock that is set wrong does not change them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct OverlapState {
+    /// Every row at or below this `sync_seq` has committed and was read: a replay starts
+    /// here when it is above `cursor - OVERLAP`, so a device with nothing new reads no row.
+    #[serde(default)]
+    pub settled_through: Option<u64>,
+    /// The cursor whose overlap has not settled yet, and since when this device knew it.
+    #[serde(default)]
+    pub waiting: Option<OverlapWait>,
 }
 
-/// Overlap re-reads by table (the request URL, which names the table) and schema,
-/// for this process. Lost on a restart, which only costs one more read.
-fn overlap_reads() -> std::sync::MutexGuard<'static, std::collections::HashMap<String, OverlapRead>>
-{
-    static READS: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashMap<String, OverlapRead>>,
-    > = std::sync::OnceLock::new();
-    READS
-        .get_or_init(Default::default)
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+/// A cursor whose overlap has not settled yet (see [`OverlapState::waiting`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct OverlapWait {
+    pub cursor: u64,
+    /// The cloud's clock, Unix seconds, at or after the moment this device knew `cursor`.
+    pub since: i64,
 }
 
-fn overlap_key(url: &str, schema: &str) -> String {
-    format!("{schema} {url}")
-}
-
-/// Whether the overlap below `cursor` has settled (see [`OVERLAP_SETTLE`]), so a replay
-/// with nothing above `cursor` need not read it again.
-fn overlap_settled(url: &str, schema: &str, cursor: u64) -> bool {
-    overlap_reads()
-        .get(&overlap_key(url, schema))
-        .is_some_and(|r| r.cursor == cursor && r.settled)
-}
-
-/// Record a completed overlap read at `cursor` with nothing above it, at `now`.
-fn note_overlap_read(url: &str, schema: &str, cursor: u64, now: std::time::Instant) {
-    let mut reads = overlap_reads();
-    let read = reads
-        .entry(overlap_key(url, schema))
-        .or_insert(OverlapRead {
-            cursor,
-            first: now,
-            settled: false,
-        });
-    if read.cursor != cursor {
-        *read = OverlapRead {
-            cursor,
-            first: now,
-            settled: false,
+impl OverlapState {
+    /// Where a replay from `cursor` starts reading: [`OVERLAP`] below the cursor, or the
+    /// settled mark when that is higher. A mark above the cursor is not believed.
+    fn start(&self, cursor: Option<u64>) -> u64 {
+        let Some(cursor) = cursor else {
+            return 0;
         };
+        let settled = self.settled_through.filter(|s| *s <= cursor).unwrap_or(0);
+        cursor.saturating_sub(OVERLAP).max(settled)
     }
-    if now.saturating_duration_since(read.first) >= OVERLAP_SETTLE {
-        read.settled = true;
+
+    /// The state to keep once every row a replay from `cursor` read has been applied: the
+    /// replay's first answer is dated `began`, its last `ended` (the cloud's clock), and it
+    /// hands back `returned` as the new cursor.
+    ///
+    /// The overlap below `cursor` settles when this device knew `cursor` at least
+    /// [`OVERLAP_SETTLE_SECS`] before the read began. The returned cursor waits from the end
+    /// of `ended` (every row read was visible by then), or from the earlier moment already
+    /// kept for it.
+    /// Without the cloud's dates nothing is learned and `self` is kept as it is.
+    fn after(
+        self,
+        cursor: Option<u64>,
+        returned: Option<u64>,
+        began: Option<i64>,
+        ended: Option<i64>,
+    ) -> Self {
+        let (Some(began), Some(ended)) = (began, ended) else {
+            return self;
+        };
+        let settled_through = cursor.and_then(|c| match self.waiting {
+            Some(w) if w.cursor == c && began.saturating_sub(w.since) >= OVERLAP_SETTLE_SECS => {
+                Some(c)
+            }
+            _ => self.settled_through.filter(|s| *s <= c),
+        });
+        // `ended` is truncated to the second the last answer was made in: every row read
+        // was visible before the second after it.
+        let known = ended.saturating_add(1);
+        let waiting =
+            returned
+                .filter(|r| settled_through != Some(*r))
+                .map(|r| match self.waiting {
+                    // A clock that went back starts the wait again: it can only wait longer.
+                    Some(w) if w.cursor == r && w.since <= known => w,
+                    _ => OverlapWait {
+                        cursor: r,
+                        since: known,
+                    },
+                });
+        Self {
+            settled_through,
+            waiting,
+        }
     }
+}
+
+/// The cloud's clock in an answer's `Date` header, in Unix seconds, when it is believable
+/// against this device's clock (see [`believable_cloud_time`]). A `Date` is truncated to the
+/// second: the answer was made in that second.
+fn cloud_time(headers: &reqwest::header::HeaderMap) -> Option<i64> {
+    let raw = headers.get(reqwest::header::DATE)?.to_str().ok()?;
+    let at = chrono::DateTime::parse_from_rfc2822(raw.trim()).ok()?;
+    believable_cloud_time(at.timestamp(), chrono::Utc::now().timestamp())
+}
+
+/// `at`, the cloud's clock, unless it is more than [`MAX_CLOUD_CLOCK_AHEAD_SECS`] ahead of
+/// `local_now`, this device's clock. A cloud clock behind this device's is believed: it can
+/// only make the overlap wait longer.
+fn believable_cloud_time(at: i64, local_now: i64) -> Option<i64> {
+    (at <= local_now.saturating_add(MAX_CLOUD_CLOCK_AHEAD_SECS)).then_some(at)
 }
 
 /// Hard ceiling on windows per replay. `sync_seq` is sparse (a sequence value is
@@ -286,14 +341,15 @@ fn decode_batch<T: serde::de::DeserializeOwned>(body: &str, what: &str) -> Resul
 /// climbs to. `None` when the caller can see no rows. Negative seqs are treated as
 /// absent (a corrupt row can't set the bound). One cheap `ORDER BY sync_seq DESC
 /// LIMIT 1` index scan (it stops at the first *visible* row; for the broad-access
-/// callers that drive large cold pulls that is the very top row).
+/// callers that drive large cold pulls that is the very top row). Also returns the cloud's
+/// clock when it answered ([`cloud_time`]), if it said.
 async fn max_visible_sync_seq(
     http: &reqwest::Client,
     url: &str,
     anon_key: &str,
     schema: &str,
     jwt: &str,
-) -> Result<Option<u64>> {
+) -> Result<(Option<u64>, Option<i64>)> {
     #[derive(serde::Deserialize)]
     struct SeqRow {
         sync_seq: i64,
@@ -324,12 +380,18 @@ async fn max_visible_sync_seq(
         ));
     }
     let rows: Vec<SeqRow> = serde_json::from_str(&body).context("decode replay probe")?;
-    Ok(rows
-        .first()
-        .map(|r| r.sync_seq)
-        .filter(|s| *s >= 0)
-        .map(|s| s as u64))
+    Ok((
+        rows.first()
+            .map(|r| r.sync_seq)
+            .filter(|s| *s >= 0)
+            .map(|s| s as u64),
+        cloud_time(&headers),
+    ))
 }
+
+/// What a cursor replay returns: the rows read, the cursor to keep once they are applied (never
+/// below the one passed in), and the [`OverlapState`] to keep once they are applied.
+pub type Replay = (Vec<RemoteApply>, Option<u64>, OverlapState);
 
 /// Fetch + map the replay: every `nodes` row with `sync_seq > cursor`, RLS-gated
 /// as the acting user (the JWT), in `sync_seq` order, as [`RemoteApply::NodeUpsert`]s
@@ -338,7 +400,10 @@ async fn max_visible_sync_seq(
 ///
 /// The read starts [`OVERLAP`] values below `cursor` (never below 0), so a row that committed
 /// late with a number the cursor had already passed is still returned; the cursor handed back
-/// is never lower than the one passed in, whatever the re-read returns.
+/// is never lower than the one passed in, whatever the re-read returns. Once `overlap` says
+/// the rows below the cursor have settled, the read starts at the cursor instead, so a replay
+/// with nothing new reads the position only. The [`OverlapState`] handed back is the one to
+/// keep once every row returned has been applied (the caller keeps `overlap` otherwise).
 ///
 /// Caught up in bounded [`WINDOW`]-wide `sync_seq` windows from there up to the
 /// caller's highest visible row, so each statement's RLS scan stays under the
@@ -362,24 +427,23 @@ pub async fn replay_nodes_since(
     schema: &str,
     jwt: &str,
     cursor: Option<u64>,
-) -> Result<(Vec<RemoteApply>, Option<u64>)> {
+    overlap: OverlapState,
+) -> Result<Replay> {
     let url = format!("{}/rest/v1/nodes", base_url.trim_end_matches('/'));
-    // Re-read below the cursor: see [`OVERLAP`].
-    let start = cursor.unwrap_or(0).saturating_sub(OVERLAP);
+    // Re-read below the cursor down to what has settled: see [`OVERLAP`].
+    let start = overlap.start(cursor);
     // Upper bound: the caller's highest visible row. Nothing visible / nothing above the
-    // re-read start ⇒ no work, cursor unchanged.
-    let Some(max_seq) = max_visible_sync_seq(http, &url, anon_key, schema, jwt).await? else {
-        return Ok((Vec::new(), cursor));
+    // re-read start ⇒ no work, cursor unchanged: the read of the position is the read of
+    // the overlap.
+    let (max_seq, began) = max_visible_sync_seq(http, &url, anon_key, schema, jwt).await?;
+    let Some(max_seq) = max_seq.filter(|m| *m > start) else {
+        return Ok((
+            Vec::new(),
+            cursor,
+            overlap.after(cursor, cursor, began, began),
+        ));
     };
-    if max_seq <= start {
-        return Ok((Vec::new(), cursor));
-    }
-    // Nothing above the cursor: once the overlap below it has settled, the position
-    // check was the whole replay.
-    let caught_up = cursor.filter(|c| max_seq <= *c);
-    if caught_up.is_some_and(|c| overlap_settled(&url, schema, c)) {
-        return Ok((Vec::new(), cursor));
-    }
+    let mut ended = began;
     let mut applies = Vec::new();
     // The cursor to return is the highest seq we ACTUALLY fetched — never the probe
     // max. A row visible to the DESC probe can be concealed (RLS depends on other
@@ -407,6 +471,7 @@ pub async fn replay_nodes_since(
             .context("replay GET nodes")?;
         let status = resp.status().as_u16();
         let headers = resp.headers().clone();
+        ended = ended.max(cloud_time(&headers));
         let body = resp.text().await.context("read replay nodes batch body")?;
         if !(200..300).contains(&status) {
             return Err(http_error(
@@ -428,11 +493,13 @@ pub async fn replay_nodes_since(
         // increases (WINDOW ≥ 1), so this always terminates at `max_seq`.
         lo = hi;
     }
-    if let Some(c) = caught_up {
-        note_overlap_read(&url, schema, c, std::time::Instant::now());
-    }
     // Never below the cursor passed in: a re-read of rows below it must not rewind it.
-    Ok((applies, applied_max.max(cursor)))
+    let returned = applied_max.max(cursor);
+    Ok((
+        applies,
+        returned,
+        overlap.after(cursor, returned, began, ended),
+    ))
 }
 
 /// Cap the `id=in.(...)` list per request so the URL stays well under server
@@ -687,10 +754,11 @@ pub async fn relationships_by_end(
 /// `sync_seq > cursor`, RLS-gated as the acting user, in `sync_seq` order, paged
 /// to completion, as [`RemoteApply::RelUpsert`]s plus the max `sync_seq`.
 ///
-/// As for nodes ([`replay_nodes_since`]) the read starts [`OVERLAP`] values below `cursor`, so
-/// an edge that committed late with a number the cursor had already passed is returned; the
-/// cursor handed back is never lower than the one passed in. An edge carries no version, so
-/// the caller drops the re-read edges it already holds by id and endpoints.
+/// As for nodes ([`replay_nodes_since`]) the read starts [`OVERLAP`] values below `cursor`
+/// (or at the settled mark of `overlap`), so an edge that committed late with a number the
+/// cursor had already passed is returned; the cursor handed back is never lower than the one
+/// passed in. An edge carries no version, so the caller drops the re-read edges it already
+/// holds by id and endpoints.
 ///
 /// **Why this exists.** The node replay above re-pulls `nodes` rows, but a
 /// `NodeUpsert` only restores a node's *content* — it does NOT recreate the
@@ -709,22 +777,20 @@ pub async fn replay_relationships_since(
     schema: &str,
     jwt: &str,
     cursor: Option<u64>,
-) -> Result<(Vec<RemoteApply>, Option<u64>)> {
+    overlap: OverlapState,
+) -> Result<Replay> {
     let url = format!("{}/rest/v1/relationships", base_url.trim_end_matches('/'));
-    // Re-read below the cursor: see [`OVERLAP`].
-    let start = cursor.unwrap_or(0).saturating_sub(OVERLAP);
-    let Some(max_seq) = max_visible_sync_seq(http, &url, anon_key, schema, jwt).await? else {
-        return Ok((Vec::new(), cursor));
+    // Re-read below the cursor down to what has settled: see [`OVERLAP`].
+    let start = overlap.start(cursor);
+    let (max_seq, began) = max_visible_sync_seq(http, &url, anon_key, schema, jwt).await?;
+    let Some(max_seq) = max_seq.filter(|m| *m > start) else {
+        return Ok((
+            Vec::new(),
+            cursor,
+            overlap.after(cursor, cursor, began, began),
+        ));
     };
-    if max_seq <= start {
-        return Ok((Vec::new(), cursor));
-    }
-    // Nothing above the cursor: once the overlap below it has settled, the position
-    // check was the whole replay.
-    let caught_up = cursor.filter(|c| max_seq <= *c);
-    if caught_up.is_some_and(|c| overlap_settled(&url, schema, c)) {
-        return Ok((Vec::new(), cursor));
-    }
+    let mut ended = began;
     let mut applies = Vec::new();
     // Return the highest seq actually fetched, not the probe max — a relationship's
     // RLS visibility depends on OTHER rows (its endpoints' reachability / collection
@@ -753,6 +819,7 @@ pub async fn replay_relationships_since(
             .context("replay GET relationships")?;
         let status = resp.status().as_u16();
         let headers = resp.headers().clone();
+        ended = ended.max(cloud_time(&headers));
         // A body that cannot be read to its end is a transport fault, not an empty
         // batch: say so, so it is told apart from a body that does not decode.
         let body = resp
@@ -783,11 +850,13 @@ pub async fn replay_relationships_since(
         );
         lo = hi;
     }
-    if let Some(c) = caught_up {
-        note_overlap_read(&url, schema, c, std::time::Instant::now());
-    }
     // Never below the cursor passed in: a re-read of rows below it must not rewind it.
-    Ok((applies, applied_max.max(cursor)))
+    let returned = applied_max.max(cursor);
+    Ok((
+        applies,
+        returned,
+        overlap.after(cursor, returned, began, ended),
+    ))
 }
 
 #[cfg(test)]
@@ -982,9 +1051,17 @@ mod tests {
         )
         .await;
         let http = reqwest::Client::new();
-        let err = replay_nodes_since(&http, &url, "anon", "tenant", "jwt", Some(0))
-            .await
-            .unwrap_err();
+        let err = replay_nodes_since(
+            &http,
+            &url,
+            "anon",
+            "tenant",
+            "jwt",
+            Some(0),
+            OverlapState::default(),
+        )
+        .await
+        .unwrap_err();
         assert_eq!(
             cloud_retry_after(&err),
             Some(std::time::Duration::from_secs(42))
@@ -1033,9 +1110,17 @@ mod tests {
     async fn a_truncated_relationships_body_names_the_read_failure_not_a_decode_error() {
         let url = serve_truncated_relationships().await;
         let http = reqwest::Client::new();
-        let err = replay_relationships_since(&http, &url, "anon", "tenant", "jwt", Some(0))
-            .await
-            .unwrap_err();
+        let err = replay_relationships_since(
+            &http,
+            &url,
+            "anon",
+            "tenant",
+            "jwt",
+            Some(0),
+            OverlapState::default(),
+        )
+        .await
+        .unwrap_err();
         let full = format!("{err:#}");
         assert!(
             full.contains("read replay relationships batch body"),
@@ -1092,17 +1177,33 @@ mod tests {
         let probe_ok = ok(r#"[{"sync_seq":5}]"#);
 
         let url = serve_probe_then(cut_off(), cut_off()).await;
-        let err = replay_nodes_since(&http, &url, "anon", "tenant", "jwt", Some(0))
-            .await
-            .unwrap_err();
+        let err = replay_nodes_since(
+            &http,
+            &url,
+            "anon",
+            "tenant",
+            "jwt",
+            Some(0),
+            OverlapState::default(),
+        )
+        .await
+        .unwrap_err();
         let full = format!("{err:#}");
         assert!(full.contains("read replay probe body"), "{full}");
         assert!(!full.contains("decode"), "{full}");
 
         let url = serve_probe_then(probe_ok.clone(), cut_off()).await;
-        let err = replay_nodes_since(&http, &url, "anon", "tenant", "jwt", Some(0))
-            .await
-            .unwrap_err();
+        let err = replay_nodes_since(
+            &http,
+            &url,
+            "anon",
+            "tenant",
+            "jwt",
+            Some(0),
+            OverlapState::default(),
+        )
+        .await
+        .unwrap_err();
         let full = format!("{err:#}");
         assert!(full.contains("read replay nodes batch body"), "{full}");
         assert!(!full.contains("decode"), "{full}");
@@ -1127,9 +1228,17 @@ mod tests {
                        {"id":"edge-3","in_node":"p","out_node":"c3","relationship_type":"has_child","properties":{},"sync_seq":5}]"#;
         let url = serve_probe_then(ok(r#"[{"sync_seq":5}]"#), ok(rows)).await;
         let http = reqwest::Client::new();
-        let err = replay_relationships_since(&http, &url, "anon", "tenant", "jwt", None)
-            .await
-            .unwrap_err();
+        let err = replay_relationships_since(
+            &http,
+            &url,
+            "anon",
+            "tenant",
+            "jwt",
+            None,
+            OverlapState::default(),
+        )
+        .await
+        .unwrap_err();
         let full = format!("{err:#}");
         assert!(full.contains("decode replay relationships batch"), "{full}");
         assert!(full.contains("sync_seq above 0 up to 5"), "{full}");
@@ -1152,9 +1261,17 @@ mod tests {
                        {"id":"n-2","node_type":"text","content":"more private words","properties":{},"version":"one","modified_at":"2026-01-01T00:00:00Z","sync_seq":4,"is_deleted":false}]"#;
         let url = serve_probe_then(ok(r#"[{"sync_seq":4}]"#), ok(rows)).await;
         let http = reqwest::Client::new();
-        let err = replay_nodes_since(&http, &url, "anon", "tenant", "jwt", None)
-            .await
-            .unwrap_err();
+        let err = replay_nodes_since(
+            &http,
+            &url,
+            "anon",
+            "tenant",
+            "jwt",
+            None,
+            OverlapState::default(),
+        )
+        .await
+        .unwrap_err();
         let full = format!("{err:#}");
         assert!(full.contains("decode replay nodes batch"), "{full}");
         assert!(full.contains("2 rows"), "{full}");
@@ -1166,9 +1283,17 @@ mod tests {
         assert!(!full.contains("private words"), "{full}");
 
         let url = serve_probe_then(ok(r#"[{"sync_seq":4}]"#), ok("<html>gateway</html>")).await;
-        let err = replay_nodes_since(&http, &url, "anon", "tenant", "jwt", None)
-            .await
-            .unwrap_err();
+        let err = replay_nodes_since(
+            &http,
+            &url,
+            "anon",
+            "tenant",
+            "jwt",
+            None,
+            OverlapState::default(),
+        )
+        .await
+        .unwrap_err();
         let full = format!("{err:#}");
         assert!(full.contains("is not a list of rows"), "{full}");
         assert!(full.contains("20 bytes"), "{full}");
@@ -1181,9 +1306,17 @@ mod tests {
         )
         .await;
         let http = reqwest::Client::new();
-        let err = replay_relationships_since(&http, &url, "anon", "tenant", "jwt", Some(0))
-            .await
-            .unwrap_err();
+        let err = replay_relationships_since(
+            &http,
+            &url,
+            "anon",
+            "tenant",
+            "jwt",
+            Some(0),
+            OverlapState::default(),
+        )
+        .await
+        .unwrap_err();
         assert_eq!(cloud_retry_after(&err), None);
         assert!(err.to_string().contains("HTTP 503"), "{err}");
     }
@@ -1198,6 +1331,16 @@ mod tests {
         committed: Vec<(u64, String, i64)>,
         /// `(sync_seq, id, in_node, out_node)` of the committed `has_child` edges.
         edges: Vec<(u64, String, String, String)>,
+        /// Seconds the cloud's clock has moved on from [`fake_epoch`]; every answer is dated
+        /// with it.
+        clock: i64,
+    }
+
+    /// The cloud's clock at the start of a [`FakeTenant`]'s life, Unix seconds: a day before
+    /// this machine's clock, so every date a test moves it to is believable.
+    fn fake_epoch() -> i64 {
+        static EPOCH: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+        *EPOCH.get_or_init(|| chrono::Utc::now().timestamp() - 86_400)
     }
 
     impl FakeTenant {
@@ -1281,14 +1424,22 @@ mod tests {
         }
     }
 
-    /// Serve `tenant` and return the base URL plus the `(gt, lte)` of every window asked for.
+    /// Serve `tenant` and return the base URL plus the path of every request, each answer
+    /// dated with the tenant's clock as a cloud dates it (`Date`, to the second).
     async fn serve_tenant(
         tenant: std::sync::Arc<std::sync::Mutex<FakeTenant>>,
     ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
         use crate::push::test_server;
-        let script: std::sync::Arc<test_server::Script> =
-            std::sync::Arc::new(move |_, path| (200, tenant.lock().unwrap().answer(path)));
-        let (base, seen) = test_server::spawn(script).await;
+        let script: std::sync::Arc<test_server::HeaderScript> =
+            std::sync::Arc::new(move |_, path| {
+                let t = tenant.lock().unwrap();
+                let date = chrono::DateTime::from_timestamp(fake_epoch() + t.clock, 0)
+                    .unwrap()
+                    .format("%a, %d %b %Y %H:%M:%S GMT")
+                    .to_string();
+                (200, vec![("Date".to_string(), date)], t.answer(path))
+            });
+        let (base, seen, _) = test_server::spawn_recording_with_headers(script).await;
         (base, seen)
     }
 
@@ -1320,17 +1471,33 @@ mod tests {
         let http = reqwest::Client::new();
 
         // The device is caught up to 9 and reads while 10 is still in flight.
-        let (applies, cursor) = replay_nodes_since(&http, &base, "anon", "t", "jwt", Some(9))
-            .await
-            .unwrap();
+        let (applies, cursor, _) = replay_nodes_since(
+            &http,
+            &base,
+            "anon",
+            "t",
+            "jwt",
+            Some(9),
+            OverlapState::default(),
+        )
+        .await
+        .unwrap();
         assert!(ids_of(&applies).contains(&"fast".to_string()));
         assert_eq!(cursor, Some(11));
 
         // 10 commits after the cursor passed it.
         tenant.lock().unwrap().commit(slow, "slow", 1);
-        let (applies, next) = replay_nodes_since(&http, &base, "anon", "t", "jwt", cursor)
-            .await
-            .unwrap();
+        let (applies, next, _) = replay_nodes_since(
+            &http,
+            &base,
+            "anon",
+            "t",
+            "jwt",
+            cursor,
+            OverlapState::default(),
+        )
+        .await
+        .unwrap();
         let ids = ids_of(&applies);
         assert!(
             ids.contains(&"slow".to_string()),
@@ -1364,10 +1531,17 @@ mod tests {
         let (base, _seen) = serve_tenant(tenant.clone()).await;
         let http = reqwest::Client::new();
 
-        let (applies, cursor) =
-            replay_relationships_since(&http, &base, "anon", "t", "jwt", Some(9))
-                .await
-                .unwrap();
+        let (applies, cursor, _) = replay_relationships_since(
+            &http,
+            &base,
+            "anon",
+            "t",
+            "jwt",
+            Some(9),
+            OverlapState::default(),
+        )
+        .await
+        .unwrap();
         assert!(ids_of(&applies).contains(&"fast".to_string()));
         assert_eq!(cursor, Some(11));
 
@@ -1375,9 +1549,17 @@ mod tests {
             .lock()
             .unwrap()
             .commit_edge(slow, "slow", "p", "c-slow");
-        let (applies, next) = replay_relationships_since(&http, &base, "anon", "t", "jwt", cursor)
-            .await
-            .unwrap();
+        let (applies, next, _) = replay_relationships_since(
+            &http,
+            &base,
+            "anon",
+            "t",
+            "jwt",
+            cursor,
+            OverlapState::default(),
+        )
+        .await
+        .unwrap();
         let ids = ids_of(&applies);
         assert!(
             ids.contains(&"slow".to_string()),
@@ -1394,9 +1576,17 @@ mod tests {
         let (base, seen) = serve_tenant(tenant.clone()).await;
         let http = reqwest::Client::new();
         // Nothing visible: nothing is asked beyond the probe, and the cursor is unchanged.
-        let (applies, cursor) = replay_nodes_since(&http, &base, "anon", "t", "jwt", Some(5))
-            .await
-            .unwrap();
+        let (applies, cursor, _) = replay_nodes_since(
+            &http,
+            &base,
+            "anon",
+            "t",
+            "jwt",
+            Some(5),
+            OverlapState::default(),
+        )
+        .await
+        .unwrap();
         assert!(applies.is_empty());
         assert_eq!(cursor, Some(5));
         assert_eq!(seen.lock().unwrap().len(), 1, "only the probe");
@@ -1408,26 +1598,51 @@ mod tests {
             t.commit(a, "a", 1);
         }
         // The cursor is already at the top: both rows lie inside the overlap.
-        let (applies, cursor) = replay_nodes_since(&http, &base, "anon", "t", "jwt", Some(2))
-            .await
-            .unwrap();
+        let (applies, cursor, _) = replay_nodes_since(
+            &http,
+            &base,
+            "anon",
+            "t",
+            "jwt",
+            Some(2),
+            OverlapState::default(),
+        )
+        .await
+        .unwrap();
         assert_eq!(ids_of(&applies), ["a", "b"]);
         assert_eq!(cursor, Some(2));
         // A cursor above everything the re-read returns is handed back as it was.
-        let (applies, cursor) = replay_nodes_since(&http, &base, "anon", "t", "jwt", Some(10))
-            .await
-            .unwrap();
+        let (applies, cursor, _) = replay_nodes_since(
+            &http,
+            &base,
+            "anon",
+            "t",
+            "jwt",
+            Some(10),
+            OverlapState::default(),
+        )
+        .await
+        .unwrap();
         assert_eq!(ids_of(&applies), ["a", "b"]);
         assert_eq!(cursor, Some(10), "the re-read never rewinds the cursor");
     }
 
-    /// A device that is caught up re-reads the overlap below its cursor until one read
-    /// came at least [`OVERLAP_SETTLE`] after the first: by then every row below the
-    /// cursor that will ever commit has. After that a reconnect with nothing new in the
-    /// cloud asks for the position only, for nodes and relationships alike; the first
-    /// row above the cursor brings the overlap read back.
+    /// The requests a test server saw from index `from` on that read rows (not the position).
+    fn row_reads(seen: &std::sync::Mutex<Vec<String>>, from: usize) -> Vec<String> {
+        seen.lock().unwrap()[from..]
+            .iter()
+            .filter(|p| !p.contains("limit=1"))
+            .cloned()
+            .collect()
+    }
+
+    /// A device that is caught up re-reads the overlap below its cursor until a read began
+    /// at least [`OVERLAP_SETTLE_SECS`] after it knew the cursor: by then every row below the
+    /// cursor that will ever commit has. From then on a catch-up with nothing new in the
+    /// cloud reads the position of each table and no row, for nodes and relationships alike,
+    /// and a new row above the cursor is read without the rows below it.
     #[tokio::test]
-    async fn a_caught_up_replay_reads_only_the_position_once_the_overlap_has_settled() {
+    async fn a_replay_with_nothing_new_reads_no_row_once_the_rows_below_the_cursor_have_settled() {
         let tenant = std::sync::Arc::new(std::sync::Mutex::new(FakeTenant::default()));
         {
             let mut t = tenant.lock().unwrap();
@@ -1439,71 +1654,339 @@ mod tests {
         }
         let (base, seen) = serve_tenant(tenant.clone()).await;
         let http = reqwest::Client::new();
+        let at = |secs: i64| tenant.lock().unwrap().clock = secs;
         let requests = || seen.lock().unwrap().len();
 
-        // Caught up at 3: the overlap is read (the probe and one window per table).
-        let (nodes, cursor) = replay_nodes_since(&http, &base, "anon", "t", "jwt", Some(3))
-            .await
-            .unwrap();
-        let (edges, edge_cursor) =
-            replay_relationships_since(&http, &base, "anon", "t", "jwt", Some(3))
+        // Caught up at 3: the overlap is read, and the device waits from the read's second.
+        let (nodes, cursor, node_overlap) = replay_nodes_since(
+            &http,
+            &base,
+            "anon",
+            "t",
+            "jwt",
+            Some(3),
+            OverlapState::default(),
+        )
+        .await
+        .unwrap();
+        let (edges, edge_cursor, edge_overlap) = replay_relationships_since(
+            &http,
+            &base,
+            "anon",
+            "t",
+            "jwt",
+            Some(3),
+            OverlapState::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!((nodes.len(), edges.len()), (3, 3), "the overlap is read");
+        assert_eq!((cursor, edge_cursor), (Some(3), Some(3)));
+        let waiting = Some(OverlapWait {
+            cursor: 3,
+            since: fake_epoch() + 1,
+        });
+        assert_eq!(
+            (node_overlap, edge_overlap),
+            (
+                OverlapState {
+                    settled_through: None,
+                    waiting
+                },
+                OverlapState {
+                    settled_through: None,
+                    waiting
+                }
+            )
+        );
+
+        // Too soon: read again, still waiting from the first read.
+        at(OVERLAP_SETTLE_SECS);
+        let (nodes, _, node_overlap) =
+            replay_nodes_since(&http, &base, "anon", "t", "jwt", Some(3), node_overlap)
                 .await
                 .unwrap();
-        assert_eq!((nodes.len(), edges.len()), (3, 3), "the overlap is re-read");
-        assert_eq!((cursor, edge_cursor), (Some(3), Some(3)));
-        assert_eq!(requests(), 4);
+        assert_eq!(nodes.len(), 3, "the overlap is read again");
+        assert_eq!(node_overlap.waiting, waiting);
+        assert_eq!(node_overlap.settled_through, None);
 
-        // A re-read the settle time after the first settles both tables.
-        let later = std::time::Instant::now() + OVERLAP_SETTLE;
-        note_overlap_read(&format!("{base}/rest/v1/nodes"), "t", 3, later);
-        note_overlap_read(&format!("{base}/rest/v1/relationships"), "t", 3, later);
+        // The settle time after it knew the cursor: one more read, and the rows have settled.
+        at(OVERLAP_SETTLE_SECS + 1);
+        let (nodes, _, node_overlap) =
+            replay_nodes_since(&http, &base, "anon", "t", "jwt", Some(3), node_overlap)
+                .await
+                .unwrap();
+        let (edges, _, edge_overlap) =
+            replay_relationships_since(&http, &base, "anon", "t", "jwt", Some(3), edge_overlap)
+                .await
+                .unwrap();
+        assert_eq!((nodes.len(), edges.len()), (3, 3), "the settling read");
+        let settled = OverlapState {
+            settled_through: Some(3),
+            waiting: None,
+        };
+        assert_eq!((node_overlap, edge_overlap), (settled, settled));
 
-        // Nothing new: a reconnect reads the position of each table and no row.
-        let (nodes, cursor) = replay_nodes_since(&http, &base, "anon", "t", "jwt", Some(3))
-            .await
-            .unwrap();
-        let (edges, edge_cursor) =
-            replay_relationships_since(&http, &base, "anon", "t", "jwt", Some(3))
+        // Nothing new, an hour later: each table's position is read, and no row.
+        at(3600);
+        let before = requests();
+        let (nodes, cursor, node_overlap) =
+            replay_nodes_since(&http, &base, "anon", "t", "jwt", Some(3), node_overlap)
+                .await
+                .unwrap();
+        let (edges, edge_cursor, edge_overlap) =
+            replay_relationships_since(&http, &base, "anon", "t", "jwt", Some(3), edge_overlap)
                 .await
                 .unwrap();
         assert!(nodes.is_empty() && edges.is_empty(), "no row is read");
         assert_eq!((cursor, edge_cursor), (Some(3), Some(3)));
-        assert_eq!(requests(), 6, "one position check per table");
-        let probes = seen.lock().unwrap()[4..].to_vec();
-        assert!(
-            probes.iter().all(|p| p.contains("limit=1")),
-            "only position checks: {probes:?}"
-        );
+        assert_eq!((node_overlap, edge_overlap), (settled, settled));
+        assert_eq!(requests() - before, 2, "one position check per table");
+        assert!(row_reads(&seen, before).is_empty());
 
-        // A new row above the cursor reads from below the cursor again.
+        // A new row above the cursor is read alone: the window starts at the cursor.
         {
             let mut t = tenant.lock().unwrap();
             let s = t.begin();
             t.commit(s, "n4", 1);
         }
-        let (nodes, cursor) = replay_nodes_since(&http, &base, "anon", "t", "jwt", Some(3))
-            .await
-            .unwrap();
-        assert_eq!(nodes.len(), 4, "the overlap and the new row");
+        let before = requests();
+        let (nodes, cursor, node_overlap) =
+            replay_nodes_since(&http, &base, "anon", "t", "jwt", Some(3), node_overlap)
+                .await
+                .unwrap();
+        assert_eq!(ids_of(&nodes), ["n4"]);
         assert_eq!(cursor, Some(4));
+        assert!(
+            row_reads(&seen, before)
+                .iter()
+                .all(|p| p.contains("sync_seq=gt.3&")),
+            "read from the cursor: {:?}",
+            row_reads(&seen, before)
+        );
+        assert_eq!(node_overlap.settled_through, Some(3));
+        assert_eq!(
+            node_overlap.waiting,
+            Some(OverlapWait {
+                cursor: 4,
+                since: fake_epoch() + 3601
+            }),
+            "the new cursor waits from the read that brought it"
+        );
+    }
+
+    /// The late-commit guarantee holds while a device waits for the rows below its cursor to
+    /// settle: a row that took its number before the cursor's top row and commits after the
+    /// device read past it arrives on the next replay, however the overlap state was carried.
+    #[tokio::test]
+    async fn a_row_that_commits_late_while_the_overlap_waits_is_still_read() {
+        let tenant = std::sync::Arc::new(std::sync::Mutex::new(FakeTenant::default()));
+        {
+            let mut t = tenant.lock().unwrap();
+            for seq in 1..=9 {
+                let s = t.begin();
+                t.commit(s, &format!("old-{seq}"), 1);
+                t.commit_edge(s, &format!("old-e{seq}"), "p", &format!("c{seq}"));
+            }
+        }
+        let (slow, fast) = {
+            let mut t = tenant.lock().unwrap();
+            (t.begin(), t.begin())
+        };
+        {
+            let mut t = tenant.lock().unwrap();
+            t.commit(fast, "fast", 1);
+            t.commit_edge(fast, "fast-e", "p", "c-fast");
+        }
+        let (base, _seen) = serve_tenant(tenant.clone()).await;
+        let http = reqwest::Client::new();
+
+        // The device catches up to 9 with its rows settled, and reads while 10 is in flight.
+        let settled = OverlapState {
+            settled_through: Some(9),
+            waiting: None,
+        };
+        let (nodes, cursor, node_overlap) =
+            replay_nodes_since(&http, &base, "anon", "t", "jwt", Some(9), settled)
+                .await
+                .unwrap();
+        let (edges, edge_cursor, edge_overlap) =
+            replay_relationships_since(&http, &base, "anon", "t", "jwt", Some(9), settled)
+                .await
+                .unwrap();
+        assert_eq!(
+            (ids_of(&nodes), ids_of(&edges)),
+            (vec!["fast".to_string()], vec!["fast-e".to_string()])
+        );
+        assert_eq!((cursor, edge_cursor), (Some(11), Some(11)));
+        assert_eq!(node_overlap.waiting.map(|w| w.cursor), Some(11));
+
+        // 10 commits just short of the settle time after the device knew 11.
+        {
+            let mut t = tenant.lock().unwrap();
+            t.clock = OVERLAP_SETTLE_SECS;
+            t.commit(slow, "slow", 1);
+            t.commit_edge(slow, "slow-e", "p", "c-slow");
+        }
+        let (nodes, next, node_overlap) =
+            replay_nodes_since(&http, &base, "anon", "t", "jwt", cursor, node_overlap)
+                .await
+                .unwrap();
+        let (edges, edge_next, _) =
+            replay_relationships_since(&http, &base, "anon", "t", "jwt", edge_cursor, edge_overlap)
+                .await
+                .unwrap();
+        assert!(
+            ids_of(&nodes).contains(&"slow".to_string()),
+            "the late row arrives"
+        );
+        assert!(
+            ids_of(&edges).contains(&"slow-e".to_string()),
+            "the late edge arrives"
+        );
+        assert_eq!(
+            (next, edge_next),
+            (Some(11), Some(11)),
+            "the cursor does not move back"
+        );
+        assert_eq!(
+            node_overlap.settled_through,
+            Some(9),
+            "not settled yet: the read began before the settle time had passed"
+        );
+        // Rows above the settled mark are what the read covered; nothing at or below it.
+        assert!(!ids_of(&nodes).iter().any(|id| id.starts_with("old-")));
     }
 
     #[test]
-    fn the_overlap_settles_only_on_a_read_the_settle_time_after_the_first() {
-        let (url, schema) = ("http://settle-unit/rest/v1/nodes", "t");
-        let t0 = std::time::Instant::now();
-        note_overlap_read(url, schema, 7, t0);
-        assert!(!overlap_settled(url, schema, 7), "one read settles nothing");
-        note_overlap_read(url, schema, 7, t0 + OVERLAP_SETTLE / 2);
-        assert!(!overlap_settled(url, schema, 7), "too soon after the first");
-        note_overlap_read(url, schema, 7, t0 + OVERLAP_SETTLE);
-        assert!(overlap_settled(url, schema, 7));
-        assert!(!overlap_settled(url, schema, 8), "only at that cursor");
-        assert!(!overlap_settled(url, "other", 7), "only in that schema");
-        // A new cursor starts again.
-        note_overlap_read(url, schema, 8, t0 + OVERLAP_SETTLE * 2);
-        assert!(!overlap_settled(url, schema, 8));
-        assert!(!overlap_settled(url, schema, 7));
+    fn the_overlap_settles_only_on_a_read_that_began_the_settle_time_after_the_cursor_was_known() {
+        let wait = |cursor, since| OverlapState {
+            settled_through: None,
+            waiting: Some(OverlapWait { cursor, since }),
+        };
+        let t0 = fake_epoch();
+        // A first read at a cursor waits from the second after its last answer.
+        assert_eq!(
+            OverlapState::default().after(Some(7), Some(7), Some(t0), Some(t0)),
+            wait(7, t0 + 1)
+        );
+        // Too soon: still waiting from the first.
+        let early = t0 + 1 + OVERLAP_SETTLE_SECS - 1;
+        assert_eq!(
+            wait(7, t0 + 1).after(Some(7), Some(7), Some(early), Some(early)),
+            wait(7, t0 + 1)
+        );
+        // Late enough: settled, nothing waits.
+        let late = t0 + 1 + OVERLAP_SETTLE_SECS;
+        assert_eq!(
+            wait(7, t0 + 1).after(Some(7), Some(7), Some(late), Some(late)),
+            OverlapState {
+                settled_through: Some(7),
+                waiting: None
+            }
+        );
+        // Settled below a cursor that moved on: the new cursor waits from this read.
+        assert_eq!(
+            wait(7, t0 + 1).after(Some(7), Some(9), Some(late), Some(late + 2)),
+            OverlapState {
+                settled_through: Some(7),
+                waiting: Some(OverlapWait {
+                    cursor: 9,
+                    since: late + 3
+                })
+            }
+        );
+        // A wait for another cursor settles nothing.
+        assert_eq!(
+            wait(8, t0).after(Some(7), Some(7), Some(late), Some(late)),
+            wait(7, late + 1)
+        );
+        // A clock that went back starts the wait again.
+        assert_eq!(
+            wait(7, late).after(Some(7), Some(7), Some(t0), Some(t0)),
+            wait(7, t0 + 1)
+        );
+        // No date from the cloud: nothing is learned.
+        assert_eq!(
+            wait(7, t0).after(Some(7), Some(7), None, Some(late)),
+            wait(7, t0)
+        );
+        // No cursor: nothing has settled.
+        assert_eq!(
+            OverlapState::default().after(None, Some(4), Some(t0), Some(t0)),
+            wait(4, t0 + 1)
+        );
+    }
+
+    /// One answer dated far ahead of this device's clock cannot settle an overlap: such a date
+    /// is not believed, and a replay that sees it learns nothing.
+    #[test]
+    fn a_cloud_date_far_ahead_of_this_devices_clock_is_not_believed() {
+        let now = 1_797_000_000;
+        assert_eq!(believable_cloud_time(now, now), Some(now));
+        assert_eq!(believable_cloud_time(now - 3600, now), Some(now - 3600));
+        assert_eq!(
+            believable_cloud_time(now + MAX_CLOUD_CLOCK_AHEAD_SECS, now),
+            Some(now + MAX_CLOUD_CLOCK_AHEAD_SECS)
+        );
+        assert_eq!(
+            believable_cloud_time(now + MAX_CLOUD_CLOCK_AHEAD_SECS + 1, now),
+            None
+        );
+
+        // Through the header: a `Date` an hour ahead of this machine is ignored, so a wait
+        // begun a moment ago does not settle on it.
+        let ahead = chrono::Utc::now() + chrono::Duration::hours(1);
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            reqwest::header::DATE,
+            ahead
+                .format("%a, %d %b %Y %H:%M:%S GMT")
+                .to_string()
+                .parse()
+                .unwrap(),
+        );
+        assert_eq!(cloud_time(&headers), None);
+        let waiting = OverlapState {
+            settled_through: None,
+            waiting: Some(OverlapWait {
+                cursor: 7,
+                since: chrono::Utc::now().timestamp(),
+            }),
+        };
+        let began = cloud_time(&headers);
+        assert_eq!(waiting.after(Some(7), Some(7), began, began), waiting);
+        // A `Date` now is believed.
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            reqwest::header::DATE,
+            chrono::Utc::now()
+                .format("%a, %d %b %Y %H:%M:%S GMT")
+                .to_string()
+                .parse()
+                .unwrap(),
+        );
+        assert!(cloud_time(&headers).is_some());
+    }
+
+    #[test]
+    fn a_replay_starts_at_the_settled_mark_only_when_it_is_above_the_overlap() {
+        let settled = |s| OverlapState {
+            settled_through: Some(s),
+            waiting: None,
+        };
+        let cursor = 5 * OVERLAP;
+        assert_eq!(OverlapState::default().start(None), 0);
+        assert_eq!(
+            OverlapState::default().start(Some(cursor)),
+            cursor - OVERLAP
+        );
+        assert_eq!(settled(cursor).start(Some(cursor)), cursor);
+        assert_eq!(settled(cursor - 5).start(Some(cursor)), cursor - 5);
+        // Below the overlap, the overlap decides.
+        assert_eq!(settled(10).start(Some(cursor)), cursor - OVERLAP);
+        // A mark above the cursor is not believed.
+        assert_eq!(settled(cursor + 1).start(Some(cursor)), cursor - OVERLAP);
     }
 
     /// The re-read start is `cursor - OVERLAP`, clamped at 0, and the windows still tile
@@ -1531,9 +2014,17 @@ mod tests {
         }
         let (base, seen) = serve_tenant(tenant.clone()).await;
         let http = reqwest::Client::new();
-        let (applies, next) = replay_nodes_since(&http, &base, "anon", "t", "jwt", Some(cursor))
-            .await
-            .unwrap();
+        let (applies, next, _) = replay_nodes_since(
+            &http,
+            &base,
+            "anon",
+            "t",
+            "jwt",
+            Some(cursor),
+            OverlapState::default(),
+        )
+        .await
+        .unwrap();
         assert_eq!(
             ids_of(&applies),
             [
@@ -1572,9 +2063,17 @@ mod tests {
         assert_eq!(bounds.last().map(|b| b.1), Some(3 * WINDOW + 50));
 
         // A cursor below the overlap reads from 0.
-        let (applies, _) = replay_nodes_since(&http, &base, "anon", "t", "jwt", Some(5))
-            .await
-            .unwrap();
+        let (applies, _, _) = replay_nodes_since(
+            &http,
+            &base,
+            "anon",
+            "t",
+            "jwt",
+            Some(5),
+            OverlapState::default(),
+        )
+        .await
+        .unwrap();
         assert!(ids_of(&applies).contains(&"oldest".to_string()));
     }
 
@@ -1616,9 +2115,17 @@ mod tests {
         );
 
         let http = reqwest::Client::new();
-        let (applies, cursor) = replay_nodes_since(&http, &url, &anon, &schema, &jwt, Some(0))
-            .await
-            .unwrap();
+        let (applies, cursor, _) = replay_nodes_since(
+            &http,
+            &url,
+            &anon,
+            &schema,
+            &jwt,
+            Some(0),
+            OverlapState::default(),
+        )
+        .await
+        .unwrap();
         assert!(cursor.is_some(), "cursor should advance past 0");
         assert!(
             applies.iter().any(|a| a.id() == id),
