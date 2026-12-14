@@ -64,6 +64,54 @@ pub fn every_local_node() -> nodespace_core::NodeFilter {
     }
 }
 
+/// How many `reply_to` links [`comment_threads_on`] follows down from a comment. Core
+/// links a reply to the comment it answers, so a thread is one step deep; the bound only
+/// keeps a cycle in a damaged database from looping.
+const MAX_REPLY_DEPTH: usize = 64;
+
+/// Every comment on one of `nodes` and every reply in those threads, each once, none of
+/// them already in `nodes`.
+///
+/// Core's node listing leaves comments out (a comment is not knowledge), so a scan built
+/// on [`every_local_node`] never sees one. They are read here through their links
+/// instead: the `comment_on` edges that arrive at a listed node, then the `reply_to`
+/// edges that arrive at each comment found.
+pub async fn comment_threads_on(ns: &NodeService, nodes: &[Node]) -> anyhow::Result<Vec<Node>> {
+    let mut seen: HashSet<String> = nodes.iter().map(|n| n.id.clone()).collect();
+    let targets: Vec<String> = nodes.iter().map(|n| n.id.clone()).collect();
+    let mut found: Vec<String> = Vec::new();
+    let mut frontier = targets;
+    for kind in std::iter::once(nodespace_core::models::COMMENT_ON).chain(std::iter::repeat_n(
+        nodespace_core::models::REPLY_TO,
+        MAX_REPLY_DEPTH,
+    )) {
+        if frontier.is_empty() {
+            break;
+        }
+        let sources = ns
+            .store()
+            .get_edge_sources_by_target(&frontier, kind)
+            .await
+            .map_err(|e| anyhow::anyhow!("read the {kind} links: {e}"))?;
+        // In the order the frontier lists its targets, so a scan is the same scan whatever
+        // the map order was.
+        frontier = frontier
+            .iter()
+            .filter_map(|target| sources.get(target))
+            .flatten()
+            .filter(|id| seen.insert((*id).clone()))
+            .cloned()
+            .collect();
+        found.extend(frontier.iter().cloned());
+    }
+    let mut by_id = ns
+        .store()
+        .get_nodes_by_ids(&found)
+        .await
+        .map_err(|e| anyhow::anyhow!("read the comments: {e}"))?;
+    Ok(found.iter().filter_map(|id| by_id.remove(id)).collect())
+}
+
 /// How far up the `has_child` ancestry the gate looks for a built-in root. A deeper
 /// chain is treated as unclassifiable, which withholds: a cycle must not loop.
 const MAX_ANCESTRY_DEPTH: usize = 128;
