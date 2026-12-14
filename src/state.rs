@@ -208,6 +208,16 @@ pub struct SyncStateData {
     #[serde(default)]
     pub last_rel_cursor: Option<u64>,
 
+    /// What this device knows about the `nodes` rows below `last_sync_cursor` that may still
+    /// commit late: once they have settled, a catch-up with nothing new reads no row. Goes
+    /// with the cursor: cleared whenever it is.
+    #[serde(default)]
+    pub node_overlap: crate::pull::replay::OverlapState,
+
+    /// The same for the `relationships` rows below `last_rel_cursor`.
+    #[serde(default)]
+    pub rel_overlap: crate::pull::replay::OverlapState,
+
     /// Collections the user was a member of as of the last reconnect (T9).
     ///
     /// Reconnect diffs this against the live `my_collection_ids()` set to find
@@ -1567,6 +1577,28 @@ impl SyncStateManager {
         self.state.last_rel_cursor
     }
 
+    /// What this device knows about the node rows below the node cursor that may still
+    /// commit late (see [`crate::pull::replay::OverlapState`]).
+    pub fn node_overlap(&self) -> crate::pull::replay::OverlapState {
+        self.state.node_overlap
+    }
+
+    /// Keep what a node replay learned about the rows below the cursor, once every row it
+    /// read has been applied. Persisted by the next `save`.
+    pub fn keep_node_overlap(&mut self, overlap: crate::pull::replay::OverlapState) {
+        self.state.node_overlap = overlap;
+    }
+
+    /// The relationship counterpart of [`Self::node_overlap`].
+    pub fn rel_overlap(&self) -> crate::pull::replay::OverlapState {
+        self.state.rel_overlap
+    }
+
+    /// The relationship counterpart of [`Self::keep_node_overlap`].
+    pub fn keep_rel_overlap(&mut self, overlap: crate::pull::replay::OverlapState) {
+        self.state.rel_overlap = overlap;
+    }
+
     /// Advance the relationship-sweep cursor. Monotonic, like `set_sync_cursor`.
     pub fn set_rel_cursor(&mut self, cursor: u64) {
         let current = self.state.last_rel_cursor.unwrap_or(0);
@@ -1692,6 +1724,8 @@ impl SyncStateManager {
             || !self.synced_ids.is_empty();
         self.state.last_sync_cursor = None;
         self.state.last_rel_cursor = None;
+        self.state.node_overlap = Default::default();
+        self.state.rel_overlap = Default::default();
         self.state.pending_member_removals.clear();
         // A removal held for the old database would delete a note the restored one
         // holds again.
@@ -2583,6 +2617,8 @@ impl SyncStateManager {
         self.pushed_clear_pending = true;
         self.state.last_sync_cursor = None;
         self.state.last_rel_cursor = None;
+        self.state.node_overlap = Default::default();
+        self.state.rel_overlap = Default::default();
         self.state.known_collections.clear();
         self.state.restricted_away_collections.clear();
         self.state.suspect_collection_loss = None;
@@ -4689,6 +4725,44 @@ mod tests {
             SyncStateManager::load(path).unwrap().last_rel_cursor(),
             Some(500)
         );
+    }
+
+    /// What a device knows about the rows below each cursor survives a restart, so a quiet
+    /// device whose rows have settled reads none of them again; it goes with the cursors.
+    #[test]
+    fn the_overlap_below_each_cursor_persists_and_goes_with_the_cursors() {
+        use crate::pull::replay::{OverlapState, OverlapWait};
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("sync_state.json");
+        let mut mgr = SyncStateManager::load(path.clone()).unwrap();
+        mgr.reset_cursors_if_db_changed("epoch-A");
+        assert_eq!(mgr.node_overlap(), OverlapState::default());
+        assert_eq!(mgr.rel_overlap(), OverlapState::default());
+        let nodes = OverlapState {
+            settled_through: Some(1440),
+            waiting: None,
+        };
+        let edges = OverlapState {
+            settled_through: Some(300),
+            waiting: Some(OverlapWait {
+                cursor: 320,
+                since: 1_800_000_000,
+            }),
+        };
+        mgr.set_sync_cursor(1440);
+        mgr.set_rel_cursor(320);
+        mgr.keep_node_overlap(nodes);
+        mgr.keep_rel_overlap(edges);
+        mgr.save().unwrap();
+
+        let mut back = SyncStateManager::load(path).unwrap();
+        assert_eq!((back.node_overlap(), back.rel_overlap()), (nodes, edges));
+
+        // The database changed identity: the cursors drop, and with them the overlap.
+        assert!(back.reset_cursors_if_db_changed("epoch-B"));
+        assert_eq!(back.last_sync_cursor(), None);
+        assert_eq!(back.node_overlap(), OverlapState::default());
+        assert_eq!(back.rel_overlap(), OverlapState::default());
     }
 
     /// A `typed_edges` table made by the earlier build (no `seq` column) is migrated when the

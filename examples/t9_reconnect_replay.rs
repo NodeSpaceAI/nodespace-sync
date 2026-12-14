@@ -17,7 +17,7 @@ use std::sync::Arc;
 use anyhow::{anyhow, bail, Context, Result};
 use nodespace_core::{NodeService, SqliteStore};
 use nodespace_sync::echo::{replicated_apply_service, EchoGuard};
-use nodespace_sync::pull::replay::replay_nodes_since;
+use nodespace_sync::pull::replay::{replay_nodes_since, OverlapState};
 use nodespace_sync::pull::supabase::RemoteApply;
 use nodespace_sync::push::postgrest::{InsertNodeOutcome, PostgrestConfig, PostgrestWriter};
 use serde_json::json;
@@ -81,9 +81,17 @@ async fn main() -> Result<()> {
 
     // --- Reconnect: replay from cursor 0, apply locally, advance cursor ---
     let http = reqwest::Client::new();
-    let (applies, new_cursor) = replay_nodes_since(&http, &base_url, &anon, &schema, &jwt, Some(0))
-        .await
-        .context("reconnect replay")?;
+    let (applies, new_cursor, _) = replay_nodes_since(
+        &http,
+        &base_url,
+        &anon,
+        &schema,
+        &jwt,
+        Some(0),
+        OverlapState::default(),
+    )
+    .await
+    .context("reconnect replay")?;
     for change in applies {
         if let RemoteApply::NodeUpsert { node } = change {
             let core = node.to_core_node();

@@ -20,7 +20,7 @@ use nodespace_sync::pull::membership::{
 };
 use nodespace_sync::pull::replay::{
     replay_nodes_by_ids, replay_nodes_since, replay_relationships_by_ids,
-    replay_relationships_since,
+    replay_relationships_since, OverlapState,
 };
 use nodespace_sync::pull::supabase::{synced_mark_version, RemoteApply, SupabaseRelationship};
 use nodespace_sync::state::{
@@ -1004,7 +1004,10 @@ pub async fn run_reconnect_replay(
     progress_tx: &watch::Sender<String>,
     live: &LiveEdges,
 ) -> Option<PendingCursorAdvance> {
-    let cursor = sync_state.lock().await.last_sync_cursor();
+    let (cursor, node_overlap) = {
+        let st = sync_state.lock().await;
+        (st.last_sync_cursor(), st.node_overlap())
+    };
     // Bound the replay client with the same 30s timeout as the other startup-sweep
     // steps. Replay pages the full history and gates `sweep_done`, so an untimed
     // `.send().await` that stalled would leave the pill frozen on "Syncing…".
@@ -1022,10 +1025,11 @@ pub async fn run_reconnect_replay(
         &config.schema,
         jwt,
         cursor,
+        node_overlap,
     )
     .await
     {
-        Ok((applies, _batch_max)) => {
+        Ok((applies, _batch_max, node_overlap_next)) => {
             // The replay re-reads below the cursor to catch a row that committed late; what
             // this device already holds is not applied again.
             let applies = without_held_overlap(&*sync_state.lock().await, cursor, applies);
@@ -1204,6 +1208,13 @@ pub async fn run_reconnect_replay(
                 // responsive during a large catch-up rather than starved behind it.
                 tokio::task::yield_now().await;
             }
+            // Every row the replay read was applied (or is held durably, as a tombstone
+            // the access check refused): what it learned about the rows below the cursor
+            // holds. A halted replay keeps the old state, so the rows it did not apply are
+            // read again.
+            if !halted {
+                sync_state.lock().await.keep_node_overlap(node_overlap_next);
+            }
             // The node-replay events already flushed per page above, so the caught-up
             // nodes render progressively — and promptly — rather than waiting on the
             // (networked) relationship sweep below.
@@ -1220,7 +1231,15 @@ pub async fn run_reconnect_replay(
             // `rel_cursor = None` and re-pulls every edge (consistent because both
             // cursors live in the one state file and are wiped together). This
             // replaces the interim "sweep all edges from 0 every reconnect".
-            let rel_cursor = sync_state.lock().await.last_rel_cursor();
+            let (rel_cursor, rel_overlap) = {
+                let st = sync_state.lock().await;
+                (st.last_rel_cursor(), st.rel_overlap())
+            };
+            // What the sweep learned about the edges below the cursor, kept only once every
+            // edge it read is applied or kept durably: the same condition that lets the
+            // cursor pass the whole batch.
+            let mut rel_overlap_next: Option<OverlapState> = None;
+            let mut batch_passed = false;
             // The sweep's batch max and the buffered links, when the only thing that held
             // the cursor below it was edges waiting for their nodes (see below).
             let mut held_by_buffered: Option<(u64, Vec<HeldEdge>)> = None;
@@ -1237,10 +1256,12 @@ pub async fn run_reconnect_replay(
                 &config.schema,
                 jwt,
                 rel_cursor,
+                rel_overlap,
             )
             .await
             {
-                Ok((rel_applies, rel_max)) => {
+                Ok((rel_applies, rel_max, overlap_next)) => {
+                    rel_overlap_next = Some(overlap_next);
                     // The replay re-reads below the cursor to catch an edge that committed
                     // late; what this device already holds is not applied again.
                     let rel_applies = without_held_edge_overlap(
@@ -1268,6 +1289,7 @@ pub async fn run_reconnect_replay(
                     let batched = !matches!(sweep, ColdRelSweep::FellBack);
                     if matches!(sweep, ColdRelSweep::Applied) {
                         edges_complete = true;
+                        batch_passed = true;
                     }
                     if batched {
                         // Applied → advance to the page max. Deferred → hold the cursor
@@ -1300,9 +1322,12 @@ pub async fn run_reconnect_replay(
                             held_by_buffered = Some((max, held));
                         }
                         if rn > 0 {
+                            // The cursor as stored, which never moves back: the sweep's own
+                            // advance is lower whenever it only re-read edges below it.
+                            let stored = sync_state.lock().await.last_rel_cursor();
                             info!(
                                 edges = rn,
-                                rel_cursor = ?advance,
+                                rel_cursor = ?stored,
                                 batched = true,
                                 "reconnect replay: relationship reconciliation sweep"
                             );
@@ -1387,6 +1412,7 @@ pub async fn run_reconnect_replay(
                                             // that carry a seq but apply trivially); otherwise the low-water mark.
                         let advance = if gap { applied_through } else { rel_max };
                         edges_complete = !gap;
+                        batch_passed = !gap;
                         if let (true, Some(max)) = (gap && !gap_unbuffered, rel_max) {
                             held_by_buffered = Some((max, deferred_links));
                         }
@@ -1394,9 +1420,13 @@ pub async fn run_reconnect_replay(
                             sync_state.lock().await.set_rel_cursor(rc);
                         }
                         if rn > 0 {
+                            // The cursor as stored, which never moves back: `advance` is the
+                            // last edge applied before a gap, lower than the cursor whenever
+                            // the gap lies in the re-read below it.
+                            let stored = sync_state.lock().await.last_rel_cursor();
                             info!(
                                 edges = rn,
-                                rel_cursor = ?advance,
+                                rel_cursor = ?stored,
                                 had_gap = gap,
                                 applied = row_applied,
                                 buffered = row_buffered,
@@ -1444,13 +1474,18 @@ pub async fn run_reconnect_replay(
                     // Not on disk: the cursor stays where the sweep put it.
                 } else if still.is_empty() {
                     sync_state.lock().await.set_rel_cursor(rel_max);
+                    batch_passed = true;
                     // Every held-back edge attached: the sweep is complete after all —
                     // unless the buffer dropped an edge meanwhile, which may be one of them.
                     edges_complete = left.is_empty()
                         && live.pending_edges.lock().await.dropped() == dropped_before;
                 } else if let Some(advance) = wait_out_edges(sync_state, &still, rel_max).await {
                     sync_state.lock().await.set_rel_cursor(advance);
+                    batch_passed = advance >= rel_max;
                 }
+            }
+            if let (true, Some(next)) = (batch_passed, rel_overlap_next) {
+                sync_state.lock().await.keep_rel_overlap(next);
             }
             // Mentions reconciliation sweep. The node replay reconciles each node's
             // content-derived mentions as it lands, but a mention whose target has a
@@ -2284,9 +2319,10 @@ pub async fn reconcile_membership(
                         &config.schema,
                         jwt,
                         Some(0),
+                        OverlapState::default(),
                     )
                     .await
-                    .map(|(a, _)| a)
+                    .map(|(a, _, _)| a)
                 }
             },
             Ok(_) => {
@@ -2300,9 +2336,10 @@ pub async fn reconcile_membership(
                     &config.schema,
                     jwt,
                     Some(0),
+                    OverlapState::default(),
                 )
                 .await
-                .map(|(a, _)| a)
+                .map(|(a, _, _)| a)
             }
             Err(e) => {
                 warn!(error = %format!("{e:#}"), "membership reconcile: reachability RPC unavailable — full from-0 re-pull");
@@ -2313,9 +2350,10 @@ pub async fn reconcile_membership(
                     &config.schema,
                     jwt,
                     Some(0),
+                    OverlapState::default(),
                 )
                 .await
-                .map(|(a, _)| a)
+                .map(|(a, _, _)| a)
             }
         };
         match node_pull {
@@ -2390,10 +2428,11 @@ pub async fn reconcile_membership(
                     &config.schema,
                     jwt,
                     Some(0),
+                    OverlapState::default(),
                 )
                 .await
                 {
-                    Ok((rel_applies, _)) => {
+                    Ok((rel_applies, _, _)) => {
                         rel_n = rel_applies.len();
                         let mut rel_batch = ChunkedBatch::new(ns, APPLY_PAGE_SIZE);
                         for change in rel_applies {
@@ -5854,6 +5893,11 @@ mod tests {
             self.edges.lock().unwrap().retain(|(s, _)| *s != seq);
         }
 
+        /// The workspace commits a new edge `row` at `seq`.
+        fn add_edge(&self, seq: u64, row: String) {
+            self.edges.lock().unwrap().push((seq, row));
+        }
+
         /// The workspace's edge at `seq` becomes `row`.
         fn replace_edge(&self, seq: u64, row: String) {
             for (s, r) in self.edges.lock().unwrap().iter_mut() {
@@ -5953,8 +5997,10 @@ mod tests {
                     } else {
                         "[]".to_string()
                     };
+                    // Dated as a cloud dates its answers, with this machine's clock.
+                    let date = chrono::Utc::now().format("%a, %d %b %Y %H:%M:%S GMT");
                     let resp = format!(
-                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        "HTTP/1.1 {status}\r\nDate: {date}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
                     );
                     let _ = sock.write_all(resp.as_bytes()).await;
@@ -6055,6 +6101,144 @@ mod tests {
             1,
             "the deleted node is not asked for again"
         );
+    }
+
+    /// A wait for the overlap below `cursor` that began `ago` seconds before now.
+    fn overlap_waiting_since(cursor: u64, ago: i64) -> OverlapState {
+        OverlapState {
+            settled_through: None,
+            waiting: Some(nodespace_sync::pull::replay::OverlapWait {
+                cursor,
+                since: chrono::Utc::now().timestamp() - ago,
+            }),
+        }
+    }
+
+    /// A quiet device: its edges are all here and nothing new comes. Once a catch-up has
+    /// read the overlap below the edge cursor the settle time after the device knew the
+    /// cursor, the rows below it are final, that is kept with the cursor, and every later
+    /// catch-up reads the position of the table and no edge.
+    #[tokio::test]
+    async fn a_quiet_device_reads_no_edge_once_the_overlap_below_its_cursor_has_settled() {
+        let cloud = spawn_seq_cloud(
+            "[]".into(),
+            vec![
+                (8500, edge_row(TYPED_SRC, TYPED_OTHER, "blocks", "{}", 8500)),
+                (9000, edge_row(TYPED_OTHER, TYPED_SRC, "blocks", "{}", 9000)),
+            ],
+        )
+        .await;
+        let (ns, sync_state, config, _dir) = replay_fixture_on(cloud.url.clone()).await;
+        make_task(&ns, TYPED_SRC).await;
+        make_task(&ns, TYPED_OTHER).await;
+        let live = LiveEdges::empty();
+
+        run_cycle(&config, &ns, &sync_state, &live).await;
+        assert_eq!(sync_state.lock().await.last_rel_cursor(), Some(9000));
+        assert_eq!(cloud.take_edge_window_starts().first(), Some(&0));
+        let waiting = sync_state.lock().await.rel_overlap();
+        assert_eq!(
+            waiting.waiting.map(|w| w.cursor),
+            Some(9000),
+            "the cursor waits to settle: {waiting:?}"
+        );
+        assert_eq!(waiting.settled_through, None);
+
+        // The next catch-up comes the settle time later: it reads the overlap once more.
+        sync_state
+            .lock()
+            .await
+            .keep_rel_overlap(overlap_waiting_since(
+                9000,
+                nodespace_sync::pull::replay::OVERLAP_SETTLE_SECS + 5,
+            ));
+        run_cycle(&config, &ns, &sync_state, &live).await;
+        let starts = cloud.take_edge_window_starts();
+        assert!(
+            !starts.is_empty()
+                && starts
+                    .iter()
+                    .all(|lo| *lo >= 9000 - nodespace_sync::pull::replay::OVERLAP),
+            "the settling read covers the overlap: {starts:?}"
+        );
+        assert_eq!(
+            sync_state.lock().await.rel_overlap(),
+            OverlapState {
+                settled_through: Some(9000),
+                waiting: None
+            }
+        );
+
+        // From now on nothing new means no edge read at all.
+        for _ in 0..3 {
+            run_cycle(&config, &ns, &sync_state, &live).await;
+            assert_eq!(
+                cloud.take_edge_window_starts(),
+                Vec::<u64>::new(),
+                "only the position is read"
+            );
+            assert_eq!(sync_state.lock().await.last_rel_cursor(), Some(9000));
+        }
+
+        // A late edge committing now below the cursor would have taken its number before the
+        // cursor's top edge, more than the settle time ago: no transaction is open that long.
+        // A new edge above the cursor is read from the cursor up.
+        cloud.add_edge(9100, edge_row(TYPED_SRC, TYPED_DST, "blocks", "{}", 9100));
+        run_cycle(&config, &ns, &sync_state, &live).await;
+        assert_eq!(cloud.take_edge_window_starts(), vec![9000]);
+    }
+
+    /// An edge in the overlap below the cursor that waits for its node keeps the overlap from
+    /// settling, however long the device has known the cursor: the rows below it are read
+    /// again until every one of them applied or is kept. The sweep's log line names the
+    /// cursor as stored, not the sweep's own lower advance.
+    #[tokio::test]
+    async fn an_edge_waiting_in_the_overlap_keeps_it_from_settling_and_the_log_names_the_stored_cursor(
+    ) {
+        let cloud = spawn_seq_cloud(
+            "[]".into(),
+            vec![
+                (8500, edge_row(TYPED_SRC, TYPED_DST, "blocks", "{}", 8500)),
+                (9000, edge_row(TYPED_SRC, TYPED_OTHER, "blocks", "{}", 9000)),
+            ],
+        )
+        .await;
+        let (ns, sync_state, config, _dir) = replay_fixture_on(cloud.url.clone()).await;
+        make_task(&ns, TYPED_SRC).await;
+        make_task(&ns, TYPED_OTHER).await;
+        let old = overlap_waiting_since(9000, 3600);
+        {
+            let mut st = sync_state.lock().await;
+            st.set_rel_cursor(9000);
+            st.keep_rel_overlap(old);
+        }
+        let live = LiveEdges::empty();
+        let logs = LogBuf::default();
+        let _guard = logs.capture();
+
+        run_cycle(&config, &ns, &sync_state, &live).await;
+
+        assert_eq!(live.pending_edges.lock().await.len(), 1, "the edge waits");
+        assert_eq!(
+            sync_state.lock().await.rel_overlap(),
+            old,
+            "not settled while an edge below the cursor waits"
+        );
+        let text = logs.text();
+        let sweep: Vec<&str> = text
+            .lines()
+            .filter(|l| l.contains("relationship reconciliation sweep"))
+            .collect();
+        assert_eq!(sweep.len(), 1, "{text}");
+        assert!(
+            sweep[0].contains("rel_cursor=Some(9000)") && sweep[0].contains("had_gap=true"),
+            "the stored cursor: {}",
+            sweep[0]
+        );
+
+        // The next catch-up reads the overlap again.
+        run_cycle(&config, &ns, &sync_state, &live).await;
+        assert!(cloud.take_edge_window_starts().iter().any(|lo| *lo <= 8500));
     }
 
     /// The edge into the deleted node lies inside the overlap window, so every catch-up
