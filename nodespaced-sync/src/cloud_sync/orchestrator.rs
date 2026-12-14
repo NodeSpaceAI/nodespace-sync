@@ -5241,8 +5241,10 @@ impl PushSweepContext {
     ///
     /// Only the refused ids are read (in batches, by id), and only when the reconnect reconcile
     /// runs, never on every catch-up. A link the workspace does not return is lost only when an
-    /// end is gone from this device (the node's delete reached it) or both ends are still
-    /// visible in the workspace (the link itself was deleted). Otherwise an end is hidden from
+    /// end that was on this device is gone from it (the node's delete reached it), or both ends
+    /// are still visible in the workspace (the link itself was deleted). An end that never
+    /// arrived (the link was given up waiting for it) proves nothing by its absence, so only
+    /// the second applies to such a link. Otherwise an end is hidden from
     /// this person, perhaps for a moment: the record stays, so the link applies once it can. A
     /// link the workspace still holds stays listed; a link the workspace refused (a push
     /// refusal) is not asked about here. Returns how many were forgotten.
@@ -5310,9 +5312,12 @@ impl PushSweepContext {
                 continue;
             }
             let mut end_gone = false;
+            // An end that never arrived here proves nothing by its absence: such a link is
+            // forgotten only when the workspace shows both ends without it.
+            let ends_were_here = !edge.reason.ends_with(super::apply::END_NOT_ARRIVED);
             for end in [&edge.in_node, &edge.out_node] {
                 match self.node_service.get_node(end).await {
-                    Ok(None) => end_gone = true,
+                    Ok(None) => end_gone = ends_were_here,
                     Ok(Some(_)) => {}
                     // The local store could not say: judged at the next reconnect.
                     Err(_) => continue 'edges,
@@ -8901,6 +8906,64 @@ mod tests {
             .unwrap();
         assert_eq!(forgotten, 0);
         assert_eq!(state.lock().await.typed_edge(&edge.id()), Some(edge));
+    }
+
+    /// A link given up while its end had not arrived: that end was never here, so its
+    /// absence says nothing about a delete. Hidden in the workspace, the record stays; a link
+    /// refused because its relationship is not defined here, whose end was here and is gone,
+    /// is still forgotten.
+    #[tokio::test]
+    async fn a_link_given_up_for_an_end_that_never_arrived_stays_while_the_end_is_hidden() {
+        let cloud = Arc::new(RefusedCloud::default());
+        cloud.visible.store(1, std::sync::atomic::Ordering::SeqCst);
+        let (base, _seen) = spawn_scripted_cloud(refused_links_cloud(cloud)).await;
+        let dir = tempfile::tempdir().unwrap();
+        let not_arrived = nodespace_sync::state::TypedEdge::not_applied(
+            SPEC_1,
+            DROPPED,
+            "tasks",
+            &format!(
+                "{}: {}",
+                nodespace_sync::state::APPLY_REFUSAL_PREFIX,
+                super::super::apply::END_NOT_ARRIVED
+            ),
+            &serde_json::json!({}),
+        );
+        let not_defined = refused_at_apply(SPEC_2, DROPPED, 4);
+        let (ctx, state) = refused_links(
+            dir.path(),
+            &base,
+            &[not_arrived.clone(), not_defined.clone()],
+        )
+        .await;
+        let forgotten = ctx
+            .forget_refused_links_the_workspace_lost("jwt", &CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(forgotten, 1);
+        let st = state.lock().await;
+        assert_eq!(st.typed_edge(&not_arrived.id()), Some(not_arrived));
+        assert!(st.typed_edge(&not_defined.id()).is_none());
+    }
+
+    /// While sync is off nothing is asked and nothing is forgotten.
+    #[tokio::test]
+    async fn refused_links_are_not_checked_while_sync_is_off() {
+        let cloud = Arc::new(RefusedCloud::default());
+        let (base, seen) = spawn_scripted_cloud(refused_links_cloud(cloud)).await;
+        let dir = tempfile::tempdir().unwrap();
+        let lost = refused_at_apply(SPEC_1, DROPPED, 3);
+        let (ctx, state) = refused_links(dir.path(), &base, std::slice::from_ref(&lost)).await;
+        crate::sync_settings::set_sync_enabled(&ctx.node_service, false)
+            .await
+            .unwrap();
+        let forgotten = ctx
+            .forget_refused_links_the_workspace_lost("jwt", &CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(forgotten, 0);
+        assert!(state.lock().await.typed_edge(&lost.id()).is_some());
+        assert!(seen.lock().unwrap().is_empty(), "nothing asked");
     }
 
     /// Every refused link is asked about, however many sort before it: one past the first
