@@ -1,13 +1,12 @@
 //! Auth integration for the sync service (Supabase Auth / GoTrue, ADR-036).
 //!
-//! The user JWT that drives Postgres RLS is obtained either via the production
-//! Worker-brokered OAuth PKCE flow (handled daemon-side) or the password grant
-//! ([`supabase::sign_in_password`]); the refresh loop ([`refresh`]) keeps it
+//! The user JWT that drives Postgres RLS is obtained one way: the provider
+//! sign-in, the Worker-brokered OAuth PKCE flow handled daemon-side. The library
+//! has no password path. The refresh loop ([`refresh`]) keeps the token
 //! fresh. (The old SurrealDB `db.signin` dev path was removed with the SurrealDB
 //! surface in T19.)
 
-/// Supabase Auth (GoTrue) sign-in for the ADR-036 migration: the password grant
-/// the slice and the orchestrator authenticate through.
+/// Supabase Auth (GoTrue) session type and token refresh.
 pub mod supabase;
 
 /// JWT-refresh loop (T9): keeps the shared access-token bus fresh past the

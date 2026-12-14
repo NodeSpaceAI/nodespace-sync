@@ -22,7 +22,9 @@
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
-use nodespace_sync::auth::supabase::{refresh_session, sign_in_password};
+mod common;
+use common::sign_in_password;
+use nodespace_sync::auth::supabase::refresh_session;
 use nodespace_sync::echo::EchoGuard;
 use nodespace_sync::pull::realtime::{PullEvent, RealtimeClient, RealtimeConfig};
 use nodespace_sync::push::postgrest::{InsertNodeOutcome, PostgrestConfig, PostgrestWriter};

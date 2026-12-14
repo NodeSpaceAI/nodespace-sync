@@ -1,19 +1,13 @@
-//! Supabase Auth — password grant.
+//! Supabase Auth (GoTrue) session handling.
 //!
-//! Minimal email/password → JWT sign-in against Supabase Auth (GoTrue), the
-//! Supabase analogue of the SurrealDB [`super::dev`] signin. The returned
+//! [`SupabaseSession`] is the token response the sync paths use: its
 //! `access_token` is the user JWT that drives Postgres RLS for both the pull
 //! ([`crate::pull::realtime`] `phx_join`) and push
-//! ([`crate::push::postgrest`] `Authorization`) paths.
-//!
-//! Scope (validation slice / M1): just the password grant, enough to sign the
-//! seeded `tenant_demo` users in. The full auth broker (PKCE, refresh, OAuth) is
-//! the cloud-side T13 work; this is a forward seed of that surface, not its
-//! replacement.
+//! ([`crate::push::postgrest`] `Authorization`) paths. [`refresh_session`]
+//! exchanges a refresh token for a fresh session. The library has no
+//! password sign-in: the session comes from the provider sign-in.
 
-use std::time::Duration;
-
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use serde::Deserialize;
 
 /// A non-success answer to a refresh grant, kept typed so the caller can tell a
@@ -54,45 +48,6 @@ impl std::fmt::Debug for SupabaseSession {
             .field("expires_in", &self.expires_in)
             .finish()
     }
-}
-
-/// Sign in with email + password via `POST /auth/v1/token?grant_type=password`.
-///
-/// `base_url` is the project URL (e.g. `https://abc.supabase.co`); `anon_key` is
-/// the project anon/publishable key (the `apikey` header GoTrue requires).
-pub async fn sign_in_password(
-    base_url: &str,
-    anon_key: &str,
-    email: &str,
-    password: &str,
-) -> Result<SupabaseSession> {
-    let url = format!(
-        "{}/auth/v1/token?grant_type=password",
-        base_url.trim_end_matches('/')
-    );
-    // Bound the request the same way the refresh path does: a hung auth endpoint
-    // must not block sign-in forever. Uses the refresh timeout so both legs of the
-    // token lifecycle fail fast identically.
-    let http = reqwest::Client::builder()
-        .timeout(Duration::from_secs(30))
-        .build()
-        .context("supabase auth: build HTTP client")?;
-    let resp = http
-        .post(&url)
-        .header("apikey", anon_key)
-        .header("Content-Type", "application/json")
-        .json(&serde_json::json!({ "email": email, "password": password }))
-        .send()
-        .await
-        .context("supabase auth: password grant request")?;
-    let status = resp.status();
-    let body = resp.text().await.unwrap_or_default();
-    if !status.is_success() {
-        // GoTrue returns the failure reason in the body (e.g. invalid grant);
-        // surface it rather than a bare status so a bad seed is debuggable.
-        bail!("supabase auth: sign-in failed ({status}): {body}");
-    }
-    serde_json::from_str(&body).context("supabase auth: decode token response")
 }
 
 /// Exchange a refresh token for a fresh session via
