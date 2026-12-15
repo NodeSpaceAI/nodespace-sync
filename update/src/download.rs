@@ -103,6 +103,12 @@ pub async fn download(
         return Err(DownloadError::UrlRefused);
     }
     tokio::fs::create_dir_all(dir).await?;
+    // Only its owner may write here: the root step installs a package only from a directory its
+    // owner owns and nobody else can write to.
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tokio::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).await?;
+    }
     let (partial, finished) = paths(dir);
     if finished.exists() {
         if sha256_of(&finished)? == offer.sha256 {
@@ -349,6 +355,20 @@ pub(crate) mod tests {
         allow: bool,
     ) -> Result<PathBuf, DownloadError> {
         download(offer, dir, allow, &|_, _| {}, &CancellationToken::new()).await
+    }
+
+    #[tokio::test]
+    async fn the_download_directory_is_its_owners_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let pkg = package();
+        let (url, _) = server(pkg.clone(), vec![Serve::Ranges]).await;
+        let parent = tempfile::tempdir().unwrap();
+        let dir = parent.path().join("0.1.20");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o775)).unwrap();
+        get(&offer(&url, &pkg), &dir, true).await.unwrap();
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode, 0o700);
     }
 
     #[tokio::test]
