@@ -4,8 +4,18 @@
 # next to NodeSpace-Sync.pkg.sha256, as a release (tag v<version>) of the separate PUBLIC releases
 # repository (RELEASES_REPO), which also holds the versioning; sync.nodespace.ai redirects its
 # download routes to that repository's latest release. The package is also kept as a workflow
-# artifact for 7 days. After the release is published, the operator sets SYNC_LATEST_VERSION
-# (and SYNC_LATEST_SHA256) on the Worker and redeploys (operations/cloud-operations.md).
+# artifact for 7 days. After the release is published, the update-workers job checks the public
+# release (published, the repository's latest, not a test build, its package hashes to the build's
+# SHA-256) and sets SYNC_LATEST_VERSION and SYNC_LATEST_SHA256 on the dev Worker (cloud-worker-dev)
+# and then the production Worker (cloud-worker, sync.nodespace.ai), which is what the app's update
+# banner and the download page offer (scripts/set-worker-latest-version.ts). It is fully automatic on
+# publish, with no approval step: the release is checked on the rig BEFORE this workflow is
+# dispatched, so publishing is the decision to offer it. It changes only those two Worker variables
+# (the Worker's code is not uploaded and every other binding is checked unchanged afterwards, with
+# the rollback command printed on any failure), never moves a Worker to an older version, and leaves
+# a Worker already on this release alone, so a re-run is safe. A run with skip_notarization never
+# changes a Worker. A failed Worker change fails that job; the published release stays. Re-run the
+# job alone once the cause is fixed.
 # Before anything is signed, the job runs the previous-release gate (bun run
 # check:previous-release): it feeds what this build writes to the previous release's apply code
 # and fails the release on a new park or Problem status. The previous release is found exactly:
@@ -32,6 +42,10 @@
 #   APPLE_SIGNING_IDENTITY     optional; the certificate's name, "Developer ID Application: Name (TEAMID)"
 #   APPLE_INSTALLER_IDENTITY   optional; "Developer ID Installer: Name (TEAMID)"
 #                              (both default to the identities core signs with)
+#   CLOUDFLARE_ACCOUNT_ID      optional; the Cloudflare account of the production Worker, default the
+#                              account in the cloud repository's wrangler.toml
+#   CLOUDFLARE_DEV_ACCOUNT_ID  the Cloudflare account of the dev Worker (cloud-worker-dev)
+#   DEV_WORKER_HOST            the dev Worker's host, <name>.<subdomain>.workers.dev
 # Secrets (the SAME Developer ID team as nodespace-core signs both):
 #   APPLE_CERTIFICATE / APPLE_CERTIFICATE_PASSWORD                        Developer ID Application .p12
 #   APPLE_INSTALLER_CERTIFICATE / APPLE_INSTALLER_CERTIFICATE_PASSWORD    Developer ID Installer .p12
@@ -39,6 +53,9 @@
 #   CORE_REPO_PAT                                                         optional while nodespace-core is public
 #   RELEASES_REPO_PAT                                                     a token that can create releases in RELEASES_REPO
 #                                                                         (fine-grained, that one repository, Contents: read and write)
+#   CLOUDFLARE_API_TOKEN                                                  Cloudflare API token, Workers Scripts: Edit on the
+#                                                                         production Worker's account (that account only)
+#   CLOUDFLARE_DEV_API_TOKEN                                              the same on the dev Worker's account
 #
 # scripts/release-preflight.ts checks every name above (run it before dispatching, and it runs
 # as the first step of the job); scripts/release-preflight.test.ts keeps this header, the
@@ -71,6 +88,7 @@ jobs:
     timeout-minutes: 150
     outputs:
       version: ${{ steps.version.outputs.version }}
+      sha256: ${{ steps.publish.outputs.sha256 }}
     env:
       # Same Developer ID team as core (a different team re-prompts for saved permissions and
       # keychain access after the app is replaced). The variables name the certificates; the
@@ -109,7 +127,22 @@ jobs:
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           RELEASES_REPO_PAT: ${{ secrets.RELEASES_REPO_PAT }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_DEV_API_TOKEN: ${{ secrets.CLOUDFLARE_DEV_API_TOKEN }}
+          CLOUDFLARE_DEV_ACCOUNT_ID: ${{ vars.CLOUDFLARE_DEV_ACCOUNT_ID }}
+          DEV_WORKER_HOST: ${{ vars.DEV_WORKER_HOST }}
         run: bun scripts/release-preflight.ts --env
+
+      - name: The Cloudflare tokens can read both Workers and each serves its latest version (fail before any build)
+        env:
+          PROD_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          DEV_TOKEN: ${{ secrets.CLOUDFLARE_DEV_API_TOKEN }}
+          PROD_ACCOUNT: ${{ vars.CLOUDFLARE_ACCOUNT_ID || '87410ef2b0516857ef3f01f683fbb98b' }}
+          DEV_ACCOUNT: ${{ vars.CLOUDFLARE_DEV_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          CLOUDFLARE_API_TOKEN="$DEV_TOKEN" bun scripts/set-worker-latest-version.ts check --account-id "$DEV_ACCOUNT" --script cloud-worker-dev
+          CLOUDFLARE_API_TOKEN="$PROD_TOKEN" bun scripts/set-worker-latest-version.ts check --account-id "$PROD_ACCOUNT" --script cloud-worker
 
       - name: Previous release is tagged (fail before any build)
         env:
@@ -269,6 +302,7 @@ jobs:
           retention-days: 7
 
       - name: Publish the installer to the releases repository
+        id: publish
         env:
           GH_TOKEN: ${{ secrets.RELEASES_REPO_PAT }}
           NOTARIZATION_NOTE: ${{ inputs.skip_notarization && 'Signed, NOT notarized (Apple notarization was unavailable for this build).' || 'Signed and notarized by Apple.' }}
@@ -312,7 +346,54 @@ jobs:
           gh release create "$tag" "$out/NodeSpace-Sync.pkg" "$out/NodeSpace-Sync.pkg.sha256" \
             --repo "$RELEASES_REPO" --title "NodeSpace Sync ${version}" --latest \
             --notes-file "$out/notes.md"
-          echo "Published ${tag} to ${RELEASES_REPO}. Next: set SYNC_LATEST_VERSION=${version} and SYNC_LATEST_SHA256=${sha} on the Worker and redeploy."
+          echo "sha256=${sha}" >> "$GITHUB_OUTPUT"
+          echo "Published ${tag} to ${RELEASES_REPO} (SHA-256 ${sha})."
+
+  # Points the update banner and the download page at the release just published: sets
+  # SYNC_LATEST_VERSION and SYNC_LATEST_SHA256 on the dev Worker first (a fault in the settings
+  # change shows there before it reaches production), then on the production Worker
+  # (scripts/set-worker-latest-version.ts; see the header). Automatic, no approval: the rig check
+  # comes before publishing. Only after the public release is checked. A test build
+  # (skip_notarization) never reaches a Worker.
+  update-workers:
+    name: Offer the release in the update banner
+    needs: build-sync-pkg-macos
+    if: ${{ !inputs.skip_notarization }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      VERSION: ${{ needs.build-sync-pkg-macos.outputs.version }}
+      SHA256: ${{ needs.build-sync-pkg-macos.outputs.sha256 }}
+      RELEASES_REPO: "${{ vars.RELEASES_REPO || 'NodeSpaceAI/nodespace-sync-releases' }}"
+    steps:
+      - name: Check out sync
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        with:
+          bun-version: "1.4.2"
+
+      - name: Check the published release
+        env:
+          # Reads the public releases repository; nothing is written.
+          GH_TOKEN: ${{ github.token }}
+        run: bun scripts/set-worker-latest-version.ts verify-release --repo "$RELEASES_REPO" --version "$VERSION" --sha256 "$SHA256"
+
+      - name: Set the version on the dev Worker
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_DEV_API_TOKEN }}
+          ACCOUNT: ${{ vars.CLOUDFLARE_DEV_ACCOUNT_ID }}
+          HOST: ${{ vars.DEV_WORKER_HOST }}
+        run: bun scripts/set-worker-latest-version.ts set --account-id "$ACCOUNT" --script cloud-worker-dev --origin "https://${HOST}" --version "$VERSION" --sha256 "$SHA256" --execute
+
+      - name: Set the version on the production Worker
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          ACCOUNT: ${{ vars.CLOUDFLARE_ACCOUNT_ID || '87410ef2b0516857ef3f01f683fbb98b' }}
+        run: bun scripts/set-worker-latest-version.ts set --account-id "$ACCOUNT" --script cloud-worker --origin https://sync.nodespace.ai --version "$VERSION" --sha256 "$SHA256" --execute
 
   # Tags the commit this run built as v<version> in this repository, so the next release's gate
   # finds its previous release exactly. Runs only after the release is published. It creates a

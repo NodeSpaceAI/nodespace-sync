@@ -5,7 +5,7 @@ import { readFileSync } from 'fs';
 import { join } from 'path';
 import {
   DEFAULT_RELEASES_REPO, OPTIONAL_SECRETS, OPTIONAL_VARS, REPO, REQUIRED_SECRETS, REQUIRED_VARS,
-  checkAnonKey, checkConfig, checkCoreRelease, checkIdentities, checkNames, checkNonEmpty, checkP12,
+  checkAnonKey, checkConfig, checkDevWorker, checkCoreRelease, checkIdentities, checkNames, checkNonEmpty, checkP12,
   checkReleaseConfig, checkReleasesRepoInfo, checkReleasesRepoName, checkScripts, checkWorkflow, loadSources, parseTags, type Finding,
 } from './release-preflight';
 
@@ -36,9 +36,11 @@ describe('names', () => {
     expect(f.find((x) => x.id === 'secret.CORE_REPO_PAT')?.level).toBe('warn');
   });
   test('required variables are the two release values; the others are optional', () => {
-    expect(failed(checkNames('variable', new Set()))).toEqual(['variable.SYNC_SUPABASE_URL', 'variable.SYNC_ANON_KEY']);
+    expect(failed(checkNames('variable', new Set()))).toEqual(['variable.SYNC_SUPABASE_URL', 'variable.SYNC_ANON_KEY', 'variable.CLOUDFLARE_DEV_ACCOUNT_ID', 'variable.DEV_WORKER_HOST']);
     expect(failed(checkNames('variable', new Set(REQUIRED_VARS)))).toEqual([]);
-    expect(OPTIONAL_VARS).toEqual(['SYNC_HOST', 'RELEASES_REPO', 'APPLE_SIGNING_IDENTITY', 'APPLE_INSTALLER_IDENTITY']);
+    expect(OPTIONAL_VARS).toEqual(['SYNC_HOST', 'RELEASES_REPO', 'APPLE_SIGNING_IDENTITY', 'APPLE_INSTALLER_IDENTITY', 'CLOUDFLARE_ACCOUNT_ID']);
+    // both Cloudflare tokens are required, by name
+    expect(failed(checkNames('secret', new Set(REQUIRED_SECRETS.filter((n) => !n.startsWith('CLOUDFLARE_')))))).toEqual(['secret.CLOUDFLARE_API_TOKEN', 'secret.CLOUDFLARE_DEV_API_TOKEN']);
     // the publishing token is required, by name
     expect(failed(checkNames('secret', new Set(REQUIRED_SECRETS.filter((n) => n !== 'RELEASES_REPO_PAT'))))).toEqual(['secret.RELEASES_REPO_PAT']);
   });
@@ -48,6 +50,14 @@ describe('names', () => {
 });
 
 describe('values (shape only)', () => {
+  test('the dev Worker\'s account and host', () => {
+    const good = { CLOUDFLARE_DEV_ACCOUNT_ID: '0123456789abcdef0123456789abcdef', DEV_WORKER_HOST: 'cloud-worker-dev.someone.workers.dev' };
+    expect(failed(checkDevWorker(good))).toEqual([]);
+    expect(failed(checkDevWorker({ ...good, CLOUDFLARE_DEV_ACCOUNT_ID: 'X123' }))).toEqual(['dev-worker.account']);
+    expect(failed(checkDevWorker({ ...good, DEV_WORKER_HOST: 'https://cloud-worker-dev.someone.workers.dev' }))).toEqual(['dev-worker.host']);
+    expect(failed(checkDevWorker({ ...good, DEV_WORKER_HOST: 'sync.nodespace.ai' }))).toEqual(['dev-worker.host']);
+    expect(failed(checkDevWorker({}))).toEqual(['dev-worker.account', 'dev-worker.host']);
+  });
   test('a .p12 secret must be base64 of an ASN.1 file of plausible size', () => {
     expect(checkP12('X', b64(900)).level).toBe('ok');
     expect(checkP12('X', undefined).level).toBe('fail');
@@ -208,9 +218,37 @@ describe('workflow invariants break when the workflow does', () => {
     for (const n of ['Import the Apple Developer certificates', 'Build the Sync app (release)', 'Dry-run the package (every step except signing and notarization)', 'Build, sign and notarize the .pkg', 'Publish the installer to the releases repository']) {
       expect(ids(mutate(`      - name: ${n}\n`, `      - name: ${n}\n        if: ${'${{ inputs.skip_notarization }}'}\n`))).toEqual(G);
     }
-    expect(ids(mutate('    if: ${{ !inputs.skip_notarization }}\n', '    if: ${{ always() }}\n'))).toEqual(G);
-    expect(ids(mutate('    if: ${{ !inputs.skip_notarization }}\n', ''))).toEqual(G);
-    expect(ids(mutate('    if: ${{ !inputs.skip_notarization }}\n', '    if: ${{ !inputs.skip_notarization }}\n    continue-on-error: true\n'))).toEqual(G);
+    // the tag job's own condition (the update-workers job above it has the same line)
+    const TAG_IF = /(\n  tag-release:[\s\S]*?)    if: \$\{\{ !inputs\.skip_notarization \}\}\n/;
+    expect(ids(mutate(TAG_IF, '$1    if: ${{ always() }}\n'))).toEqual(G);
+    expect(ids(mutate(TAG_IF, '$1'))).toEqual(G);
+    expect(ids(mutate(TAG_IF, '$1    if: ${{ !inputs.skip_notarization }}\n    continue-on-error: true\n'))).toEqual(G);
+  });
+  test('the banner job: after the build, never for a test build, release checked, production then dev', () => {
+    const U = ['workflow.update-workers'];
+    const UPD_IF = /(\n  update-workers:[\s\S]*?)    if: \$\{\{ !inputs\.skip_notarization \}\}\n/;
+    expect(ids(mutate(UPD_IF, '$1'))).toEqual(U);
+    expect(ids(mutate(UPD_IF, '$1    if: ${{ true }}\n'))).toEqual(U);
+    expect(ids(mutate('  update-workers:\n    name: Offer the release in the update banner\n    needs: build-sync-pkg-macos\n', '  update-workers:\n    name: Offer the release in the update banner\n    needs: tag-release\n'))).toEqual(U);
+    expect(ids(mutate('set-worker-latest-version.ts verify-release', 'set-worker-latest-version.ts --help'))).toEqual(U);
+    // a dry run (no --execute) changes nothing
+    expect(ids(mutate('--script cloud-worker --origin https://sync.nodespace.ai --version "$VERSION" --sha256 "$SHA256" --execute', '--script cloud-worker --origin https://sync.nodespace.ai --version "$VERSION" --sha256 "$SHA256"'))).toEqual(U);
+    // the production token on the dev Worker, or the other way round
+    expect(ids(mutate('CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_DEV_API_TOKEN }}', 'CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}'))).toEqual(U);
+    // production before dev: the never-run settings change would reach production first
+    const devStart = wf.indexOf('      - name: Set the version on the dev Worker');
+    const prodStart = wf.indexOf('      - name: Set the version on the production Worker');
+    const jobEnd = wf.indexOf('  # Tags the commit this run built');
+    expect(0 < devStart && devStart < prodStart && prodStart < jobEnd).toBe(true);
+    const swapped = wf.slice(0, devStart) + wf.slice(prodStart, jobEnd).trimEnd() + '\n\n' + wf.slice(devStart, prodStart).trimEnd() + '\n\n' + wf.slice(jobEnd);
+    expect(ids(swapped)).toEqual(U);
+    // the checksum must be the one the publish step wrote
+    expect(ids(mutate('sha256: ${{ steps.publish.outputs.sha256 }}', 'sha256: ${{ steps.version.outputs.version }}'))).toEqual(U);
+    // the job removed entirely
+    const at = wf.indexOf('  # Points the update banner');
+    const end = wf.indexOf('  # Tags the commit this run built');
+    expect(at).toBeGreaterThan(0);
+    expect(ids(wf.slice(0, at) + wf.slice(end))).toEqual(['workflow.update-workers']);
   });
   test('the tagged check comes before the core checkout', () => {
     const at = wf.indexOf('      - name: Previous release is tagged');
@@ -221,28 +259,29 @@ describe('workflow invariants break when the workflow does', () => {
   });
   test('the publish step: present, after the signing run, with the token, published as latest', () => {
     const real = 'run: bash scripts/build-sync-pkg.sh\n';
-    expect(ids(mutate('gh release create', 'gh release view'))).toEqual(['workflow.publish']);
-    expect(ids(mutate('secrets.RELEASES_REPO_PAT }}\n        run: |\n          set -euo pipefail\n          pkg=', 'secrets.CORE_REPO_PAT }}\n        run: |\n          set -euo pipefail\n          pkg='))).toEqual(['workflow.publish']);
+    // the release notes (the gate's table) are part of the create command, so both fail
+    expect(ids(mutate('gh release create', 'gh release view'))).toEqual(['workflow.publish', 'workflow.previous-release-gate']);
+    expect(ids(mutate('GH_TOKEN: ${{ secrets.RELEASES_REPO_PAT }}\n          NOTARIZATION_NOTE', 'GH_TOKEN: ${{ secrets.CORE_REPO_PAT }}\n          NOTARIZATION_NOTE'))).toEqual(['workflow.publish']);
     expect(ids(mutate('--repo "$RELEASES_REPO" --title', '--repo "NodeSpaceAI/nodespace-sync" --title'))).toEqual(['workflow.publish']);
     expect(ids(mutate('--latest', '--draft'))).toEqual(['workflow.publish']);
     expect(ids(mutate('--latest', '--prerelease --latest'))).toEqual(['workflow.publish']);
     expect(ids(mutate('"$out/NodeSpace-Sync.pkg" "$out/NodeSpace-Sync.pkg.sha256"', '"$out/NodeSpace-Sync.pkg"'))).toEqual(['workflow.publish']);
     // a mention in a comment is not a publish step
-    expect(ids(mutate('gh release create', 'gh release view') + '\n# gh release create --latest\n')).toEqual(['workflow.publish']);
+    expect(ids(mutate('gh release create', 'gh release view') + '\n# gh release create --latest\n')).toEqual(['workflow.publish', 'workflow.previous-release-gate']);
     expect(wf).toContain(real);
     // published before the package is built and signed
     const at = wf.indexOf('      - name: Publish the installer');
     const publishStep = wf.slice(at);
     const moved = wf.slice(0, at).replace('      - name: Build, sign and notarize', publishStep + '\n      - name: Build, sign and notarize');
     expect(moved).not.toBe(wf);
-    expect(ids(moved)).toEqual(['workflow.publish', 'workflow.previous-release-gate']);
+    expect(ids(moved)).toEqual(['workflow.publish']);
   });
   test('the preflight after the certificates, the dry run after the signing run, an Intel runner', () => {
     expect(ids(mutate('bun scripts/release-preflight.ts --env', 'true'))).toEqual(['workflow.preflight-first']);
     expect(ids(mutate('build-sync-pkg.sh --dry-run', 'true'))).toEqual(['workflow.dry-run-first']);
-    expect(ids(mutate('runs-on: macos-14', 'runs-on: ubuntu-latest'))).toEqual(['workflow.runner']);
-    expect(ids(mutate('runs-on: macos-14', 'runs-on: macos-14-large'))).toEqual(['workflow.runner']);
-    expect(ids(mutate('runs-on: macos-14', 'runs-on: macos-15-intel'))).toEqual(['workflow.runner']);
+    expect(ids(mutate('runs-on: macos-latest', 'runs-on: ubuntu-latest'))).toEqual(['workflow.runner']);
+    expect(ids(mutate('runs-on: macos-latest', 'runs-on: macos-14-large'))).toEqual(['workflow.runner']);
+    expect(ids(mutate('runs-on: macos-latest', 'runs-on: macos-15-intel'))).toEqual(['workflow.runner']);
   });
 });
 

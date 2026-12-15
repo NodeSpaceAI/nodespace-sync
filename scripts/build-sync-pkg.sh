@@ -16,8 +16,8 @@
 #                                                        three NODESPACED_SYNC_* variables
 #
 # The release workflow publishes the finished .pkg as NodeSpace-Sync.pkg (with its SHA-256) to the
-# public releases repository; a manual build is published the same way by hand. The operator then
-# sets SYNC_LATEST_VERSION on the Worker (operations/cloud-operations.md).
+# public releases repository and then sets SYNC_LATEST_VERSION and SYNC_LATEST_SHA256 on the Workers
+# (scripts/set-worker-latest-version.ts); a manual build is published and offered the same way by hand.
 #
 # Usage (repo root):
 #   SYNC_SUPABASE_URL=https://<ref>.supabase.co SYNC_ANON_KEY=<publishable key> \
@@ -241,6 +241,6 @@ echo ""
 echo "Package ready: $FINAL_PKG"
 if [ "$DRY_RUN" != 1 ]; then
     echo "Publish it as NodeSpace-Sync.pkg (with NodeSpace-Sync.pkg.sha256) in a release v$PKG_VERSION of the public"
-    echo "releases repository (the release workflow does this), then set SYNC_LATEST_VERSION to $PKG_VERSION on the Worker"
-    echo "(operations/cloud-operations.md)."
+    echo "releases repository, then offer it on the Workers with scripts/set-worker-latest-version.ts set"
+    echo "(the release workflow does both)."
 fi
