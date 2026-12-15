@@ -15,12 +15,12 @@ path = "src/main.rs"
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 # The bundle-staging helpers build.rs runs before tauri_build::build().
-nodespace-app-build = { git = "https://github.com/NodeSpaceAI/nodespace-core.git", rev = "6d9625b375f1196f7991834e3c620bec8af13661" }
+nodespace-app-build = { git = "https://github.com/NodeSpaceAI/nodespace-core.git", rev = "977e5464b10359c6f7b2a722286bfed20153e207" }
 
 [dependencies]
 # Core's desktop-app library: `run`, `AppExtensions`, the window capability. One core
 # revision for every core dependency in this repo (scripts/bump-core-rev.ts moves them together).
-nodespace-app-lib = { git = "https://github.com/NodeSpaceAI/nodespace-core.git", rev = "6d9625b375f1196f7991834e3c620bec8af13661" }
+nodespace-app-lib = { git = "https://github.com/NodeSpaceAI/nodespace-core.git", rev = "977e5464b10359c6f7b2a722286bfed20153e207" }
 tauri = { version = "2", features = [] }
 # Direct dependencies only for their permission files: core's window capability (added by
 # nodespace-app-lib's `run`) grants opener:default and dialog:default, and tauri_build
@@ -35,10 +35,20 @@ serde_json = "1"
 tauri-plugin-nodespace-sync = { path = "plugin" }
 # The re-check loop's sleep (src/update_feed.rs); tauri's async runtime is tokio.
 tokio = { version = "1", features = ["rt", "time"] }
+# Sync's own update install (src/update_installer.rs), behind core's UpdateInstaller trait.
+nodespace-sync-update = { path = "../update" }
+# The daemon socket's path for the helper's health check: core's own table, so the two agree.
+nodespace-proto = { git = "https://github.com/NodeSpaceAI/nodespace-core.git", rev = "977e5464b10359c6f7b2a722286bfed20153e207" }
+async-trait = "0.1"
+anyhow = "1"
+tokio-util = "0.7"
+tracing = "0.1"
+libc = "0.2"
 
 [dev-dependencies]
 # tauri::test::MockRuntime, to build this crate's real context and ACL in the tests.
 tauri = { version = "2", features = ["test"] }
 toml = "0.8"
 # The update-check tests drive core's check against a local HTTP endpoint (src/update_check_tests.rs).
-tokio = { version = "1", features = ["macros", "rt", "time"] }
+tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "time"] }
+tempfile = "3"

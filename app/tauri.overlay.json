@@ -1,5 +1,8 @@
 {
   "bundle": {
+    "externalBin": [
+      "binaries/nodespace-update-helper"
+    ],
     "macOS": {
       "infoPlist": "Info.sync.plist"
     }

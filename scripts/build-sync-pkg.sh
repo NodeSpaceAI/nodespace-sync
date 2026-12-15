@@ -144,7 +144,9 @@ ns_check_bundled_model "$TAURI_APP_PATH" || exit 1
 CORE_VERSION="$(ns_plist_value "$TAURI_APP_PATH" NodeSpaceCoreVersion)"
 BUNDLE_DAEMON="$TAURI_APP_PATH/Contents/MacOS/$DAEMON_BIN_NAME"
 BUNDLE_CLI="$TAURI_APP_PATH/Contents/MacOS/nodespace"
-for bin in "$BUNDLE_DAEMON" "$BUNDLE_CLI"; do
+# The app installs its own updates through this helper; a bundle without it never updates.
+BUNDLE_HELPER="$TAURI_APP_PATH/Contents/MacOS/nodespace-update-helper"
+for bin in "$BUNDLE_DAEMON" "$BUNDLE_CLI" "$BUNDLE_HELPER"; do
     [ -s "$bin" ] || fail "binary not found: $bin"
     ns_is_macho "$bin" || fail "not a Mach-O executable: $bin"
 done

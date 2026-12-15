@@ -48,7 +48,7 @@ describe.skipIf(!can)('--dry-run', () => {
   });
 
   test('lists every executable it would sign, the Contents/MacOS sidecars included', () => {
-    for (const p of ['/Contents/MacOS/nodespaced', '/Contents/MacOS/nodespace', '/Contents/MacOS/nodespace-sync-app']) {
+    for (const p of ['/Contents/MacOS/nodespaced', '/Contents/MacOS/nodespace', '/Contents/MacOS/nodespace-sync-app', '/Contents/MacOS/nodespace-update-helper']) {
       expect(d.r.out).toContain(p);
     }
     // /usr/local/bin holds the launcher (a script) and symlinks: nothing of its own to sign.
@@ -178,7 +178,7 @@ describe.skipIf(!can)('--dry-run', () => {
 
   test('nothing is added to Contents/MacOS of the signed app for it', () => {
     const macos = join(component, 'Payload/Applications/NodeSpace.app/Contents/MacOS');
-    expect(readdirSync(macos).sort()).toEqual(['nodespace', 'nodespace-skill-installer', 'nodespace-sync-app', 'nodespaced']);
+    expect(readdirSync(macos).sort()).toEqual(['nodespace', 'nodespace-skill-installer', 'nodespace-sync-app', 'nodespace-update-helper', 'nodespaced']);
     for (const f of readdirSync(macos)) expect(lstatSync(join(macos, f)).isSymbolicLink()).toBe(false);
   });
 
@@ -233,6 +233,13 @@ describe.skipIf(!can)('failures before anything is built', () => {
     expect(build(['--dry-run'], {}, { identifier: 'com.example.other' }).r.err).toContain('com.nodespace.desktop');
     expect(build(['--dry-run'], {}, { coreVersion: null }).r.err).toContain('NodeSpaceCoreVersion');
     expect(build(['--dry-run'], {}, { version: '9.9.9' }).r.err).toContain(`the package is ${SYNC_VERSION}`);
+  });
+
+  test('an app without the update helper fails the build, and no package is left', () => {
+    const b = build(['--dry-run'], {}, { updateHelper: false });
+    expect(b.r.status).not.toBe(0);
+    expect(b.r.err).toContain('nodespace-update-helper');
+    expect(b.pkgs).toEqual([]);
   });
 
   test('a missing app bundle fails the build', () => {
@@ -324,7 +331,7 @@ exec /usr/bin/productbuild "\${args[@]}"`;
     expect(b.r.status).toBe(0);
     expect(b.pkgs).toEqual([`NodeSpace-Sync_${SYNC_VERSION}_aarch64-apple-darwin.pkg`]);
     const signs = calls.filter((c) => c.startsWith('--force')).map((c) => c.split(' ').pop()!);
-    for (const p of ['Contents/MacOS/nodespaced', 'Contents/MacOS/nodespace', 'Contents/MacOS/nodespace-sync-app']) {
+    for (const p of ['Contents/MacOS/nodespaced', 'Contents/MacOS/nodespace', 'Contents/MacOS/nodespace-sync-app', 'Contents/MacOS/nodespace-update-helper']) {
       expect(signs.some((s) => s.endsWith(`/Applications/NodeSpace.app/${p}`))).toBe(true);
     }
     expect(signs.some((s) => s.includes('/usr/local/bin/'))).toBe(false);

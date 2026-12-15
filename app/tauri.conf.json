@@ -56,7 +56,8 @@
     "externalBin": [
       "binaries/nodespaced",
       "binaries/nodespace",
-      "binaries/nodespace-skill-installer"
+      "binaries/nodespace-skill-installer",
+      "binaries/nodespace-update-helper"
     ]
   }
 }

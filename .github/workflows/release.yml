@@ -272,6 +272,7 @@ jobs:
       - name: Build the Sync app (release)
         env:
           PROFILE: release
+          NODESPACE_RELEASE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: bash scripts/build-sync-app.sh
 
       - name: Assert the embedding model is inside the bundle

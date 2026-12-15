@@ -38,11 +38,13 @@ pub struct Context {
 /// What an update that needs the installer says when this Mac cannot run it: a release from
 /// before the root step shipped, or a step that is not root's alone.
 pub const NO_INSTALL_STEP: &str =
-    "this update needs the administrator installer, which this Mac does not have in a trusted place; install it from the download page";
+    "install it from the download page: it needs an administrator step this Mac does not have";
 
 fn installer_usable(ctx: &Context) -> Result<(), PrepareError> {
-    crate::system::check_trusted(&ctx.install_step, ctx.trusted_uid)
-        .map_err(|e| PrepareError::Staged(format!("{NO_INSTALL_STEP} ({e})")))
+    crate::system::check_trusted(&ctx.install_step, ctx.trusted_uid).map_err(|e| {
+        tracing::warn!(error = %e, "the installer route's root step is not usable");
+        PrepareError::NeedsDownload(NO_INSTALL_STEP.into())
+    })
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -57,6 +59,9 @@ pub enum PrepareError {
     Cancelled,
     #[error("the check did not finish: {0}")]
     Interrupted(String),
+    /// Only the download page can install it here (the message says so).
+    #[error("{0}")]
+    NeedsDownload(String),
 }
 
 /// A staged update, as core holds it: the version and the update's directory.

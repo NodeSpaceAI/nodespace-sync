@@ -556,6 +556,28 @@ fn main() -> Result<()> {
         None => return Ok(()),
     };
 
+    // An update whose helper died before it swapped the app (an install on quit, with nobody
+    // opening the app since): the previous version is still installed and this is its daemon, so
+    // the journal is dropped. A swap that happened is left to the app's next start, which checks
+    // the new daemon and puts the previous version back if it does not answer; one a live helper
+    // is still doing is left to it.
+    if let Some(home) = std::env::var_os("HOME") {
+        let updates = PathBuf::from(home).join(".nodespace/updates");
+        let bundle_version = |app: &std::path::Path| {
+            nodespace_sync_update::verify::bundle_facts(
+                &nodespace_sync_update::tools::Tools::system(),
+                app,
+            )
+            .ok()
+            .map(|facts| facts.version)
+        };
+        for version in
+            nodespace_sync_update::apply::settle_at_daemon_start(&updates, &bundle_version)
+        {
+            tracing::info!(%version, "settled an update a helper left unfinished");
+        }
+    }
+
     // Keep the regular file behind stdout/stderr bounded, as core's daemon does: the
     // log opened above, or one a service manager names. After the lock, so only the
     // daemon that serves rotates it.
