@@ -1870,6 +1870,48 @@ impl PostgrestWriter {
         }
     }
 
+    /// The nodes the comment or reply `id` hangs on in the workspace: the targets of its
+    /// `comment_on` links (the nodes a comment is on) and of its `reply_to` link (the comment
+    /// a reply answers). Empty for any other node, and for links this person cannot read. A
+    /// failed read is an error, never "none".
+    pub async fn thread_parents(&self, jwt: &str, id: &str) -> Result<Vec<String>> {
+        self.permit_id(id).await?;
+        let kinds = [
+            nodespace_core::models::COMMENT_ON.to_string(),
+            nodespace_core::models::REPLY_TO.to_string(),
+        ];
+        let resp = self
+            .auth(
+                self.http
+                    .get(table_url(&self.config.base_url, "relationships")),
+                jwt,
+            )
+            .query(&[
+                ("in_node".to_string(), format!("eq.{id}")),
+                (
+                    "relationship_type".to_string(),
+                    crate::postgrest_filter::in_filter(&kinds),
+                ),
+                ("select".to_string(), "out_node".to_string()),
+            ])
+            .header("Accept-Profile", &self.config.schema)
+            .send()
+            .await
+            .context("thread_parents request")?;
+        let status = resp.status().as_u16();
+        let body = resp.text().await.unwrap_or_default();
+        if !(200..300).contains(&status) {
+            bail!("PostgREST thread_parents failed: HTTP {status}: {body}");
+        }
+        let rows: Vec<Value> =
+            serde_json::from_str(&body).context("decode thread_parents response")?;
+        Ok(rows
+            .iter()
+            .filter_map(|r| r.get("out_node").and_then(Value::as_str))
+            .map(str::to_string)
+            .collect())
+    }
+
     /// Does the workspace hold the typed edge (read by its two ends and kind, whatever its id;
     /// RLS-gated: an edge this person cannot read is absent)? A failed read is an error, never
     /// "absent".
