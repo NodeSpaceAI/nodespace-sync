@@ -82,18 +82,12 @@ pub fn osascript_args(script: &Path) -> Vec<String> {
     ]
 }
 
-/// Whether `script` may be run as root: it must be an absolute path, and it and every directory
-/// above it up to `/` must be owned by root, writable by neither group nor others, and not a
-/// symbolic link, so nobody but root can swap it between the password prompt and the run. A
-/// script inside the app bundle (which belongs to the person) is therefore refused.
+/// Whether `script` may be run as root: it and every directory above it up to `/` (a relative
+/// path never reaches it and is refused) must be owned by root, writable by neither group nor
+/// others, and not a symbolic link, so nobody but root can swap it between the password prompt
+/// and the run. A script inside the app bundle (which belongs to the person) is therefore refused.
 pub fn check_trusted(script: &Path) -> Result<(), String> {
     use std::os::unix::fs::MetadataExt;
-    if !script.is_absolute() {
-        return Err(format!(
-            "{} is not an absolute path, so it was not run as administrator.",
-            script.display()
-        ));
-    }
     let mut current = Some(script);
     while let Some(path) = current {
         let meta = std::fs::symlink_metadata(path)

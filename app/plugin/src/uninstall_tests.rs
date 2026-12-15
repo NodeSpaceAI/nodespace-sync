@@ -305,7 +305,11 @@ fn a_root_owned_script_in_root_owned_directories_may_run() {
 fn a_script_in_a_bundle_the_person_owns_is_refused() {
     // The layout the installer leaves: the bundle and everything in it belong to the person.
     let dir = tempdir::Dir::new();
-    let script = dir.path.join("NodeSpace.app/Contents/Resources/uninstall-sync.sh");
+    // The real path (the temporary directory is under /var, a link to /private/var), so only the
+    // owner refuses it.
+    let script = std::fs::canonicalize(&dir.path)
+        .unwrap()
+        .join("NodeSpace.app/Contents/Resources/uninstall-sync.sh");
     std::fs::create_dir_all(script.parent().unwrap()).unwrap();
     std::fs::write(&script, "#!/bin/bash\n").unwrap();
     assert!(check_trusted(&script)
