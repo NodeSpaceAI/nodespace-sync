@@ -328,6 +328,62 @@ impl BuiltInGate {
         local.node(bare(id)).await.ok().map(|n| n.is_some())
     }
 
+    /// The ids among `ids` that exist in the local store, by the same lookup as
+    /// [`Self::exists_locally`] (a date container exists whether or not its row was
+    /// written). A gate with no store knows of none. `Err` when the store could not answer.
+    ///
+    /// A listing of the local graph is not this answer: core's listing leaves out the
+    /// types its default queries exclude (comments, chat messages) and every virtual date,
+    /// so a scan that read a listed id as "every note the store holds" would read those
+    /// as deleted while the per-note checks found them.
+    pub async fn present_among(&self, ids: &[String]) -> Result<HashSet<String>, ()> {
+        let Some(local) = self.local.as_ref() else {
+            return Ok(HashSet::new());
+        };
+        let mut present = HashSet::new();
+        // Most of them are rows: read those in one batch, and ask one at a time only
+        // for the rest (a missing row, or a date that is never stored).
+        if let Some(ns) = self.store() {
+            let bare_ids: Vec<String> = ids.iter().map(|id| bare(id).to_string()).collect();
+            let rows = ns
+                .store()
+                .get_nodes_by_ids(&bare_ids)
+                .await
+                .map_err(|_| ())?;
+            present.extend(ids.iter().filter(|id| rows.contains_key(bare(id))).cloned());
+        }
+        for id in ids
+            .iter()
+            .filter(|id| !present.contains(*id))
+            .cloned()
+            .collect::<Vec<_>>()
+        {
+            if local.node(bare(&id)).await?.is_some() {
+                present.insert(id);
+            }
+        }
+        Ok(present)
+    }
+
+    /// The ids in `all` this gate keeps off the wire: [`withheld_ids`] (read from `ns`)
+    /// and the roots it holds back until the workspace's copy arrives. The batch form of
+    /// [`Self::withholds_node`] for the passes that list the whole graph (push sweep,
+    /// first-sync count, parent-edge heal), so a node the writer would refuse is never
+    /// counted as owed to the cloud.
+    pub async fn withheld_among(
+        &self,
+        ns: &NodeService,
+        all: &[Node],
+    ) -> Result<HashSet<String>, nodespace_core::NodeServiceError> {
+        let mut ids = withheld_ids(ns, all).await?;
+        ids.extend(
+            all.iter()
+                .filter(|n| self.is_unconfirmed(&n.id))
+                .map(|n| n.id.clone()),
+        );
+        Ok(ids)
+    }
+
     /// Must the live push keep node `id` off the wire? True for a built-in root, for
     /// anything filed beneath one, and for anything the local store cannot classify.
     pub async fn withholds_node(&self, id: &str) -> bool {

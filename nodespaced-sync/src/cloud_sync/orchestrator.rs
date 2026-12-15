@@ -2764,7 +2764,12 @@ impl PushSweepContext {
             .await
             .local_seed_person_id()
             .map(str::to_string);
-        let built_in = super::bind::built_in_node_ids(&self.node_service, &candidates).await?;
+        let built_in = super::bind::built_in_node_ids(
+            self.writer.built_in_gate(),
+            &self.node_service,
+            &candidates,
+        )
+        .await?;
         let mut local_versions: HashMap<String, u64> = candidates
             .iter()
             .map(|n| (n.id.clone(), n.version.max(0) as u64))
@@ -3007,10 +3012,13 @@ impl PushSweepContext {
         // cloud row live, and the note is gone from this snapshot, so nothing above can
         // find it. The record of what the cloud was seen to hold can: an id it lists that
         // the store no longer has is parked in the outbox, which the next drain sends
-        // through the same chat, built-in and access checks as any delete.
+        // through the same chat, built-in and access checks as any delete. Whether the
+        // store holds an id this snapshot lacks is asked of the store itself, as the drain
+        // asks it, so a note the listing cannot show is never read as deleted.
         {
             let present: HashSet<String> = all.iter().map(|n| n.id.clone()).collect();
             let lost = nodespace_sync::push::supabase::park_lost_deletes(
+                &self.writer,
                 &self.sync_state,
                 &present,
                 std::time::Instant::now(),
@@ -3030,7 +3038,9 @@ impl PushSweepContext {
             .map(str::to_string);
         // Core's built-in items (seeded schemas, skills, plays, queries, native tools
         // and their text) are identical on every install and stay on the device.
-        let built_in = super::bind::built_in_node_ids(&self.node_service, &all).await?;
+        let built_in =
+            super::bind::built_in_node_ids(self.writer.built_in_gate(), &self.node_service, &all)
+                .await?;
         let mut local_versions: HashMap<String, u64> = HashMap::new();
         let mut by_id: HashMap<String, nodespace_core::Node> = HashMap::new();
         let gate = &self.chat_gate;
@@ -9556,6 +9566,88 @@ mod tests {
         assert!(seen.lock().unwrap().is_empty(), "nothing was sent");
     }
 
+    /// A seeded root a member's bind held back (the workspace's copy has not arrived) is
+    /// one the writer refuses to send, so the sweep does not count it as owed either: a
+    /// sweep with nothing else pending sends nothing and asks for no retry. Counted as
+    /// owed, every pass offered it, the writer refused it, and the pass asked to run again
+    /// for ever.
+    #[tokio::test]
+    async fn the_node_sweep_settles_with_only_a_held_back_seeded_root_unsynced() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, _) = local_node_with_edits(dir.path(), &[]).await;
+        let script: Arc<CloudScript> =
+            Arc::new(|_, path| (500, format!("unexpected request: {path}")));
+        let (base, seen) = spawn_scripted_cloud(script).await;
+        let (mut ctx, sync_state) =
+            scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        // Everything already in the database (the note, the seeded person, the seeded
+        // roots) is in the cloud as it is here.
+        mark_every_listed_node_synced(&ns, &sync_state).await;
+        let held = ns
+            .create_node(nodespace_core::Node::new(
+                "text".into(),
+                "a skill the workspace does not hold yet".into(),
+                serde_json::json!({"_seed": {"key": "k", "config_version": "v"}}),
+            ))
+            .await
+            .unwrap();
+        sync_state.lock().await.hold_unconfirmed_roots([&held]);
+        let handle = sync_state.lock().await.unconfirmed_roots_handle();
+        ctx.writer = ctx.writer.clone().with_built_in_gate(
+            nodespace_sync::built_in_policy::BuiltInGate::new(ns.clone())
+                .with_unconfirmed_roots(handle),
+        );
+
+        let cancel = CancellationToken::new();
+        for pass in 0..2 {
+            let retry = ctx.push_unsynced_once("jwt", &cancel).await.unwrap();
+            assert!(!retry, "pass {pass}: nothing real is pending");
+        }
+        assert!(seen.lock().unwrap().is_empty(), "nothing was sent");
+    }
+
+    /// Notes core's listing never shows (a comment, a date container) that the cloud was
+    /// seen to hold are not deletes this device lost: a sweep with nothing else pending
+    /// parks none, sends nothing and asks for no retry, pass after pass. Read from the
+    /// listing, each was parked every pass, dropped by the drain as existing, and parked
+    /// again, so the sweep never settled.
+    #[tokio::test]
+    async fn the_node_sweep_settles_when_the_record_holds_notes_the_listing_leaves_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, own) = local_node_with_edits(dir.path(), &[]).await;
+        let comment = ns.create_comment(&own, "a comment", None).await.unwrap();
+        let date = "2026-12-15".to_string();
+        let script: Arc<CloudScript> =
+            Arc::new(|_, path| (500, format!("unexpected request: {path}")));
+        let (base, seen) = spawn_scripted_cloud(script).await;
+        let (mut ctx, sync_state) =
+            scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        mark_every_listed_node_synced(&ns, &sync_state).await;
+        {
+            let mut st = sync_state.lock().await;
+            let v = ns.get_node(&comment).await.unwrap().unwrap().version as u64;
+            st.mark_synced(&comment, v);
+            st.confirm_local(&comment, v);
+            for id in [&own, &comment, &date] {
+                st.record_synced_id(id);
+            }
+            st.begin_db_stamp(None, "stamp-1");
+            st.commit_db_stamp();
+            st.set_lost_delete_confirm_after(Duration::ZERO);
+        }
+        ctx.writer = ctx.writer.clone().with_built_in_gate(
+            nodespace_sync::built_in_policy::BuiltInGate::new(ns.clone()),
+        );
+
+        let cancel = CancellationToken::new();
+        for pass in 0..3 {
+            let retry = ctx.push_unsynced_once("jwt", &cancel).await.unwrap();
+            assert!(!retry, "pass {pass}: nothing real is pending");
+            assert!(sync_state.lock().await.pending_deletes().is_empty());
+        }
+        assert!(seen.lock().unwrap().is_empty(), "nothing was sent");
+    }
+
     /// An edge touching an AI chat never leaves the device.
     #[tokio::test]
     async fn the_mention_sweep_never_sends_an_edge_touching_a_chat() {
@@ -10769,6 +10861,24 @@ mod tests {
             .iter()
             .filter(|n| nodespace_sync::built_in_policy::is_seed_root(n))
         {
+            let v = n.version.max(0) as u64;
+            st.mark_synced(&n.id, v);
+            st.confirm_local(&n.id, v);
+        }
+    }
+
+    /// Record every node the listing holds as synced at its local version: the cloud
+    /// holds the database as it is, so a sweep has nothing of it to send.
+    async fn mark_every_listed_node_synced(
+        ns: &Arc<NodeService>,
+        state: &Arc<Mutex<SyncStateManager>>,
+    ) {
+        let all = ns
+            .query_nodes(nodespace_sync::built_in_policy::every_local_node())
+            .await
+            .unwrap();
+        let mut st = state.lock().await;
+        for n in &all {
             let v = n.version.max(0) as u64;
             st.mark_synced(&n.id, v);
             st.confirm_local(&n.id, v);

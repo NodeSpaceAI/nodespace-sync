@@ -3023,6 +3023,19 @@ impl SyncStateManager {
         self.lost_confirm_after = after;
     }
 
+    /// The recorded ids `present` does not hold and the outbox does not already owe: the ids
+    /// [`Self::lost_deletes`] would read as missing. A caller whose `present` is a listing
+    /// confirms these against the local store first (see
+    /// `crate::push::supabase::park_lost_deletes`).
+    pub fn unlisted_synced_ids(&self, present: &HashSet<String>) -> Vec<String> {
+        let owed: HashSet<&String> = self.state.pending_deletes.iter().collect();
+        self.synced_ids
+            .iter()
+            .filter(|id| !present.contains(*id) && !owed.contains(*id))
+            .cloned()
+            .collect()
+    }
+
     /// The deletes this device lost: ids recorded as held by the cloud that are gone from
     /// the local store (`present` is every id the store holds) and are not already in the
     /// outbox.
@@ -3060,13 +3073,7 @@ impl SyncStateManager {
             self.lost_suspects.clear();
             return Err(LostDeletesRefused::EventsPending);
         }
-        let owed: HashSet<&String> = self.state.pending_deletes.iter().collect();
-        let missing: Vec<String> = self
-            .synced_ids
-            .iter()
-            .filter(|id| !present.contains(*id) && !owed.contains(*id))
-            .cloned()
-            .collect();
+        let missing = self.unlisted_synced_ids(present);
         if missing.len() > MASS_LOSS_FLOOR && missing.len() * 2 > self.synced_ids.len() {
             self.lost_suspects.clear();
             return Err(LostDeletesRefused::MostOfTheRecord {

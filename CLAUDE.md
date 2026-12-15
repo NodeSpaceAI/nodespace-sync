@@ -205,7 +205,9 @@ singleton never leave the device. An edge is readable when both ends are readabl
   comment is an ordinary node and its link an ordinary typed edge. Core's node listing leaves comments out, so the push
   sweep and the typed edge sweep read them through their links (`built_in_policy::comment_threads_on`: the `comment_on`
   edges into every listed node, then the `reply_to` edges into each comment found), and a comment or reply written
-  before Sync was on, offline or signed out is sent with its link like any other node. Comments and links refused by
+  before Sync was on, offline or signed out is sent with its link like any other node. The lost-delete recovery does not take that listing for the store: each recorded id the listing lacks is
+  looked up by id through the writer's built-in gate (`BuiltInGate::present_among`, the lookup the outbox drain makes), so a
+  comment, a reply or a virtual date container is never parked as a delete owed. Comments and links refused by
   an earlier build apply when the parked rows are retried at the next start. A comment or reply applies only with its author:
   the workspace stamps `created_by_person` / `modified_by_person` on every node row from the writer's sign-in (the pull selects
   them, a push never sends them). On the device that writes it, core records the author itself: the daemon names the signed-in person
