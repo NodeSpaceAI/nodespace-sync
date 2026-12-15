@@ -218,10 +218,14 @@ impl OverlapState {
     /// replay's first answer is dated `began`, its last `ended` (the cloud's clock), and it
     /// hands back `returned` as the new cursor.
     ///
-    /// The overlap below `cursor` settles when this device knew `cursor` at least
-    /// [`OVERLAP_SETTLE_SECS`] before the read began. The returned cursor waits from the end
-    /// of `ended` (every row read was visible by then), or from the earlier moment already
-    /// kept for it.
+    /// The overlap below the waiting cursor settles when this device knew that cursor at
+    /// least [`OVERLAP_SETTLE_SECS`] before the read began, whether the cursor read from is
+    /// still that one or has moved past it since (the live stream moves the node cursor
+    /// between catch-ups, and a catch-up that held a row moved a cursor without keeping its
+    /// overlap): the rows at or below it that will ever commit have, and this read covered
+    /// those above `cursor - OVERLAP`. A waiting cursor above `cursor` is not believed. The
+    /// returned cursor waits from the end of `ended` (every row read was visible by then),
+    /// or from the earlier moment already kept for it.
     /// Without the cloud's dates nothing is learned and `self` is kept as it is.
     fn after(
         self,
@@ -233,11 +237,13 @@ impl OverlapState {
         let (Some(began), Some(ended)) = (began, ended) else {
             return self;
         };
-        let settled_through = cursor.and_then(|c| match self.waiting {
-            Some(w) if w.cursor == c && began.saturating_sub(w.since) >= OVERLAP_SETTLE_SECS => {
-                Some(c)
-            }
-            _ => self.settled_through.filter(|s| *s <= c),
+        let settled_through = cursor.and_then(|c| {
+            let kept = self.settled_through.filter(|s| *s <= c);
+            let waited_out = self
+                .waiting
+                .filter(|w| w.cursor <= c && began.saturating_sub(w.since) >= OVERLAP_SETTLE_SECS)
+                .map(|w| w.cursor);
+            kept.max(waited_out)
         });
         // `ended` is truncated to the second the last answer was made in: every row read
         // was visible before the second after it.
@@ -1775,6 +1781,80 @@ mod tests {
         );
     }
 
+    /// REGRESSION (re-read on every catch-up): the live stream moves the node cursor between
+    /// catch-ups, so a catch-up never reads from the cursor it waited on. The rows below the
+    /// cursor a catch-up returned still settle once a later read began the settle time after
+    /// it, and the catch-up after that reads from there instead of re-reading the whole overlap
+    /// below its (moved) cursor every time.
+    #[tokio::test]
+    async fn the_overlap_settles_below_a_cursor_the_live_stream_has_moved_on() {
+        let tenant = std::sync::Arc::new(std::sync::Mutex::new(FakeTenant::default()));
+        let commit = |n: &str| {
+            let mut t = tenant.lock().unwrap();
+            let s = t.begin();
+            t.commit(s, n, 1);
+        };
+        for seq in 1..=3 {
+            commit(&format!("n{seq}"));
+        }
+        let (base, seen) = serve_tenant(tenant.clone()).await;
+        let http = reqwest::Client::new();
+        let at = |secs: i64| tenant.lock().unwrap().clock = secs;
+        let requests = || seen.lock().unwrap().len();
+
+        // A catch-up at 3: the device waits on 3.
+        let (_, cursor, overlap) = replay_nodes_since(
+            &http,
+            &base,
+            "anon",
+            "t",
+            "jwt",
+            Some(3),
+            OverlapState::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(cursor, Some(3));
+        assert_eq!(overlap.waiting.map(|w| w.cursor), Some(3));
+
+        // Rows 4..=6 arrive live, and the live stream moves the cursor to 6. The next
+        // catch-up comes an hour later: it reads the overlap below 6, and the rows at or
+        // below 3 have settled.
+        for n in ["n4", "n5", "n6"] {
+            commit(n);
+        }
+        at(3600);
+        let (_, cursor, overlap) =
+            replay_nodes_since(&http, &base, "anon", "t", "jwt", Some(6), overlap)
+                .await
+                .unwrap();
+        assert_eq!(cursor, Some(6));
+        assert_eq!(overlap.settled_through, Some(3), "{overlap:?}");
+        assert_eq!(overlap.waiting.map(|w| w.cursor), Some(6));
+
+        // Two more rows live (cursor 8); an hour on, the catch-up reads from the settled 3,
+        // not from below the overlap of 8, and settles 6.
+        for n in ["n7", "n8"] {
+            commit(n);
+        }
+        at(7200);
+        let before = requests();
+        let (nodes, cursor, overlap) =
+            replay_nodes_since(&http, &base, "anon", "t", "jwt", Some(8), overlap)
+                .await
+                .unwrap();
+        assert_eq!(ids_of(&nodes), ["n4", "n5", "n6", "n7", "n8"]);
+        assert_eq!(cursor, Some(8));
+        assert!(
+            row_reads(&seen, before)
+                .iter()
+                .all(|p| p.contains("sync_seq=gt.3&")),
+            "read from the settled mark: {:?}",
+            row_reads(&seen, before)
+        );
+        assert_eq!(overlap.settled_through, Some(6));
+    }
+
     /// The late-commit guarantee holds while a device waits for the rows below its cursor to
     /// settle: a row that took its number before the cursor's top row and commits after the
     /// device read past it arrives on the next replay, however the overlap state was carried.
@@ -1896,10 +1976,42 @@ mod tests {
                 })
             }
         );
-        // A wait for another cursor settles nothing.
+        // A wait for a cursor above the one read from is not believed: it settles nothing.
         assert_eq!(
             wait(8, t0).after(Some(7), Some(7), Some(late), Some(late)),
             wait(7, late + 1)
+        );
+        // A cursor that moved past the waiting one (the live stream moved it) still settles
+        // the rows below the waiting one, and the new cursor waits from this read.
+        assert_eq!(
+            wait(5, t0 + 1).after(Some(7), Some(9), Some(late), Some(late)),
+            OverlapState {
+                settled_through: Some(5),
+                waiting: Some(OverlapWait {
+                    cursor: 9,
+                    since: late + 1
+                })
+            }
+        );
+        // ... but not before the settle time.
+        assert_eq!(
+            wait(5, t0 + 1)
+                .after(Some(7), Some(9), Some(early), Some(early))
+                .settled_through,
+            None
+        );
+        // A mark already kept higher than the waiting cursor stays.
+        assert_eq!(
+            OverlapState {
+                settled_through: Some(6),
+                waiting: Some(OverlapWait {
+                    cursor: 5,
+                    since: t0 + 1
+                }),
+            }
+            .after(Some(7), Some(7), Some(late), Some(late))
+            .settled_through,
+            Some(6)
         );
         // A clock that went back starts the wait again.
         assert_eq!(
