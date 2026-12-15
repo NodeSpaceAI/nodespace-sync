@@ -16,7 +16,9 @@
 //! `uninstall.rs`), `get_chat_sync` and `set_chat_sync` (the "Sync AI chats" setting; see
 //! `chat_sync.rs`) and `subscribe_conflicts` (forwards the daemon's conflict notifications as
 //! `sync:conflict` events) and `list_saved_copies` (the texts the local conflict journal holds; see
-//! `saved_copies.rs`) and the collection admin commands (`list_members`, `set_member`,
+//! `saved_copies.rs`) and `list_refused_relationships`, `dismiss_refused_relationship` and
+//! `dismiss_all_refused_relationships` (the relationships that were not synced, which the person
+//! may dismiss on this device; see `refused.rs`) and the collection admin commands (`list_members`, `set_member`,
 //! `remove_member`, `open_collection_to_everyone`, `collection_admin_state`; see `collections.rs`). A
 //! failed collection admin command rejects with `{ message, marker? }` (the other commands with a plain
 //! string); `marker` is `access_refused` for a refusal of the caller's standing.
@@ -33,6 +35,7 @@ mod collections;
 mod commands;
 mod link;
 mod people;
+mod refused;
 mod saved_copies;
 mod uninstall;
 mod workspaces;
@@ -83,6 +86,9 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
             saved_copies::list_saved_copies,
             saved_copies::delete_saved_copy,
             saved_copies::clear_saved_copies,
+            refused::list_refused_relationships,
+            refused::dismiss_refused_relationship,
+            refused::dismiss_all_refused_relationships,
             collections::list_members,
             collections::set_member,
             collections::remove_member,
@@ -98,6 +104,8 @@ mod chat_sync_tests;
 mod collections_tests;
 #[cfg(test)]
 mod people_tests;
+#[cfg(test)]
+mod refused_tests;
 #[cfg(test)]
 mod saved_copies_tests;
 #[cfg(test)]

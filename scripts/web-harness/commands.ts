@@ -317,6 +317,33 @@ export const COMMANDS: Record<string, Command> = {
     args: {},
     run: async (ctx) => Number((await people<any>(ctx, 'ClearSavedCopies', {})).removed ?? 0)
   },
+  list_refused_relationships: {
+    args: {},
+    run: async (ctx) => {
+      // refused.rs renames the fields.
+      const r = await people<any>(ctx, 'ListRefusedRelationships', {});
+      return {
+        relationships: (r.relationships ?? []).map((x: any) => ({
+          edge_id: x.edgeId ?? '',
+          rel_type: x.relType ?? '',
+          from_id: x.fromId ?? '',
+          to_id: x.toId ?? '',
+          from_title: x.fromTitle ?? '',
+          to_title: x.toTitle ?? '',
+          reason: x.reason ?? ''
+        })),
+        total: Number(r.total ?? 0)
+      };
+    }
+  },
+  dismiss_refused_relationship: {
+    args: { edgeId: 'string' },
+    run: async (ctx, a) => Boolean((await people<any>(ctx, 'DismissRefusedRelationship', { edgeId: a.edgeId })).dismissed)
+  },
+  dismiss_all_refused_relationships: {
+    args: {},
+    run: async (ctx) => Number((await people<any>(ctx, 'DismissAllRefusedRelationships', {})).dismissed ?? 0)
+  },
   switch_workspace: {
     args: { databaseId: 'string' },
     run: async (ctx, a) => {

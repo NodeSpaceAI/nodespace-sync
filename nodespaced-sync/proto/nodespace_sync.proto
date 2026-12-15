@@ -53,6 +53,16 @@ service CloudSyncService {
   rpc DeleteSavedCopy (DeleteSavedCopyRequest) returns (DeleteSavedCopyResponse);
   rpc ClearSavedCopies (ClearSavedCopiesRequest) returns (ClearSavedCopiesResponse);
 
+  // The relationships of the active database that were not synced (the workspace refused
+  // them, or this device could not apply them) and that the person has not dismissed: the
+  // ones the status text counts. Read from this device's sync state only.
+  rpc ListRefusedRelationships (ListRefusedRelationshipsRequest) returns (ListRefusedRelationshipsResponse);
+  // The person dismisses one of them, or all: it is no longer listed or offered again
+  // while its refusal stays the same. Changes no node and no relationship, and sends
+  // nothing: the dismissal is kept on this device only.
+  rpc DismissRefusedRelationship (DismissRefusedRelationshipRequest) returns (DismissRefusedRelationshipResponse);
+  rpc DismissAllRefusedRelationships (DismissAllRefusedRelationshipsRequest) returns (DismissAllRefusedRelationshipsResponse);
+
   // Force an immediate reconcile cycle (push pending + pull recent).
   // No-op if the orchestrator is already in SYNCING.
   rpc TriggerSync (TriggerSyncRequest) returns (TriggerSyncResponse);
@@ -371,6 +381,47 @@ message ClearSavedCopiesRequest {}
 message ClearSavedCopiesResponse {
   // Records removed.
   uint32 removed = 1;
+}
+
+message ListRefusedRelationshipsRequest {}
+
+message RefusedRelationship {
+  // Names it for DismissRefusedRelationship.
+  string edge_id = 1;
+  // The relationship's name, such as "tasks".
+  string rel_type = 2;
+  // The source and target nodes.
+  string from_id = 3;
+  string to_id = 4;
+  // The first line of each end's text on this device; empty when the node is not here.
+  string from_title = 5;
+  string to_title = 6;
+  // Why it was not synced, as the status text says it.
+  string reason = 7;
+}
+
+message ListRefusedRelationshipsResponse {
+  // In a stable order; at most 200.
+  repeated RefusedRelationship relationships = 1;
+  // How many are listed in all (more than relationships when the reply was capped).
+  uint32 total = 2;
+}
+
+message DismissRefusedRelationshipRequest {
+  // The edge_id of a RefusedRelationship.
+  string edge_id = 1;
+}
+
+message DismissRefusedRelationshipResponse {
+  // False when it was not listed (already dismissed, or no longer refused).
+  bool dismissed = 1;
+}
+
+message DismissAllRefusedRelationshipsRequest {}
+
+message DismissAllRefusedRelationshipsResponse {
+  // How many were dismissed.
+  uint32 dismissed = 1;
 }
 
 message ListSavedCopiesResponse {

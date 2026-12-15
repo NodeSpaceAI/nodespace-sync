@@ -253,6 +253,18 @@ describe('the commands', () => {
     expect((await invoke('clear_saved_copies')).body).toBe(4);
     expect(daemon.requests.at(-1)?.method).toBe('ClearSavedCopies');
   });
+  test('the refused relationship commands rename the fields and pass the edge id through', async () => {
+    daemon.unary.ListRefusedRelationships = () => ({ relationships: [{ edgeId: 'e1', relType: 'tasks', fromId: 'a', toId: 'b', fromTitle: 'A', toTitle: '', reason: 'r' }], total: 3 });
+    expect((await invoke('list_refused_relationships')).body).toEqual({ relationships: [{ edge_id: 'e1', rel_type: 'tasks', from_id: 'a', to_id: 'b', from_title: 'A', to_title: '', reason: 'r' }], total: 3 });
+    daemon.unary.ListRefusedRelationships = () => ({});
+    expect((await invoke('list_refused_relationships')).body).toEqual({ relationships: [], total: 0 });
+    daemon.unary.DismissRefusedRelationship = () => ({ dismissed: true });
+    daemon.unary.DismissAllRefusedRelationships = () => ({ dismissed: 2 });
+    expect((await invoke('dismiss_refused_relationship', { edgeId: 'e1' })).body).toBe(true);
+    expect(daemon.requests.at(-1)).toEqual({ method: 'DismissRefusedRelationship', request: { edgeId: 'e1' } });
+    expect((await invoke('dismiss_all_refused_relationships')).body).toBe(2);
+    expect(daemon.requests.at(-1)?.method).toBe('DismissAllRefusedRelationships');
+  });
   test('toConflict passes PUSHED_EDIT_LOST through and still maps an unknown cause to UNSPECIFIED', () => {
     expect(toConflict({ nodeId: 'n1', cause: 'PUSHED_EDIT_LOST', detectedAt: 't' })).toEqual({ node_id: 'n1', cause: 'PUSHED_EDIT_LOST', detected_at: 't' });
     expect(toConflict({ nodeId: 'n1', cause: 'NEW_THING', detectedAt: 't' }).cause).toBe('UNSPECIFIED');

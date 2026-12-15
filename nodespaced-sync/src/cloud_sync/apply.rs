@@ -5496,7 +5496,8 @@ const MAX_REFUSED_TYPED_RETRIES: usize = 500;
 /// Apply again the typed edges this device refused at apply (see
 /// [`TypedEdge::is_apply_refusal`]): a schema node arrived (a declaration), an end arrived,
 /// or the session started. An edge that applies is recorded as held and stops being shown;
-/// one refused again keeps its record. Returns how many applied.
+/// one refused again keeps its record. One the person dismissed in the sync settings is left
+/// alone. Returns how many applied.
 pub async fn retry_refused_typed_edges(ns: &Arc<NodeService>, order_cache: &OrderCache) -> usize {
     let Some(state) = order_cache.lock().await.durable_handle() else {
         return 0;
@@ -5504,7 +5505,7 @@ pub async fn retry_refused_typed_edges(ns: &Arc<NodeService>, order_cache: &Orde
     let (refused, superseded): (Vec<TypedEdge>, Vec<TypedEdge>) = {
         let st = state.lock().await;
         (
-            st.typed_edges_in(TypedEdgeState::Refused)
+            st.listed_refused_edges()
                 .into_iter()
                 .filter(TypedEdge::is_apply_refusal)
                 .take(MAX_REFUSED_TYPED_RETRIES)
@@ -14128,6 +14129,47 @@ mod tests {
         assert!(state.lock().await.status_notice().is_none());
         // The count starts again after a success.
         assert!(oc.lock().await.typed_failures.is_empty());
+    }
+
+    /// An edge refused at apply that the person dismissed in the sync settings is not applied
+    /// again by the retry, and its record stays as it was.
+    #[tokio::test]
+    async fn a_dismissed_refused_edge_is_not_retried() {
+        let (ns, pe, state, oc, _dir) = typed_env().await;
+        make_node(&ns, TASK_A, "task").await;
+        make_node(&ns, TASK_B, "task").await;
+        {
+            let _fails = StoreFails::begin();
+            for _ in 0..MAX_TRANSIENT_ATTEMPTS {
+                let _ = apply_change(
+                    &ns,
+                    &pe,
+                    &oc,
+                    RemoteApply::RelUpsert {
+                        rel: typed_row(TASK_A, TASK_B, "blocks", serde_json::json!({})),
+                    },
+                )
+                .await;
+            }
+        }
+        let id = {
+            let mut st = state.lock().await;
+            let refused = st.typed_edges_in(TypedEdgeState::Refused);
+            assert_eq!(refused.len(), 1);
+            let id = refused[0].id();
+            assert!(st.dismiss_refused_edge(&id));
+            assert!(st.status_notice().is_none());
+            id
+        };
+        // Without the dismissal this retry applies it (see the test above) and its record
+        // becomes held.
+        assert_eq!(retry_parked_rows(&ns, &pe, &oc).await, 0);
+        let st = state.lock().await;
+        assert_eq!(
+            st.typed_edge(&id).map(|e| e.state),
+            Some(TypedEdgeState::Refused)
+        );
+        assert!(st.status_notice().is_none());
     }
 
     /// The reason shown for an edge the store keeps failing on is cut to the length every other
