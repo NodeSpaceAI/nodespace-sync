@@ -1,5 +1,5 @@
 [workspace]
-members = ["nodespaced-sync", "app", "app/plugin"]
+members = ["nodespaced-sync", "app", "app/plugin", "update"]
 # `nodespace-sync` itself is the workspace root package below.
 # `reference/` holds a verbatim, non-building copy of core's former sync code (ADR-081
 # step 1), including a copied crate manifest. It is never a workspace member.

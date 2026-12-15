@@ -586,8 +586,29 @@ in short:
   `https://sync.nodespace.ai/`. The running version compared is the Sync release version
   (`app/Cargo.toml`, stamped into `tauri.conf.json`), not `NodeSpaceCoreVersion`. Every failure
   (offline, a non-2xx such as the Worker's 503 `sync_version_unconfigured`, a blank or malformed
-  version) means no banner. There is no auto-update and no other update source in the bundle;
-  `app/src/update_check_tests.rs` and `scripts/update-source.test.ts` hold this.
+  version) means no banner. `app/src/update_check_tests.rs` and `scripts/update-source.test.ts` hold this.
+- **Installing an update.** `update/` (`nodespace-sync-update`) is the only updater (no third-party
+  updater; `app/src/update_check_tests.rs` holds it). Staging downloads the package core's offer names to
+  `~/.nodespace/updates/<version>/` (resumable, cancellable, https-only redirects), refuses it unless the
+  SHA-256 matches, `pkgutil --check-signature` reports it notarized and signed by the compiled-in team's
+  Developer ID Installer, and the app unpacked by `pkgutil --expand-full` (no scripts run) satisfies the
+  team's `codesign -R` requirement, is accepted by `spctl --type exec` as notarized, and is the offered
+  version, newer, on a core no older; then records it in `staged.json`. At apply time the record is checked
+  again and the helper `nodespace-update-helper` takes over after the app has exited: it swaps the bundle's
+  `Contents` with `renamex_np(RENAME_SWAP)` under a journal (`apply::recover` finishes or undoes a swap at
+  the next start), checks that the answering daemon runs from the new bundle, and swaps back on failure;
+  anything the swap cannot reproduce (a package whose install stamp, the build's record of its install
+  scripts and of every entry outside the bundle with its mode, owner and content, is not the one installed
+  here; a bundle this user cannot swap) goes through `installer` behind the administrator prompt. That
+  route runs only the root step the package installed, `/Library/Application Support/NodeSpace/install-update.sh`,
+  and only when root alone owns it and every directory above it, under `env -i`; the step installs a
+  root-owned copy checked again as root and names the package file's owner as the person to hand the app
+  to. A Mac whose release has no such step (0.1.19 and older) gets the download link instead. The helper
+  holds a lock on the update's directory, so recovery never acts on a live swap; the journal is written
+  before the daemon is stopped, and a directory with a journal is never cleaned up. Only "restart to update" relaunches; a quit that stopped the daemon leaves it stopped; a
+  logout or shutdown installs nothing. The app never stops or restarts the daemon. The daemon's
+  `PrepareForUpdate` (an optional early drain) pauses sync and always ends: `ReleaseUpdateHold`, its hold
+  deadline (10 minutes by default), or the daemon being stopped.
 - **Core artifacts.** The CLI and the skill installer are fetched from core's release
   (`bun run fetch:core-artifacts`, checksum-verified), never built from source here.
 - **Lockfile.** `Cargo.lock` must resolve the same Tauri-family and tonic versions as core's lock at the

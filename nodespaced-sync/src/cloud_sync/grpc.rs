@@ -50,11 +50,12 @@ use crate::pb::{
     ListRefusedRelationshipsResponse, ListSavedCopiesRequest, ListSavedCopiesResponse,
     ListTenantMembersRequest, ListTenantMembersResponse, ListWorkspacesRequest,
     ListWorkspacesResponse, Member, MembershipAck, OpenCollectionToEveryoneRequest, PersonEntry,
-    RefusedRelationship, RemoveFromWorkspaceRequest, RemoveMemberRequest, RemovePersonRequest,
-    RemovePersonResponse, SavedCopy, SetChatSyncRequest, SetMemberRequest, SetPersonRoleRequest,
-    SignOutRequest, SignOutResponse, SyncStatusEvent, TenantMember, TriggerSyncRequest,
-    TriggerSyncResponse, WatchConflictsRequest, WatchIntentsRequest, WatchSyncStatusRequest,
-    WorkspaceInfo,
+    PrepareForUpdateRequest, PrepareForUpdateResponse, RefusedRelationship,
+    ReleaseUpdateHoldRequest, ReleaseUpdateHoldResponse, RemoveFromWorkspaceRequest,
+    RemoveMemberRequest, RemovePersonRequest, RemovePersonResponse, SavedCopy, SetChatSyncRequest,
+    SetMemberRequest, SetPersonRoleRequest, SignOutRequest, SignOutResponse, SyncStatusEvent,
+    TenantMember, TriggerSyncRequest, TriggerSyncResponse, WatchConflictsRequest,
+    WatchIntentsRequest, WatchSyncStatusRequest, WorkspaceInfo,
 };
 use chrono::{Duration as ChronoDuration, Utc};
 use nodespace_sync::membership_read_cache::{self, PersonRow, RosterRow};
@@ -850,6 +851,39 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
             "SetChatSync: the Sync AI chats setting was written"
         );
         Ok(Response::new(chat_sync_info(&snapshot)))
+    }
+
+    async fn prepare_for_update(
+        &self,
+        req: Request<PrepareForUpdateRequest>,
+    ) -> Result<Response<PrepareForUpdateResponse>, Status> {
+        let r = req.into_inner();
+        let limit = super::update_gate::prepare_limit(r.timeout_secs);
+        let hold = super::update_gate::hold_limit(r.hold_secs);
+        let started = std::time::Instant::now();
+        let (drained, saved) = self.stop_for_update(limit, hold).await;
+        let waited_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        info!(
+            drained,
+            saved,
+            waited_ms,
+            hold_secs = hold.as_secs(),
+            "PrepareForUpdate: sync paused for an update"
+        );
+        Ok(Response::new(PrepareForUpdateResponse {
+            drained,
+            saved,
+            waited_ms,
+        }))
+    }
+
+    async fn release_update_hold(
+        &self,
+        _req: Request<ReleaseUpdateHoldRequest>,
+    ) -> Result<Response<ReleaseUpdateHoldResponse>, Status> {
+        let released = self.resume_after_update(None).await;
+        info!(released, "ReleaseUpdateHold: the update pause ended");
+        Ok(Response::new(ReleaseUpdateHoldResponse { released }))
     }
 
     async fn add_person(
@@ -3018,6 +3052,8 @@ mod tests {
             "LeaveCollection",
             "ListMembers",
             "OpenCollectionToEveryone",
+            "PrepareForUpdate",
+            "ReleaseUpdateHold",
             "GetCollectionAdminState",
             "GetIdentity",
             "ListWorkspaces",
@@ -15310,5 +15346,162 @@ mod tests {
             .unwrap()
             .into_inner();
         assert!(empty.copies.is_empty());
+    }
+
+    /// `PrepareForUpdate` ends the live session, waits while it finishes the change it was
+    /// sending, saves what it recorded, and lets no session start again in this process.
+    #[tokio::test]
+    async fn prepare_for_update_waits_for_the_session_and_saves_what_it_recorded() {
+        let (svc, _dir) = make_test_svc().await;
+        // The database that syncs is bound, so resuming it starts a session.
+        let id = svc
+            .manager
+            .resolve_database_id(Some(svc.default_db_id.as_str()))
+            .await
+            .unwrap();
+        let ns = svc
+            .manager
+            .get_or_open(&id)
+            .await
+            .unwrap()
+            .node_service_grpc
+            .node_service();
+        crate::sync_settings::set_bound_tenant(&ns, "tenant_demo", "c-demo")
+            .await
+            .unwrap();
+        let session = svc
+            .session_registrar()
+            .begin(svc.default_db_id.clone(), "tenant_demo".into())
+            .await;
+        {
+            // A session that, once cancelled, finishes its last change and parks a delete it
+            // had not sent, in memory only: the prepare's save writes it.
+            let (session, state) = (session.clone(), svc.sync_state.clone());
+            svc.update_gate.spawn(async move {
+                session.cancelled().await;
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                state.lock().await.mark_pending_delete("owed-delete");
+            });
+        }
+        let answer = svc
+            .prepare_for_update(Request::new(PrepareForUpdateRequest {
+                timeout_secs: 10,
+                hold_secs: 0,
+            }))
+            .await
+            .expect("prepare answers")
+            .into_inner();
+        assert!(session.is_cancelled(), "the live session was ended");
+        assert!(answer.drained, "the session ended within the limit");
+        assert!(answer.saved);
+        assert!(
+            answer.waited_ms >= 150,
+            "it waited for the change in flight"
+        );
+        let path = svc.sync_state.lock().await.file_path().to_path_buf();
+        let reloaded = SyncStateManager::load(path).expect("the state file reads back");
+        assert!(reloaded
+            .pending_deletes()
+            .contains(&"owed-delete".to_string()));
+        // No session runs in this process any more.
+        let later = svc
+            .session_registrar()
+            .begin(svc.default_db_id.clone(), "tenant_demo".into())
+            .await;
+        assert!(
+            later.is_cancelled(),
+            "a session that begins while paused ends at once"
+        );
+        assert_eq!(
+            svc.status_tx.borrow().detail,
+            super::super::update_gate::PAUSED_DETAIL
+        );
+        // The update did not happen: a release ends the pause, and a session may run again.
+        let released = svc
+            .release_update_hold(Request::new(ReleaseUpdateHoldRequest {}))
+            .await
+            .expect("release answers")
+            .into_inner();
+        assert!(released.released);
+        assert_eq!(
+            svc.active.lock().await.as_ref().map(|a| a.db_id.clone()),
+            Some(svc.default_db_id.clone()),
+            "the database that was syncing is active again"
+        );
+        assert!(
+            svc.active
+                .lock()
+                .await
+                .as_ref()
+                .and_then(|a| a.cancel.clone())
+                .is_none_or(|c| !c.is_cancelled()),
+            "not the session that was cancelled as it began while paused"
+        );
+        assert!(
+            svc.active
+                .lock()
+                .await
+                .as_ref()
+                .is_some_and(|a| a.cancel.is_some()),
+            "a session was started for the bound database"
+        );
+        assert_ne!(
+            svc.status_tx.borrow().detail,
+            super::super::update_gate::PAUSED_DETAIL
+        );
+        let again = svc
+            .session_registrar()
+            .begin(svc.default_db_id.clone(), "tenant_demo".into())
+            .await;
+        assert!(!again.is_cancelled(), "sync runs again after the release");
+        let twice = svc
+            .release_update_hold(Request::new(ReleaseUpdateHoldRequest {}))
+            .await
+            .expect("release answers")
+            .into_inner();
+        assert!(!twice.released, "nothing was paused any more");
+        svc.deactivate_locked().await;
+    }
+
+    #[tokio::test]
+    async fn an_update_pause_ends_by_itself_after_its_hold() {
+        let (svc, _dir) = make_test_svc().await;
+        svc.prepare_for_update(Request::new(PrepareForUpdateRequest {
+            timeout_secs: 1,
+            hold_secs: 1,
+        }))
+        .await
+        .expect("prepare answers");
+        let paused = svc
+            .session_registrar()
+            .begin(svc.default_db_id.clone(), "tenant_demo".into())
+            .await;
+        assert!(paused.is_cancelled());
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let resumed = svc
+            .session_registrar()
+            .begin(svc.default_db_id.clone(), "tenant_demo".into())
+            .await;
+        assert!(
+            !resumed.is_cancelled(),
+            "the pause ended by itself after its hold"
+        );
+    }
+
+    #[tokio::test]
+    async fn prepare_for_update_reports_a_session_that_did_not_end_in_time() {
+        let (svc, _dir) = make_test_svc().await;
+        svc.update_gate.spawn(std::future::pending());
+        let answer = svc
+            .prepare_for_update(Request::new(PrepareForUpdateRequest {
+                timeout_secs: 1,
+                hold_secs: 0,
+            }))
+            .await
+            .expect("prepare answers")
+            .into_inner();
+        assert!(!answer.drained);
+        assert!(answer.saved, "the states are saved either way");
+        assert!(answer.waited_ms >= 1000);
     }
 }

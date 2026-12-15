@@ -1,0 +1,3 @@
+/path/to/expanded/NodeSpace-Sync-component.pkg/Payload/Applications/NodeSpace.app: accepted
+source=Notarized Developer ID
+origin=Developer ID Application: Michael Libio (F4M5J7YNLS)

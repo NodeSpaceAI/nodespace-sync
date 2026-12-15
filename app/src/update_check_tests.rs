@@ -8,7 +8,9 @@
 //! supplies only the source (`update_source` in `main.rs`). These tests hold what Sync relies on:
 //! the comparison, how each kind of answer from `GET /sync/latest-version` is read (the Worker's
 //! 503 `sync_version_unconfigured` included), that every failure is "no update known", that no
-//! request is made except the one check, and that the bundle has no other update source.
+//! request is made except the one check, and that the only thing in the bundle that installs an
+//! update is Sync's own updater (`update/`, the `nodespace-sync-update` crate), which checks the
+//! package's checksum, Developer ID team, notarization and version before it installs anything.
 //!
 //! The endpoint is a local socket the tests own; nothing leaves the machine. If an answer never
 //! arrives, check that `HTTP_PROXY`/`ALL_PROXY` is not set without `NO_PROXY` covering 127.0.0.1.
@@ -450,7 +452,8 @@ fn the_shipped_source_is_the_build_host_endpoint_and_the_download_page_with_no_o
     let origin = url
         .strip_suffix("/sync/latest-version")
         .expect("the endpoint is the Worker's /sync/latest-version");
-    // The download page, not the .pkg: nothing is downloaded or installed by the app.
+    // The banner's Download link is the download page; the package itself is named by the
+    // endpoint's answer and fetched by Sync's own updater.
     assert_eq!(source.download_url, Some(format!("{origin}/").as_str()));
     assert_ne!(
         source,
@@ -460,34 +463,44 @@ fn the_shipped_source_is_the_build_host_endpoint_and_the_download_page_with_no_o
 }
 
 #[test]
-fn the_bundle_has_no_other_update_source() {
+fn the_only_updater_is_syncs_own() {
+    // A third-party updater would install a bundle Sync's checks never saw (and replaces only the
+    // app, not the daemon inside it the LaunchAgent runs).
     let manifests = [
         ("app/Cargo.toml", include_str!("../Cargo.toml")),
         (
             "app/plugin/Cargo.toml",
             include_str!("../plugin/Cargo.toml"),
         ),
+        ("update/Cargo.toml", include_str!("../../update/Cargo.toml")),
     ];
     for (name, text) in manifests {
-        assert!(
-            !text.contains("updater"),
-            "{name} must not depend on an updater plugin"
-        );
-        assert!(
-            !text.contains("self_update"),
-            "{name} must not depend on a self-update crate"
-        );
+        for crate_name in [
+            "tauri-plugin-updater",
+            "self_update",
+            "self-update",
+            "sparkle",
+        ] {
+            assert!(
+                !text.contains(crate_name),
+                "{name} must not depend on {crate_name}"
+            );
+        }
     }
     let lock = include_str!("../../Cargo.lock");
     for package in ["tauri-plugin-updater", "self_update", "self-update"] {
         assert!(
             !lock.contains(&format!("name = \"{package}\"")),
-            "Cargo.lock resolves {package}, an update source besides core's check"
+            "Cargo.lock resolves {package}, an updater besides Sync's own"
         );
     }
     assert!(
+        lock.contains("name = \"nodespace-sync-update\""),
+        "Sync's own updater is in the workspace"
+    );
+    assert!(
         !include_str!("../capabilities/sync-window.json").contains("updater"),
-        "the capability file grants an updater permission"
+        "the capability file grants a third-party updater permission"
     );
     let conf: serde_json::Value =
         serde_json::from_str(TAURI_CONF).expect("tauri.conf.json is JSON");
