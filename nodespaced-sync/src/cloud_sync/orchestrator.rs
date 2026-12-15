@@ -27,7 +27,8 @@ use nodespace_sync::migration::push::{
 use nodespace_sync::pull::membership::TerminalState;
 use nodespace_sync::pull::realtime::RealtimeConfig;
 use nodespace_sync::push::postgrest::{
-    CheckViolation, FkViolation, ParentNotInCloud, PostgrestConfig, PostgrestWriter, WriteOutcome,
+    BuiltInWithheld, CheckViolation, FkViolation, ParentNotInCloud, PostgrestConfig,
+    PostgrestWriter, WriteOutcome,
 };
 use nodespace_sync::push::supabase::{
     deliver_typed_edge, deliver_typed_removal, settle_structure_outcome, LocalParent, PushNode,
@@ -3008,8 +3009,15 @@ impl PushSweepContext {
         // find it. The record of what the cloud was seen to hold can: an id it lists that
         // the store no longer has is parked in the outbox, which the next drain sends
         // through the same chat, built-in and access checks as any delete.
+        // A type the listing leaves out is still held: what the record names and the
+        // snapshot lacks is looked up by id before anything is judged lost.
         {
-            let present: HashSet<String> = all.iter().map(|n| n.id.clone()).collect();
+            let present = nodespace_sync::push::supabase::present_in_store(
+                &self.node_service,
+                &self.sync_state,
+                all.iter().map(|n| n.id.clone()).collect(),
+            )
+            .await?;
             let lost = nodespace_sync::push::supabase::park_lost_deletes(
                 &self.sync_state,
                 &present,
@@ -3359,6 +3367,14 @@ impl PushSweepContext {
                             if let Some(pair) = by_id.get_key_value(&id) {
                                 waiting_for_parent.push(pair);
                             }
+                        }
+                        // The writer's built-in gate kept it on the device (a seeded root
+                        // held back until the workspace's copy arrives, a parked row): an
+                        // answer, not a fault, so no retry is asked. A pull that lands the
+                        // workspace's row releases the hold, and the next sweep sends what
+                        // is still owed.
+                        Err(e) if e.downcast_ref::<BuiltInWithheld>().is_some() => {
+                            debug!(node = %id, "unsynced push sweep: withheld as a built-in item");
                         }
                         Err(e) if is_permanent_push_rejection(&e) => {
                             warn!(node = %id, error = %e, "unsynced push sweep: permanent rejection — poisoned for this session");
@@ -6934,6 +6950,143 @@ mod tests {
         assert!(!ctx.poisoned.lock().await.contains_key(&id));
         ctx.push_unsynced_once("jwt", &cancel).await.unwrap();
         assert_eq!(node_posts(&seen, &id), 2, "the note is retried");
+    }
+
+    /// A seeded root held back from every push (a member's bind recorded it before the
+    /// workspace's copy arrived, or its pulled row is parked), never yet synced. Returns its id.
+    async fn held_seeded_root(
+        ns: &Arc<NodeService>,
+        state: &Arc<Mutex<SyncStateManager>>,
+    ) -> String {
+        let root = "5e1d4c72-9fa0-4b62-8e55-0000000b0001".to_string();
+        ns.create_node(nodespace_core::Node::new_with_id(
+            root.clone(),
+            "text".into(),
+            "a seeded root".into(),
+            serde_json::json!({"_seed": {"config_version": "mine"}}),
+        ))
+        .await
+        .unwrap();
+        state.lock().await.hold_unconfirmed_roots([&root]);
+        root
+    }
+
+    /// The writer of `ctx` with the gate production gives it, sharing the held roots.
+    async fn with_production_gate(
+        ctx: &mut PushSweepContext,
+        ns: &Arc<NodeService>,
+        state: &Arc<Mutex<SyncStateManager>>,
+    ) {
+        let unconfirmed = state.lock().await.unconfirmed_roots_handle();
+        ctx.writer = ctx.writer.clone().with_built_in_gate(
+            nodespace_sync::built_in_policy::BuiltInGate::new(ns.clone())
+                .with_unconfirmed_roots(unconfirmed),
+        );
+    }
+
+    /// A node the writer refuses as a built-in item that stays on the device is not sent,
+    /// and that refusal is the gate's answer, not a fault: the sweep does not ask for a retry.
+    #[tokio::test]
+    async fn a_node_the_writer_withholds_as_built_in_does_not_ask_for_a_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, own) = local_node_with_edits(dir.path(), &[]).await;
+        let script: Arc<CloudScript> = Arc::new(|method, _| match method {
+            "POST" => (201, String::new()),
+            _ => (200, "[]".to_string()),
+        });
+        let (base, seen) = spawn_scripted_cloud(script).await;
+        let (mut ctx, state) = scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        let root = held_seeded_root(&ns, &state).await;
+        with_production_gate(&mut ctx, &ns, &state).await;
+        let cancel = CancellationToken::new();
+
+        let first = ctx.push_unsynced_once("jwt", &cancel).await.unwrap();
+        let second = ctx.push_unsynced_once("jwt", &cancel).await.unwrap();
+
+        let requests = seen.lock().unwrap().clone();
+        assert_eq!(node_posts(&seen, &own), 1, "the note is sent: {requests:?}");
+        assert!(
+            requests
+                .iter()
+                .all(|(_, path, body)| !body.contains(&root) && !path.contains(&root)),
+            "the held root is not sent: {requests:?}"
+        );
+        assert!(!first, "a withheld node asks for no retry");
+        assert!(!second, "nor on the next pass");
+    }
+
+    /// A workspace with synced comments and a held built-in root: with lost deletes
+    /// looked for on every pass, the sweep parks nothing, sends nothing, and ends with no
+    /// retry asked, so nothing re-arms it.
+    #[tokio::test]
+    async fn a_sweep_over_synced_comments_and_a_held_root_ends_without_a_retry() {
+        super::super::tests::libsql_first();
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, own) = local_node_with_edits(dir.path(), &[]).await;
+        let (comment, reply) = page_with_a_thread(&ns).await;
+        let script: Arc<CloudScript> = Arc::new(|method, _| match method {
+            "POST" => (201, String::new()),
+            _ => (200, "[]".to_string()),
+        });
+        let (base, seen) = spawn_scripted_cloud(script).await;
+        let (mut ctx, state) = scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        at_edge_level(&ctx);
+        let root = held_seeded_root(&ns, &state).await;
+        with_production_gate(&mut ctx, &ns, &state).await;
+        {
+            let mut st = state.lock().await;
+            for id in [own.as_str(), THREAD_PAGE, comment.as_str(), reply.as_str()] {
+                let v = ns.get_node(id).await.unwrap().unwrap().version.max(0) as u64;
+                st.mark_synced(id, v);
+                st.confirm_local(id, v);
+            }
+            st.set_typed_edge(&nodespace_sync::state::TypedEdge::new(
+                &comment,
+                THREAD_PAGE,
+                nodespace_core::models::COMMENT_ON,
+                TypedEdgeState::Synced,
+            ));
+            st.set_typed_edge(&nodespace_sync::state::TypedEdge::new(
+                &reply,
+                &comment,
+                nodespace_core::models::REPLY_TO,
+                TypedEdgeState::Synced,
+            ));
+            st.begin_db_stamp(None, "stamp-1");
+            st.commit_db_stamp();
+            st.set_lost_delete_confirm_after(std::time::Duration::ZERO);
+        }
+        let cancel = CancellationToken::new();
+
+        let mut retries = Vec::new();
+        for _ in 0..3 {
+            retries.push(ctx.push_unsynced_once("jwt", &cancel).await.unwrap());
+        }
+
+        assert_eq!(retries, vec![false; 3], "no pass asks for a retry");
+        let st = state.lock().await;
+        assert!(
+            st.pending_deletes().is_empty(),
+            "nothing is parked as a lost delete: {:?}",
+            st.pending_deletes()
+        );
+        for id in [&comment, &reply] {
+            assert!(st.has_synced_id(id), "{id} is still recorded as synced");
+        }
+        let requests = seen.lock().unwrap().clone();
+        assert!(
+            requests
+                .iter()
+                .all(|(_, path, body)| !body.contains(&root) && !path.contains(&root)),
+            "the held root is not sent: {requests:?}"
+        );
+        for id in [&comment, &reply] {
+            assert_eq!(
+                comment_node_writes(&requests, id),
+                0,
+                "{id} is not sent: {requests:?}"
+            );
+        }
     }
 
     fn envelope(event: DomainEvent, source: Option<&str>) -> EventEnvelope {

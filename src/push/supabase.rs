@@ -960,6 +960,40 @@ pub struct LostDeletesParked {
     pub again: bool,
 }
 
+/// The ids `listed` names, plus every id this device recorded as held in the workspace that
+/// the listing left out and the store still holds. To be passed to [`park_lost_deletes`] as
+/// `present`.
+///
+/// Core's listing of every node leaves out the types default queries leave out (a comment,
+/// a chat message), and which those are is core's to change. A node the store still holds
+/// is not a lost delete whatever the listing shows: parking it would send nothing (the
+/// drain drops a delete for a node that exists) but would park it again on every pass and
+/// keep the sweep asking to run. So what the record names and the listing lacks is read
+/// by id. On a normal pass that is only the few nodes really deleted.
+pub async fn present_in_store(
+    ns: &nodespace_core::NodeService,
+    state: &Arc<Mutex<SyncStateManager>>,
+    mut listed: HashSet<String>,
+) -> Result<HashSet<String>> {
+    let unlisted = state.lock().await.recorded_ids_absent_from(&listed);
+    if unlisted.is_empty() {
+        return Ok(listed);
+    }
+    let held = ns
+        .store()
+        .get_nodes_by_ids(&unlisted)
+        .await
+        .context("read the recorded nodes the listing left out")?;
+    if !held.is_empty() {
+        debug!(
+            count = held.len(),
+            "lost deletes: recorded nodes the listing left out are still held"
+        );
+    }
+    listed.extend(held.into_keys());
+    Ok(listed)
+}
+
 /// Park in the outbox the deletes this device lost: notes the cloud was seen to hold
 /// that the local store no longer has (`present` is every id it holds), that have been
 /// missing for a while with nothing left for the consumer to handle, and that owe nothing
@@ -13407,6 +13441,103 @@ mod tests {
         assert!(
             seen.lock().unwrap().is_empty(),
             "a chat's delete is never sent"
+        );
+    }
+
+    /// Core's listing of every node leaves some types out (a comment is not knowledge). A
+    /// synced comment the listing does not show is still in the store, so it is present:
+    /// it is never parked as a lost delete and the pass does not ask to run again.
+    #[tokio::test]
+    async fn a_synced_comment_the_listing_leaves_out_is_not_parked_as_a_lost_delete() {
+        use crate::chat_policy::test_support::local_store;
+        let (_dir, ns) = local_store().await;
+        let page = crate::built_in_policy::test_support::put(
+            &ns,
+            "text",
+            "The quick brown fox",
+            None,
+            json!({}),
+        )
+        .await;
+        let comment = ns.create_comment(&page, "Looks right", None).await.unwrap();
+        let reply = ns.reply_to_comment(&comment, "Agreed").await.unwrap();
+
+        let sdir = tempfile::tempdir().unwrap();
+        let state = thread_state(sdir.path());
+        {
+            let mut st = state.lock().await;
+            for id in [&page, &comment, &reply] {
+                st.record_synced_id(id);
+            }
+            st.begin_db_stamp(None, "stamp-1");
+            st.commit_db_stamp();
+            st.set_lost_delete_confirm_after(std::time::Duration::ZERO);
+        }
+
+        let listed: HashSet<String> = ns
+            .query_nodes(crate::built_in_policy::every_local_node())
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|n| n.id)
+            .collect();
+        assert!(listed.contains(&page));
+        assert!(
+            !listed.contains(&comment) && !listed.contains(&reply),
+            "the listing leaves the thread out, which is what this guards against"
+        );
+
+        let present = present_in_store(&ns, &state, listed).await.unwrap();
+        let t0 = std::time::Instant::now();
+        let first = park_lost_deletes(&state, &present, t0).await;
+        let second = park_lost_deletes(&state, &present, t0).await;
+        assert_eq!(
+            second,
+            LostDeletesParked {
+                parked: 0,
+                again: false
+            },
+            "nothing the store holds is parked (first pass: {first:?})"
+        );
+        assert!(!first.again, "nothing is even suspected");
+        let st = state.lock().await;
+        assert!(st.pending_deletes().is_empty());
+        for id in [&page, &comment, &reply] {
+            assert!(st.has_synced_id(id), "{id} is still recorded as synced");
+        }
+    }
+
+    /// What the store no longer holds is still found missing, so a lost delete is parked.
+    #[tokio::test]
+    async fn a_node_the_store_no_longer_holds_is_still_parked_as_a_lost_delete() {
+        use crate::chat_policy::test_support::local_store;
+        let (_dir, ns) = local_store().await;
+        let kept =
+            crate::built_in_policy::test_support::put(&ns, "text", "kept", None, json!({})).await;
+        let gone = "00000000-0000-4000-8000-0000000f0001";
+
+        let sdir = tempfile::tempdir().unwrap();
+        let state = thread_state(sdir.path());
+        {
+            let mut st = state.lock().await;
+            st.record_synced_id(&kept);
+            st.record_synced_id(gone);
+            st.begin_db_stamp(None, "stamp-1");
+            st.commit_db_stamp();
+            st.set_lost_delete_confirm_after(std::time::Duration::ZERO);
+        }
+
+        let present = present_in_store(&ns, &state, HashSet::from([kept.clone()]))
+            .await
+            .unwrap();
+        assert!(!present.contains(gone));
+        let t0 = std::time::Instant::now();
+        park_lost_deletes(&state, &present, t0).await;
+        let parked = park_lost_deletes(&state, &present, t0).await;
+        assert_eq!(parked.parked, 1);
+        assert_eq!(
+            state.lock().await.pending_deletes().to_vec(),
+            vec![gone.to_string()]
         );
     }
 
