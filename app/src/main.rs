@@ -84,8 +84,12 @@ fn with_sync(extensions: AppExtensions) -> AppExtensions {
 fn main() {
     // Before core starts the daemon: a swap an update helper left half done is finished or undone.
     if let Some(team) = RELEASE_TEAM_ID {
-        if update_installer::SyncUpdateInstaller::for_this_app(Some(team)).is_some() {
-            update_installer::recover_interrupted_update(team);
+        if update_installer::SyncUpdateInstaller::for_this_app(Some(team)).is_some()
+            && update_installer::recover_interrupted_update(team)
+        {
+            // The previous version was put back under this process: run that one instead.
+            update_installer::reopen_app();
+            return;
         }
     }
     nodespace_app_lib::run(extensions(), context())

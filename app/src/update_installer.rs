@@ -27,6 +27,7 @@ use nodespace_app_lib::update_install::{
 use nodespace_sync_update::apply::After;
 use nodespace_sync_update::offer::Offer;
 use nodespace_sync_update::prepare::{self, Context};
+use nodespace_sync_update::system::INSTALL_STEP;
 use nodespace_sync_update::tools::Tools;
 use nodespace_sync_update::verify::{team_id_valid, Policy};
 use nodespace_sync_update::version::Version;
@@ -58,7 +59,7 @@ impl SyncUpdateInstaller {
     /// The installer for this app, or None when it cannot install updates: no valid team, no
     /// home directory, or not running from an app bundle.
     pub fn for_this_app(team: Option<&str>) -> Option<Self> {
-        let team = team.filter(|t| team_id_valid(t))?;
+        let team = release_team(team)?;
         let home = PathBuf::from(std::env::var_os("HOME")?);
         let exe = std::env::current_exe().ok()?;
         let macos = exe.parent()?;
@@ -80,11 +81,18 @@ impl SyncUpdateInstaller {
                 app: app.to_path_buf(),
                 system_root: PathBuf::from("/"),
                 allow_loopback_http: cfg!(debug_assertions),
+                install_step: Path::new("/").join(INSTALL_STEP),
+                trusted_uid: 0,
             },
             macos.join(HELPER_NAME),
             socket_path(&home),
             PathBuf::from(LAUNCHD_PLIST),
         ))
+    }
+
+    #[cfg(test)]
+    pub fn set_app_for_tests(&mut self, app: PathBuf) {
+        self.ctx.app = app;
     }
 
     pub fn new(ctx: Context, helper: PathBuf, socket: PathBuf, plist: PathBuf) -> Self {
@@ -131,6 +139,11 @@ impl SyncUpdateInstaller {
         })?;
         Ok(())
     }
+}
+
+/// The compiled-in team when it is a valid Developer ID team identifier.
+pub fn release_team(team: Option<&str>) -> Option<&str> {
+    team.filter(|t| team_id_valid(t))
 }
 
 /// What to do after a quit for `reason`: None installs nothing now.
@@ -224,7 +237,9 @@ fn detach(command: &mut Command) {
 
 /// One line of at most [`MESSAGE_LIMIT`] characters, for the banner.
 fn short<E: std::fmt::Display>(e: E) -> anyhow::Error {
-    anyhow::anyhow!(short_text(&format!("The update could not be installed: {e}")))
+    anyhow::anyhow!(short_text(&format!(
+        "The update could not be installed: {e}"
+    )))
 }
 
 fn short_text(text: &str) -> String {
@@ -265,14 +280,17 @@ fn core_version() -> Option<String> {
     ran.ok.then(|| ran.stdout.trim().to_string())
 }
 
-/// At the app's start, before core starts the daemon: finish or undo a swap whose helper died.
-pub fn recover_interrupted_update(team: &str) {
+/// At the app's start, before core starts the daemon: finish or undo a swap whose helper died
+/// (one a live helper holds is left to it). Returns true when the recovery changed the
+/// installed bundle under this process (it put the previous version back), which must then
+/// open the app again and exit.
+pub fn recover_interrupted_update(team: &str) -> bool {
     let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
-        return;
+        return false;
     };
     let updates = home.join(".nodespace/updates");
     if !updates.is_dir() {
-        return;
+        return false;
     }
     // SAFETY: getuid has no preconditions.
     let uid = unsafe { libc::getuid() };
@@ -283,15 +301,45 @@ pub fn recover_interrupted_update(team: &str) {
         plist: PathBuf::from(LAUNCHD_PLIST),
         socket: socket_path(&home),
         team: team.to_string(),
-        requester_uid: uid,
+        install_step: Path::new("/").join(INSTALL_STEP),
+        trusted_uid: 0,
     };
-    for outcome in nodespace_sync_update::apply::recover(
+    let outcomes = nodespace_sync_update::apply::recover(
         &updates,
         nodespace_sync_update::helper_args::HEALTH_LIMIT,
         &system,
-    ) {
+    );
+    for outcome in &outcomes {
         tracing::warn!(?outcome, "finished an update a helper had left half done");
     }
+    !outcomes.is_empty() && bundle_changed_under_us(&system)
+}
+
+/// Whether the installed bundle is no longer the version this process is.
+fn bundle_changed_under_us(system: &nodespace_sync_update::system::MacSystem) -> bool {
+    use nodespace_sync_update::apply::System;
+    let Some(app) = std::env::current_exe()
+        .ok()
+        .and_then(|exe| Some(exe.parent()?.parent()?.parent()?.to_path_buf()))
+    else {
+        return false;
+    };
+    system.bundle_version(&app).as_deref() != Some(env!("CARGO_PKG_VERSION"))
+}
+
+/// Open the installed app again (after the recovery replaced it under this process).
+pub fn reopen_app() {
+    let Some(app) = std::env::current_exe()
+        .ok()
+        .and_then(|exe| Some(exe.parent()?.parent()?.parent()?.to_path_buf()))
+    else {
+        return;
+    };
+    let _ = Command::new("/usr/bin/open")
+        .arg("-n")
+        .arg(&app)
+        .env_clear()
+        .status();
 }
 
 #[cfg(test)]

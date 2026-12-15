@@ -466,6 +466,37 @@ pub fn recover(updates_dir: &Path, health_limit: Duration, sys: &dyn System) -> 
     outcomes
 }
 
+/// At the daemon's start: settle each swap journal no live helper holds. The daemon got this far
+/// from the bundle that is installed, so a swap that happened is finished (its daemon runs) and
+/// one that did not happen is dropped (the old daemon runs); the journal goes either way. A
+/// daemon that cannot start never gets here, and the app's next start ([`recover`]) puts the
+/// previous version back. Returns the versions settled.
+pub fn settle_at_daemon_start(updates_dir: &Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(updates_dir) else {
+        return Vec::new();
+    };
+    let mut settled = Vec::new();
+    for stage in entries.filter_map(Result::ok).map(|e| e.path()) {
+        let path = journal_path(&stage);
+        if !path.exists() {
+            continue;
+        }
+        // A live helper is still swapping (and started this daemon to check it).
+        let Ok(Some(_lock)) = InstallLock::try_take(&stage) else {
+            continue;
+        };
+        let version = std::fs::read(&path)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Journal>(&b).ok())
+            .map(|j| j.version)
+            .unwrap_or_default();
+        if std::fs::remove_file(&path).is_ok() {
+            settled.push(version);
+        }
+    }
+    settled
+}
+
 /// Update the bundle directory's times, so Launch Services reads the new Info.plist.
 fn touch(app: &Path) {
     use std::os::unix::ffi::OsStrExt;
@@ -1107,6 +1138,21 @@ mod tests {
         };
         apply(&s.plan, &sys);
         assert!(!journal_path(&s.plan.stage).exists());
+    }
+
+    #[test]
+    fn the_daemons_start_settles_a_journal_no_helper_holds() {
+        let s = setup(Route::Swap, After::Quit);
+        let updates = s.plan.stage.parent().unwrap();
+        write_journal(&s.plan.stage, &journal_of(&s, false)).unwrap();
+        let held = InstallLock::try_take(&s.plan.stage).unwrap().unwrap();
+        assert!(settle_at_daemon_start(updates).is_empty());
+        assert!(journal_path(&s.plan.stage).exists());
+        drop(held);
+        assert_eq!(settle_at_daemon_start(updates), vec!["0.1.21".to_string()]);
+        assert!(!journal_path(&s.plan.stage).exists());
+        assert!(settle_at_daemon_start(updates).is_empty());
+        assert!(settle_at_daemon_start(&updates.join("missing")).is_empty());
     }
 
     #[test]

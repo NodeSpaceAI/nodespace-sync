@@ -22,6 +22,7 @@ fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
 
 fn info_plist(app: &Path, version: &str) {
     std::fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
+    std::fs::write(app.join("Contents/MacOS/nodespaced"), "daemon").unwrap();
     std::fs::write(
         app.join("Contents/Info.plist"),
         format!(
@@ -59,14 +60,21 @@ fn world() -> World {
         route: Route::Swap,
         outside: vec![],
     };
-    std::fs::write(stage.join("staged.json"), serde_json::to_vec(&record).unwrap()).unwrap();
+    std::fs::write(
+        stage.join("staged.json"),
+        serde_json::to_vec(&record).unwrap(),
+    )
+    .unwrap();
     let app = d.join("Applications/NodeSpace.app");
     info_plist(&app, "0.1.20");
     let ran = d.join("helper.ran");
     let helper = script(
         d,
         "helper",
-        &format!("printf '%s\\n' \"$@\" > '{}.tmp' && mv '{0}.tmp' '{0}'", ran.display()),
+        &format!(
+            "printf '%s\\n' \"$@\" > '{}.tmp' && mv '{0}.tmp' '{0}'",
+            ran.display()
+        ),
     );
     let tools = Tools {
         codesign: script(d, "codesign", "exit 0"),
@@ -83,6 +91,8 @@ fn world() -> World {
         app,
         system_root: d.to_path_buf(),
         allow_loopback_http: true,
+        install_step: d.join("no-step/install-update.sh"),
+        trusted_uid: 0,
     };
     let installer = SyncUpdateInstaller::new(
         ctx,
@@ -105,7 +115,10 @@ fn world() -> World {
 fn helper_args(w: &World) -> Vec<String> {
     let start = Instant::now();
     while !w.ran.exists() {
-        assert!(start.elapsed() < Duration::from_secs(10), "the helper never ran");
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "the helper never ran"
+        );
         std::thread::sleep(Duration::from_millis(20));
     }
     std::fs::read_to_string(&w.ran)
@@ -197,6 +210,28 @@ async fn a_staged_package_that_changed_is_not_applied_and_the_message_is_one_sho
     assert!(!w.ran.exists());
 }
 
+#[tokio::test]
+async fn an_update_that_needs_the_installer_on_a_mac_without_its_step_is_refused_before_quitting() {
+    let w = world();
+    // The installed app is root's (the layout before the installer handed it over).
+    let mut installer = w.installer.clone();
+    installer.set_app_for_tests(PathBuf::from("/System/Applications/Calculator.app"));
+    let err = installer
+        .apply_and_restart(w.staged.clone())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("download page"), "{err}");
+    assert!(!err.contains('\n') && err.chars().count() <= 160, "{err}");
+    assert!(!w.ran.exists());
+    // A Mac whose installed app can be swapped takes the swap, no step needed.
+    w.installer
+        .apply_and_restart(w.staged.clone())
+        .await
+        .unwrap();
+    assert!(helper_args(&w).contains(&"swap".to_string()));
+}
+
 #[test]
 fn discard_removes_the_staged_folder() {
     let w = world();
@@ -243,6 +278,16 @@ fn long_messages_are_cut_to_one_line_for_the_banner() {
 
 #[test]
 fn only_a_build_with_a_valid_team_installs_updates() {
+    assert_eq!(release_team(Some(TEAM)), Some(TEAM));
+    for bad in [
+        None,
+        Some(""),
+        Some("not-a-team"),
+        Some("abcde12345"),
+        Some("ABCDE1234"),
+    ] {
+        assert_eq!(release_team(bad), None, "{bad:?}");
+    }
     assert!(SyncUpdateInstaller::for_this_app(None).is_none());
     assert!(SyncUpdateInstaller::for_this_app(Some("not-a-team")).is_none());
     // The test binary is not in an app bundle either.

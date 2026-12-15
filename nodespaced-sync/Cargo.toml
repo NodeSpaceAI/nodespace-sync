@@ -12,6 +12,8 @@ name = "nodespaced"
 path = "src/main.rs"
 
 [dependencies]
+# Settles at start an update swap a helper left unfinished (src/main.rs).
+nodespace-sync-update = { path = "../update" }
 # Pull in core types directly, and the daemon crate for its gRPC
 # `NodeServiceImpl` so we don't duplicate the tonic ↔ core adapter.
 nodespace-core = { git = "https://github.com/NodeSpaceAI/nodespace-core.git", rev = "977e5464b10359c6f7b2a722286bfed20153e207" }

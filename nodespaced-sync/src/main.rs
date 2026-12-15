@@ -556,6 +556,16 @@ fn main() -> Result<()> {
         None => return Ok(()),
     };
 
+    // An update a helper installed and then died before finishing (an install on quit, with
+    // nobody opening the app since): this daemon started from the installed bundle, so the swap
+    // is settled. One a live helper is still doing is left to it.
+    if let Some(home) = std::env::var_os("HOME") {
+        let updates = PathBuf::from(home).join(".nodespace/updates");
+        for version in nodespace_sync_update::apply::settle_at_daemon_start(&updates) {
+            tracing::info!(%version, "settled an update a helper left unfinished");
+        }
+    }
+
     // Keep the regular file behind stdout/stderr bounded, as core's daemon does: the
     // log opened above, or one a service manager names. After the lock, so only the
     // daemon that serves rotates it.

@@ -3802,6 +3802,7 @@ dependencies = [
  "nodespace-nlp-engine",
  "nodespace-proto",
  "nodespace-sync",
+ "nodespace-sync-update",
  "prost 0.13.5",
  "protoc-bin-vendored",
  "rand 0.8.6",
