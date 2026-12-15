@@ -7325,13 +7325,36 @@ mod tests {
 
     /// A row of `rows` that clamps every edge read by an end to `n` rows, as a server's
     /// `max-rows` does.
-    fn max_rows(n: u64) -> serde_json::Value {
+    fn max_rows(n: usize) -> serde_json::Value {
         serde_json::json!({ "max_rows": n })
     }
 
-    /// A row of `rows` that leaves the total out of every edge read by an end.
-    fn no_total() -> serde_json::Value {
-        serde_json::json!({ "no_total": true })
+    /// The fewest rows the workspace answers one request with, which Sync assumes.
+    const FLOOR: usize = nodespace_sync::MAX_ROWS_FLOOR;
+
+    /// `n` more documents filed into collection 1, nodes and `member_of` edges, whose edge
+    /// ids sort before every other edge's: with `n` = [`FLOOR`] they fill the first page of
+    /// the collection's member read, so the rest of it is on a page of its own.
+    fn filed_fillers(n: usize) -> Vec<serde_json::Value> {
+        (0..n)
+            .flat_map(|i| {
+                let doc = format!("00000000-0000-4000-8000-0000000a{i:04x}");
+                [
+                    cloud_node(doc.clone(), "text", 100),
+                    serde_json::json!({
+                        "id": format!("00000000-0000-4000-8000-0000000{i:05x}"),
+                        "in_node": coll(1), "out_node": doc,
+                        "relationship_type": "member_of", "properties": {}, "sync_seq": 100
+                    }),
+                ]
+            })
+            .collect()
+    }
+
+    /// A row of `rows` that makes every edge read by an end ignore the `id=gt.` bound: a
+    /// server that does not page answers the first page again.
+    fn repeats_pages() -> serde_json::Value {
+        serde_json::json!({ "repeat_pages": true })
     }
 
     /// A row of `rows` that makes the mock answer 500 to every edge read by an end
@@ -7426,8 +7449,7 @@ mod tests {
                         .iter()
                         .find_map(|r| r.get("max_rows").and_then(|v| v.as_u64()))
                         .map_or(usize::MAX, |v| v as usize);
-                    let no_total = rows.iter().any(|r| r.get("no_total").is_some());
-                    let mut extra_headers = String::new();
+                    let repeat_pages = rows.iter().any(|r| r.get("repeat_pages").is_some());
                     let body = match url.path() {
                         "/rest/v1/rpc/collection_restriction" => {
                             let request = head.split("\r\n\r\n").nth(1).unwrap_or("");
@@ -7502,37 +7524,22 @@ mod tests {
                             } else {
                                 // A read by an end pages like PostgREST: in `id` order, after
                                 // the `id=gt.` bound, at most `limit` rows and never more than
-                                // the server's `max-rows`, with the count of what is left in
-                                // `Content-Range`.
+                                // the server's `max-rows`.
                                 edges.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
                                 let left: Vec<serde_json::Value> = edges
                                     .into_iter()
                                     .filter(|r| {
                                         let id = r["id"].as_str().unwrap_or_default();
-                                        after.as_deref().is_none_or(|a| id > a)
+                                        (repeat_pages || after.as_deref().is_none_or(|a| id > a))
                                             && !(later_page && deleted.iter().any(|d| d == id))
                                     })
                                     .collect();
-                                let total = left.len();
                                 let limit: usize = param("limit")
                                     .and_then(|v| v.parse().ok())
                                     .unwrap_or(usize::MAX)
                                     .min(max_rows);
-                                let empty_later = later_page
-                                    && rows
-                                        .iter()
-                                        .any(|r| r.get("empty_after_first_page").is_some());
-                                let page: Vec<serde_json::Value> = if empty_later {
-                                    Vec::new()
-                                } else {
-                                    left.into_iter().take(limit).collect()
-                                };
-                                if !no_total {
-                                    extra_headers = format!(
-                                        "Content-Range: 0-{}/{total}\r\n",
-                                        page.len().saturating_sub(1)
-                                    );
-                                }
+                                let page: Vec<serde_json::Value> =
+                                    left.into_iter().take(limit).collect();
                                 serde_json::Value::Array(page).to_string()
                             }
                         }
@@ -7578,7 +7585,7 @@ mod tests {
                         restriction_http
                     };
                     let resp = format!(
-                        "HTTP/1.1 {code} X\r\nContent-Type: application/json\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        "HTTP/1.1 {code} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
                     );
                     let _ = sock.write_all(resp.as_bytes()).await;
@@ -9445,17 +9452,20 @@ mod tests {
         Restriction::Rows(vec![(coll(1), false)])
     }
 
-    /// The server clamps every edge read to one row: the re-open pull reads every page
-    /// and everything still arrives.
+    /// A collection with more documents than one page holds, read from a server answering
+    /// the floor at most: the first page comes back full, so the re-open pull reads on past
+    /// it, and the document on the second page arrives too.
     #[tokio::test]
-    async fn a_reopen_pull_reads_every_page_of_a_clamped_answer() {
+    async fn a_reopen_pull_reads_on_past_a_full_page() {
         let dir = tempfile::tempdir().unwrap();
         let (ns, st) = restricted_away(dir.path()).await;
         let mut rows = reopened_rows();
-        rows.push(max_rows(1));
+        rows.extend(filed_fillers(FLOOR));
+        rows.push(max_rows(FLOOR));
+        let requests = RequestLog::default();
 
         reconcile_against(
-            reopen_cloud_with(rows, open_one(), Arc::default()).await,
+            reopen_cloud_with(rows, open_one(), requests.clone()).await,
             &ns,
             &st,
         )
@@ -9463,23 +9473,75 @@ mod tests {
 
         assert_collection_one_back(&ns).await;
         assert!(st.lock().await.restricted_away_collections().is_empty());
+        let paged: Vec<String> = requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.starts_with("/rest/v1/relationships") && r.contains("id=gt."))
+            .cloned()
+            .collect();
+        // Each read of the collection's edges (its own, then the whole tree's) reads one more
+        // page, after the last row of its full first one, and no other.
+        assert!(!paged.is_empty(), "the read went on past the full page");
+        let after_full = format!("id=gt.00000000-0000-4000-8000-0000000{:05x}", FLOOR - 1);
+        assert!(paged.iter().all(|r| r.contains(&after_full)), "{paged:#?}");
     }
 
-    /// An edge read whose answer carries no total cannot be told from a cut-short one: the
-    /// collection stays on record.
+    /// Edge reads that come back with fewer rows than the floor are complete: each takes one
+    /// statement, with no further page.
     #[tokio::test]
-    async fn a_reopen_pull_without_a_total_keeps_the_record() {
+    async fn a_reopen_pull_takes_a_short_page_as_the_whole_answer() {
         let dir = tempfile::tempdir().unwrap();
         let (ns, st) = restricted_away(dir.path()).await;
-        let mut rows = reopened_rows();
-        rows.push(no_total());
+        let requests = RequestLog::default();
 
         reconcile_against(
-            reopen_cloud_with(rows, open_one(), Arc::default()).await,
+            reopen_cloud_with(reopened_rows(), open_one(), requests.clone()).await,
             &ns,
             &st,
         )
         .await;
+
+        assert_collection_one_back(&ns).await;
+        let sent = requests.lock().unwrap();
+        let by_end: Vec<&String> = sent
+            .iter()
+            .filter(|r| {
+                r.starts_with("/rest/v1/relationships")
+                    && (r.contains("in_node=") || r.contains("out_node="))
+            })
+            .collect();
+        assert!(!by_end.is_empty());
+        assert!(
+            by_end.iter().all(|r| !r.contains("id=gt.")),
+            "no page after a short one: {by_end:?}"
+        );
+        assert!(by_end.iter().all(|r| r.contains(&format!("limit={FLOOR}"))));
+    }
+
+    /// An edge read the server does not page (it answers the first full page again after
+    /// the `id=gt.` bound) cannot be told complete, and does not loop: the collection stays
+    /// on record.
+    #[tokio::test]
+    async fn a_reopen_pull_whose_server_does_not_page_keeps_the_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, st) = restricted_away(dir.path()).await;
+        let mut rows = reopened_rows();
+        rows.extend(filed_fillers(FLOOR));
+        rows.push(max_rows(FLOOR));
+        rows.push(repeats_pages());
+
+        // Bounded in time: a read that does not notice the repeat would loop for ever.
+        tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            reconcile_against(
+                reopen_cloud_with(rows, open_one(), Arc::default()).await,
+                &ns,
+                &st,
+            ),
+        )
+        .await
+        .expect("the read ends");
 
         assert_eq!(st.lock().await.restricted_away_collections(), colls(&[1]));
     }
@@ -9613,10 +9675,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (ns, st) = restricted_away(dir.path()).await;
         let mut rows = reopened_rows();
-        rows.push(max_rows(1));
-        // The first edge in id order: read on the first page, gone before the second.
+        rows.extend(filed_fillers(FLOOR));
+        rows.push(max_rows(FLOOR));
+        // The first edge in id order: read on the first page, gone before the second (an
+        // offset would then step over the collection's own document).
         rows.push(serde_json::json!({
-            "deleted_after_first_page": "00000000-0000-4000-8000-000000000501"
+            "deleted_after_first_page": "00000000-0000-4000-8000-000000000000"
         }));
 
         reconcile_against(
@@ -9628,26 +9692,6 @@ mod tests {
 
         assert_collection_one_back(&ns).await;
         assert!(st.lock().await.restricted_away_collections().is_empty());
-    }
-
-    /// A page that comes back empty while the count says rows are left is not taken as
-    /// the end: the collection stays on record.
-    #[tokio::test]
-    async fn a_reopen_pull_with_an_empty_page_before_the_end_keeps_the_record() {
-        let dir = tempfile::tempdir().unwrap();
-        let (ns, st) = restricted_away(dir.path()).await;
-        let mut rows = reopened_rows();
-        rows.push(max_rows(1));
-        rows.push(serde_json::json!({ "empty_after_first_page": true }));
-
-        reconcile_against(
-            reopen_cloud_with(rows, open_one(), Arc::default()).await,
-            &ns,
-            &st,
-        )
-        .await;
-
-        assert_eq!(st.lock().await.restricted_away_collections(), colls(&[1]));
     }
 
     /// A sub-collection made under collection 1 while it was hidden here (never on this

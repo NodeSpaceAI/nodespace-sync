@@ -650,14 +650,17 @@ pub enum EdgeEnd {
 /// (one end hidden by a restriction) returns no row. No cursor and no `sync_seq` filter:
 /// it reads what the workspace holds now, in chunks of the by-id read's size.
 ///
-/// A chunk of ids can match any number of edges, and the server clamps a response to its
-/// configured `max-rows` whatever that is, so a short page proves nothing. Each chunk is
-/// read in pages by key: in `id` order, each page after the last id read (`id=gt.`), so
-/// an edge deleted between two pages cannot shift a later row out of reach as an offset
-/// would. Every page asks for the exact count of what is left (`Prefer: count=exact`,
-/// answered in `Content-Range`); the chunk is done when a page holds all of it. An answer
-/// with no count, or a page that returns nothing while rows are left, is an error: a
-/// cut-short answer must never pass for a complete one.
+/// A chunk of ids can match any number of edges. Each chunk is read in pages of
+/// [`crate::postgrest_filter::MAX_ROWS_FLOOR`] rows, the fewest the workspace's PostgREST
+/// answers one request with, so a page with fewer rows is the end of the chunk and the
+/// chunk usually takes one statement. Only a full page reads on, by key: in `id` order,
+/// after the last id read (`id=gt.`), so an edge deleted between two pages cannot shift a
+/// later row out of reach as an offset would. No page asks for a count (`Prefer:
+/// count=exact` makes PostgREST run the whole filter again without the limit). A failed
+/// page, one with more rows than asked for, or one that repeats or goes back past the last
+/// id read (a server that does not page), is an error: a cut-short answer must never pass
+/// for a complete one, and the read never loops. `id` is a `uuid`, written as lowercase
+/// canonical text, so the text order compared here is the order the database pages in.
 #[allow(clippy::too_many_arguments)]
 pub async fn relationships_by_end(
     http: &reqwest::Client,
@@ -669,8 +672,7 @@ pub async fn relationships_by_end(
     ids: &[String],
     types: Option<&[&str]>,
 ) -> Result<Vec<crate::pull::supabase::SupabaseRelationship>> {
-    /// Rows asked for per page; the server may answer fewer.
-    const PAGE: usize = 500;
+    const PAGE: usize = crate::postgrest_filter::MAX_ROWS_FLOOR;
     let url = format!("{}/rest/v1/relationships", base_url.trim_end_matches('/'));
     let column = match end {
         EdgeEnd::In => "in_node",
@@ -708,17 +710,11 @@ pub async fn relationships_by_end(
                 .header("apikey", anon_key)
                 .header("Authorization", format!("Bearer {jwt}"))
                 .header("Accept-Profile", schema)
-                .header("Prefer", "count=exact")
                 .send()
                 .await
                 .context("GET relationships by end")?;
             let status = resp.status().as_u16();
             let headers = resp.headers().clone();
-            let left = headers
-                .get("content-range")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.rsplit_once('/'))
-                .and_then(|(_, total)| total.trim().parse::<usize>().ok());
             let body = resp
                 .text()
                 .await
@@ -738,19 +734,20 @@ pub async fn relationships_by_end(
                     chunk.len()
                 ),
             )?;
-            let Some(left) = left else {
-                bail!("relationships by {column}: the answer carries no count, so it cannot be told from a cut-short one");
-            };
-            let got = batch.len();
-            if got >= left {
-                rels.extend(batch);
+            if batch.len() > PAGE {
+                bail!("relationships by {column}: a page held more rows than asked for, so the read cannot be told complete");
+            }
+            for rel in &batch {
+                if after.as_deref().is_some_and(|last| rel.id.as_str() <= last) {
+                    bail!("relationships by {column}: a page repeated or went back past the last row read, so the read cannot be told complete");
+                }
+                after = Some(rel.id.clone());
+            }
+            let full = batch.len() == PAGE;
+            rels.extend(batch);
+            if !full {
                 break;
             }
-            let Some(last) = batch.last().map(|r| r.id.clone()) else {
-                bail!("relationships by {column}: a page came back empty with {left} rows left");
-            };
-            rels.extend(batch);
-            after = Some(last);
         }
     }
     Ok(rels)

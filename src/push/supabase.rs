@@ -7148,18 +7148,14 @@ mod tests {
         edge_stands: bool,
     ) -> Arc<crate::push::test_server::HeaderScript> {
         Arc::new(move |_, path| {
-            if path.starts_with("/rest/v1/relationships?") && path.contains("select=in_node") {
-                let rows = if edge_stands {
-                    r#"[{"in_node":"coll-a","out_node":"note-1"}]"#
+            if path.starts_with("/rest/v1/relationships?") && path.contains("select=id") {
+                // The read pages by key: the page after the edge holds nothing.
+                let rows = if edge_stands && !path.contains("id=gt.") {
+                    r#"[{"id":"00000000-0000-4000-8000-000000000001","in_node":"coll-a","out_node":"note-1"}]"#
                 } else {
                     "[]"
                 };
-                let total = if edge_stands { 1 } else { 0 };
-                (
-                    200,
-                    vec![("Content-Range".to_string(), format!("0-0/{total}"))],
-                    rows.to_string(),
-                )
+                (200, Vec::new(), rows.to_string())
             } else {
                 (delete.0, Vec::new(), delete.1.to_string())
             }

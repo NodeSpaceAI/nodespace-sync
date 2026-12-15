@@ -43,5 +43,6 @@ pub mod sync_service;
 pub mod typed_edges;
 pub mod typed_wire;
 
+pub use postgrest_filter::MAX_ROWS_FLOOR;
 pub use supabase_sync::{SupabaseSyncConfig, SupabaseSyncService};
 pub use sync_service::SyncStatus;
