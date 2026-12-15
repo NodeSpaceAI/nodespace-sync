@@ -178,13 +178,41 @@ for s in preinstall postinstall; do
     bash -n "$STAGED_SCRIPTS/$s" || fail "the $s script does not parse"
 done
 
-# The app's updater swaps the bundle only when the release's install scripts are the ones this
-# Mac's release ran (it runs none of them); it compares this stamp, which the payload installs
-# outside the bundle, with the scripts of the package it downloaded.
-step "Stamping the install scripts"
-(cd "$STAGED_SCRIPTS" && LC_ALL=C /usr/bin/shasum -a 256 $(LC_ALL=C ls)) \
-    > "$UNINSTALLER_DIR/install-scripts.sha256" || fail "could not stamp the install scripts"
-chmod 644 "$UNINSTALLER_DIR/install-scripts.sha256"
+# The app's updater swaps the bundle (running no install script) only when this stamp equals the
+# one the Mac's release installed: it records everything the package puts outside the bundle.
+# Each line is tab-separated, sorted:
+#   script <name> <sha256>                       each install script
+#   entry <path> <mode> <uid> <gid> <content>    each payload entry outside the app, its mode and
+#                                                owner as the bill of materials records them;
+#                                                content: sha256:<hex>, link:<target> or dir
+# The stamp itself is the one entry it leaves out. The modes and owners come from the bill of
+# materials of a package built from the payload without the app (pkgbuild decides them).
+step "Stamping what the package installs outside the bundle"
+INSTALL_STAMP="$UNINSTALLER_DIR/install-stamp"
+OUTSIDE_ROOT="$BUILD_DIR/outside-root"
+OUTSIDE_PKG="$BUILD_DIR/outside.pkg"
+OUTSIDE_EXPANDED="$BUILD_DIR/outside-expanded"
+rm -rf "$OUTSIDE_ROOT" "$OUTSIDE_PKG" "$OUTSIDE_EXPANDED"
+mkdir -p "$OUTSIDE_ROOT"
+# cpio will not write through a symlink in the destination path (/var is one), so give it the real path.
+OUTSIDE_ROOT="$(cd "$OUTSIDE_ROOT" && pwd -P)"
+CPIO_ERR="$BUILD_DIR/outside-cpio.err"
+(cd "$PAYLOAD_ROOT" && find . -path ./Applications/NodeSpace.app -prune -o -print | cpio -pdm --quiet "$OUTSIDE_ROOT") 2> "$CPIO_ERR" \
+    && [ ! -s "$CPIO_ERR" ] || { cat "$CPIO_ERR" >&2; fail "could not copy the payload outside the bundle"; }
+rm -f "$CPIO_ERR"
+pkgbuild --quiet --root "$OUTSIDE_ROOT" --identifier "com.nodespace.sync.stamp" --version "$PKG_VERSION" \
+    --install-location "/" "$OUTSIDE_PKG" >/dev/null || fail "could not build the stamp's bill of materials"
+pkgutil --expand "$OUTSIDE_PKG" "$OUTSIDE_EXPANDED" || fail "could not read the stamp's bill of materials"
+ns_install_stamp "$STAGED_SCRIPTS" "$PAYLOAD_ROOT" "$OUTSIDE_EXPANDED/Bom" > "$INSTALL_STAMP" \
+    || fail "could not stamp what the package installs outside the bundle"
+chmod 644 "$INSTALL_STAMP"
+# Every path the payload puts outside the bundle is in the stamp (a short bill of materials would
+# leave a change out of it).
+STAMPED="$(awk -F'\t' '$1 == "entry" { print $2 }' "$INSTALL_STAMP" | LC_ALL=C sort)"
+EXPECTED="$(cd "$PAYLOAD_ROOT" && find . \( -path ./Applications/NodeSpace.app -o -name '._*' \) -prune -o -print \
+    | sed 's|^\./||' | grep -v -e '^\.$' -e '^Library/Application Support/NodeSpace/install-stamp$' | LC_ALL=C sort)"
+[ "$STAMPED" = "$EXPECTED" ] || fail "the stamp does not list every payload entry outside the bundle"
+rm -rf "$OUTSIDE_ROOT" "$OUTSIDE_PKG" "$OUTSIDE_EXPANDED"
 
 # ── Sign EVERY executable, wherever it lands, and assert none is left unsigned ─────────────
 if [ "$DRY_RUN" = 1 ]; then

@@ -83,12 +83,54 @@ describe.skipIf(!can)('--dry-run', () => {
     expect(plutil(join(p, 'Applications/NodeSpace.app/Contents/Info.plist'), 'NodeSpaceProduct')).toBe('sync');
   });
 
-  test('the payload stamps the SHA-256 of the install scripts it carries, as shasum writes it', () => {
-    const stamp = read(join(component, 'Payload/Library/Application Support/NodeSpace/install-scripts.sha256'));
+  test('the payload stamps everything the package puts outside the bundle: the scripts, and each entry with its mode, owner and content', () => {
+    const p = join(component, 'Payload');
+    const stamp = read(join(p, 'Library/Application Support/NodeSpace/install-stamp'));
+    const lines = stamp.trimEnd().split('\n');
+    expect([...lines].sort()).toEqual(lines);
     const scripts = join(component, 'Scripts');
-    const want = Bun.spawnSync(['/usr/bin/shasum', '-a', '256', 'postinstall', 'preinstall'], { cwd: scripts }).stdout.toString();
-    expect(want).toMatch(/^[0-9a-f]{64}  postinstall\n[0-9a-f]{64}  preinstall\n$/);
-    expect(stamp).toBe(want);
+    const sha = (f: string) => Bun.spawnSync(['/usr/bin/shasum', '-a', '256', f]).stdout.toString().split(' ')[0];
+    expect(lines.filter((l) => l.startsWith('script\t'))).toEqual(
+      ['postinstall', 'preinstall'].map((n) => `script\t${n}\t${sha(join(scripts, n))}`),
+    );
+    // Every entry of the package's own bill of materials outside the app, and nothing else.
+    const bom = Bun.spawnSync(['/usr/bin/lsbom', '-p', 'fmugl', join(component, 'Bom')]).stdout.toString();
+    const want = bom
+      .split('\n')
+      .filter(Boolean)
+      .map((l) => l.split('\t'))
+      .map(([f, m, u, g, link]) => [f.replace(/^\.\//, ''), m, u, g, link] as const)
+      .filter(([f]) => !/(^|\/)\._/.test(f))
+      .filter(([f]) => f !== '.' && f !== 'Applications/NodeSpace.app' && !f.startsWith('Applications/NodeSpace.app/') && f !== 'Library/Application Support/NodeSpace/install-stamp')
+      .map(([f, m, u, g, link]) => {
+        const content = m.startsWith('4') ? 'dir' : m.startsWith('12') ? `link:${link}` : `sha256:${sha(join(p, f))}`;
+        return `entry\t${f}\t${m}\t${u}\t${g}\t${content}`;
+      })
+      .sort();
+    expect(lines.filter((l) => l.startsWith('entry\t'))).toEqual(want);
+    for (const f of ['usr/local/bin/nodespaced', 'usr/local/bin/nodespace', 'Library/LaunchAgents/app.nodespace.daemon.plist', 'Library/Application Support/NodeSpace/uninstall-sync.sh', 'Library/Application Support/NodeSpace']) {
+      expect(lines.some((l) => l.startsWith(`entry\t${f}\t`))).toBe(true);
+    }
+    expect(lines.find((l) => l.startsWith('entry\tusr/local/bin/nodespaced\t'))).toBe(
+      `entry\tusr/local/bin/nodespaced\t100755\t0\t0\tsha256:${sha(join(REPO, 'scripts/pkg-resources/nodespaced-launcher'))}`,
+    );
+    expect(lines.find((l) => l.startsWith('entry\tusr/local/bin/nodespace\t'))).toBe(
+      'entry\tusr/local/bin/nodespace\t120755\t0\t0\tlink:../../../Applications/NodeSpace.app/Contents/MacOS/nodespace',
+    );
+    // The working copies the stamp was made from are gone.
+    expect(readdirSync(join(d.root, 'b')).filter((f) => f.startsWith('outside'))).toEqual([]);
+  });
+
+  test('a release with another configuration has another stamp: only the rendered plist differs', () => {
+    const other = build(['--dry-run'], { SYNC_HOST: 'sync.example.org' });
+    expect(other.r.status).toBe(0);
+    const x = join(tmp('exp2-'), 'x');
+    Bun.spawnSync(['/usr/sbin/pkgutil', '--expand-full', other.pkg, x]);
+    const stampOf = (c: string) => read(join(c, 'Payload/Library/Application Support/NodeSpace/install-stamp')).trimEnd().split('\n');
+    const a = stampOf(component);
+    const b = stampOf(join(x, 'NodeSpace-Sync-component.pkg'));
+    const changed = a.filter((l) => !b.includes(l)).map((l) => l.split('\t')[1]);
+    expect(changed).toEqual(['Library/LaunchAgents/app.nodespace.daemon.plist']);
   });
 
   test('the package installs the launcher and the uninstaller root-owned and writable by root only', () => {
@@ -364,5 +406,60 @@ describe.skipIf(!can)('the embedding model', () => {
     expect(b.r.status).not.toBe(0);
     expect(b.r.err).toContain('too small to be the embedding model');
     expect(b.pkgs).toEqual([]);
+  });
+});
+
+// ns_install_stamp on a small payload: what changes the stamp, and what it refuses.
+describe.skipIf(!onMac)('the install stamp', () => {
+  function stampOf(edit?: (root: string) => void, editAfterBom?: (root: string) => void) {
+    const dir = tmp('stamp-');
+    const root = join(dir, 'root');
+    const scripts = join(dir, 'Scripts');
+    plainFile(join(scripts, 'postinstall'), '#!/bin/bash\nexit 0\n');
+    plainFile(join(root, 'usr/local/bin/nodespaced'), '#!/bin/bash\necho launcher\n');
+    chmodSync(join(root, 'usr/local/bin/nodespaced'), 0o755);
+    plainFile(join(root, 'Library/LaunchAgents/app.nodespace.daemon.plist'), '<plist/>\n');
+    plainFile(join(root, 'Applications/NodeSpace.app/Contents/Info.plist'), '<plist/>\n');
+    Bun.spawnSync(['/bin/ln', '-s', '../../../Applications/NodeSpace.app/Contents/MacOS/nodespace', join(root, 'usr/local/bin/nodespace')]);
+    edit?.(root);
+    const pkg = join(dir, 'p.pkg');
+    expect(Bun.spawnSync(['/usr/bin/pkgbuild', '--quiet', '--root', root, '--identifier', 't.stamp', '--version', '1', '--install-location', '/', pkg]).exitCode).toBe(0);
+    expect(Bun.spawnSync(['/usr/sbin/pkgutil', '--expand', pkg, join(dir, 'x')]).exitCode).toBe(0);
+    editAfterBom?.(root);
+    const r = Bun.spawnSync(['/bin/bash', '-c', `source "${join(SCRIPTS, 'pkg-lib.sh')}" && ns_install_stamp "$1" "$2" "$3"`, '_', scripts, root, join(dir, 'x/Bom')]);
+    return { ok: r.exitCode === 0, out: r.stdout.toString(), err: r.stderr.toString() };
+  }
+
+  test('a changed launcher, a changed mode, a new file or a changed link target each change it; the bundle does not', () => {
+    const base = stampOf();
+    expect(base.ok).toBe(true);
+    expect(base.out).toContain('entry\tusr/local/bin/nodespaced\t100755\t0\t0\tsha256:');
+    expect(base.out.split('\n').filter((l) => l.split('\t')[1]?.startsWith('Applications/NodeSpace.app'))).toEqual([]);
+    expect(stampOf().out).toBe(base.out);
+    const changes = [
+      (r: string) => plainFile(join(r, 'usr/local/bin/nodespaced'), '#!/bin/bash\necho fixed launcher\n', 0o755),
+      (r: string) => chmodSync(join(r, 'usr/local/bin/nodespaced'), 0o775),
+      (r: string) => plainFile(join(r, 'Library/Application Support/NodeSpace/uninstall-sync.sh'), 'x\n'),
+      (r: string) => {
+        Bun.spawnSync(['/bin/rm', join(r, 'usr/local/bin/nodespace')]);
+        Bun.spawnSync(['/bin/ln', '-s', '../../../Applications/NodeSpace.app/Contents/MacOS/other', join(r, 'usr/local/bin/nodespace')]);
+      },
+    ];
+    for (const change of changes) {
+      const s = stampOf(change);
+      expect(s.ok).toBe(true);
+      expect(s.out).not.toBe(base.out);
+    }
+    const bundleOnly = stampOf((r) => plainFile(join(r, 'Applications/NodeSpace.app/Contents/Other'), 'y\n'));
+    expect(bundleOnly.out).toBe(base.out);
+  });
+
+  test('a payload that no longer matches its bill of materials is refused', () => {
+    const swapped = stampOf(undefined, (r) => {
+      Bun.spawnSync(['/bin/rm', join(r, 'usr/local/bin/nodespace')]);
+      plainFile(join(r, 'usr/local/bin/nodespace'), 'not a link\n');
+    });
+    expect(swapped.ok).toBe(false);
+    expect(swapped.err).toContain('usr/local/bin/nodespace');
   });
 });

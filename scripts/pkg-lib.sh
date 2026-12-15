@@ -270,6 +270,46 @@ ns_assert_arm64_only() {
     [ "$bad" = 0 ]
 }
 
+# Prints the install stamp (see build-sync-pkg.sh): the install scripts in <scripts>, then each
+# entry of the bill of materials <bom> outside Applications/NodeSpace.app with its mode, owner and
+# content read from the payload <root> (extended-attribute records left out). Sorted,
+# tab-separated, LC_ALL=C. Fails on an entry the
+# payload does not hold as the bill of materials says.
+ns_install_stamp() {
+    local scripts="$1" root="$2" bom="$3" name path mode uid gid link content sha listing
+    listing="$(/usr/bin/lsbom -p fmugl "$bom")" || { echo "error: cannot read $bom" >&2; return 1; }
+    {
+        for name in $(cd "$scripts" && LC_ALL=C ls); do
+            [ -f "$scripts/$name" ] || continue
+            sha="$(/usr/bin/shasum -a 256 "$scripts/$name" | awk '{print $1}')" || return 1
+            printf 'script\t%s\t%s\n' "$name" "$sha"
+        done
+        while IFS=$'\t' read -r path mode uid gid link; do
+            [ -n "$path" ] || continue
+            path="${path#./}"
+            case "$path" in
+                .|Applications/NodeSpace.app|Applications/NodeSpace.app/*) continue ;;
+                "Library/Application Support/NodeSpace/install-stamp") continue ;;
+                # pkgbuild's AppleDouble record of a file's extended attributes (a build machine's
+                # own, such as com.apple.provenance), not a file the payload puts anywhere.
+                ._*|*/._*) continue ;;
+            esac
+            case "$mode" in
+                4*) [ -d "$root/$path" ] && [ ! -L "$root/$path" ] || { echo "error: $path is not a directory in the payload" >&2; return 1; }
+                    content="dir" ;;
+                12*) [ -L "$root/$path" ] && [ "$(readlink "$root/$path")" = "$link" ] || { echo "error: $path is not the link the bill of materials records" >&2; return 1; }
+                    content="link:$link" ;;
+                10*) [ -f "$root/$path" ] && [ ! -L "$root/$path" ] || { echo "error: $path is not a file in the payload" >&2; return 1; }
+                    sha="$(/usr/bin/shasum -a 256 "$root/$path" | awk '{print $1}')" || return 1
+                    content="sha256:$sha" ;;
+                *) echo "error: $path has a type the stamp does not record ($mode)" >&2; return 1 ;;
+            esac
+            printf 'entry\t%s\t%s\t%s\t%s\t%s\n' "$path" "$mode" "$uid" "$gid" "$content"
+        done <<< "$listing"
+    } | LC_ALL=C sort
+    [ "${PIPESTATUS[0]}" = 0 ]
+}
+
 # What /usr/local/bin holds: relative symlinks into the app bundle, never copies, so the bundle is
 # the one place the installed code lives and replacing the bundle replaces all of it (an update
 # swaps the bundle; nothing outside it needs administrator rights). The links are:

@@ -294,7 +294,7 @@ describe.skipIf(!onMac)('uninstall-sync.sh', () => {
     const t = setup({ root: true, links: true });
     const self = join(t.root, 'Library/Application Support/NodeSpace/uninstall-sync.sh');
     plainFile(self, read(SCRIPT), 0o755);
-    plainFile(join(t.root, 'Library/Application Support/NodeSpace/install-scripts.sha256'), 'stamp\n');
+    plainFile(join(t.root, 'Library/Application Support/NodeSpace/install-stamp'), 'stamp\n');
     const bin = shims({
       id: `case "$*" in "-u") echo 0;; "-un") echo me;; *) echo 501;; esac`,
       stat: 'echo me',

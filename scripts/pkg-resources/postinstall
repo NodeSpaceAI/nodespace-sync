@@ -10,9 +10,11 @@
 #                                    (relative symlinks into the bundle)
 #   Library/LaunchAgents/app.nodespace.daemon.plist
 #   Library/Application Support/NodeSpace/uninstall-sync.sh
-#   Library/Application Support/NodeSpace/install-scripts.sha256
-#                                    (the SHA-256 of this script and preinstall: the app's updater
-#                                     installs a release whose scripts differ with the installer)
+#   Library/Application Support/NodeSpace/install-stamp
+#                                    (what the package puts outside the bundle: this script and
+#                                     preinstall, and every payload entry outside the app with its
+#                                     mode, owner and content; the app's updater installs a release
+#                                     whose stamp differs from this Mac's with the installer)
 #
 # Steps:
 #   Q1  check /Applications/NodeSpace.app declares NodeSpaceProduct = sync; report and stop
@@ -94,28 +96,36 @@ fi
 # ---------------------------------------------------------------------------
 # The installing user. When the app's updater runs this installer behind the administrator
 # prompt, everything runs as root, so it names the person who asked for the update in a file
-# it writes as root just before (and removes after): only a regular, root-owned file that
-# nobody else can change, holding a uid other than root's, counts. Otherwise Installer's $USER,
-# and failing that (or when it is root) the console owner. Root is never the installing user.
+# it writes as root just before: only a regular, root-owned file with one link that nobody else
+# can change, written in the last 30 minutes, holding a uid other than root's, counts. The file
+# is removed here once read, whatever it held, so it never names the person for a later install.
+# Otherwise Installer's $USER, and failing that (or when it is root) the console owner. Root is
+# never the installing user.
 # ---------------------------------------------------------------------------
 REQUESTER_FILE="${VOL}/Library/Application Support/NodeSpace/update-requester"
 REQUESTER_UID=""
 if [[ -e "${REQUESTER_FILE}" || -L "${REQUESTER_FILE}" ]]; then
     REQUESTER_META=""
     [[ -f "${REQUESTER_FILE}" && ! -L "${REQUESTER_FILE}" ]] \
-        && REQUESTER_META="$("${STAT}" -f '%u %Lp' "${REQUESTER_FILE}" 2>/dev/null || true)"
-    REQUESTER_OWNER="${REQUESTER_META%% *}"
-    REQUESTER_MODE="${REQUESTER_META##* }"
-    if [[ "${REQUESTER_OWNER}" == "${ROOT_UID}" && "${REQUESTER_MODE}" =~ ^[0-7]+$ ]] \
-        && (( (8#${REQUESTER_MODE} & 8#022) == 0 )); then
+        && REQUESTER_META="$("${STAT}" -f '%u %Lp %l %m' "${REQUESTER_FILE}" 2>/dev/null || true)"
+    read -r REQUESTER_OWNER REQUESTER_MODE REQUESTER_LINKS REQUESTER_MTIME <<< "${REQUESTER_META}"
+    REQUESTER_AGE=-1
+    [[ "${REQUESTER_MTIME:-}" =~ ^[0-9]+$ ]] && REQUESTER_AGE=$(( $(date +%s) - REQUESTER_MTIME ))
+    if [[ "${REQUESTER_OWNER:-}" == "${ROOT_UID}" && "${REQUESTER_MODE:-}" =~ ^[0-7]+$ ]] \
+        && (( (8#${REQUESTER_MODE} & 8#022) == 0 )) \
+        && [[ "${REQUESTER_LINKS:-}" == "1" ]] \
+        && (( REQUESTER_AGE >= 0 && REQUESTER_AGE <= 1800 )); then
         REQUESTER_LINE="$(head -n 1 "${REQUESTER_FILE}" 2>/dev/null || true)"
         if [[ "${REQUESTER_LINE}" =~ ^[0-9]+$ && "${REQUESTER_LINE}" != "0" ]]; then
             REQUESTER_UID="${REQUESTER_LINE}"
         fi
     fi
     if [[ -z "${REQUESTER_UID}" ]]; then
-        echo "NodeSpace Sync: ignored ${REQUESTER_FILE}: it is not a root-owned file naming a person." >&2
+        echo "NodeSpace Sync: ignored ${REQUESTER_FILE}: it is not a recent root-owned file naming a person." >&2
     fi
+    # Read once: it names the person for this install only. The directory is root's alone.
+    rm -f "${REQUESTER_FILE}" \
+        || echo "NodeSpace Sync: could not remove ${REQUESTER_FILE}." >&2
 fi
 INSTALLING_USER=""
 if [[ -n "${REQUESTER_UID}" ]]; then

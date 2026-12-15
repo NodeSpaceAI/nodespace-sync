@@ -1,7 +1,7 @@
 // The post-install steps Q1 to Q5 (ADR-084 section 3.2) in scripts/pkg-resources/postinstall,
 // run against a fixture volume with launchctl shimmed (the real launchctl is never called).
 import { afterAll, describe, expect, setDefaultTimeout, test } from 'bun:test';
-import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, rmSync, symlinkSync } from 'fs';
+import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, rmSync, symlinkSync, utimesSync } from 'fs';
 import { join } from 'path';
 import { RES, cleanupAll, fakeMachO, onMac, plainFile, read, runFile, shims, tmp, writeInfoPlist } from './pkg-test-helpers';
 
@@ -18,7 +18,7 @@ interface Opts {
   daemon?: 'launcher' | 'symlink' | 'missing'; // what /usr/local/bin/nodespaced is
   noUser?: boolean;            // no console user to register for (a headless install)
   rootUid?: string;            // the owner that counts as root (default: the test's own uid, which owns every fixture file)
-  requester?: { text: string; mode?: number; link?: boolean }; // the update-requester file the updater's privileged step writes
+  requester?: { text: string; mode?: number; link?: boolean; ageSecs?: number; hardLink?: boolean }; // the update-requester file the updater's privileged step writes
 }
 
 const LAUNCHER = join(RES, 'nodespaced-launcher');
@@ -59,6 +59,11 @@ function setup(o: Opts = {}) {
       symlinkSync(join(volume, 'elsewhere'), file);
     } else {
       plainFile(file, o.requester.text, o.requester.mode ?? 0o644);
+      if (o.requester.hardLink) linkSync(file, join(volume, 'second-link'));
+      if (o.requester.ageSecs) {
+        const when = new Date(Date.now() - o.requester.ageSecs * 1000);
+        utimesSync(file, when, when);
+      }
     }
   }
   const log = join(volume, 'calls.log');
@@ -123,6 +128,11 @@ describe.skipIf(!onMac)('postinstall', () => {
     expect(r.err).not.toContain('update-requester');
     expect(t.calls()).toContain('launchctl bootstrap gui/777 /Library/LaunchAgents/app.nodespace.daemon.plist');
     expect(t.chowned()[1]).toMatch(/^777:/);
+    // Read once: a later install (an administrator's double-click) is not handed to 777.
+    expect(existsSync(join(t.volume, 'Library/Application Support/NodeSpace/update-requester'))).toBe(false);
+    const again = t.run();
+    expect(again.status).toBe(0);
+    expect(t.calls().filter((c) => c.startsWith('launchctl bootstrap')).pop()).toBe('launchctl bootstrap gui/501 /Library/LaunchAgents/app.nodespace.daemon.plist');
   });
 
   test('a requester file anyone else could have written, a link, or one naming root or no uid is ignored', () => {
@@ -133,11 +143,16 @@ describe.skipIf(!onMac)('postinstall', () => {
       { text: '0\n' },
       { text: 'root\n' },
       { text: '777; rm -rf /\n' },
+      { text: '777\n', ageSecs: 3600 },
+      { text: '777\n', hardLink: true },
     ]) {
       const t = setup({ requester });
       const r = t.run();
       expect(r.status).toBe(0);
       expect(r.err).toContain('ignored');
+      // Removed whatever it held (a link is removed, not what it points to).
+      expect(existsSync(join(t.volume, 'Library/Application Support/NodeSpace/update-requester'))).toBe(false);
+      if (requester.link) expect(existsSync(join(t.volume, 'elsewhere'))).toBe(true);
       expect(t.calls()).toContain('launchctl bootstrap gui/501 /Library/LaunchAgents/app.nodespace.daemon.plist');
       expect(t.calls().join('\n')).not.toContain('777');
     }
