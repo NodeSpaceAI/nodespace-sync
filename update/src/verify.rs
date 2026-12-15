@@ -482,9 +482,11 @@ pub(crate) mod tests {
                     "plist v1",
                 )
                 .unwrap();
+                // The daemon's launcher (the same file in every release) and the CLI's link.
+                std::fs::write(root.join("usr/local/bin/nodespaced"), "launcher v1").unwrap();
                 symlink(
-                    "../../../Applications/NodeSpace.app/Contents/MacOS/nodespaced",
-                    root.join("usr/local/bin/nodespaced"),
+                    "../../../Applications/NodeSpace.app/Contents/MacOS/nodespace",
+                    root.join("usr/local/bin/nodespace"),
                 )
                 .unwrap();
             }
@@ -496,7 +498,7 @@ pub(crate) mod tests {
             let bin = self.dir.path().join("bin");
             std::fs::create_dir_all(&bin).unwrap();
             // The template payload --expand-full copies: a component with the app, the plist
-            // and the daemon link, like the real package.
+            // the launcher and the CLI link, like the real package.
             let template = self
                 .dir
                 .path()
@@ -512,9 +514,11 @@ pub(crate) mod tests {
                     "plist v1",
                 )
                 .unwrap();
+                // The daemon's launcher (the same file in every release) and the CLI's link.
+                std::fs::write(template.join("usr/local/bin/nodespaced"), "launcher v1").unwrap();
                 symlink(
-                    "../../../Applications/NodeSpace.app/Contents/MacOS/nodespaced",
-                    template.join("usr/local/bin/nodespaced"),
+                    "../../../Applications/NodeSpace.app/Contents/MacOS/nodespace",
+                    template.join("usr/local/bin/nodespace"),
                 )
                 .unwrap();
                 if let Some((rel, text)) = &self.extra_payload {
@@ -722,11 +726,18 @@ pub(crate) mod tests {
     fn a_changed_link_or_another_app_outside_the_bundle_takes_the_installer() {
         let w = World::new();
         let root = w.root();
-        std::fs::remove_file(root.join("usr/local/bin/nodespaced")).unwrap();
-        std::fs::write(root.join("usr/local/bin/nodespaced"), "a copy, not a link").unwrap();
+        // A launcher of another release, and a CLI that is a copy instead of the link.
+        std::fs::write(root.join("usr/local/bin/nodespaced"), "launcher v0").unwrap();
+        std::fs::remove_file(root.join("usr/local/bin/nodespace")).unwrap();
+        std::fs::write(root.join("usr/local/bin/nodespace"), "a copy, not a link").unwrap();
+        let mut outside = w.check(false).unwrap().outside;
+        outside.sort();
         assert_eq!(
-            w.check(false).unwrap().outside,
-            vec!["usr/local/bin/nodespaced".to_string()]
+            outside,
+            vec![
+                "usr/local/bin/nodespace".to_string(),
+                "usr/local/bin/nodespaced".to_string()
+            ]
         );
         let mut w = World::new();
         w.extra_payload = Some(("Applications/Other.app/x".into(), "x".into()));

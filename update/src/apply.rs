@@ -8,8 +8,8 @@
 //! that it runs and answers on its socket, and relaunches the app. If any step after the daemon
 //! stopped fails, it puts the old `Contents` back, starts the daemon and relaunches the old app.
 //! Renaming within one volume is atomic, so the bundle is always one whole version or the other.
-//! The daemon runs from inside the bundle (`/usr/local/bin/nodespaced` is a symlink into it), so
-//! the swap replaces it too.
+//! The daemon runs from inside the bundle (`/usr/local/bin/nodespaced` is a root-owned launcher
+//! that starts the bundle's daemon for the bundle's owner), so the swap replaces it too.
 //!
 //! **Installer** (the fallback): when the swap is not allowed (the app is not the person's, or
 //! is a symlink, or is on another volume than the update's directory) or the release changes
