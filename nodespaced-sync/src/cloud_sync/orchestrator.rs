@@ -27,7 +27,8 @@ use nodespace_sync::migration::push::{
 use nodespace_sync::pull::membership::TerminalState;
 use nodespace_sync::pull::realtime::RealtimeConfig;
 use nodespace_sync::push::postgrest::{
-    CheckViolation, FkViolation, ParentNotInCloud, PostgrestConfig, PostgrestWriter, WriteOutcome,
+    BuiltInWithheld, CheckViolation, FkViolation, ParentNotInCloud, PostgrestConfig,
+    PostgrestWriter, WriteOutcome,
 };
 use nodespace_sync::push::supabase::{
     deliver_typed_edge, deliver_typed_removal, settle_structure_outcome, LocalParent, PushNode,
@@ -3462,6 +3463,14 @@ impl PushSweepContext {
                             if let Some(pair) = by_id.get_key_value(&id) {
                                 waiting_for_parent.push(pair);
                             }
+                        }
+                        // Held back after the filter above chose it (a pulled row parked,
+                        // a seeded root held, while this pass waited on the cloud): the
+                        // writer's built-in gate kept it on the device. An answer, not a
+                        // fault, so no retry is asked; the next sweep's filter leaves it out,
+                        // and the pull that releases the hold settles it.
+                        Err(e) if e.downcast_ref::<BuiltInWithheld>().is_some() => {
+                            debug!(node = %id, "unsynced push sweep: withheld as a built-in item at its write");
                         }
                         Err(e) if is_permanent_push_rejection(&e) => {
                             warn!(node = %id, error = %e, "unsynced push sweep: permanent rejection — poisoned for this session");
@@ -7070,6 +7079,81 @@ mod tests {
         assert!(!ctx.poisoned.lock().await.contains_key(&id));
         ctx.push_unsynced_once("jwt", &cancel).await.unwrap();
         assert_eq!(node_posts(&seen, &id), 2, "the note is retried");
+    }
+
+    /// The writer of `ctx` with the gate production gives it, sharing the held roots.
+    async fn with_production_gate(
+        ctx: &mut PushSweepContext,
+        ns: &Arc<NodeService>,
+        state: &Arc<Mutex<SyncStateManager>>,
+    ) {
+        let unconfirmed = state.lock().await.unconfirmed_roots_handle();
+        ctx.writer = ctx.writer.clone().with_built_in_gate(
+            nodespace_sync::built_in_policy::BuiltInGate::new(ns.clone())
+                .with_unconfirmed_roots(unconfirmed),
+        );
+    }
+
+    /// A node held back after the sweep chose it and before its write (here: while the
+    /// sweep asks the workspace whether it already holds the node's content; a pulled row
+    /// parked meanwhile does this) is refused by the writer as a built-in item. That is
+    /// the gate's answer, not a fault: nothing is sent and the pass asks no retry.
+    #[tokio::test]
+    async fn a_node_held_back_between_the_filter_and_its_write_does_not_ask_for_a_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, id) = local_node_with_edits(dir.path(), &["edited since the last sync"]).await;
+        // The script runs before the context exists: it is given the held set once there is one.
+        type HeldSet = Arc<std::sync::Mutex<HashSet<String>>>;
+        let held: Arc<std::sync::OnceLock<HeldSet>> = Arc::new(std::sync::OnceLock::new());
+        let script: Arc<CloudScript> = {
+            let held = held.clone();
+            let id = id.clone();
+            Arc::new(move |method, path| {
+                if method == "GET" && path.contains(&id) {
+                    // The hold lands while the sweep waits for this answer.
+                    if let Some(set) = held.get() {
+                        set.lock().unwrap().insert(id.clone());
+                    }
+                }
+                match method {
+                    "POST" => (201, String::new()),
+                    _ => (200, "[]".to_string()),
+                }
+            })
+        };
+        let (base, seen) = spawn_scripted_cloud(script).await;
+        let (mut ctx, state) = scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        with_production_gate(&mut ctx, &ns, &state).await;
+        assert!(held
+            .set(state.lock().await.unconfirmed_roots_handle())
+            .is_ok());
+        {
+            // Synced before the last edit, so the sweep probes it before writing.
+            let v = ns.get_node(&id).await.unwrap().unwrap().version.max(0) as u64;
+            let mut st = state.lock().await;
+            st.mark_synced(&id, v - 1);
+            st.confirm_local(&id, v - 1);
+        }
+
+        let retry = ctx
+            .push_unsynced_once("jwt", &CancellationToken::new())
+            .await
+            .unwrap();
+
+        let requests = seen.lock().unwrap().clone();
+        assert!(
+            requests
+                .iter()
+                .any(|(m, p, _)| m == "GET" && p.contains(&id)),
+            "the sweep probed the node first: {requests:?}"
+        );
+        assert!(
+            requests
+                .iter()
+                .all(|(m, _, b)| m == "GET" || !b.contains(&id)),
+            "no write of the held node is sent: {requests:?}"
+        );
+        assert!(!retry, "a node withheld at its write asks for no retry");
     }
 
     fn envelope(event: DomainEvent, source: Option<&str>) -> EventEnvelope {
