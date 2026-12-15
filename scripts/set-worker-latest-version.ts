@@ -7,19 +7,26 @@
  *
  *   bun scripts/set-worker-latest-version.ts verify-release --repo <owner/name> --version <x.y.z> --sha256 <hex>
  *       The release v<version> of the public releases repository is published (not a draft, not a
- *       prerelease, not a test build), its NodeSpace-Sync.pkg.sha256 names <hex>, and the
- *       NodeSpace-Sync.pkg anyone downloads hashes to <hex>. Read-only, no token.
+ *       prerelease, not a test build), it is the repository's latest release (the one the download
+ *       link serves), its NodeSpace-Sync.pkg.sha256 names <hex>, and the NodeSpace-Sync.pkg anyone
+ *       downloads hashes to <hex>. Read-only, no token.
  *
  *   bun scripts/set-worker-latest-version.ts check --account-id <id> --script <name>
- *       The token can read the Worker's settings and the Worker has both variables as plain text.
- *       Read-only; the release workflow runs it before the build so a bad token fails early.
+ *       The token can read the Worker, it is the Sync Worker, and one version serves all its
+ *       traffic and is its latest version. Read-only; the release workflow runs it before the build
+ *       so a bad token fails early.
  *
  *   bun scripts/set-worker-latest-version.ts set --account-id <id> --script <name> --origin <https://host>
  *                                                --version <x.y.z> --sha256 <hex> [--execute]
  *       Dry run by default: prints what the Worker answers now and what would change. With
- *       --execute it changes only those two variables (every other binding is inherited from the
- *       running version, the code is not uploaded), then waits until <origin>/sync/latest-version
- *       answers the version and the page shows the checksum.
+ *       --execute it changes only those two variables, adding them when the Worker has none yet
+ *       (the code is not uploaded; every other binding is inherited). The settings change replaces
+ *       the whole binding list and inherits from the latest uploaded version, so it is refused
+ *       unless one version serves 100% of the traffic and that version is the latest; afterwards
+ *       the bindings are read again and must be the same names and types as before, the Worker
+ *       must serve the new version alone, /healthz must answer, and <origin>/sync/latest-version
+ *       must answer the version with the checksum on the page. Any failure after the change prints
+ *       the version that served before and the command that rolls back to it.
  *       Idempotent: a Worker already on the version with that checksum is left alone. Never
  *       backwards: a Worker on a newer version is left alone.
  *
@@ -101,31 +108,92 @@ export interface Binding {
 }
 
 /**
- * The binding list for the settings change: the two variables as plain text, every other binding
- * inherited unchanged from the running version (secrets cannot be read back, and nothing else is
- * meant to change). Refuses a Worker that does not have both variables as plain text: that is not
- * the Sync Worker, or its configuration changed shape, and guessing would be wrong.
+ * What makes a Worker the Sync Worker, whatever else it holds: its Supabase project and public
+ * origin variables and its sign-in code store (the cloud repository's wrangler.toml and the dev
+ * template both declare them).
+ */
+export const SYNC_WORKER_SIGNATURE: [string, string][] = [
+  ['SUPABASE_URL', 'plain_text'],
+  ['PUBLIC_ORIGIN', 'plain_text'],
+  ['PENDING_CODES', 'kv_namespace'],
+];
+
+/** A binding's identity for the before/after comparison: its name and type, never its value. */
+export function bindingShape(bindings: Binding[]): string[] {
+  return bindings.map((b) => `${b.name}:${b.type}`).sort();
+}
+
+/**
+ * The binding list for the settings change, which replaces the whole list: the two variables as
+ * plain text, every other binding inherited unchanged (secrets cannot be read back, and nothing
+ * else is meant to change). The two variables are added when the Worker has neither (its
+ * wrangler.toml does not declare them and a deploy keeps what this script set). Refuses a Worker
+ * without the Sync Worker's signature, and one where either variable is not plain text: guessing
+ * would be wrong.
  */
 export function planBindings(current: Binding[], version: string, sha256: string): Binding[] {
   if (!VERSION_RE.test(version)) throw new Error(`the version is not x.y.z: ${version}`);
   if (!SHA256_RE.test(sha256)) throw new Error('the checksum is not 64 lowercase hex digits');
-  for (const name of [VERSION_VAR, SHA256_VAR]) {
-    const b = current.filter((x) => x.name === name);
-    if (b.length !== 1 || b[0].type !== 'plain_text') {
-      throw new Error(`the Worker has no plain-text variable ${name}; is this the Sync Worker?`);
-    }
-  }
   const names = new Set<string>();
-  const out: Binding[] = [];
   for (const b of current) {
     if (typeof b.name !== 'string' || !b.name) throw new Error('the Worker has a binding without a name');
     if (names.has(b.name)) throw new Error(`the Worker has two bindings named ${b.name}`);
     names.add(b.name);
-    if (b.name === VERSION_VAR) out.push({ type: 'plain_text', name: VERSION_VAR, text: version });
-    else if (b.name === SHA256_VAR) out.push({ type: 'plain_text', name: SHA256_VAR, text: sha256 });
-    else out.push({ type: 'inherit', name: b.name });
   }
+  const missing = SYNC_WORKER_SIGNATURE.filter(([n, t]) => !current.some((b) => b.name === n && b.type === t));
+  if (missing.length) {
+    throw new Error(`the Worker has no ${missing.map(([n, t]) => `${t} ${n}`).join(', ')}; is this the Sync Worker?`);
+  }
+  for (const name of [VERSION_VAR, SHA256_VAR]) {
+    const b = current.find((x) => x.name === name);
+    if (b && b.type !== 'plain_text') throw new Error(`the Worker's ${name} is a ${b.type}, not a plain-text variable`);
+  }
+  const out: Binding[] = current.map((b) => {
+    if (b.name === VERSION_VAR) return { type: 'plain_text', name: VERSION_VAR, text: version };
+    if (b.name === SHA256_VAR) return { type: 'plain_text', name: SHA256_VAR, text: sha256 };
+    return { type: 'inherit', name: b.name };
+  });
+  if (!names.has(VERSION_VAR)) out.push({ type: 'plain_text', name: VERSION_VAR, text: version });
+  if (!names.has(SHA256_VAR)) out.push({ type: 'plain_text', name: SHA256_VAR, text: sha256 });
   return out;
+}
+
+/** The names and types the Worker must have after the change: those before, plus the two variables. */
+export function expectedShapeAfter(before: Binding[]): string[] {
+  const add = [VERSION_VAR, SHA256_VAR].filter((n) => !before.some((b) => b.name === n)).map((name) => ({ name, type: 'plain_text' }));
+  return bindingShape([...before, ...add]);
+}
+
+/** The deployment serving traffic (the first in Cloudflare's list) and the latest uploaded version. */
+export interface Serving {
+  deploymentId: string;
+  versions: { version_id: string; percentage: number }[];
+  latestVersionId: string;
+}
+
+/**
+ * The settings change inherits from the latest uploaded version, so it is made only when that is
+ * exactly what serves: one version at 100% (no gradual deployment) that is the latest (no rollback
+ * in effect, no uploaded version waiting to be deployed). Returns the serving version id.
+ */
+export function servingVersion(s: Serving, script: string): string {
+  if (s.versions.length !== 1 || s.versions[0].percentage !== 100) {
+    throw new Error(`the Worker ${script} is split across versions (${s.versions.map((v) => `${v.version_id} at ${v.percentage}%`).join(', ')}); finish or undo that deployment first`);
+  }
+  const live = s.versions[0].version_id;
+  if (live !== s.latestVersionId) {
+    throw new Error(`the Worker ${script} serves version ${live} but its latest uploaded version is ${s.latestVersionId} (a rollback, or an upload not deployed); a settings change would build on ${s.latestVersionId}, so deploy the version you want first`);
+  }
+  return live;
+}
+
+/** How to put back the version that served before the change. */
+export function rollbackHelp(account: string, script: string, previousVersionId: string): string {
+  return (
+    `Roll back to the version that served before: npx wrangler rollback ${previousVersionId} --name ${script} ` +
+    `(or POST ${API}/accounts/${account}/workers/scripts/${script}/deployments with ` +
+    `{"strategy":"percentage","versions":[{"version_id":"${previousVersionId}","percentage":100}]})`
+  );
 }
 
 /** What `GET repos/<repo>/releases/tags/v<version>` answered, reduced to what is checked. */
@@ -220,6 +288,26 @@ async function readBindings(io: Io, account: string, script: string): Promise<Bi
   return bindings;
 }
 
+async function cfGet(io: Io, url: string, what: string): Promise<any> {
+  const res = await io.fetch(url, { headers: { Authorization: `Bearer ${token(io)}` }, signal: AbortSignal.timeout(30_000) });
+  if (!res.ok) throw new Error(`could not read ${what}: ${await cfErrors(res)}`);
+  return ((await res.json()) as any)?.result;
+}
+
+/** The active deployment (Cloudflare lists it first) and the latest uploaded version (listed first). */
+async function readServing(io: Io, account: string, script: string): Promise<Serving> {
+  const base = `${API}/accounts/${account}/workers/scripts/${script}`;
+  const deployments = (await cfGet(io, `${base}/deployments`, `the deployments of the Worker ${script}`))?.deployments;
+  const active = Array.isArray(deployments) ? deployments[0] : undefined;
+  if (!active || typeof active.id !== 'string' || !Array.isArray(active.versions) || active.versions.length === 0) {
+    throw new Error(`the Worker ${script} has no active deployment`);
+  }
+  const items = (await cfGet(io, `${base}/versions?page=1&per_page=1`, `the versions of the Worker ${script}`))?.items;
+  const latest = Array.isArray(items) ? items[0]?.id : undefined;
+  if (typeof latest !== 'string') throw new Error(`the Worker ${script} lists no version`);
+  return { deploymentId: active.id, versions: active.versions, latestVersionId: latest };
+}
+
 async function writeBindings(io: Io, account: string, script: string, bindings: Binding[]): Promise<void> {
   const form = new FormData();
   form.append('settings', new Blob([JSON.stringify({ bindings })], { type: 'application/json' }));
@@ -261,6 +349,11 @@ export async function verifyPublished(io: Io, repo: string, version: string, sha
   if (!res.ok) throw new Error(`release v${version} of ${repo} could not be read (HTTP ${res.status})`);
   const bad = checkRelease((await res.json()) as ReleaseInfo, version);
   if (bad.length) throw new Error(`release v${version} of ${repo} is not a published real release: ${bad.join('; ')}`);
+  // The download link serves the repository's latest release; the banner must name the same one.
+  const latest = await io.fetch(`https://api.github.com/repos/${repo}/releases/latest`, { headers, signal: AbortSignal.timeout(30_000) });
+  if (!latest.ok) throw new Error(`the latest release of ${repo} could not be read (HTTP ${latest.status})`);
+  const latestTag = ((await latest.json()) as { tag_name?: unknown }).tag_name;
+  if (latestTag !== `v${version}`) throw new Error(`the latest release of ${repo} is ${String(latestTag)}, not v${version}: the download link would serve another version than the banner names`);
   const base = `https://github.com/${repo}/releases/download/v${version}`;
   const shaRes = await io.fetch(`${base}/NodeSpace-Sync.pkg.sha256`, { redirect: 'follow', signal: AbortSignal.timeout(60_000) });
   if (!shaRes.ok) throw new Error(`NodeSpace-Sync.pkg.sha256 of v${version} answered ${shaRes.status}`);
@@ -274,7 +367,8 @@ export async function verifyPublished(io: Io, repo: string, version: string, sha
 export async function checkWorker(io: Io, account: string, script: string): Promise<void> {
   // planBindings with placeholder values runs the same shape checks the real change runs.
   planBindings(await readBindings(io, account, script), '0.0.0', '0'.repeat(64));
-  io.log(`The token can read the Worker ${script}, which has ${VERSION_VAR} and ${SHA256_VAR} as plain text.`);
+  const live = servingVersion(await readServing(io, account, script), script);
+  io.log(`The token can read the Worker ${script}: it is the Sync Worker and version ${live} serves all its traffic and is its latest.`);
 }
 
 export interface SetOptions {
@@ -295,14 +389,48 @@ export async function setLatest(io: Io, o: SetOptions): Promise<SetOutcome> {
   io.log(`${o.script} (${o.origin}): ${d.reason}.`);
   if (d.action === 'leave') return 'left';
 
-  const bindings = planBindings(await readBindings(io, o.account, o.script), o.version, o.sha);
+  const before = await readBindings(io, o.account, o.script);
+  const bindings = planBindings(before, o.version, o.sha);
+  const previous = servingVersion(await readServing(io, o.account, o.script), o.script);
   const inherited = bindings.filter((b) => b.type === 'inherit').map((b) => b.name).join(', ') || 'nothing else';
+  const added = [VERSION_VAR, SHA256_VAR].filter((n) => !before.some((b) => b.name === n));
   if (!o.execute) {
-    io.log(`Dry run: would set ${VERSION_VAR}=${o.version} and ${SHA256_VAR}=${o.sha}; inherit ${inherited}. Add --execute to change it.`);
+    io.log(`Dry run: version ${previous} serves; would set ${VERSION_VAR}=${o.version} and ${SHA256_VAR}=${o.sha}${added.length ? ` (adding ${added.join(', ')})` : ''}; inherit ${inherited}. Add --execute to change it.`);
     return 'dry-run';
   }
+  io.log(`Version ${previous} serves ${o.script}. ${rollbackHelp(o.account, o.script, previous)}`);
   await writeBindings(io, o.account, o.script, bindings);
-  io.log(`Changed ${VERSION_VAR} and ${SHA256_VAR} on ${o.script} (inherited: ${inherited}); waiting for ${o.origin} to answer ${o.version}.`);
+  io.log(`Changed ${VERSION_VAR} and ${SHA256_VAR} on ${o.script}${added.length ? ` (added ${added.join(', ')})` : ''} (inherited: ${inherited}); checking the result.`);
+  try {
+    await checkAfter(io, o, before, previous);
+  } catch (e) {
+    throw new Error(`${(e as Error).message}. ${rollbackHelp(o.account, o.script, previous)}`);
+  }
+  io.log(`${o.origin}/sync/latest-version answers ${o.version} and the page shows ${o.sha}.`);
+  return 'changed';
+}
+
+/**
+ * After the change: the bindings are the same names and types as before (plus the two variables),
+ * one new version serves all the traffic, /healthz answers, and the Worker offers the version with
+ * its checksum. The two public routes use no secret and no store, so the binding comparison is what
+ * catches a binding the change lost.
+ */
+async function checkAfter(io: Io, o: SetOptions, before: Binding[], previous: string): Promise<void> {
+  const want = expectedShapeAfter(before);
+  const got = bindingShape(await readBindings(io, o.account, o.script));
+  const lost = want.filter((x) => !got.includes(x));
+  const extra = got.filter((x) => !want.includes(x));
+  if (lost.length || extra.length) {
+    throw new Error(`the Worker ${o.script}'s bindings changed: ${[...lost.map((x) => `missing ${x}`), ...extra.map((x) => `unexpected ${x}`)].join(', ')}`);
+  }
+  const serving = await readServing(io, o.account, o.script);
+  if (serving.versions.length !== 1 || serving.versions[0].percentage !== 100 || serving.versions[0].version_id === previous) {
+    throw new Error(`the change did not deploy one new version to all traffic (serving: ${serving.versions.map((v) => `${v.version_id} at ${v.percentage}%`).join(', ')})`);
+  }
+  const health = await io.fetch(`${o.origin}/healthz?nocache=${io.now()}`, { signal: AbortSignal.timeout(30_000) });
+  if (!health.ok) throw new Error(`${o.origin}/healthz answered ${health.status} after the change`);
+  io.log(`The bindings are unchanged but for the two variables; version ${serving.versions[0].version_id} serves all traffic; waiting for ${o.origin} to answer ${o.version}.`);
   const deadline = io.now() + SETTLE_MS;
   for (;;) {
     const after = await currentAnswer(io, o.origin);
@@ -312,8 +440,6 @@ export async function setLatest(io: Io, o: SetOptions): Promise<SetOutcome> {
     }
     await io.sleep(POLL_MS);
   }
-  io.log(`${o.origin}/sync/latest-version answers ${o.version} and the page shows ${o.sha}.`);
-  return 'changed';
 }
 
 // ── Command line ────────────────────────────────────────────────────────────────────────────

@@ -314,17 +314,17 @@ export function checkWorkflow(wfRaw: string, tauriMinMacos: string): Finding[] {
   const gateOk = gate >= 0 && certs >= 0 && gate < certs && !gateLine.includes('--allow-untagged') && gateLine.includes('--table-out') && /fetch-depth:\s*0/.test(wf.slice(0, gate)) && /--notes-file/.test(create) && /previous-release-table/.test(wf) && !/--notes\s/.test(create);
   out.push(gateOk ? ok('workflow.previous-release-gate', 'the previous-release gate runs before signing, needs the previous release tagged, and its table goes into the release notes') : fail('workflow.previous-release-gate', 'a `bun run check:previous-release --table-out <file>` step must run before the certificate import (without --allow-untagged, on a full-history checkout), and the release notes must be built from its table (--notes-file)'));
   // The banner: the release is checked and offered by a job after the build, never for a test build,
-  // the production Worker before the dev one, each with its own token.
+  // the dev Worker before the production one (the canary for the settings change), each with its own token.
   const upd = wf.search(/\n  update-workers:/);
   let updJob = upd >= 0 ? wf.slice(upd + 1) : '';
   const nextJob = updJob.search(/\n  [a-z][a-z0-9-]*:\s*\n/);
   if (nextJob >= 0) updJob = updJob.slice(0, nextJob);
   updJob = '\n' + updJob;
   const verifyAt = updJob.indexOf('set-worker-latest-version.ts verify-release');
-  const prodAt = updJob.search(/secrets\.CLOUDFLARE_API_TOKEN[\s\S]*?set-worker-latest-version\.ts set [^\n]*--script cloud-worker [^\n]*--execute/);
-  const devAt = updJob.search(/secrets\.CLOUDFLARE_DEV_API_TOKEN[\s\S]*?set-worker-latest-version\.ts set [^\n]*--script cloud-worker-dev [^\n]*--execute/);
-  const updOk = upd >= 0 && /\n    needs: build-sync-pkg-macos\n/.test(updJob) && /\n    if: \$\{\{ !inputs\.skip_notarization \}\}\n/.test(updJob) && verifyAt >= 0 && prodAt > verifyAt && devAt > prodAt && /sha256:\s*\$\{\{\s*steps\.publish\.outputs\.sha256\s*\}\}/.test(wf);
-  out.push(updOk ? ok('workflow.update-workers', 'an update-workers job checks the published release, then sets the version on the production and the dev Worker; never for a test build') : fail('workflow.update-workers', 'an update-workers job (needs the build job, if !inputs.skip_notarization) must run verify-release, then set --execute on cloud-worker with CLOUDFLARE_API_TOKEN, then on cloud-worker-dev with CLOUDFLARE_DEV_API_TOKEN, from the published SHA-256'));
+  const prodAt = updJob.search(/secrets\.CLOUDFLARE_API_TOKEN(?:(?!- name:)[\s\S])*?set-worker-latest-version\.ts set [^\n]*--script cloud-worker [^\n]*--execute/);
+  const devAt = updJob.search(/secrets\.CLOUDFLARE_DEV_API_TOKEN(?:(?!- name:)[\s\S])*?set-worker-latest-version\.ts set [^\n]*--script cloud-worker-dev [^\n]*--execute/);
+  const updOk = upd >= 0 && /\n    needs: build-sync-pkg-macos\n/.test(updJob) && /\n    if: \$\{\{ !inputs\.skip_notarization \}\}\n/.test(updJob) && verifyAt >= 0 && devAt > verifyAt && prodAt > devAt && /sha256:\s*\$\{\{\s*steps\.publish\.outputs\.sha256\s*\}\}/.test(wf);
+  out.push(updOk ? ok('workflow.update-workers', 'an update-workers job checks the published release, then sets the version on the dev and then the production Worker; never for a test build') : fail('workflow.update-workers', 'an update-workers job (needs the build job, if !inputs.skip_notarization) must run verify-release, then set --execute on cloud-worker-dev with CLOUDFLARE_DEV_API_TOKEN, then on cloud-worker with CLOUDFLARE_API_TOKEN, from the published SHA-256'));
   out.push(/\n\s+tag-release:[\s\S]*needs:\s*build-sync-pkg-macos[\s\S]*contents:\s*write[\s\S]*git\/refs/.test(wf) ? ok('workflow.tag-release', 'a final job tags the built commit v<version> after the release is published') : fail('workflow.tag-release', 'a tag-release job (needs the build job, contents: write) must create the v<version> tag on the built commit through git/refs'));
   // Nothing may defeat the gate: no continue-on-error anywhere, no condition on the two checks,
   // and the only condition on the tag job is the one that keeps test builds untagged.

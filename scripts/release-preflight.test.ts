@@ -235,6 +235,13 @@ describe('workflow invariants break when the workflow does', () => {
     expect(ids(mutate('--script cloud-worker --origin https://sync.nodespace.ai --version "$VERSION" --sha256 "$SHA256" --execute', '--script cloud-worker --origin https://sync.nodespace.ai --version "$VERSION" --sha256 "$SHA256"'))).toEqual(U);
     // the production token on the dev Worker, or the other way round
     expect(ids(mutate('CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_DEV_API_TOKEN }}', 'CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}'))).toEqual(U);
+    // production before dev: the never-run settings change would reach production first
+    const devStart = wf.indexOf('      - name: Set the version on the dev Worker');
+    const prodStart = wf.indexOf('      - name: Set the version on the production Worker');
+    const jobEnd = wf.indexOf('  # Tags the commit this run built');
+    expect(0 < devStart && devStart < prodStart && prodStart < jobEnd).toBe(true);
+    const swapped = wf.slice(0, devStart) + wf.slice(prodStart, jobEnd).trimEnd() + '\n\n' + wf.slice(devStart, prodStart).trimEnd() + '\n\n' + wf.slice(jobEnd);
+    expect(ids(swapped)).toEqual(U);
     // the checksum must be the one the publish step wrote
     expect(ids(mutate('sha256: ${{ steps.publish.outputs.sha256 }}', 'sha256: ${{ steps.version.outputs.version }}'))).toEqual(U);
     // the job removed entirely

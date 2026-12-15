@@ -5,14 +5,17 @@
 # repository (RELEASES_REPO), which also holds the versioning; sync.nodespace.ai redirects its
 # download routes to that repository's latest release. The package is also kept as a workflow
 # artifact for 7 days. After the release is published, the update-workers job checks the public
-# release (published, not a test build, its package hashes to the build's SHA-256) and sets
-# SYNC_LATEST_VERSION and SYNC_LATEST_SHA256 on the production Worker (cloud-worker,
-# sync.nodespace.ai) and the dev Worker (cloud-worker-dev), which is what the app's update banner and
-# the download page offer (scripts/set-worker-latest-version.ts). It changes only those two Worker
-# variables (the Worker's code and other bindings stay as they run), never moves a Worker to an older
-# version, and leaves a Worker already on this release alone, so a re-run is safe. A run with
-# skip_notarization never changes a Worker. A failed Worker change fails that job; the published
-# release stays. Re-run the job alone once the cause is fixed.
+# release (published, the repository's latest, not a test build, its package hashes to the build's
+# SHA-256) and sets SYNC_LATEST_VERSION and SYNC_LATEST_SHA256 on the dev Worker (cloud-worker-dev)
+# and then the production Worker (cloud-worker, sync.nodespace.ai), which is what the app's update
+# banner and the download page offer (scripts/set-worker-latest-version.ts). It is fully automatic on
+# publish, with no approval step: the release is checked on the rig BEFORE this workflow is
+# dispatched, so publishing is the decision to offer it. It changes only those two Worker variables
+# (the Worker's code is not uploaded and every other binding is checked unchanged afterwards, with
+# the rollback command printed on any failure), never moves a Worker to an older version, and leaves
+# a Worker already on this release alone, so a re-run is safe. A run with skip_notarization never
+# changes a Worker. A failed Worker change fails that job; the published release stays. Re-run the
+# job alone once the cause is fixed.
 # Before anything is signed, the job runs the previous-release gate (bun run
 # check:previous-release): it feeds what this build writes to the previous release's apply code
 # and fails the release on a new park or Problem status. The previous release is found exactly:
@@ -130,7 +133,7 @@ jobs:
           DEV_WORKER_HOST: ${{ vars.DEV_WORKER_HOST }}
         run: bun scripts/release-preflight.ts --env
 
-      - name: The Cloudflare tokens can read both Workers (fail before any build)
+      - name: The Cloudflare tokens can read both Workers and each serves its latest version (fail before any build)
         env:
           PROD_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           DEV_TOKEN: ${{ secrets.CLOUDFLARE_DEV_API_TOKEN }}
@@ -138,8 +141,8 @@ jobs:
           DEV_ACCOUNT: ${{ vars.CLOUDFLARE_DEV_ACCOUNT_ID }}
         run: |
           set -euo pipefail
-          CLOUDFLARE_API_TOKEN="$PROD_TOKEN" bun scripts/set-worker-latest-version.ts check --account-id "$PROD_ACCOUNT" --script cloud-worker
           CLOUDFLARE_API_TOKEN="$DEV_TOKEN" bun scripts/set-worker-latest-version.ts check --account-id "$DEV_ACCOUNT" --script cloud-worker-dev
+          CLOUDFLARE_API_TOKEN="$PROD_TOKEN" bun scripts/set-worker-latest-version.ts check --account-id "$PROD_ACCOUNT" --script cloud-worker
 
       - name: Previous release is tagged (fail before any build)
         env:
@@ -347,9 +350,11 @@ jobs:
           echo "Published ${tag} to ${RELEASES_REPO} (SHA-256 ${sha})."
 
   # Points the update banner and the download page at the release just published: sets
-  # SYNC_LATEST_VERSION and SYNC_LATEST_SHA256 on the production Worker, then on the dev Worker
-  # (scripts/set-worker-latest-version.ts; see the header). Only after the public release is checked.
-  # A test build (skip_notarization) never reaches a Worker.
+  # SYNC_LATEST_VERSION and SYNC_LATEST_SHA256 on the dev Worker first (a fault in the settings
+  # change shows there before it reaches production), then on the production Worker
+  # (scripts/set-worker-latest-version.ts; see the header). Automatic, no approval: the rig check
+  # comes before publishing. Only after the public release is checked. A test build
+  # (skip_notarization) never reaches a Worker.
   update-workers:
     name: Offer the release in the update banner
     needs: build-sync-pkg-macos
@@ -377,18 +382,18 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: bun scripts/set-worker-latest-version.ts verify-release --repo "$RELEASES_REPO" --version "$VERSION" --sha256 "$SHA256"
 
-      - name: Set the version on the production Worker
-        env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          ACCOUNT: ${{ vars.CLOUDFLARE_ACCOUNT_ID || '87410ef2b0516857ef3f01f683fbb98b' }}
-        run: bun scripts/set-worker-latest-version.ts set --account-id "$ACCOUNT" --script cloud-worker --origin https://sync.nodespace.ai --version "$VERSION" --sha256 "$SHA256" --execute
-
       - name: Set the version on the dev Worker
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_DEV_API_TOKEN }}
           ACCOUNT: ${{ vars.CLOUDFLARE_DEV_ACCOUNT_ID }}
           HOST: ${{ vars.DEV_WORKER_HOST }}
         run: bun scripts/set-worker-latest-version.ts set --account-id "$ACCOUNT" --script cloud-worker-dev --origin "https://${HOST}" --version "$VERSION" --sha256 "$SHA256" --execute
+
+      - name: Set the version on the production Worker
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          ACCOUNT: ${{ vars.CLOUDFLARE_ACCOUNT_ID || '87410ef2b0516857ef3f01f683fbb98b' }}
+        run: bun scripts/set-worker-latest-version.ts set --account-id "$ACCOUNT" --script cloud-worker --origin https://sync.nodespace.ai --version "$VERSION" --sha256 "$SHA256" --execute
 
   # Tags the commit this run built as v<version> in this repository, so the next release's gate
   # finds its previous release exactly. Runs only after the release is published. It creates a
