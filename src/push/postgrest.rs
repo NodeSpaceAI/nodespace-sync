@@ -575,6 +575,35 @@ pub fn classify_edge_insert(status: u16, body: &str) -> Result<WriteOutcome> {
     classify_insert(status, body, 1)
 }
 
+/// Most edges one presence read names.
+const EDGES_PER_READ: usize = 25;
+/// Most characters of `or` filter one presence read carries before it is percent-encoded
+/// (roughly half again after): the whole request line stays well inside what the gateway in
+/// front of PostgREST accepts, however long the ids or the kind are.
+const EDGE_FILTER_BUDGET: usize = 4096;
+
+/// The edge terms ([`crate::postgrest_filter::edge_term`]) split into reads of at most
+/// [`EDGES_PER_READ`] terms and [`EDGE_FILTER_BUDGET`] characters, in order. A term longer
+/// than the budget on its own still gets a read of its own.
+fn edge_read_batches(terms: &[String]) -> Vec<&[String]> {
+    let mut batches = Vec::new();
+    let mut start = 0;
+    let mut chars = 0;
+    for (i, term) in terms.iter().enumerate() {
+        let len = term.len() + 1;
+        if i > start && (i - start == EDGES_PER_READ || chars + len > EDGE_FILTER_BUDGET) {
+            batches.push(&terms[start..i]);
+            start = i;
+            chars = 0;
+        }
+        chars += len;
+    }
+    if start < terms.len() {
+        batches.push(&terms[start..]);
+    }
+    batches
+}
+
 /// Is this answer to a write the database's final refusal, one a retry cannot change?
 /// Any client error except a 401 (the token expired or was not accepted, so the
 /// database never judged the request: a refreshed token can change the answer), a 408
@@ -1984,13 +2013,19 @@ impl PostgrestWriter {
     }
 
     /// The `sync_seq` of each of the typed edges (`(in, out, kind)` -> seq) the workspace still
-    /// holds among `edges` (RLS-gated, so an edge the person can no longer read is absent), read
-    /// in batches and pages with the exact total, like [`Self::member_of_edges_present`]: a
+    /// holds among `edges` (RLS-gated, so an edge the person can no longer read is absent). A
     /// failed or cut-short read is an error, never an empty answer (an empty answer would read
     /// as "every edge was removed"). An edge is matched by its two ends and its kind, not by
     /// the derived id: the workspace may hold it under another id (a row another client
     /// wrote), and the highest `sync_seq` of such rows is reported. A workspace below the edge
     /// level refuses with [`WorkspaceNotUpgraded`], so it is never read as holding none.
+    ///
+    /// Each read names exactly the edges it asks about, `or=(and(in_node.eq.A,out_node.eq.B,
+    /// relationship_type.eq.K),...)`, a few at a time (see [`edge_read_batches`]), so the
+    /// database looks each one up by its source and kind in the `(in_node, relationship_type)`
+    /// index. Asking for every source, every target and every kind of a batch instead matches
+    /// their whole cross product, which no index serves: the table is scanned. The pages are
+    /// read by key ([`Self::relationships_by_key`]), with no count.
     pub async fn typed_edges_present(
         &self,
         jwt: &str,
@@ -2001,97 +2036,102 @@ impl PostgrestWriter {
         }
         self.require_level(jwt, crate::typed_wire::EDGE_LEVEL)
             .await?;
-        const BATCH: usize = 50;
-        const PAGE: usize = 500;
-        let wanted: std::collections::HashSet<&(String, String, String)> = edges.iter().collect();
+        let mut wanted: HashSet<&(String, String, String)> = HashSet::new();
+        let terms: Vec<String> = edges
+            .iter()
+            .filter(|e| wanted.insert(*e))
+            .map(|(a, b, kind)| crate::postgrest_filter::edge_term(a, b, kind))
+            .collect();
         let mut found = std::collections::HashMap::new();
-        for chunk in edges.chunks(BATCH) {
-            let distinct = |pick: fn(&(String, String, String)) -> &String| {
-                let mut v: Vec<String> = chunk.iter().map(|e| pick(e).clone()).collect();
-                v.sort();
-                v.dedup();
-                v
-            };
-            let sources = distinct(|e| &e.0);
-            let targets = distinct(|e| &e.1);
-            let kinds = distinct(|e| &e.2);
-            let mut offset = 0usize;
-            let mut collected = 0usize;
-            loop {
-                let resp = self
-                    .auth(
-                        self.http
-                            .get(table_url(&self.config.base_url, "relationships")),
-                        jwt,
-                    )
-                    .query(&[
-                        (
-                            "in_node".to_string(),
-                            crate::postgrest_filter::in_filter(&sources),
-                        ),
-                        (
-                            "out_node".to_string(),
-                            crate::postgrest_filter::in_filter(&targets),
-                        ),
-                        (
-                            "relationship_type".to_string(),
-                            crate::postgrest_filter::in_filter(&kinds),
-                        ),
-                        (
-                            "select".to_string(),
-                            "in_node,out_node,relationship_type,sync_seq".to_string(),
-                        ),
-                        ("order".to_string(), "id.asc".to_string()),
-                        ("limit".to_string(), PAGE.to_string()),
-                        ("offset".to_string(), offset.to_string()),
-                    ])
-                    .header("Accept-Profile", &self.config.schema)
-                    .header("Prefer", "count=exact")
-                    .send()
-                    .await
-                    .context("typed_edges_present request")?;
-                let status = resp.status().as_u16();
-                let total = resp
-                    .headers()
-                    .get("content-range")
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|v| v.rsplit_once('/'))
-                    .and_then(|(_, total)| total.trim().parse::<usize>().ok());
-                let body = resp.text().await.unwrap_or_default();
-                if !(200..300).contains(&status) {
-                    bail!("PostgREST typed_edges_present failed: HTTP {status}: {body}");
-                }
-                let rows: Vec<Value> =
-                    serde_json::from_str(&body).context("decode typed_edges_present response")?;
-                for row in &rows {
-                    let (Some(a), Some(b), Some(kind)) = (
-                        row.get("in_node").and_then(Value::as_str),
-                        row.get("out_node").and_then(Value::as_str),
-                        row.get("relationship_type").and_then(Value::as_str),
-                    ) else {
-                        continue;
-                    };
-                    let key = (a.to_string(), b.to_string(), kind.to_string());
-                    if wanted.contains(&key) {
-                        let seq = row.get("sync_seq").and_then(Value::as_i64).unwrap_or(0);
-                        let held = found.entry(key).or_insert(seq);
-                        *held = (*held).max(seq);
-                    }
-                }
-                collected += rows.len();
-                let Some(total) = total else {
-                    bail!("typed_edges_present: the answer carried no total, so it cannot be told complete");
+        for batch in edge_read_batches(&terms) {
+            let rows = self
+                .relationships_by_key(
+                    jwt,
+                    "typed_edges_present",
+                    &[("or".to_string(), crate::postgrest_filter::or_filter(batch))],
+                    "id,in_node,out_node,relationship_type,sync_seq",
+                )
+                .await?;
+            for row in &rows {
+                let (Some(a), Some(b), Some(kind)) = (
+                    row.get("in_node").and_then(Value::as_str),
+                    row.get("out_node").and_then(Value::as_str),
+                    row.get("relationship_type").and_then(Value::as_str),
+                ) else {
+                    continue;
                 };
-                if collected >= total {
-                    break;
+                let key = (a.to_string(), b.to_string(), kind.to_string());
+                if wanted.contains(&key) {
+                    let seq = row.get("sync_seq").and_then(Value::as_i64).unwrap_or(0);
+                    let held = found.entry(key).or_insert(seq);
+                    *held = (*held).max(seq);
                 }
-                if rows.is_empty() {
-                    bail!("typed_edges_present: a page came back empty before the total ({total}) was reached");
-                }
-                offset += rows.len();
             }
         }
         Ok(found)
+    }
+
+    /// Every `relationships` row matching `filters` (RLS-gated), read in pages by key: in `id`
+    /// order, each page after the last id read (`id=gt.`), until a page comes back empty.
+    ///
+    /// The server clamps a response to its configured `max-rows`, whatever that is, so a page
+    /// shorter than the limit asked for proves nothing, and only an empty page ends the read.
+    /// No page asks for a count: `Prefer: count=exact` makes PostgREST run the whole filter a
+    /// second time without the limit, on every page. Keying on the id (not an offset) means a
+    /// row deleted between two pages cannot shift a later row out of reach. A failed page is an
+    /// error, and so is a row with no id or one at or before the last id read (a server that
+    /// does not page): the read is never taken as complete when it is not, and never loops.
+    async fn relationships_by_key(
+        &self,
+        jwt: &str,
+        what: &str,
+        filters: &[(String, String)],
+        select: &str,
+    ) -> Result<Vec<Value>> {
+        /// Rows asked for per page; the server may answer fewer.
+        const PAGE: usize = 500;
+        let mut all = Vec::new();
+        let mut after: Option<String> = None;
+        loop {
+            let mut query: Vec<(String, String)> = filters.to_vec();
+            query.push(("select".to_string(), select.to_string()));
+            query.push(("order".to_string(), "id.asc".to_string()));
+            query.push(("limit".to_string(), PAGE.to_string()));
+            if let Some(last) = &after {
+                query.push(("id".to_string(), format!("gt.{last}")));
+            }
+            let resp = self
+                .auth(
+                    self.http
+                        .get(table_url(&self.config.base_url, "relationships")),
+                    jwt,
+                )
+                .query(&query)
+                .header("Accept-Profile", &self.config.schema)
+                .send()
+                .await
+                .with_context(|| format!("{what} request"))?;
+            let status = resp.status().as_u16();
+            let body = resp.text().await.unwrap_or_default();
+            if !(200..300).contains(&status) {
+                bail!("PostgREST {what} failed: HTTP {status}: {body}");
+            }
+            let rows: Vec<Value> =
+                serde_json::from_str(&body).with_context(|| format!("decode {what} response"))?;
+            if rows.is_empty() {
+                return Ok(all);
+            }
+            for row in &rows {
+                let Some(id) = row.get("id").and_then(Value::as_str) else {
+                    bail!("{what}: a row carries no id, so the read cannot go on past it");
+                };
+                if after.as_deref().is_some_and(|last| id <= last) {
+                    bail!("{what}: a page repeated or went back past the last row read, so the read cannot be told complete");
+                }
+                after = Some(id.to_string());
+            }
+            all.extend(rows);
+        }
     }
 
     /// UPSERT a relationship edge (`has_child` / `member_of`). `42501` →
@@ -2297,15 +2337,10 @@ impl PostgrestWriter {
 
     /// Which of the given `(member, collection)` memberships the cloud still holds
     /// (RLS-gated, so an edge the person can no longer see reads as absent), read by
-    /// member in batches of 50 and in pages inside a batch. A failed or cut-short read
-    /// is an error, never an empty answer: an empty answer would read as "every edge was
-    /// removed".
-    ///
-    /// The server clamps a response to its configured `max-rows`, whatever that is, so a
-    /// short page proves nothing. Every page asks for the exact total (`Prefer:
-    /// count=exact`, answered in `Content-Range`) and the read goes on until the rows
-    /// collected reach it; an answer with no total, or a page that returns nothing before
-    /// the total is reached, is refused.
+    /// member in batches of 50, every page read by key until an empty one
+    /// ([`Self::relationships_by_key`]: a short page proves nothing, and no count is asked
+    /// for). A failed or cut-short read is an error, never an empty answer: an empty answer
+    /// would read as "every edge was removed".
     pub async fn member_of_edges_present(
         &self,
         jwt: &str,
@@ -2315,72 +2350,36 @@ impl PostgrestWriter {
             self.permit_edge(member, collection).await?;
         }
         const BATCH: usize = 50;
-        const PAGE: usize = 500;
         let wanted: std::collections::HashSet<&(String, String)> = edges.iter().collect();
         let mut members: Vec<String> = edges.iter().map(|(m, _)| m.clone()).collect();
         members.sort();
         members.dedup();
         let mut found = std::collections::HashSet::new();
         for chunk in members.chunks(BATCH) {
-            let mut offset = 0usize;
-            loop {
-                let resp = self
-                    .auth(
-                        self.http
-                            .get(table_url(&self.config.base_url, "relationships")),
-                        jwt,
-                    )
-                    .query(&[
+            let rows = self
+                .relationships_by_key(
+                    jwt,
+                    "member_of_edges_present",
+                    &[
                         (
                             "out_node".to_string(),
                             crate::postgrest_filter::in_filter(chunk),
                         ),
                         ("relationship_type".to_string(), "eq.member_of".to_string()),
-                        ("select".to_string(), "in_node,out_node".to_string()),
-                        // A stable order, or a page boundary could repeat or skip a row.
-                        ("order".to_string(), "out_node.asc,in_node.asc".to_string()),
-                        ("limit".to_string(), PAGE.to_string()),
-                        ("offset".to_string(), offset.to_string()),
-                    ])
-                    .header("Accept-Profile", &self.config.schema)
-                    .header("Prefer", "count=exact")
-                    .send()
-                    .await
-                    .context("member_of_edges_present request")?;
-                let status = resp.status().as_u16();
-                let total = resp
-                    .headers()
-                    .get("content-range")
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|v| v.rsplit_once('/'))
-                    .and_then(|(_, total)| total.trim().parse::<usize>().ok());
-                let body = resp.text().await.unwrap_or_default();
-                if !(200..300).contains(&status) {
-                    bail!("PostgREST member_of_edges_present failed: HTTP {status}: {body}");
-                }
-                let rows: Vec<Value> = serde_json::from_str(&body)
-                    .context("decode member_of_edges_present response")?;
-                for row in &rows {
-                    let (Some(collection), Some(member)) = (
-                        row.get("in_node").and_then(Value::as_str),
-                        row.get("out_node").and_then(Value::as_str),
-                    ) else {
-                        continue;
-                    };
-                    let pair = (member.to_string(), collection.to_string());
-                    if wanted.contains(&pair) {
-                        found.insert(pair);
-                    }
-                }
-                let Some(total) = total else {
-                    bail!("member_of_edges_present: the answer carries no total, so it cannot be told from a cut-short one");
+                    ],
+                    "id,in_node,out_node",
+                )
+                .await?;
+            for row in &rows {
+                let (Some(collection), Some(member)) = (
+                    row.get("in_node").and_then(Value::as_str),
+                    row.get("out_node").and_then(Value::as_str),
+                ) else {
+                    continue;
                 };
-                offset += rows.len();
-                if offset >= total {
-                    break;
-                }
-                if rows.is_empty() {
-                    bail!("member_of_edges_present: a page came back empty at {offset} of {total} rows");
+                let pair = (member.to_string(), collection.to_string());
+                if wanted.contains(&pair) {
+                    found.insert(pair);
                 }
             }
         }
@@ -5323,22 +5322,60 @@ mod tests {
         ]
     }
 
+    /// A stand-in PostgREST relationships read that pages by key as the real one does: the
+    /// rows in `id` order, those past the `id=gt.` bound, at most `cap` of them (the server's
+    /// `max-rows`, whatever the `limit` asked). Never a `Content-Range` total.
+    fn keyset_rows(rows: Vec<Value>, cap: usize) -> Arc<crate::push::test_server::Script> {
+        Arc::new(move |_, path| {
+            let url = reqwest::Url::parse(&format!("http://cloud{path}")).unwrap();
+            let after = url
+                .query_pairs()
+                .find(|(k, _)| k == "id")
+                .and_then(|(_, v)| v.strip_prefix("gt.").map(str::to_string));
+            let mut rows = rows.clone();
+            rows.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+            let page: Vec<Value> = rows
+                .into_iter()
+                .filter(|r| {
+                    after
+                        .as_deref()
+                        .is_none_or(|a| r["id"].as_str().unwrap_or_default() > a)
+                })
+                .take(cap)
+                .collect();
+            (200, Value::Array(page).to_string())
+        })
+    }
+
+    /// The value of query parameter `name` of a recorded request, decoded.
+    fn query_param(recorded: &crate::push::test_server::Recorded, name: &str) -> Option<String> {
+        let target = recorded.head.lines().next()?.split_whitespace().nth(1)?;
+        let url = reqwest::Url::parse(&format!("http://cloud{target}")).ok()?;
+        url.query_pairs()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.into_owned())
+    }
+
+    fn member_row(id: u32, collection: &str, member: &str) -> Value {
+        serde_json::json!({
+            "id": format!("00000000-0000-4000-8000-{id:012}"),
+            "in_node": collection,
+            "out_node": member,
+        })
+    }
+
     /// The presence read matches rows to the pairs asked about, ignores rows it did not
     /// ask about, and refuses a failed read: it would read as "every membership was
-    /// removed".
+    /// removed". It asks for no count and pages by key, in `id` order.
     #[tokio::test]
     async fn member_of_edges_present_matches_pairs_and_refuses_a_failed_read() {
         use crate::push::test_server;
         let pairs = presence_pairs();
-        let script: Arc<test_server::HeaderScript> = Arc::new(|_, _| {
-            (
-                200,
-                vec![("Content-Range".to_string(), "0-1/2".to_string())],
-                r#"[{"in_node":"ca","out_node":"n1"},{"in_node":"other","out_node":"n2"}]"#
-                    .to_string(),
-            )
-        });
-        let (base, _s, requests) = test_server::spawn_recording_with_headers(script).await;
+        let script = keyset_rows(
+            vec![member_row(1, "ca", "n1"), member_row(2, "other", "n2")],
+            usize::MAX,
+        );
+        let (base, _s, requests) = test_server::spawn_recording(script).await;
         let found = presence_writer(base)
             .member_of_edges_present("jwt", &pairs)
             .await
@@ -5347,8 +5384,25 @@ mod tests {
         assert!(found.contains(&("n1".to_string(), "ca".to_string())));
         {
             let sent = requests.lock().unwrap();
-            assert!(sent[0].head.contains("relationship_type=eq.member_of"));
-            assert_eq!(sent[0].header("prefer"), Some("count=exact"));
+            assert_eq!(
+                sent.len(),
+                2,
+                "a page, then the empty page that ends the read"
+            );
+            for r in sent.iter() {
+                assert_eq!(r.header("prefer"), None, "no count is asked for");
+                assert_eq!(query_param(r, "offset"), None);
+                assert_eq!(query_param(r, "order").as_deref(), Some("id.asc"));
+                assert_eq!(
+                    query_param(r, "relationship_type").as_deref(),
+                    Some("eq.member_of")
+                );
+            }
+            assert_eq!(query_param(&sent[0], "id"), None);
+            assert_eq!(
+                query_param(&sent[1], "id").as_deref(),
+                Some("gt.00000000-0000-4000-8000-000000000002")
+            );
         }
 
         let script: Arc<test_server::Script> = Arc::new(|_, _| (503, "down".to_string()));
@@ -5359,81 +5413,253 @@ mod tests {
             .is_err());
     }
 
-    /// The server clamps a response to its own `max-rows`, however small: the read goes
-    /// on page by page until the rows collected reach the total the server reports, and a
-    /// membership on the last page is found.
+    /// The server clamps a response to its own `max-rows`, however small, so a page shorter
+    /// than the limit asked for is not the end: the read goes on by key until a page comes
+    /// back empty, and a membership on the last page is found.
     #[tokio::test]
     async fn member_of_edges_present_reads_every_page_whatever_the_server_cap() {
         use crate::push::test_server;
         let pairs = presence_pairs();
-        // Five rows in all, the server hands out two at a time.
-        let rows = [
-            ("ca", "n1"),
-            ("cx", "n1"),
-            ("cy", "n1"),
-            ("cz", "n2"),
-            ("cb", "n2"),
+        let rows = vec![
+            member_row(1, "ca", "n1"),
+            member_row(2, "cx", "n1"),
+            member_row(3, "cy", "n1"),
+            member_row(4, "cz", "n2"),
+            member_row(5, "cb", "n2"),
         ];
-        let script: Arc<test_server::HeaderScript> = Arc::new(move |_, path| {
-            let offset: usize = path
-                .split(['?', '&'])
-                .find_map(|kv| kv.strip_prefix("offset="))
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(0);
-            let page: Vec<String> = rows
-                .iter()
-                .skip(offset)
-                .take(2)
-                .map(|(c, m)| format!(r#"{{"in_node":"{c}","out_node":"{m}"}}"#))
-                .collect();
-            (
-                206,
-                vec![(
-                    "Content-Range".to_string(),
-                    format!("{offset}-{}/5", offset + page.len().max(1) - 1),
-                )],
-                format!("[{}]", page.join(",")),
-            )
-        });
-        let (base, seen, _r) = test_server::spawn_recording_with_headers(script).await;
+        let (base, seen, _r) = test_server::spawn_recording(keyset_rows(rows, 2)).await;
         let found = presence_writer(base)
             .member_of_edges_present("jwt", &pairs)
             .await
             .unwrap();
         assert_eq!(found.len(), 2, "{found:?}");
         assert!(found.contains(&("n2".to_string(), "cb".to_string())));
-        assert_eq!(seen.lock().unwrap().len(), 3, "three pages");
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            4,
+            "three pages, then the empty one"
+        );
     }
 
-    /// An answer that cannot be told from a cut-short one is refused: no total, or an
-    /// empty page before the total is reached.
+    /// A read that cannot be told complete is refused, never taken as an answer: a page
+    /// that fails part-way through, a server that answers the same page again (it does not
+    /// page: the read must not loop), and a row with no id to page past.
     #[tokio::test]
     async fn member_of_edges_present_refuses_an_answer_it_cannot_prove_complete() {
         use crate::push::test_server;
         let pairs = presence_pairs();
 
-        let script: Arc<test_server::Script> =
-            Arc::new(|_, _| (200, r#"[{"in_node":"ca","out_node":"n1"}]"#.to_string()));
+        let first = keyset_rows(vec![member_row(1, "ca", "n1")], usize::MAX);
+        // The scripted server counts requests per path, and each page has its own.
+        let served = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let script: Arc<test_server::Script> = Arc::new(move |nth, path| {
+            if served.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                first(nth, path)
+            } else {
+                (503, "down".to_string())
+            }
+        });
         let (base, _s, _r) = test_server::spawn_recording(script).await;
         let e = presence_writer(base)
             .member_of_edges_present("jwt", &pairs)
             .await
             .unwrap_err();
-        assert!(format!("{e:#}").contains("no total"), "{e:#}");
+        assert!(format!("{e:#}").contains("HTTP 503"), "{e:#}");
 
-        let script: Arc<test_server::HeaderScript> = Arc::new(|_, _| {
-            (
-                200,
-                vec![("Content-Range".to_string(), "*/7".to_string())],
-                "[]".to_string(),
-            )
+        // Bounded in time: a read that does not notice would loop for ever.
+        let bounded = std::time::Duration::from_secs(10);
+        let page = Value::Array(vec![member_row(1, "ca", "n1")]).to_string();
+        let script: Arc<test_server::Script> = Arc::new(move |_, _| (200, page.clone()));
+        let (base, _s, _r) = test_server::spawn_recording(script).await;
+        let e = tokio::time::timeout(
+            bounded,
+            presence_writer(base).member_of_edges_present("jwt", &pairs),
+        )
+        .await
+        .expect("the read ends")
+        .unwrap_err();
+        assert!(format!("{e:#}").contains("repeated"), "{e:#}");
+
+        let script: Arc<test_server::Script> =
+            Arc::new(|_, _| (200, r#"[{"in_node":"ca","out_node":"n1"}]"#.to_string()));
+        let (base, _s, _r) = test_server::spawn_recording(script).await;
+        let e = tokio::time::timeout(
+            bounded,
+            presence_writer(base).member_of_edges_present("jwt", &pairs),
+        )
+        .await
+        .expect("the read ends")
+        .unwrap_err();
+        assert!(format!("{e:#}").contains("no id"), "{e:#}");
+    }
+
+    fn typed_row(id: u32, a: &str, b: &str, kind: &str, seq: i64) -> Value {
+        serde_json::json!({
+            "id": format!("00000000-0000-4000-8000-{id:012}"),
+            "in_node": a,
+            "out_node": b,
+            "relationship_type": kind,
+            "sync_seq": seq,
+        })
+    }
+
+    fn triple(a: &str, b: &str, kind: &str) -> (String, String, String) {
+        (a.to_string(), b.to_string(), kind.to_string())
+    }
+
+    /// The typed presence read names exactly the edges it asks about in one `or` filter of
+    /// `and(in_node, out_node, relationship_type)` terms (never the cross product of every
+    /// source, target and kind), asks for no count and no offset, and pages by key. It
+    /// reports the highest `sync_seq` of the rows of an edge and ignores a row it did not
+    /// ask about.
+    #[tokio::test]
+    async fn typed_edges_present_asks_for_exactly_the_edges_wanted() {
+        use crate::push::test_server;
+        let edges = vec![
+            triple("a", "b", "blocks"),
+            triple("c", "d", "relates_to"),
+            triple("a", "b", "blocks"),
+        ];
+        let rows = vec![
+            typed_row(1, "a", "b", "blocks", 9),
+            typed_row(2, "a", "b", "blocks", 7),
+            typed_row(3, "a", "d", "blocks", 4),
+        ];
+        let (base, _s, requests) =
+            test_server::spawn_recording(keyset_rows(rows, usize::MAX)).await;
+        let found = writer_with_level(base, crate::typed_wire::EDGE_LEVEL)
+            .typed_edges_present("jwt", &edges)
+            .await
+            .unwrap();
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found.get(&triple("a", "b", "blocks")), Some(&9));
+        let sent = requests.lock().unwrap();
+        assert_eq!(
+            sent.len(),
+            2,
+            "a page, then the empty page that ends the read"
+        );
+        let wanted = crate::postgrest_filter::or_filter(&[
+            crate::postgrest_filter::edge_term("a", "b", "blocks"),
+            crate::postgrest_filter::edge_term("c", "d", "relates_to"),
+        ]);
+        for r in sent.iter() {
+            assert_eq!(query_param(r, "or").as_deref(), Some(wanted.as_str()));
+            for absent in ["in_node", "out_node", "relationship_type", "offset"] {
+                assert_eq!(query_param(r, absent), None, "{absent}");
+            }
+            assert_eq!(r.header("prefer"), None, "no count is asked for");
+            assert_eq!(query_param(r, "order").as_deref(), Some("id.asc"));
+            assert!(query_param(r, "select").unwrap().starts_with("id,"));
+        }
+        assert_eq!(
+            query_param(&sent[1], "id").as_deref(),
+            Some("gt.00000000-0000-4000-8000-000000000003")
+        );
+    }
+
+    /// Many edges are asked about a bounded number at a time, every one of them once, and an
+    /// edge held on a later read is found.
+    #[tokio::test]
+    async fn typed_edges_present_splits_many_edges_into_bounded_reads() {
+        use crate::push::test_server;
+        let edges: Vec<(String, String, String)> = (0..30)
+            .map(|i| triple(&format!("s{i}"), &format!("t{i}"), "blocks"))
+            .collect();
+        let rows = vec![typed_row(1, "s29", "t29", "blocks", 3)];
+        let (base, _s, requests) =
+            test_server::spawn_recording(keyset_rows(rows, usize::MAX)).await;
+        let found = writer_with_level(base, crate::typed_wire::EDGE_LEVEL)
+            .typed_edges_present("jwt", &edges)
+            .await
+            .unwrap();
+        assert_eq!(found.get(&triple("s29", "t29", "blocks")), Some(&3));
+        let sent = requests.lock().unwrap();
+        let firsts: Vec<String> = sent
+            .iter()
+            .filter(|r| query_param(r, "id").is_none())
+            .map(|r| query_param(r, "or").unwrap())
+            .collect();
+        assert_eq!(firsts.len(), 2, "25 edges, then 5");
+        let terms: usize = firsts.iter().map(|f| f.matches("and(").count()).sum();
+        assert_eq!(terms, 30, "every edge asked about once");
+    }
+
+    /// A typed read cut short by the server's `max-rows` is read on, and one that fails
+    /// part-way through is an error, never a partial answer.
+    #[tokio::test]
+    async fn typed_edges_present_reads_past_a_clamp_and_refuses_a_failed_page() {
+        use crate::push::test_server;
+        let edges = vec![triple("a", "b", "blocks"), triple("c", "d", "blocks")];
+        let rows = vec![
+            typed_row(1, "a", "b", "blocks", 1),
+            typed_row(2, "c", "d", "blocks", 2),
+        ];
+        let (base, _s, _r) = test_server::spawn_recording(keyset_rows(rows.clone(), 1)).await;
+        let found = writer_with_level(base, crate::typed_wire::EDGE_LEVEL)
+            .typed_edges_present("jwt", &edges)
+            .await
+            .unwrap();
+        assert_eq!(
+            found.len(),
+            2,
+            "the edge past the clamp is found: {found:?}"
+        );
+
+        let first = keyset_rows(rows, 1);
+        // The scripted server counts requests per path, and each page has its own.
+        let served = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let script: Arc<test_server::Script> = Arc::new(move |nth, path| {
+            if served.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                first(nth, path)
+            } else {
+                (500, "statement timeout".to_string())
+            }
         });
-        let (base, _s, _r) = test_server::spawn_recording_with_headers(script).await;
-        let e = presence_writer(base)
-            .member_of_edges_present("jwt", &pairs)
+        let (base, _s, _r) = test_server::spawn_recording(script).await;
+        let e = writer_with_level(base, crate::typed_wire::EDGE_LEVEL)
+            .typed_edges_present("jwt", &edges)
             .await
             .unwrap_err();
-        assert!(format!("{e:#}").contains("came back empty"), "{e:#}");
+        assert!(format!("{e:#}").contains("HTTP 500"), "{e:#}");
+    }
+
+    /// A workspace below the edge level is refused before anything is read.
+    #[tokio::test]
+    async fn typed_edges_present_refuses_a_workspace_below_the_edge_level() {
+        use crate::push::test_server;
+        let (base, seen, _r) = test_server::spawn_recording(keyset_rows(vec![], 10)).await;
+        let e = writer_with_level(base, crate::typed_wire::REQUIRED_LEVEL)
+            .typed_edges_present("jwt", &[triple("a", "b", "blocks")])
+            .await
+            .unwrap_err();
+        assert!(e.downcast_ref::<WorkspaceNotUpgraded>().is_some(), "{e:#}");
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
+    /// The reads are at most [`EDGES_PER_READ`] terms and [`EDGE_FILTER_BUDGET`] characters,
+    /// keep every term in order, and a term over the budget on its own gets a read of its own.
+    #[test]
+    fn edge_read_batches_bound_the_terms_and_the_length() {
+        let short: Vec<String> = (0..60).map(|i| format!("t{i}")).collect();
+        let sizes: Vec<usize> = edge_read_batches(&short).iter().map(|b| b.len()).collect();
+        assert_eq!(sizes, vec![25, 25, 10]);
+
+        let long: Vec<String> = (0..5).map(|_| "x".repeat(1500)).collect();
+        let batches = edge_read_batches(&long);
+        assert!(batches
+            .iter()
+            .all(|b| b.iter().map(|t| t.len() + 1).sum::<usize>() <= EDGE_FILTER_BUDGET));
+        assert_eq!(batches.concat(), long);
+
+        let huge = vec![
+            "a".to_string(),
+            "y".repeat(EDGE_FILTER_BUDGET * 2),
+            "b".to_string(),
+        ];
+        let sizes: Vec<usize> = edge_read_batches(&huge).iter().map(|b| b.len()).collect();
+        assert_eq!(sizes, vec![1, 1, 1]);
+        assert!(edge_read_batches(&[]).is_empty());
     }
 
     /// The id the push derives is the one the cloud function `member_of_edge_id` derives

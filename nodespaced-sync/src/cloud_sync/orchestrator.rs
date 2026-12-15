@@ -518,6 +518,11 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
     // node the cloud will always reject isn't re-pushed each iteration (see
     // PushSweepContext::poisoned). Created once for the whole session.
     let poisoned_pushes: Arc<Mutex<HashMap<String, u64>>> = Arc::new(Mutex::new(HashMap::new()));
+    // When the removal reconcile may read the workspace again after failing, and the refused
+    // links last found still held: shared across every reconnect's sweep like the above, so a
+    // reconnect does not read the workspace again at once (see PushSweepContext).
+    let reconcile_backoff: Arc<Mutex<ReconcileBackoff>> = Arc::default();
+    let refused_links_checked: Arc<Mutex<Option<RefusedLinkCheck>>> = Arc::default();
 
     // What the workspace accepts on the wire, shared by every writer of the session.
     // Closed until a probe says otherwise, and probed again on every connect.
@@ -1608,6 +1613,8 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
                 settled_at_local_version: Default::default(),
                 conflicts: Some(conflicts.clone()),
                 chat_gate: chat_gate.clone(),
+                reconcile_backoff: reconcile_backoff.clone(),
+                refused_links_checked: refused_links_checked.clone(),
             };
             let events = node_service.subscribe_to_events();
             let sweep_cancel = cancel.clone();
@@ -2121,6 +2128,76 @@ struct PushSweepContext {
     /// same gate the writer holds in production; the writer refuses a chat regardless,
     /// and this keeps a chat out of the retry and bookkeeping before it gets there.
     chat_gate: ChatGate,
+    /// When the removal reconcile may read the workspace again after a failure. Shared across
+    /// every per-connection context, so neither a pass nor a reconnect reruns a failed full
+    /// read at once; resets on success and on daemon restart.
+    reconcile_backoff: Arc<Mutex<ReconcileBackoff>>,
+    /// The refused links last checked against the workspace and found still held there (or
+    /// hidden), and when. Shared across reconnects: the same links are not asked about again
+    /// until [`REFUSED_LINK_RECHECK_AFTER`] has passed or the set has changed.
+    refused_links_checked: Arc<Mutex<Option<RefusedLinkCheck>>>,
+}
+
+/// First wait before a removal reconcile that failed reads the workspace again.
+const RECONCILE_RETRY_BASE: Duration = Duration::from_secs(30);
+/// Ceiling that wait grows to.
+const RECONCILE_RETRY_CAP: Duration = Duration::from_secs(15 * 60);
+
+/// Bounded exponential backoff of the removal reconcile (memberships, typed edges and the
+/// refused-link check). The reconcile reads every recorded edge from the workspace; when the
+/// database is slow that read times out, and rerunning it on every pass and every reconnect
+/// only loads the database further. After a failure the reconcile waits
+/// [`RECONCILE_RETRY_BASE`], doubling per failure in a row up to [`RECONCILE_RETRY_CAP`];
+/// passes in between skip it (and, as after a failure, the membership sweep it guards). A
+/// success clears the wait. Pure apart from the `now` its callers pass, so it is unit-tested.
+#[derive(Debug, Default)]
+struct ReconcileBackoff {
+    failures: u32,
+    not_before: Option<tokio::time::Instant>,
+}
+
+impl ReconcileBackoff {
+    /// May the reconcile read the workspace at `now`?
+    fn due(&self, now: tokio::time::Instant) -> bool {
+        self.not_before.is_none_or(|at| now >= at)
+    }
+
+    /// The reconcile failed at `now`: wait longer before the next try.
+    fn failed(&mut self, now: tokio::time::Instant) {
+        let wait = RECONCILE_RETRY_BASE
+            .saturating_mul(1u32 << self.failures.min(16))
+            .min(RECONCILE_RETRY_CAP);
+        self.failures = self.failures.saturating_add(1);
+        self.not_before = Some(now + wait);
+    }
+
+    fn succeeded(&mut self) {
+        *self = Self::default();
+    }
+}
+
+/// How long the answer about a set of refused links stands: within it, the same links are not
+/// asked about again at a reconnect.
+const REFUSED_LINK_RECHECK_AFTER: Duration = Duration::from_secs(15 * 60);
+
+/// The refused links one check found the workspace still holds (or hides), and when.
+#[derive(Debug)]
+struct RefusedLinkCheck {
+    at: tokio::time::Instant,
+    kept: Vec<nodespace_sync::state::TypedEdge>,
+}
+
+impl RefusedLinkCheck {
+    /// Is this answer about exactly `asked` (the same records) and recent enough at `now`?
+    fn answers(
+        &self,
+        asked: &[nodespace_sync::state::TypedEdge],
+        now: tokio::time::Instant,
+    ) -> bool {
+        now.saturating_duration_since(self.at) < REFUSED_LINK_RECHECK_AFTER
+            && self.kept.len() == asked.len()
+            && asked.iter().all(|e| self.kept.contains(e))
+    }
 }
 
 /// First wait before a failed push is offered again.
@@ -2352,7 +2429,15 @@ impl PushSweepContext {
         // connect heal until one reconcile could judge; while it could not (cloud
         // unreadable, answer cut short) the membership sweep is skipped, and the retry
         // timer runs the reconcile again instead of waiting for the next connect.
-        if *reconcile_pending {
+        // A reconcile that failed recently waits out its backoff (`ReconcileBackoff`): it reads
+        // every recorded edge, and a slow database must not be read in full again on every pass
+        // and every reconnect. Until then it stays pending and the membership sweep waits.
+        let now = tokio::time::Instant::now();
+        if *reconcile_pending && !self.reconcile_backoff.lock().await.due(now) {
+            retry = true;
+            debug!("removal reconcile ({what}) failed recently — it reads the workspace again once its wait is over");
+        } else if *reconcile_pending {
+            let mut failed = false;
             match self.reconcile_member_of_removals(jwt, cancel).await {
                 Ok(done) => {
                     *reconcile_pending = false;
@@ -2362,6 +2447,7 @@ impl PushSweepContext {
                 }
                 Err(e) => {
                     retry = true;
+                    failed = true;
                     if !super::repeats_open_expiry(&e) {
                         warn!(error = %e, "membership removal reconcile ({what}) errored — membership sweep skipped this pass");
                     }
@@ -2371,8 +2457,9 @@ impl PushSweepContext {
             // elsewhere while this device was offline must not be sent back as a new edge.
             if let Err(e) = self.reconcile_typed_edge_removals(jwt, cancel).await {
                 retry = true;
+                failed = true;
                 *reconcile_pending = true;
-                warn!(error = %e, "typed edge removal reconcile ({what}) errored — retried on the next pass");
+                warn!(error = %e, "typed edge removal reconcile ({what}) errored — retried after a wait");
             }
             // Links refused at apply are checked against the workspace at the same moments,
             // so one it lost while this device could not hear is no longer listed.
@@ -2381,6 +2468,12 @@ impl PushSweepContext {
                 .await
             {
                 warn!(error = %e, "refused link check ({what}) errored — checked again at the next reconnect");
+            }
+            let mut backoff = self.reconcile_backoff.lock().await;
+            if failed {
+                backoff.failed(now);
+            } else {
+                backoff.succeeded();
             }
         }
         // Then converge any secondary memberships the live/event path missed.
@@ -5303,6 +5396,19 @@ impl PushSweepContext {
         if asked.is_empty() {
             return Ok(0);
         }
+        // The same links, asked about a short while ago (a reconnect after a reconnect): the
+        // answer stands.
+        let now = tokio::time::Instant::now();
+        if self
+            .refused_links_checked
+            .lock()
+            .await
+            .as_ref()
+            .is_some_and(|last| last.answers(&asked, now))
+        {
+            debug!("refused link check: the same links were checked a short while ago — not asked again");
+            return Ok(0);
+        }
         let keys: Vec<(String, String, String)> = asked
             .iter()
             .map(|e| (e.in_node.clone(), e.out_node.clone(), e.rel_type.clone()))
@@ -5321,11 +5427,17 @@ impl PushSweepContext {
             Err(e) => return Err(e),
         };
         let mut forgotten = 0;
+        // The links judged to stay, and whether every link was judged (a cancelled check, or
+        // one whose local store could not say, is not remembered as an answer).
+        let mut kept: Vec<nodespace_sync::state::TypedEdge> = Vec::new();
+        let mut judged_all = true;
         'edges: for (edge, key) in asked.into_iter().zip(keys) {
             if cancel.is_cancelled() {
+                judged_all = false;
                 break;
             }
             if in_cloud.contains_key(&key) {
+                kept.push(edge);
                 continue;
             }
             let mut end_gone = false;
@@ -5337,7 +5449,10 @@ impl PushSweepContext {
                     Ok(None) => end_gone = ends_were_here,
                     Ok(Some(_)) => {}
                     // The local store could not say: judged at the next reconnect.
-                    Err(_) => continue 'edges,
+                    Err(_) => {
+                        judged_all = false;
+                        continue 'edges;
+                    }
                 }
             }
             if !end_gone {
@@ -5345,9 +5460,18 @@ impl PushSweepContext {
                     .writer
                     .count_present(jwt, &[edge.in_node.clone(), edge.out_node.clone()])
                     .await;
-                if !matches!(visible, Ok(2)) {
-                    debug!(kind = %edge.rel_type, "refused link check: an end is not visible in the workspace — the record stays");
-                    continue;
+                match visible {
+                    Ok(2) => {}
+                    Ok(_) => {
+                        debug!(kind = %edge.rel_type, "refused link check: an end is not visible in the workspace — the record stays");
+                        kept.push(edge);
+                        continue;
+                    }
+                    // The workspace could not say: judged at the next reconnect.
+                    Err(_) => {
+                        judged_all = false;
+                        continue;
+                    }
                 }
             }
             let id = edge.id();
@@ -5359,6 +5483,8 @@ impl PushSweepContext {
                 forgotten += 1;
             }
         }
+        *self.refused_links_checked.lock().await =
+            judged_all.then_some(RefusedLinkCheck { at: now, kept });
         if forgotten > 0 {
             info!(
                 forgotten,
@@ -7059,6 +7185,8 @@ mod tests {
             settled_at_local_version: Default::default(),
             conflicts: None,
             chat_gate: ChatGate::by_type_only(),
+            reconcile_backoff: Default::default(),
+            refused_links_checked: Default::default(),
         };
         let cancel = CancellationToken::new();
 
@@ -8633,6 +8761,120 @@ mod tests {
         );
     }
 
+    /// A removal reconcile whose workspace read failed (a slow database timing out) is not
+    /// rerun on the very next pass: it waits out its backoff, stays pending (the membership
+    /// sweep it guards waits too) and runs again once the wait is over.
+    #[tokio::test]
+    async fn a_failed_removal_reconcile_waits_before_it_reads_the_workspace_again() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let slow = Arc::new(AtomicBool::new(true));
+        let slow_cloud = slow.clone();
+        let healthy = reconcile_cloud(false, 2);
+        let script: Arc<CloudScript> = Arc::new(move |method, path| {
+            let typed_read = method == "GET"
+                && path.starts_with("/rest/v1/relationships?")
+                && path.contains("or=");
+            if typed_read && slow_cloud.load(Ordering::SeqCst) {
+                (
+                    500,
+                    r#"{"code":"57014","message":"canceling statement due to statement timeout"}"#
+                        .to_string(),
+                )
+            } else {
+                healthy(method, path)
+            }
+        });
+        let (base, seen) = spawn_scripted_cloud(script).await;
+        let (ctx, _state, ns) = synced_blocks_edge(dir.path(), &base, true).await;
+        let typed_reads = |seen: &[SeenRequest]| {
+            seen.iter()
+                .filter(|(m, p, _)| {
+                    m == "GET" && p.starts_with("/rest/v1/relationships?") && p.contains("or=")
+                })
+                .count()
+        };
+        let cancel = CancellationToken::new();
+        let mut pending = true;
+
+        assert!(ctx.run_pass("jwt", &cancel, "test", &mut pending).await);
+        assert!(pending, "not judged: still pending");
+        assert_eq!(typed_reads(&seen.lock().unwrap()), 1);
+
+        // The next pass comes before the wait is over: the workspace is not read again.
+        assert!(ctx.run_pass("jwt", &cancel, "test", &mut pending).await);
+        assert!(pending);
+        assert_eq!(typed_reads(&seen.lock().unwrap()), 1, "not read again yet");
+
+        // The wait is over and the database answers: the reconcile runs and judges.
+        slow.store(false, Ordering::SeqCst);
+        ctx.reconcile_backoff.lock().await.not_before = Some(tokio::time::Instant::now());
+        ctx.run_pass("jwt", &cancel, "test", &mut pending).await;
+        assert!(!pending, "judged");
+        assert!(typed_reads(&seen.lock().unwrap()) >= 2);
+        assert!(!blocks_held(&ns).await, "the removal made elsewhere landed");
+        {
+            let backoff = ctx.reconcile_backoff.lock().await;
+            assert_eq!(backoff.failures, 0, "a success clears the wait");
+            assert_eq!(backoff.not_before, None);
+        }
+    }
+
+    /// The reconcile's wait doubles per failure in a row up to its cap, and a success clears it.
+    #[test]
+    fn the_reconcile_backoff_doubles_to_its_cap_and_clears_on_success() {
+        let now = tokio::time::Instant::now();
+        let mut b = ReconcileBackoff::default();
+        assert!(b.due(now));
+        let mut waits = Vec::new();
+        for _ in 0..8 {
+            b.failed(now);
+            let at = b.not_before.unwrap();
+            assert!(!b.due(now));
+            assert!(b.due(at));
+            waits.push(at - now);
+        }
+        assert_eq!(waits[0], RECONCILE_RETRY_BASE);
+        assert_eq!(waits[1], RECONCILE_RETRY_BASE * 2);
+        assert_eq!(waits[2], RECONCILE_RETRY_BASE * 4);
+        assert!(waits.iter().all(|w| *w <= RECONCILE_RETRY_CAP));
+        assert_eq!(*waits.last().unwrap(), RECONCILE_RETRY_CAP);
+        b.succeeded();
+        assert!(b.due(now));
+        b.failed(now);
+        assert_eq!(
+            b.not_before.unwrap() - now,
+            RECONCILE_RETRY_BASE,
+            "starts over"
+        );
+    }
+
+    /// The answer about the refused links stands only for exactly the same records, and only
+    /// for a while.
+    #[test]
+    fn a_refused_link_answer_stands_for_the_same_links_while_recent() {
+        let now = tokio::time::Instant::now();
+        let a = nodespace_sync::state::TypedEdge::refused(TYPED_A, TYPED_B, "blocks", "r");
+        let b = nodespace_sync::state::TypedEdge::refused(TYPED_B, TYPED_A, "blocks", "r");
+        let check = RefusedLinkCheck {
+            at: now,
+            kept: vec![a.clone(), b.clone()],
+        };
+        assert!(check.answers(&[b.clone(), a.clone()], now));
+        assert!(check.answers(
+            &[a.clone(), b.clone()],
+            now + REFUSED_LINK_RECHECK_AFTER / 2
+        ));
+        assert!(!check.answers(&[a.clone(), b.clone()], now + REFUSED_LINK_RECHECK_AFTER));
+        assert!(
+            !check.answers(std::slice::from_ref(&a), now),
+            "a link fewer"
+        );
+        let changed =
+            nodespace_sync::state::TypedEdge::refused(TYPED_A, TYPED_B, "blocks", "other");
+        assert!(!check.answers(&[changed, b], now), "a record that changed");
+    }
+
     /// The reported bug: a device that loses its realtime connection while another device removes
     /// a typed edge keeps the edge, because the removal reconcile ran only at connect. Once the
     /// channels are re-joined (`recovered`) it judges again: the removed edge goes, and an edge
@@ -8961,6 +9203,51 @@ mod tests {
         let st = state.lock().await;
         assert_eq!(st.typed_edge(&not_arrived.id()), Some(not_arrived));
         assert!(st.typed_edge(&not_defined.id()).is_none());
+    }
+
+    /// A reconnect soon after another does not ask about the same refused links again: the
+    /// workspace still held them a moment ago. A record that changed is asked about at once.
+    #[tokio::test]
+    async fn the_same_refused_links_are_not_asked_about_again_at_once() {
+        let cloud = Arc::new(RefusedCloud::default());
+        cloud
+            .held
+            .lock()
+            .unwrap()
+            .push((HELD_FROM.into(), HELD_TO.into()));
+        cloud.visible.store(2, std::sync::atomic::Ordering::SeqCst);
+        let (base, seen) = spawn_scripted_cloud(refused_links_cloud(cloud)).await;
+        let dir = tempfile::tempdir().unwrap();
+        let edge = refused_at_apply(HELD_FROM, HELD_TO, 6);
+        let (ctx, state) = refused_links(dir.path(), &base, std::slice::from_ref(&edge)).await;
+        let reads = |seen: &[SeenRequest]| {
+            seen.iter()
+                .filter(|(m, p, _)| m == "GET" && p.contains("or="))
+                .count()
+        };
+        let cancel = CancellationToken::new();
+
+        ctx.forget_refused_links_the_workspace_lost("jwt", &cancel)
+            .await
+            .unwrap();
+        let first = reads(&seen.lock().unwrap());
+        assert!(first > 0, "asked");
+        ctx.forget_refused_links_the_workspace_lost("jwt", &cancel)
+            .await
+            .unwrap();
+        assert_eq!(reads(&seen.lock().unwrap()), first, "not asked again");
+
+        state
+            .lock()
+            .await
+            .set_typed_edge(&refused_at_apply(HELD_FROM, HELD_TO, 7));
+        ctx.forget_refused_links_the_workspace_lost("jwt", &cancel)
+            .await
+            .unwrap();
+        assert!(
+            reads(&seen.lock().unwrap()) > first,
+            "a changed record is asked about"
+        );
     }
 
     /// While sync is off nothing is asked and nothing is forgotten.
@@ -10691,23 +10978,31 @@ mod tests {
                         .expect("seen lock")
                         .push((method.clone(), path.clone(), body));
                     let (status, body) = script(&method, &path);
-                    // A read that asks for the exact count gets it, as PostgREST answers:
-                    // the rows the script serves are the whole answer.
-                    let range = if head.to_ascii_lowercase().contains("prefer: count=exact") {
-                        let rows = serde_json::from_str::<Vec<serde_json::Value>>(&body)
-                            .map(|r| r.len())
-                            .unwrap_or(0);
-                        let span = if rows == 0 {
-                            "*".to_string()
-                        } else {
-                            format!("0-{}", rows - 1)
-                        };
-                        format!("Content-Range: {span}/{rows}\r\n")
-                    } else {
-                        String::new()
+                    // A read by key pages as PostgREST does: the rows the script serves are
+                    // the whole answer, in `id` order, and a page after `id=gt.<id>` holds
+                    // those past it.
+                    let after = reqwest::Url::parse(&format!("http://cloud{path}"))
+                        .ok()
+                        .and_then(|u| {
+                            u.query_pairs()
+                                .find(|(k, _)| k == "id")
+                                .and_then(|(_, v)| v.strip_prefix("gt.").map(str::to_string))
+                        });
+                    let by_key = method == "GET" && path.contains("order=id.asc");
+                    let body = match serde_json::from_str::<Vec<serde_json::Value>>(&body) {
+                        Ok(mut rows) if by_key => {
+                            rows.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+                            rows.retain(|r| {
+                                after.as_deref().is_none_or(|after| {
+                                    r["id"].as_str().is_some_and(|id| id > after)
+                                })
+                            });
+                            serde_json::Value::Array(rows).to_string()
+                        }
+                        _ => body,
                     };
                     let resp = format!(
-                        "HTTP/1.1 {status} Scripted\r\nContent-Type: application/json\r\n{range}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        "HTTP/1.1 {status} Scripted\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len(),
                     );
                     let _ = sock.write_all(resp.as_bytes()).await;
@@ -10753,6 +11048,8 @@ mod tests {
             settled_at_local_version: Default::default(),
             conflicts: None,
             chat_gate: ChatGate::by_type_only(),
+            reconcile_backoff: Default::default(),
+            refused_links_checked: Default::default(),
         };
         (ctx, sync_state)
     }
@@ -12756,6 +13053,8 @@ mod tests {
             settled_at_local_version: Default::default(),
             conflicts: None,
             chat_gate: ChatGate::by_type_only(),
+            reconcile_backoff: Default::default(),
+            refused_links_checked: Default::default(),
         };
 
         ctx.push_unsynced_once("jwt", &CancellationToken::new())
@@ -12914,6 +13213,8 @@ mod tests {
             settled_at_local_version: Default::default(),
             conflicts: None,
             chat_gate: ChatGate::by_type_only(),
+            reconcile_backoff: Default::default(),
+            refused_links_checked: Default::default(),
         };
 
         let journal = Arc::new(ConflictJournal::at(
@@ -16710,6 +17011,8 @@ mod tests {
             settled_at_local_version: Default::default(),
             conflicts: None,
             chat_gate: ChatGate::by_type_only(),
+            reconcile_backoff: Default::default(),
+            refused_links_checked: Default::default(),
         };
         let cancel = CancellationToken::new();
 
@@ -17454,6 +17757,8 @@ mod tests {
             settled_at_local_version: Default::default(),
             conflicts: None,
             chat_gate: ChatGate::by_type_only(),
+            reconcile_backoff: Default::default(),
+            refused_links_checked: Default::default(),
         };
 
         let (_token_tx, token_rx) = watch::channel("jwt".to_string());
@@ -19885,7 +20190,9 @@ mod tests {
                 ("DELETE", _) => (200, delete_rows.to_string()),
                 ("GET", "/rest/v1/relationships") if cloud_has => (
                     200,
-                    format!(r#"[{{"in_node":"{COLL}","out_node":"{MEMBER}"}}]"#),
+                    format!(
+                        r#"[{{"id":"00000000-0000-4000-8000-0000000e0001","in_node":"{COLL}","out_node":"{MEMBER}"}}]"#
+                    ),
                 ),
                 ("GET", "/rest/v1/nodes") => (200, format!(r#"[{{"count":{visible}}}]"#)),
                 _ => (200, "[]".to_string()),
@@ -19926,7 +20233,7 @@ mod tests {
                 ("DELETE", _) => (200, r#"[{"id":"e"}]"#.to_string()),
                 ("GET", "/rest/v1/relationships") => (
                     200,
-                    format!(r#"[{{"in_node":"{COLL}","out_node":"{MEMBER}"}}]"#),
+                    format!(r#"[{{"id":"00000000-0000-4000-8000-0000000e0001","in_node":"{COLL}","out_node":"{MEMBER}"}}]"#),
                 ),
                 ("GET", "/rest/v1/nodes") => (200, r#"[{"count":3}]"#.to_string()),
                 _ => (200, "[]".to_string()),
@@ -20043,7 +20350,7 @@ mod tests {
                 ("DELETE", _) => (403, r#"{"code":"42501","message":"denied"}"#.to_string()),
                 ("GET", "/rest/v1/relationships") => (
                     200,
-                    format!(r#"[{{"in_node":"{COLL}","out_node":"{MEMBER}"}}]"#),
+                    format!(r#"[{{"id":"00000000-0000-4000-8000-0000000e0001","in_node":"{COLL}","out_node":"{MEMBER}"}}]"#),
                 ),
                 ("GET", "/rest/v1/nodes") => (200, r#"[{"count":3}]"#.to_string()),
                 _ => (200, "[]".to_string()),
@@ -20090,7 +20397,7 @@ mod tests {
                 ("DELETE", _) => (200, r#"[{"id":"e"}]"#.to_string()),
                 ("GET", "/rest/v1/relationships") => (
                     200,
-                    format!(r#"[{{"in_node":"{COLL}","out_node":"{MEMBER}"}}]"#),
+                    format!(r#"[{{"id":"00000000-0000-4000-8000-0000000e0001","in_node":"{COLL}","out_node":"{MEMBER}"}}]"#),
                 ),
                 ("GET", "/rest/v1/nodes") => (200, r#"[{"count":3}]"#.to_string()),
                 _ => (200, "[]".to_string()),
@@ -20477,7 +20784,7 @@ mod tests {
     /// While the removal reconcile could not judge (the cloud answers 500 to the read), a
     /// pass asks for a retry and keeps the reconcile owed (so the membership sweep, which
     /// would put a membership another device removed straight back, stays held back); the
-    /// retry reconciles again and clears it.
+    /// retry once the reconcile's wait is over reconciles again and clears it.
     #[tokio::test]
     async fn run_pass_holds_the_membership_sweep_until_the_reconcile_has_judged() {
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -20492,7 +20799,7 @@ mod tests {
                 }
                 ("GET", "/rest/v1/relationships") => (
                     200,
-                    format!(r#"[{{"in_node":"{COLL}","out_node":"{MEMBER}"}}]"#),
+                    format!(r#"[{{"id":"00000000-0000-4000-8000-0000000e0001","in_node":"{COLL}","out_node":"{MEMBER}"}}]"#),
                 ),
                 ("GET", "/rest/v1/nodes") => (200, r#"[{"count":2}]"#.to_string()),
                 _ => (200, "[]".to_string()),
@@ -20524,6 +20831,10 @@ mod tests {
         assert!(pending, "the reconcile is still owed");
 
         unreadable.store(false, Ordering::SeqCst);
+        ctx.run_pass("jwt", &CancellationToken::new(), "test", &mut pending)
+            .await;
+        assert!(pending, "not read again before the wait is over");
+        ctx.reconcile_backoff.lock().await.not_before = Some(tokio::time::Instant::now());
         ctx.run_pass("jwt", &CancellationToken::new(), "test", &mut pending)
             .await;
         assert!(!pending, "the retry reconciled");
@@ -20599,7 +20910,9 @@ mod tests {
             .unwrap()
             .expect("core seeds a person")
             .id;
-        let cloud_row = format!(r#"[{{"in_node":"{COLL}","out_node":"{person}"}}]"#);
+        let cloud_row = format!(
+            r#"[{{"id":"00000000-0000-4000-8000-0000000e0002","in_node":"{COLL}","out_node":"{person}"}}]"#
+        );
         let (base, seen) = spawn_scripted_cloud(Arc::new(move |method, path| {
             match (method, path.split('?').next().unwrap_or("")) {
                 ("DELETE", _) => (200, r#"[{"id":"e"}]"#.to_string()),
@@ -20779,7 +21092,12 @@ mod tests {
             "[{}]",
             members
                 .iter()
-                .map(|m| format!(r#"{{"in_node":"{COLL}","out_node":"{m}"}}"#))
+                .map(|m| {
+                    format!(
+                        r#"{{"id":"{}","in_node":"{COLL}","out_node":"{m}"}}"#,
+                        nodespace_sync::push::postgrest::member_of_edge_id(COLL, m)
+                    )
+                })
                 .collect::<Vec<_>>()
                 .join(",")
         );
@@ -21393,7 +21711,7 @@ mod tests {
                 ),
                 ("GET", "/rest/v1/relationships") => (
                     200,
-                    format!(r#"[{{"in_node":"{COLL}","out_node":"{MEMBER}"}}]"#),
+                    format!(r#"[{{"id":"00000000-0000-4000-8000-0000000e0001","in_node":"{COLL}","out_node":"{MEMBER}"}}]"#),
                 ),
                 ("GET", "/rest/v1/nodes") => (200, r#"[{"count":2}]"#.to_string()),
                 _ => (200, "[]".to_string()),

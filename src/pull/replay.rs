@@ -648,10 +648,11 @@ pub enum EdgeEnd {
 /// configured `max-rows` whatever that is, so a short page proves nothing. Each chunk is
 /// read in pages by key: in `id` order, each page after the last id read (`id=gt.`), so
 /// an edge deleted between two pages cannot shift a later row out of reach as an offset
-/// would. Every page asks for the exact count of what is left (`Prefer: count=exact`,
-/// answered in `Content-Range`); the chunk is done when a page holds all of it. An answer
-/// with no count, or a page that returns nothing while rows are left, is an error: a
-/// cut-short answer must never pass for a complete one.
+/// would, and the chunk is done only when a page comes back empty. No page asks for a count
+/// (`Prefer: count=exact` makes PostgREST run the whole filter again without the limit, on
+/// every page). A failed page, or one that repeats or goes back past the last id read (a
+/// server that does not page), is an error: a cut-short answer must never pass for a
+/// complete one, and the read never loops.
 #[allow(clippy::too_many_arguments)]
 pub async fn relationships_by_end(
     http: &reqwest::Client,
@@ -702,17 +703,11 @@ pub async fn relationships_by_end(
                 .header("apikey", anon_key)
                 .header("Authorization", format!("Bearer {jwt}"))
                 .header("Accept-Profile", schema)
-                .header("Prefer", "count=exact")
                 .send()
                 .await
                 .context("GET relationships by end")?;
             let status = resp.status().as_u16();
             let headers = resp.headers().clone();
-            let left = headers
-                .get("content-range")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.rsplit_once('/'))
-                .and_then(|(_, total)| total.trim().parse::<usize>().ok());
             let body = resp
                 .text()
                 .await
@@ -732,19 +727,16 @@ pub async fn relationships_by_end(
                     chunk.len()
                 ),
             )?;
-            let Some(left) = left else {
-                bail!("relationships by {column}: the answer carries no count, so it cannot be told from a cut-short one");
-            };
-            let got = batch.len();
-            if got >= left {
-                rels.extend(batch);
+            if batch.is_empty() {
                 break;
             }
-            let Some(last) = batch.last().map(|r| r.id.clone()) else {
-                bail!("relationships by {column}: a page came back empty with {left} rows left");
-            };
+            for rel in &batch {
+                if after.as_deref().is_some_and(|last| rel.id.as_str() <= last) {
+                    bail!("relationships by {column}: a page repeated or went back past the last row read, so the read cannot be told complete");
+                }
+                after = Some(rel.id.clone());
+            }
             rels.extend(batch);
-            after = Some(last);
         }
     }
     Ok(rels)

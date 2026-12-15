@@ -177,6 +177,11 @@ singleton never leave the device. An edge is readable when both ends are readabl
   in the workspace (never more than `MAX_INFERRED_CLOUD_REMOVALS` at once; a refused delete is recorded and shown). Here, gone
   there: removed elsewhere, deleted here, but only when both nodes are still visible in the workspace. A workspace below the edge
   level refuses the read, so nothing is judged (an empty answer is never read as "all removed"). A failed read judges nothing.
+  The read names exactly the edges asked about (an `or` of `and(in_node, out_node, relationship_type)` terms, a few at a
+  time, so the database looks each up by index), asks for no count and pages by id until an empty page (a short page is
+  not the end: the server clamps to its `max-rows`). A reconcile whose read failed (a slow database timing out) stays
+  pending and waits before it reads again (`ReconcileBackoff`: 30 s doubling to 15 minutes, shared across reconnects,
+  cleared by a success), and the refused-link check does not ask about the same links again within 15 minutes.
 - **One-valued relationships** (`cardinality: one` forward, or `reverse_cardinality: one` such as a task's assignee or project):
   two devices may set different values, and the workspace then holds both rows. Every device keeps the row with the highest
   `sync_seq` (recorded with each edge: read back from the upsert on a push, carried by the row on a pull), so they converge

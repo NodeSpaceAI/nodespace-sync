@@ -7329,9 +7329,10 @@ mod tests {
         serde_json::json!({ "max_rows": n })
     }
 
-    /// A row of `rows` that leaves the total out of every edge read by an end.
-    fn no_total() -> serde_json::Value {
-        serde_json::json!({ "no_total": true })
+    /// A row of `rows` that makes every edge read by an end ignore the `id=gt.` bound: a
+    /// server that does not page answers the first page again.
+    fn repeats_pages() -> serde_json::Value {
+        serde_json::json!({ "repeat_pages": true })
     }
 
     /// A row of `rows` that makes the mock answer 500 to every edge read by an end
@@ -7426,8 +7427,7 @@ mod tests {
                         .iter()
                         .find_map(|r| r.get("max_rows").and_then(|v| v.as_u64()))
                         .map_or(usize::MAX, |v| v as usize);
-                    let no_total = rows.iter().any(|r| r.get("no_total").is_some());
-                    let mut extra_headers = String::new();
+                    let repeat_pages = rows.iter().any(|r| r.get("repeat_pages").is_some());
                     let body = match url.path() {
                         "/rest/v1/rpc/collection_restriction" => {
                             let request = head.split("\r\n\r\n").nth(1).unwrap_or("");
@@ -7502,37 +7502,22 @@ mod tests {
                             } else {
                                 // A read by an end pages like PostgREST: in `id` order, after
                                 // the `id=gt.` bound, at most `limit` rows and never more than
-                                // the server's `max-rows`, with the count of what is left in
-                                // `Content-Range`.
+                                // the server's `max-rows`.
                                 edges.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
                                 let left: Vec<serde_json::Value> = edges
                                     .into_iter()
                                     .filter(|r| {
                                         let id = r["id"].as_str().unwrap_or_default();
-                                        after.as_deref().is_none_or(|a| id > a)
+                                        (repeat_pages || after.as_deref().is_none_or(|a| id > a))
                                             && !(later_page && deleted.iter().any(|d| d == id))
                                     })
                                     .collect();
-                                let total = left.len();
                                 let limit: usize = param("limit")
                                     .and_then(|v| v.parse().ok())
                                     .unwrap_or(usize::MAX)
                                     .min(max_rows);
-                                let empty_later = later_page
-                                    && rows
-                                        .iter()
-                                        .any(|r| r.get("empty_after_first_page").is_some());
-                                let page: Vec<serde_json::Value> = if empty_later {
-                                    Vec::new()
-                                } else {
-                                    left.into_iter().take(limit).collect()
-                                };
-                                if !no_total {
-                                    extra_headers = format!(
-                                        "Content-Range: 0-{}/{total}\r\n",
-                                        page.len().saturating_sub(1)
-                                    );
-                                }
+                                let page: Vec<serde_json::Value> =
+                                    left.into_iter().take(limit).collect();
                                 serde_json::Value::Array(page).to_string()
                             }
                         }
@@ -7578,7 +7563,7 @@ mod tests {
                         restriction_http
                     };
                     let resp = format!(
-                        "HTTP/1.1 {code} X\r\nContent-Type: application/json\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        "HTTP/1.1 {code} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
                     );
                     let _ = sock.write_all(resp.as_bytes()).await;
@@ -9465,21 +9450,28 @@ mod tests {
         assert!(st.lock().await.restricted_away_collections().is_empty());
     }
 
-    /// An edge read whose answer carries no total cannot be told from a cut-short one: the
-    /// collection stays on record.
+    /// An edge read the server does not page (it answers the first page again after the
+    /// `id=gt.` bound) cannot be told complete, and does not loop: the collection stays on
+    /// record.
     #[tokio::test]
-    async fn a_reopen_pull_without_a_total_keeps_the_record() {
+    async fn a_reopen_pull_whose_server_does_not_page_keeps_the_record() {
         let dir = tempfile::tempdir().unwrap();
         let (ns, st) = restricted_away(dir.path()).await;
         let mut rows = reopened_rows();
-        rows.push(no_total());
+        rows.push(max_rows(1));
+        rows.push(repeats_pages());
 
-        reconcile_against(
-            reopen_cloud_with(rows, open_one(), Arc::default()).await,
-            &ns,
-            &st,
+        // Bounded in time: a read that does not notice the repeat would loop for ever.
+        tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            reconcile_against(
+                reopen_cloud_with(rows, open_one(), Arc::default()).await,
+                &ns,
+                &st,
+            ),
         )
-        .await;
+        .await
+        .expect("the read ends");
 
         assert_eq!(st.lock().await.restricted_away_collections(), colls(&[1]));
     }
@@ -9628,26 +9620,6 @@ mod tests {
 
         assert_collection_one_back(&ns).await;
         assert!(st.lock().await.restricted_away_collections().is_empty());
-    }
-
-    /// A page that comes back empty while the count says rows are left is not taken as
-    /// the end: the collection stays on record.
-    #[tokio::test]
-    async fn a_reopen_pull_with_an_empty_page_before_the_end_keeps_the_record() {
-        let dir = tempfile::tempdir().unwrap();
-        let (ns, st) = restricted_away(dir.path()).await;
-        let mut rows = reopened_rows();
-        rows.push(max_rows(1));
-        rows.push(serde_json::json!({ "empty_after_first_page": true }));
-
-        reconcile_against(
-            reopen_cloud_with(rows, open_one(), Arc::default()).await,
-            &ns,
-            &st,
-        )
-        .await;
-
-        assert_eq!(st.lock().await.restricted_away_collections(), colls(&[1]));
     }
 
     /// A sub-collection made under collection 1 while it was hidden here (never on this
