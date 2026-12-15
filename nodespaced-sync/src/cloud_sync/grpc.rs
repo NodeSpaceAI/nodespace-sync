@@ -9599,7 +9599,7 @@ mod tests {
         let old_ns = registry_ns(&svc, &svc.default_db_id).await;
         write_local_note(&old_ns, "the old database").await;
         let before = snapshot(&old_ns).await;
-        let old_person = super::super::bind::first_local_person(&old_ns)
+        let old_person = super::super::bind::local_person(&old_ns)
             .await
             .unwrap()
             .unwrap()
@@ -9614,7 +9614,7 @@ mod tests {
         assert_set_aside(&svc, &svc.default_db_id, &before, "after starting fresh").await;
         let new_db = database_of(&svc, "tenant_acme").await.unwrap();
         let new_ns = registry_ns(&svc, &new_db).await;
-        let new_person = super::super::bind::first_local_person(&new_ns)
+        let new_person = super::super::bind::local_person(&new_ns)
             .await
             .unwrap()
             .unwrap()
@@ -9967,7 +9967,7 @@ mod tests {
             .await
             .expect("beta database");
         let beta_ns = registry_ns(&svc, &beta_db).await;
-        let seed = super::super::bind::first_local_person(&beta_ns)
+        let seed = super::super::bind::local_person(&beta_ns)
             .await
             .unwrap()
             .expect("a new database is seeded with a person")
@@ -10557,7 +10557,7 @@ mod tests {
         .await;
         let (svc, _dir, pg) = svc_for_worker_with(&worker, "", pg).await;
         let default_ns = registry_ns(&svc, &svc.default_db_id).await;
-        let seed = super::super::bind::first_local_person(&default_ns)
+        let seed = super::super::bind::local_person(&default_ns)
             .await
             .unwrap()
             .expect("core seeds a person")
@@ -10666,7 +10666,7 @@ mod tests {
         .await;
         let (svc, _dir, _pg) = svc_for_worker_with(&worker, "", pg).await;
         let default_ns = registry_ns(&svc, &svc.default_db_id).await;
-        let seed = super::super::bind::first_local_person(&default_ns)
+        let seed = super::super::bind::local_person(&default_ns)
             .await
             .unwrap()
             .unwrap();
@@ -10720,7 +10720,7 @@ mod tests {
         .await;
         let (svc, _dir, _pg) = svc_for_worker_with(&worker, "", pg).await;
         let default_ns = registry_ns(&svc, &svc.default_db_id).await;
-        let seed = super::super::bind::first_local_person(&default_ns)
+        let seed = super::super::bind::local_person(&default_ns)
             .await
             .unwrap()
             .unwrap();
@@ -10774,7 +10774,7 @@ mod tests {
         .await;
         let (svc, _dir, _pg) = svc_for_worker_with(&worker, "", pg).await;
         let default_ns = registry_ns(&svc, &svc.default_db_id).await;
-        let seed = super::super::bind::first_local_person(&default_ns)
+        let seed = super::super::bind::local_person(&default_ns)
             .await
             .unwrap()
             .unwrap();
@@ -10820,7 +10820,7 @@ mod tests {
         .await;
         let (svc, _dir, pg) = svc_for_worker_with(&worker, "", pg).await;
         let default_ns = registry_ns(&svc, &svc.default_db_id).await;
-        let local = super::super::bind::first_local_person(&default_ns)
+        let local = super::super::bind::local_person(&default_ns)
             .await
             .unwrap()
             .unwrap();
@@ -10867,7 +10867,7 @@ mod tests {
         .await;
         let (svc, _dir, _pg) = svc_for_worker_with(&worker, "", pg).await;
         let default_ns = registry_ns(&svc, &svc.default_db_id).await;
-        let local = super::super::bind::first_local_person(&default_ns)
+        let local = super::super::bind::local_person(&default_ns)
             .await
             .unwrap()
             .unwrap();
@@ -11318,7 +11318,7 @@ mod tests {
         for i in 0..3 {
             write_local_note(&default_ns, &format!("note {i}")).await;
         }
-        let seed = super::super::bind::first_local_person(&default_ns)
+        let seed = super::super::bind::local_person(&default_ns)
             .await
             .unwrap()
             .unwrap()
@@ -12329,7 +12329,7 @@ mod tests {
         )
         .await;
         let ns = registry_ns(&svc, &svc.default_db_id).await;
-        let local = super::super::bind::first_local_person(&ns)
+        let local = super::super::bind::local_person(&ns)
             .await
             .unwrap()
             .unwrap();

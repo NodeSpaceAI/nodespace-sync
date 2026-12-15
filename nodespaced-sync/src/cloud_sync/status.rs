@@ -365,6 +365,11 @@ pub enum WipeReason {
     Synced,
     /// Created after the bind and never pushed.
     CreatedWhileBoundNeverSynced,
+    /// A pulled row was being written to it when the daemon stopped: the write-ahead
+    /// flag of an incoming row is on disk and the pull never settled. The row came from
+    /// the workspace, and it keeps the time it was created on the device that wrote it,
+    /// so its creation time says nothing about the bind.
+    IncomingFromWorkspace,
 }
 
 /// The wipe's decision for one node.
@@ -377,14 +382,17 @@ pub enum WipeVerdict {
 /// THE wipe-scope predicate. Every deletion the removal makes goes through it.
 ///
 /// Exemptions come first, so nothing below can override them. A node is then wiped
-/// only if the synced-state map recorded it, or it was created at or after `bound_at`
-/// and no later than `removed_at` (and, by being outside the map, never reached the
-/// cloud). With no `bound_at` recorded the second rule selects nothing; the
-/// `removed_at` cap keeps a retried wipe from deleting what the person made after
-/// the removal.
+/// only if the synced-state map recorded it, a pulled row was coming to it
+/// (`incoming`: the write-ahead flag of a pull that never settled), or it was created at
+/// or after `bound_at` and no later than `removed_at` (and, by being outside the map,
+/// never reached the cloud). A pulled node keeps the creation time it has in the
+/// workspace, which may be before the bind, so only the first two rules find it. With
+/// no `bound_at` recorded the last rule selects nothing; the `removed_at` cap keeps a
+/// retried wipe from deleting what the person made after the removal.
 pub fn wipe_verdict(
     node: &Node,
     synced: &HashSet<String>,
+    incoming: &HashSet<String>,
     bound_at: Option<DateTime<Utc>>,
     removed_at: Option<DateTime<Utc>>,
     bound_person: Option<&str>,
@@ -403,6 +411,9 @@ pub fn wipe_verdict(
     }
     if synced.contains(&node.id) {
         return WipeVerdict::Wipe(WipeReason::Synced);
+    }
+    if incoming.contains(&node.id) {
+        return WipeVerdict::Wipe(WipeReason::IncomingFromWorkspace);
     }
     let before_removal = removed_at.is_none_or(|r| node.created_at <= r);
     if before_removal && bound_at.is_some_and(|b| node.created_at >= b) {
@@ -472,10 +483,11 @@ where
     // the verdict, the journal write and the delete of the same node.
     let apply_gate = sync_state.lock().await.apply_gate();
     let _apply_step = apply_gate.lock().await;
-    let (synced, bound_at, removed_at, bound_person, workspace) = {
+    let (synced, incoming, bound_at, removed_at, bound_person, workspace) = {
         let st = sync_state.lock().await;
         (
             st.synced_node_ids(),
+            st.incoming_node_ids(),
             st.bound_at(),
             st.removal_at(),
             st.local_person_id().map(str::to_owned),
@@ -528,7 +540,14 @@ where
             report.kept += 1;
             continue;
         }
-        match wipe_verdict(node, &synced, bound_at, removed_at, bound_person.as_deref()) {
+        match wipe_verdict(
+            node,
+            &synced,
+            &incoming,
+            bound_at,
+            removed_at,
+            bound_person.as_deref(),
+        ) {
             WipeVerdict::Keep(_) => report.kept += 1,
             WipeVerdict::Wipe(reason) => doomed.push((node, reason)),
         }
@@ -763,6 +782,10 @@ async fn save_unsynced_note_with(
         } else {
             match reason {
                 WipeReason::CreatedWhileBoundNeverSynced => UnsyncedReason::NeverSynced,
+                // The note no longer holds the row that was coming (the check above): it
+                // was changed here after the pull wrote it, or the pull never wrote it and
+                // it holds the person's own text.
+                WipeReason::IncomingFromWorkspace => UnsyncedReason::EditedSinceLastSync,
                 WipeReason::Synced => return Ok(not_saved),
             }
         };
@@ -1225,7 +1248,14 @@ mod tests {
         let me = Some("me");
 
         let v = |id: &str, ty: &str, age| {
-            wipe_verdict(&node_with(id, ty, age), &synced, bound_at, None, me)
+            wipe_verdict(
+                &node_with(id, ty, age),
+                &synced,
+                &HashSet::new(),
+                bound_at,
+                None,
+                me,
+            )
         };
         assert_eq!(
             v("n-synced", "text", HOUR() * 5),
@@ -1263,6 +1293,7 @@ mod tests {
             wipe_verdict(
                 &node_with("new", "text", NOW()),
                 &synced,
+                &HashSet::new(),
                 bound_at,
                 None,
                 None
@@ -1274,11 +1305,26 @@ mod tests {
             wipe_verdict(
                 &node_with("old", "text", HOUR() * 2),
                 &synced,
+                &HashSet::new(),
                 bound_at,
                 None,
                 None
             ),
             WipeVerdict::Keep(KeepReason::NotWorkspaceData)
+        );
+        // A pulled row was coming to it when the daemon stopped: workspace data, however
+        // long before the bind it was created on the device that wrote it.
+        let incoming: HashSet<String> = ["pulled".to_string()].into();
+        assert_eq!(
+            wipe_verdict(
+                &node_with("pulled", "text", HOUR() * 2),
+                &synced,
+                &incoming,
+                bound_at,
+                None,
+                None
+            ),
+            WipeVerdict::Wipe(WipeReason::IncomingFromWorkspace)
         );
         // Created after the removal was applied: a retried wipe leaves it alone.
         let removed_at = Some(Utc::now() - ChronoDuration::minutes(10));
@@ -1286,6 +1332,7 @@ mod tests {
             wipe_verdict(
                 &node_with("later", "text", NOW()),
                 &synced,
+                &HashSet::new(),
                 bound_at,
                 removed_at,
                 None
@@ -1294,7 +1341,14 @@ mod tests {
         );
         // No bind instant recorded: the second rule selects nothing.
         assert_eq!(
-            wipe_verdict(&node_with("new", "text", NOW()), &synced, None, None, None),
+            wipe_verdict(
+                &node_with("new", "text", NOW()),
+                &synced,
+                &HashSet::new(),
+                None,
+                None,
+                None
+            ),
             WipeVerdict::Keep(KeepReason::NotWorkspaceData)
         );
     }
@@ -1536,7 +1590,7 @@ mod tests {
     /// Archive the database's seeded person and record it as the seed the bound session
     /// withheld (what session start does), returning its id.
     async fn archive_recorded_seed(db: &Db) -> String {
-        let seed = super::super::bind::first_local_person(&db.ns)
+        let seed = super::super::bind::local_person(&db.ns)
             .await
             .unwrap()
             .expect("seeded person");
@@ -1852,6 +1906,7 @@ mod tests {
             wipe_verdict(
                 &node_with("declined", "text", HOUR()),
                 &synced,
+                &HashSet::new(),
                 bound_at,
                 None,
                 None

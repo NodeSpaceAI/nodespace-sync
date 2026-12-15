@@ -8,8 +8,9 @@
 //!    session, yields the row for the workspace the token named. Its `source` says
 //!    which person node to bind and how:
 //!    - `owner`: the workspace's designated owner binds for the first time. The
-//!      daemon passes its database's first local person as `p_person` together with
-//!      `p_person_fields` (a jsonb of that node's row), and `bind_identity` creates
+//!      daemon passes its database's own person (the holder of the device-local
+//!      `has_role` edge) as `p_person` together with `p_person_fields` (a jsonb of
+//!      that node's row), and `bind_identity` creates
 //!      the person node and the `owner`/`active` identity in one transaction.
 //!    - `entry` / `bound`: the person node already exists in the workspace (`add_person`
 //!      created it, or this account bound it before). The daemon passes discovery's
@@ -193,17 +194,18 @@ pub(crate) fn owner_person_fields(node: &Node) -> Value {
     })
 }
 
-/// The database's first local person: the one seeded when the database was first
-/// opened (the oldest). For the workspace owner it is the node `bind_identity`
-/// creates in the workspace; for a member it is the seed that is never bound or
-/// pushed.
-pub(crate) async fn first_local_person(ns: &NodeService) -> anyhow::Result<Option<Node>> {
-    let mut people = ns
-        .query_nodes_by_type("person", false)
+/// The database's own person: the one holding the device-local `has_role` edge to the
+/// settings node, which core seeds with the database and which never syncs (core's
+/// `get_local_person`). For the workspace owner it is the node `bind_identity` creates
+/// in the workspace; for a member it is the seed that is never bound or pushed.
+///
+/// Never the oldest person by creation time: a person pulled from a workspace keeps the
+/// time it was created on the device that made it, which is usually before this
+/// database was seeded.
+pub(crate) async fn local_person(ns: &NodeService) -> anyhow::Result<Option<Node>> {
+    ns.get_local_person()
         .await
-        .map_err(|e| anyhow!("read local people: {e}"))?;
-    people.sort_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)));
-    Ok(people.into_iter().next())
+        .map_err(|e| anyhow!("read the database's own person: {e}"))
 }
 
 /// May the sweep (and the first-sync count) push this node? The settings node and
@@ -374,10 +376,10 @@ async fn plan(
         .clone()
         .filter(|n| !n.is_empty())
         .unwrap_or_else(|| row.schema_name().to_string());
-    let first_local = first_local_person(ctx.ns).await?;
+    let own_person = local_person(ctx.ns).await?;
     if row.source.as_deref() == Some("owner") {
         // The owner's first bind: the person does not exist in the workspace yet, so
-        // the daemon offers its own first local person and its row.
+        // the daemon offers its own person and its row.
         let local = match hint {
             Some(h) => ctx
                 .ns
@@ -386,7 +388,7 @@ async fn plan(
                 .map_err(|e| anyhow!("read person {h}: {e}"))?
                 .filter(|n| nodespace_sync::node_kinds::is_person(&n.node_type))
                 .ok_or_else(|| anyhow!("person {h} is not a local person node"))?,
-            None => first_local
+            None => own_person
                 .ok_or_else(|| anyhow!("this database has no local person to bind as the owner"))?,
         };
         return Ok(Plan {
@@ -411,7 +413,7 @@ async fn plan(
             bail!("person {h} does not match the person node discovery returned for this account");
         }
     }
-    let local_seed = first_local.map(|n| n.id).filter(|id| *id != person);
+    let local_seed = own_person.map(|n| n.id).filter(|id| *id != person);
     Ok(Plan {
         person,
         fields: None,
@@ -849,7 +851,7 @@ mod tests {
         assert_eq!(count_nodes_to_share(&ns, &state).await.unwrap(), base + 1);
 
         // A member's seeded person is never shared.
-        let seed = first_local_person(&ns).await.unwrap().unwrap().id;
+        let seed = local_person(&ns).await.unwrap().unwrap().id;
         let with_seed = count_nodes_to_share(&ns, &state).await.unwrap();
         state.lock().await.set_bind_record("Acme", Some(&seed));
         assert_eq!(
@@ -1090,7 +1092,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ns = test_ns(dir.path()).await;
         let state = fresh_state(dir.path()).await;
-        let seed = first_local_person(&ns).await.unwrap().unwrap().id;
+        let seed = local_person(&ns).await.unwrap().unwrap().id;
         state.lock().await.set_bind_record("Acme", Some(&seed));
         let before = count_nodes_to_share(&ns, &state).await.unwrap();
         ns.create_node(Node::new("person".into(), String::new(), json!({})))
@@ -1108,7 +1110,7 @@ mod tests {
         let roots = seeded_roots(&ns).await;
         let a = note(&ns, "a").await;
         note(&ns, "b").await;
-        let seed = first_local_person(&ns).await.unwrap().unwrap().id;
+        let seed = local_person(&ns).await.unwrap().unwrap().id;
         state.lock().await.set_bind_record("Acme", Some(&seed));
         // Member: the seeded person is out, so the two notes and the seeded roots remain.
         assert_eq!(count_nodes_to_share(&ns, &state).await.unwrap(), 2 + roots);
@@ -1203,17 +1205,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_first_local_person_is_the_oldest_and_its_fields_are_its_row() {
+    async fn the_local_person_is_the_seeded_one_and_its_fields_are_its_row() {
         let dir = tempfile::tempdir().unwrap();
         let ns = test_ns(dir.path()).await;
-        let seeded = first_local_person(&ns).await.unwrap().expect("seeded");
-        // A person created later never displaces the seeded one.
+        let seeded = local_person(&ns).await.unwrap().expect("seeded");
+        // A person created later here never displaces the seeded one.
         let later = nodespace_core::Node::new("person".into(), String::new(), json!({}));
         ns.create_node(later).await.unwrap();
-        assert_eq!(
-            first_local_person(&ns).await.unwrap().unwrap().id,
-            seeded.id
+        // Nor does a colleague's person pulled from the workspace, which keeps the
+        // creation time it has there, long before this database was seeded.
+        let mut colleague = nodespace_core::Node::new_with_id(
+            "00000000-0000-4000-8000-00000000abcd".into(),
+            "person".into(),
+            String::new(),
+            json!({}),
         );
+        colleague.created_at = "2026-01-01T00:00:00Z".parse().unwrap();
+        colleague.modified_at = colleague.created_at;
+        nodespace_sync::echo::replicated_apply_service(&ns)
+            .create_node(colleague.clone())
+            .await
+            .unwrap();
+        let pulled = ns.get_node(&colleague.id).await.unwrap().unwrap();
+        assert!(pulled.created_at < seeded.created_at, "{pulled:?}");
+        assert_eq!(local_person(&ns).await.unwrap().unwrap().id, seeded.id);
 
         let f = owner_person_fields(&seeded);
         assert_eq!(f["node_type"], "person");

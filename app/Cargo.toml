@@ -15,12 +15,12 @@ path = "src/main.rs"
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 # The bundle-staging helpers build.rs runs before tauri_build::build().
-nodespace-app-build = { git = "https://github.com/NodeSpaceAI/nodespace-core.git", rev = "2d3edcdd6b57a12b3f3497800d2a6c20789763b8" }
+nodespace-app-build = { git = "https://github.com/NodeSpaceAI/nodespace-core.git", rev = "2523b39df9f1a8a6f62c2f0d2d9f5c4a1119bd41" }
 
 [dependencies]
 # Core's desktop-app library: `run`, `AppExtensions`, the window capability. One core
 # revision for every core dependency in this repo (scripts/bump-core-rev.ts moves them together).
-nodespace-app-lib = { git = "https://github.com/NodeSpaceAI/nodespace-core.git", rev = "2d3edcdd6b57a12b3f3497800d2a6c20789763b8" }
+nodespace-app-lib = { git = "https://github.com/NodeSpaceAI/nodespace-core.git", rev = "2523b39df9f1a8a6f62c2f0d2d9f5c4a1119bd41" }
 tauri = { version = "2", features = [] }
 # Direct dependencies only for their permission files: core's window capability (added by
 # nodespace-app-lib's `run`) grants opener:default and dialog:default, and tauri_build

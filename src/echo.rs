@@ -64,13 +64,16 @@ pub const SYNC_SERVICE_CLIENT_ID: &str = "sync-service";
 /// (core repairs and logs after commit instead). Core also records no author for
 /// the write: a node pulled from the cloud keeps the creator and last modifier it
 /// arrived with, and the person receiving it is recorded as neither; nor does it stamp a
-/// task's start or finish date, so a task keeps the dates its sender stamped.
+/// task's start or finish date, so a task keeps the dates its sender stamped. A node it
+/// creates keeps the cloud row's `created_at` and `modified_at`, so a note shows when it
+/// was written, the same on every device, not when it arrived here.
 pub const REPLICATED_APPLY_WRITE_CONTEXT: nodespace_core::db::WriteContext =
     nodespace_core::db::WriteContext {
         skip_playbook_triggers: true,
         skip_invariant_rules: true,
         skip_author_links: true,
         skip_date_stamps: true,
+        keep_given_times: true,
     };
 
 /// The ONE constructor of the Sync service's own `NodeService`: every write the

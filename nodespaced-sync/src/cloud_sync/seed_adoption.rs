@@ -327,7 +327,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut store = Arc::new(SqliteStore::new(dir.path().join("db")).await.unwrap());
         let ns = Arc::new(NodeService::new(&mut store).await.unwrap());
-        let seed = super::super::bind::first_local_person(&ns)
+        let seed = super::super::bind::local_person(&ns)
             .await
             .unwrap()
             .expect("seeded person");

@@ -3897,6 +3897,17 @@ impl SyncStateManager {
         }
     }
 
+    /// Ids of the nodes a pulled row was announced for whose pull has not settled (the
+    /// write-ahead flag of [`Self::note_incoming`] is still set): the daemon stopped
+    /// between the flag and the settle, so the local row may hold the cloud's row.
+    pub fn incoming_node_ids(&self) -> HashSet<String> {
+        self.nodes
+            .values()
+            .filter(|n| n.incoming_from_cloud)
+            .map(|n| n.node_id.clone())
+            .collect()
+    }
+
     /// The pulled rows are settled (written and marked, or declined): drop the
     /// write-ahead flag. A declined row keeps its own local content, so it must not
     /// stay flagged as the cloud's.
