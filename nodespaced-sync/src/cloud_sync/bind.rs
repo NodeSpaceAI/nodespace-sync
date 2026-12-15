@@ -219,13 +219,15 @@ pub(crate) fn is_pushable(id: &str, seed: Option<&str>) -> bool {
         && id != nodespace_sync::push::LEGACY_DEFAULT_COLLECTION_ID
 }
 
-/// The ids in `all` that stay on the device (ADR-106): see
-/// [`nodespace_sync::built_in_policy::withheld_ids`].
+/// The ids in `all` that stay on the device (ADR-106), as `gate` judges them: see
+/// [`nodespace_sync::built_in_policy::BuiltInGate::withheld_among`]. Pass the gate the
+/// writer asks, so a node the batch passes count as owed is one the writer sends.
 pub(crate) async fn built_in_node_ids(
+    gate: &nodespace_sync::built_in_policy::BuiltInGate,
     ns: &NodeService,
     all: &[Node],
 ) -> anyhow::Result<HashSet<String>> {
-    nodespace_sync::built_in_policy::withheld_ids(ns, all)
+    gate.withheld_among(ns, all)
         .await
         .map_err(|e| anyhow!("read what is filed under the built-in items: {e}"))
 }
@@ -241,14 +243,21 @@ pub(crate) async fn count_nodes_to_share(
         .query_nodes(nodespace_sync::built_in_policy::every_local_node())
         .await
         .map_err(|e| anyhow!("read local nodes: {e}"))?;
-    let built_in = built_in_node_ids(ns, &all).await?;
-    let (seed, gate) = {
+    let (seed, gate, unconfirmed) = {
         let st = sync_state.lock().await;
         (
             st.local_seed_person_id().map(str::to_string),
             ChatGate::new(st.chat_sync_setting(), ns.clone()),
+            st.unconfirmed_roots_handle(),
         )
     };
+    let built_in = built_in_node_ids(
+        &nodespace_sync::built_in_policy::BuiltInGate::new(ns.clone())
+            .with_unconfirmed_roots(unconfirmed),
+        ns,
+        &all,
+    )
+    .await?;
     let mut local_versions = std::collections::HashMap::new();
     for n in all
         .iter()
@@ -1023,7 +1032,13 @@ mod tests {
             .unwrap();
         let all = ns.query_nodes(NodeFilter::default()).await.unwrap();
 
-        let withheld = built_in_node_ids(&ns, &all).await.unwrap();
+        let withheld = built_in_node_ids(
+            &nodespace_sync::built_in_policy::BuiltInGate::default(),
+            &ns,
+            &all,
+        )
+        .await
+        .unwrap();
         for id in [&child, &grandchild, &nested_body] {
             assert!(withheld.contains(id), "{id} is body");
         }

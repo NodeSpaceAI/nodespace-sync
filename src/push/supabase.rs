@@ -961,7 +961,7 @@ pub struct LostDeletesParked {
 }
 
 /// Park in the outbox the deletes this device lost: notes the cloud was seen to hold
-/// that the local store no longer has (`present` is every id it holds), that have been
+/// that the local store no longer has, that have been
 /// missing for a while with nothing left for the consumer to handle, and that owe nothing
 /// already. The push consumer reads the domain-event broadcast, and an event the
 /// broadcast skipped never reaches it, so a delete made here can leave the cloud row live
@@ -972,16 +972,47 @@ pub struct LostDeletesParked {
 /// are parked parent first, as far as this device recorded the hierarchy; a comment or
 /// reply the workspace refuses before its parent's delete lands waits for it in the drain.
 ///
+/// `listed` is the scan's listing of the local graph. A listing is not the store: core's
+/// leaves out what its default queries exclude (comments, chat messages) and every
+/// virtual date, which the drain's per-note check finds. So each recorded id the listing
+/// lacks is looked up in the store by the writer's gate, the same lookup the drain makes,
+/// and only one the store does not hold is read as missing. Without that, a note the
+/// listing never shows would be parked, dropped unsent by the drain as existing, and
+/// parked again on every pass, keeping the sweep retrying for ever.
+///
 /// It parks nothing when the record cannot be trusted (see
-/// [`SyncStateManager::lost_deletes`]); a refusal is logged with what it skipped, never
-/// guessed past. `now` is the time of this pass.
+/// [`SyncStateManager::lost_deletes`]) or the store cannot be read; a refusal is logged
+/// with what it skipped, never guessed past. `now` is the time of this pass.
 pub async fn park_lost_deletes(
+    writer: &PostgrestWriter,
     state: &Arc<Mutex<SyncStateManager>>,
-    present: &HashSet<String>,
+    listed: &HashSet<String>,
     now: std::time::Instant,
 ) -> LostDeletesParked {
+    // Looked up without the state lock: the consumer and the pull take it meanwhile. A note
+    // deleted after the lookup is only suspected on a later pass, which looks it up again.
+    let unlisted = state.lock().await.unlisted_synced_ids(listed);
+    let present: std::borrow::Cow<'_, HashSet<String>> = if unlisted.is_empty() {
+        std::borrow::Cow::Borrowed(listed)
+    } else {
+        match writer.built_in_gate().present_among(&unlisted).await {
+            Ok(found) if found.is_empty() => std::borrow::Cow::Borrowed(listed),
+            Ok(found) => {
+                let mut all = listed.clone();
+                all.extend(found);
+                std::borrow::Cow::Owned(all)
+            }
+            Err(()) => {
+                warn!("lost deletes: not read, the local store could not say which recorded notes it holds");
+                return LostDeletesParked {
+                    parked: 0,
+                    again: true,
+                };
+            }
+        }
+    };
     let mut st = state.lock().await;
-    let found = match st.lost_deletes(present, now) {
+    let found = match st.lost_deletes(&present, now) {
         Ok(found) => found,
         Err(crate::state::LostDeletesRefused::DatabaseNotTied) => {
             debug!("lost deletes: not read, this session has not tied the state to the database");
@@ -11767,8 +11798,9 @@ mod tests {
 
             let present = HashSet::new();
             let t0 = std::time::Instant::now();
-            park_lost_deletes(&state, &present, t0).await;
-            let parked = park_lost_deletes(&state, &present, t0).await;
+            let writer = writer_at(&base);
+            park_lost_deletes(&writer, &state, &present, t0).await;
+            let parked = park_lost_deletes(&writer, &state, &present, t0).await;
             assert_eq!(parked.parked, 3, "links recorded: {links_recorded}");
             if links_recorded {
                 assert_eq!(
@@ -13396,8 +13428,8 @@ mod tests {
 
         let present = HashSet::new();
         let t0 = std::time::Instant::now();
-        park_lost_deletes(&state, &present, t0).await;
-        let parked = park_lost_deletes(&state, &present, t0).await;
+        park_lost_deletes(&consumer.writer, &state, &present, t0).await;
+        let parked = park_lost_deletes(&consumer.writer, &state, &present, t0).await;
         assert_eq!(parked.parked, 1, "the recovery parks it for the drain");
         retry_pending_deletes(&consumer.writer, "jwt", &state).await;
 
@@ -13408,6 +13440,129 @@ mod tests {
             seen.lock().unwrap().is_empty(),
             "a chat's delete is never sent"
         );
+    }
+
+    /// The lost-delete recovery and the drain read the local store the same way. Core's
+    /// listing leaves out a comment and a date container (a date exists whether or not its
+    /// row was written), while the drain's per-note check finds both: a recovery that took
+    /// the listing for every note the store holds parked their deletes on every pass, the
+    /// drain dropped them unsent as existing, and the next pass parked them again, so the
+    /// sweep never settled. Neither is parked now, the pass asks for no retry, and the
+    /// delete of a note really deleted here is still parked and sent.
+    #[tokio::test]
+    async fn notes_the_listing_leaves_out_are_never_parked_as_lost_and_a_real_delete_still_goes() {
+        use crate::built_in_policy::test_support::put;
+        use crate::chat_policy::test_support::local_store;
+        let (_ldir, ns) = local_store().await;
+        let target = put(&ns, "text", "a note", None, json!({})).await;
+        let comment = ns.create_comment(&target, "a comment", None).await.unwrap();
+        let date = "2026-12-15".to_string();
+        let deleted = put(&ns, "text", "deleted here", None, json!({})).await;
+        let version = ns.get_node(&deleted).await.unwrap().unwrap().version;
+        ns.delete_node(&deleted, version).await.unwrap();
+
+        let deleted_path = format!("/rest/v1/nodes?id=eq.{deleted}");
+        let reply = format!(r#"[{{"id":"{deleted}","version":2}}]"#);
+        let script: Arc<crate::push::test_server::Script> = Arc::new(move |_, path| {
+            if path.starts_with(&deleted_path) {
+                (200, reply.clone())
+            } else {
+                (500, format!("unexpected request: {path}"))
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let (base, seen, state, _path) = delete_harness(script, dir.path()).await;
+        let writer = PostgrestWriter::new(
+            crate::push::postgrest::PostgrestConfig::new(&base, "anon", "tenant_test")
+                .with_typed_wire(crate::typed_wire::TypedWire::with_level(
+                    crate::typed_wire::REQUIRED_LEVEL,
+                )),
+            Arc::new(EchoGuard::new()),
+        )
+        .with_built_in_gate(BuiltInGate::new(ns.clone()));
+        {
+            let mut st = state.lock().await;
+            for id in [&target, &comment, &date, &deleted] {
+                st.record_synced_id(id);
+            }
+            st.begin_db_stamp(None, "stamp-1");
+            st.commit_db_stamp();
+            st.set_lost_delete_confirm_after(std::time::Duration::ZERO);
+        }
+        let listed: HashSet<String> = ns
+            .query_nodes(crate::built_in_policy::every_local_node())
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|n| n.id)
+            .collect();
+        assert!(listed.contains(&target));
+        assert!(
+            !listed.contains(&comment) && !listed.contains(&date),
+            "the listing leaves both out, as core's does"
+        );
+
+        let t0 = std::time::Instant::now();
+        park_lost_deletes(&writer, &state, &listed, t0).await;
+        let parked = park_lost_deletes(&writer, &state, &listed, t0).await;
+        assert_eq!(parked.parked, 1, "only the note deleted here is owed");
+        assert_eq!(
+            state.lock().await.pending_deletes().to_vec(),
+            vec![deleted.clone()]
+        );
+        retry_pending_deletes(&writer, "jwt", &state).await;
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            1,
+            "the real delete is sent, nothing else: {:?}",
+            seen.lock().unwrap()
+        );
+
+        // Settled: the next passes park nothing and want no retry.
+        for _ in 0..2 {
+            let again = park_lost_deletes(&writer, &state, &listed, t0).await;
+            assert_eq!(again, LostDeletesParked::default());
+        }
+        let st = state.lock().await;
+        assert!(st.pending_deletes().is_empty());
+        assert!(
+            !st.has_synced_id(&deleted),
+            "the delivered delete leaves the record"
+        );
+        for id in [&target, &comment, &date] {
+            assert!(st.has_synced_id(id), "{id} is still a note the cloud holds");
+        }
+    }
+
+    /// A store that cannot be read parks nothing: a note it could not look up is not
+    /// guessed to be deleted. The pass asks to run again.
+    #[tokio::test]
+    async fn an_unreadable_store_parks_no_lost_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(Mutex::new(
+            SyncStateManager::load(dir.path().join("s.json")).unwrap(),
+        ));
+        {
+            let mut st = state.lock().await;
+            st.record_synced_id("gone-or-not");
+            st.begin_db_stamp(None, "stamp-1");
+            st.commit_db_stamp();
+            st.set_lost_delete_confirm_after(std::time::Duration::ZERO);
+        }
+        let writer = writer_at("http://127.0.0.1:9")
+            .with_built_in_gate(BuiltInGate::with_unreadable_store());
+        let t0 = std::time::Instant::now();
+        for _ in 0..2 {
+            let pass = park_lost_deletes(&writer, &state, &HashSet::new(), t0).await;
+            assert_eq!(
+                pass,
+                LostDeletesParked {
+                    parked: 0,
+                    again: true
+                }
+            );
+        }
+        assert!(state.lock().await.pending_deletes().is_empty());
     }
 
     /// A delete event may carry the `node:` form of the id; the record holds bare ids.

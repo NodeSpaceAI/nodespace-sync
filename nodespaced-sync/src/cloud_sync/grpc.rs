@@ -11368,9 +11368,13 @@ mod tests {
             .query_nodes(nodespace_core::NodeFilter::default())
             .await
             .unwrap();
-        let built_in = super::super::bind::built_in_node_ids(&default_ns, &all)
-            .await
-            .unwrap();
+        let built_in = super::super::bind::built_in_node_ids(
+            &nodespace_sync::built_in_policy::BuiltInGate::default(),
+            &default_ns,
+            &all,
+        )
+        .await
+        .unwrap();
         assert!(!built_in.is_empty(), "core seeds its schemas");
         let expected = all
             .iter()
