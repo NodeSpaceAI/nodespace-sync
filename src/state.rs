@@ -1249,6 +1249,20 @@ impl SyncStateManager {
         ) {
             tracing::error!(error = %e, "a typed edge record could not be written; it is offered again at the next sweep");
         }
+        // A dismissal covers one refusal: once the edge is delivered, owed or removed, or
+        // refused for another reason or with other content, a later refusal is listed again.
+        if let Err(e) = self.conn.execute(
+            "DELETE FROM dismissed_refused_edges WHERE edge_id = ?1 \
+             AND NOT (?2 = 'refused' AND reason = ?3 AND properties = ?4)",
+            params![
+                edge.id(),
+                edge.state.as_str(),
+                edge.reason,
+                edge.properties.to_string()
+            ],
+        ) {
+            tracing::error!(error = %e, "a dismissed refusal could not be forgotten");
+        }
     }
 
     /// Forget the record of the typed edge `edge_id`.
@@ -1258,6 +1272,72 @@ impl SyncStateManager {
             params![edge_id],
         ) {
             tracing::error!(error = %e, "a typed edge record could not be deleted");
+        }
+        self.forget_dismissal(edge_id);
+    }
+
+    fn forget_dismissal(&mut self, edge_id: &str) {
+        if let Err(e) = self.conn.execute(
+            "DELETE FROM dismissed_refused_edges WHERE edge_id = ?1",
+            params![edge_id],
+        ) {
+            tracing::error!(error = %e, "a dismissed refusal could not be forgotten");
+        }
+    }
+
+    /// The refused typed edges the person has not dismissed: the ones the sync settings list
+    /// and the status text count, in a stable order. A dismissal holds while the edge's
+    /// refusal reason and properties are the ones dismissed, so an edge written again with
+    /// other content, or refused for another reason, is listed again.
+    pub fn listed_refused_edges(&self) -> Vec<TypedEdge> {
+        let Ok(mut stmt) = self.conn.prepare(
+            "SELECT in_node, out_node, rel_type, state, reason, properties, seq FROM typed_edges t \
+             WHERE state = ?1 AND NOT EXISTS (SELECT 1 FROM dismissed_refused_edges d \
+               WHERE d.edge_id = t.edge_id AND d.reason = t.reason AND d.properties = t.properties) \
+             ORDER BY in_node, out_node, rel_type",
+        ) else {
+            return Vec::new();
+        };
+        let Ok(rows) = stmt.query_map(
+            params![TypedEdgeState::Refused.as_str()],
+            typed_edge_from_row,
+        ) else {
+            return Vec::new();
+        };
+        rows.filter_map(Result::ok).flatten().collect()
+    }
+
+    /// The person dismissed the refused edge `edge_id` in the sync settings: it is no longer
+    /// listed or offered again while its refusal stays the same. Changes no node and no
+    /// relationship, and nothing is sent: the dismissal is kept on this device only. Returns
+    /// whether a listed refusal was dismissed (false when the edge is not refused, or was
+    /// already dismissed).
+    pub fn dismiss_refused_edge(&mut self, edge_id: &str) -> bool {
+        self.dismiss_where("t.edge_id = ?2", edge_id) > 0
+    }
+
+    /// "Dismiss all": every listed refused edge is dismissed at once. Returns how many.
+    pub fn dismiss_all_refused_edges(&mut self) -> usize {
+        self.dismiss_where("?2 = ?2", "")
+    }
+
+    fn dismiss_where(&mut self, filter: &str, edge_id: &str) -> usize {
+        let sql = format!(
+            "INSERT INTO dismissed_refused_edges (edge_id, reason, properties) \
+             SELECT t.edge_id, t.reason, t.properties FROM typed_edges t \
+             WHERE t.state = ?1 AND {filter} AND NOT EXISTS (SELECT 1 FROM dismissed_refused_edges d \
+               WHERE d.edge_id = t.edge_id AND d.reason = t.reason AND d.properties = t.properties) \
+             ON CONFLICT(edge_id) DO UPDATE SET reason = excluded.reason, properties = excluded.properties"
+        );
+        match self
+            .conn
+            .execute(&sql, params![TypedEdgeState::Refused.as_str(), edge_id])
+        {
+            Ok(n) => n,
+            Err(e) => {
+                tracing::error!(error = %e, "a refused relationship could not be dismissed");
+                0
+            }
         }
     }
 
@@ -1300,10 +1380,11 @@ impl SyncStateManager {
 
     /// Offer the edges the workspace's access check refused once more (a session start):
     /// access may have been granted since. Each goes back to `owed`; one refused again is
-    /// recorded and shown again, so nothing retries in a loop.
+    /// recorded and shown again, so nothing retries in a loop. One the person dismissed is
+    /// not offered again.
     pub fn reopen_access_refusals(&mut self) -> usize {
         let reopened: Vec<TypedEdge> = self
-            .typed_edges_in(TypedEdgeState::Refused)
+            .listed_refused_edges()
             .into_iter()
             .filter(|e| e.reason == ACCESS_REFUSAL)
             .collect();
@@ -1320,16 +1401,19 @@ impl SyncStateManager {
 
     /// Forget every typed edge record (the workspace's data left this database).
     pub fn clear_typed_edges(&mut self) {
-        if let Err(e) = self.conn.execute("DELETE FROM typed_edges", []) {
+        if let Err(e) = self
+            .conn
+            .execute_batch("DELETE FROM typed_edges; DELETE FROM dismissed_refused_edges;")
+        {
             tracing::error!(error = %e, "the typed edge records could not be cleared");
         }
     }
 
     /// The text for the status pill while typed edges are refused: how many relationships
     /// the workspace did not take (or this device could not apply), and why. `None` when
-    /// none is.
+    /// none is. A refusal the person dismissed is not counted.
     pub fn refused_edges_summary(&self) -> Option<String> {
-        let refused = self.typed_edges_in(TypedEdgeState::Refused);
+        let refused = self.listed_refused_edges();
         if refused.is_empty() {
             return None;
         }
@@ -4153,6 +4237,11 @@ fn open_node_table(db_path: &Path) -> Result<Connection, anyhow::Error> {
             seq       INTEGER NOT NULL DEFAULT 0
         );
         CREATE INDEX IF NOT EXISTS typed_edges_by_in_node ON typed_edges (in_node);
+        CREATE TABLE IF NOT EXISTS dismissed_refused_edges (
+            edge_id    TEXT PRIMARY KEY,
+            reason     TEXT NOT NULL,
+            properties TEXT NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS synced_ids (
             node_id TEXT PRIMARY KEY
         );
@@ -4972,6 +5061,156 @@ mod tests {
         assert!(
             mgr.status_notice().is_none(),
             "not a refusal, nothing to show"
+        );
+    }
+
+    fn listed_targets(mgr: &SyncStateManager) -> Vec<String> {
+        mgr.listed_refused_edges()
+            .into_iter()
+            .map(|e| e.out_node)
+            .collect()
+    }
+
+    /// A dismissed refusal is no longer listed or counted in the status text, also after a
+    /// restart, and the edge's own record is left exactly as it was.
+    #[test]
+    fn a_dismissed_refusal_is_not_listed_and_stays_dismissed_after_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let mut mgr = SyncStateManager::load(path.clone()).unwrap();
+        let props = serde_json::json!({ "p": 1 });
+        mgr.set_typed_edge(&TypedEdge::not_applied(
+            "a",
+            "b",
+            "tasks",
+            "this device could not apply it: not defined",
+            &props,
+        ));
+        mgr.set_typed_edge(&TypedEdge::refused("a", "c", "tasks", "not accepted"));
+        let b = crate::push::supabase::edge_id("a", "b", "tasks");
+        let before = mgr.typed_edge(&b).unwrap();
+
+        assert!(mgr.dismiss_refused_edge(&b));
+        assert!(!mgr.dismiss_refused_edge(&b), "already dismissed");
+        assert_eq!(listed_targets(&mgr), vec!["c"]);
+        assert!(mgr
+            .status_notice()
+            .unwrap()
+            .starts_with("1 relationship(s) between items were not synced"));
+        assert_eq!(
+            mgr.typed_edge(&b).unwrap(),
+            before,
+            "the record is unchanged"
+        );
+        assert_eq!(mgr.typed_edges_in(TypedEdgeState::Refused).len(), 2);
+
+        drop(mgr);
+        let mgr = SyncStateManager::load(path).unwrap();
+        assert_eq!(listed_targets(&mgr), vec!["c"]);
+        assert_eq!(mgr.typed_edge(&b).unwrap(), before);
+    }
+
+    /// A dismissal holds for one refusal: the same edge refused for another reason, written
+    /// again with other content, or delivered and then refused again, is listed again.
+    #[test]
+    fn a_dismissed_refusal_is_listed_again_when_it_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut mgr = SyncStateManager::load(dir.path().join("state.json")).unwrap();
+        let id = crate::push::supabase::edge_id("a", "b", "tasks");
+        let reason = "this device could not apply it: not defined";
+        mgr.set_typed_edge(&TypedEdge::not_applied(
+            "a",
+            "b",
+            "tasks",
+            reason,
+            &serde_json::json!({ "p": 1 }),
+        ));
+        assert!(mgr.dismiss_refused_edge(&id));
+        // The same refusal written again stays dismissed.
+        mgr.set_typed_edge(&TypedEdge::not_applied(
+            "a",
+            "b",
+            "tasks",
+            reason,
+            &serde_json::json!({ "p": 1 }),
+        ));
+        assert!(listed_targets(&mgr).is_empty());
+
+        // Other content.
+        mgr.set_typed_edge(&TypedEdge::not_applied(
+            "a",
+            "b",
+            "tasks",
+            reason,
+            &serde_json::json!({ "p": 2 }),
+        ));
+        assert_eq!(listed_targets(&mgr), vec!["b"]);
+        assert!(mgr.dismiss_refused_edge(&id));
+
+        // Another reason.
+        mgr.set_typed_edge(&TypedEdge::refused("a", "b", "tasks", "not accepted"));
+        assert_eq!(listed_targets(&mgr), vec!["b"]);
+        assert!(mgr.dismiss_refused_edge(&id));
+
+        // Delivered, then refused again exactly as dismissed.
+        mgr.set_typed_edge(&TypedEdge::new("a", "b", "tasks", TypedEdgeState::Synced));
+        mgr.set_typed_edge(&TypedEdge::refused("a", "b", "tasks", "not accepted"));
+        assert_eq!(listed_targets(&mgr), vec!["b"]);
+        assert!(mgr.dismiss_refused_edge(&id));
+
+        // Forgotten (the workspace no longer holds it), then refused again.
+        mgr.forget_typed_edge(&id);
+        mgr.set_typed_edge(&TypedEdge::refused("a", "b", "tasks", "not accepted"));
+        assert_eq!(listed_targets(&mgr), vec!["b"]);
+        assert!(mgr.dismiss_refused_edge(&id));
+
+        // The workspace's data left this database, then the same refusal came back.
+        mgr.clear_typed_edges();
+        mgr.set_typed_edge(&TypedEdge::refused("a", "b", "tasks", "not accepted"));
+        assert_eq!(listed_targets(&mgr), vec!["b"]);
+    }
+
+    /// "Dismiss all" dismisses every listed refusal in one step and only refusals; an edge
+    /// in another state cannot be dismissed.
+    #[test]
+    fn dismiss_all_clears_every_listed_refusal() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut mgr = SyncStateManager::load(dir.path().join("state.json")).unwrap();
+        mgr.set_typed_edge(&TypedEdge::refused("a", "b", "tasks", "not accepted"));
+        mgr.set_typed_edge(&TypedEdge::refused("a", "c", "tasks", ACCESS_REFUSAL));
+        mgr.set_typed_edge(&TypedEdge::refused("a", "d", "tasks", REMOVAL_REFUSAL));
+        mgr.set_typed_edge(&TypedEdge::new("a", "e", "tasks", TypedEdgeState::Owed));
+        assert!(mgr.dismiss_refused_edge(&crate::push::supabase::edge_id("a", "b", "tasks")));
+
+        assert_eq!(mgr.dismiss_all_refused_edges(), 2);
+        assert!(listed_targets(&mgr).is_empty());
+        assert!(mgr.status_notice().is_none());
+        assert_eq!(mgr.dismiss_all_refused_edges(), 0);
+        assert!(!mgr.dismiss_refused_edge(&crate::push::supabase::edge_id("a", "e", "tasks")));
+        assert_eq!(
+            mgr.typed_edge(&crate::push::supabase::edge_id("a", "e", "tasks"))
+                .unwrap()
+                .state,
+            TypedEdgeState::Owed
+        );
+        assert_eq!(mgr.typed_edges_in(TypedEdgeState::Refused).len(), 3);
+    }
+
+    /// An access refusal the person dismissed is not offered to the workspace again at the
+    /// next connect.
+    #[test]
+    fn a_dismissed_access_refusal_is_not_offered_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut mgr = SyncStateManager::load(dir.path().join("state.json")).unwrap();
+        mgr.set_typed_edge(&TypedEdge::refused("a", "b", "tasks", ACCESS_REFUSAL));
+        mgr.set_typed_edge(&TypedEdge::refused("a", "c", "tasks", ACCESS_REFUSAL));
+        assert!(mgr.dismiss_refused_edge(&crate::push::supabase::edge_id("a", "b", "tasks")));
+        assert_eq!(mgr.reopen_access_refusals(), 1);
+        assert_eq!(
+            mgr.typed_edge(&crate::push::supabase::edge_id("a", "b", "tasks"))
+                .unwrap()
+                .state,
+            TypedEdgeState::Refused
         );
     }
 

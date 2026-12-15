@@ -843,6 +843,13 @@ impl CloudSyncSvc {
         });
     }
 
+    /// Have the status notice read again now, after the person changed what it counts (a
+    /// dismissed refusal): every status watcher is woken with the status unchanged, and the
+    /// session's notice watcher re-reads the notice on that wake.
+    pub(crate) fn recheck_status_notice(&self) {
+        self.status_tx.send_modify(|_| {});
+    }
+
     /// Clone the status sender so `--auto-signin` can drive the same channel
     /// `WatchSyncStatus` subscribers see. Debug builds only, like `--auto-signin`.
     #[cfg(debug_assertions)]

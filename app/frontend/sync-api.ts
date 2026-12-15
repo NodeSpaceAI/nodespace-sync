@@ -91,6 +91,13 @@ export const listSavedCopies = () => invoke<unknown>(`${PLUGIN}|list_saved_copie
 export const deleteSavedCopy = (entryId: string) => invoke<number>(`${PLUGIN}|delete_saved_copy`, { entryId });
 export const clearSavedCopies = () => invoke<number>(`${PLUGIN}|clear_saved_copies`);
 
+/** The relationships of the active database that were not synced and that the person has not dismissed. */
+export const listRefusedRelationships = () => invoke<unknown>(`${PLUGIN}|list_refused_relationships`);
+/** Dismisses one on this device (no item or relationship changes); resolves with whether it was listed. */
+export const dismissRefusedRelationship = (edgeId: string) => invoke<boolean>(`${PLUGIN}|dismiss_refused_relationship`, { edgeId });
+/** "Dismiss all": every listed one at once; resolves with how many. */
+export const dismissAllRefusedRelationships = () => invoke<number>(`${PLUGIN}|dismiss_all_refused_relationships`);
+
 /** Calls `handler` with every conflict notification the daemon reports; resolves to the unsubscribe function. */
 export function onConflict(handler: (conflict: ConflictEvent) => void): Promise<UnlistenFn> {
   return listen<ConflictEvent>(CONFLICT_EVENT, (event) => handler(event.payload));

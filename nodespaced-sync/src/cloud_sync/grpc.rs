@@ -40,17 +40,21 @@ use crate::pb::{
     CancelSignInResponse, ChatSyncInfo, ClearSavedCopiesRequest, ClearSavedCopiesResponse,
     CollectionAdminState, ConfirmBindRequest, ConfirmBindResponse, ConfirmFirstSyncRequest,
     ConfirmFirstSyncResponse, ConflictNotification, DeleteSavedCopyRequest,
-    DeleteSavedCopyResponse, GetCachedPeopleRequest, GetCachedPeopleResponse, GetChatSyncRequest,
-    GetCollectionAdminStateRequest, GetIdentityRequest, GetIdentityResponse, InitiateOAuthRequest,
-    InitiateOAuthResponse, IntentInfo, IntentRef, LeaveCollectionRequest, LeaveWorkspaceRequest,
-    ListIntentsRequest, ListIntentsResponse, ListMembersRequest, ListMembersResponse,
-    ListPeopleRequest, ListPeopleResponse, ListSavedCopiesRequest, ListSavedCopiesResponse,
+    DeleteSavedCopyResponse, DismissAllRefusedRelationshipsRequest,
+    DismissAllRefusedRelationshipsResponse, DismissRefusedRelationshipRequest,
+    DismissRefusedRelationshipResponse, GetCachedPeopleRequest, GetCachedPeopleResponse,
+    GetChatSyncRequest, GetCollectionAdminStateRequest, GetIdentityRequest, GetIdentityResponse,
+    InitiateOAuthRequest, InitiateOAuthResponse, IntentInfo, IntentRef, LeaveCollectionRequest,
+    LeaveWorkspaceRequest, ListIntentsRequest, ListIntentsResponse, ListMembersRequest,
+    ListMembersResponse, ListPeopleRequest, ListPeopleResponse, ListRefusedRelationshipsRequest,
+    ListRefusedRelationshipsResponse, ListSavedCopiesRequest, ListSavedCopiesResponse,
     ListTenantMembersRequest, ListTenantMembersResponse, ListWorkspacesRequest,
     ListWorkspacesResponse, Member, MembershipAck, OpenCollectionToEveryoneRequest, PersonEntry,
-    RemoveFromWorkspaceRequest, RemoveMemberRequest, RemovePersonRequest, RemovePersonResponse,
-    SavedCopy, SetChatSyncRequest, SetMemberRequest, SetPersonRoleRequest, SignOutRequest,
-    SignOutResponse, SyncStatusEvent, TenantMember, TriggerSyncRequest, TriggerSyncResponse,
-    WatchConflictsRequest, WatchIntentsRequest, WatchSyncStatusRequest, WorkspaceInfo,
+    RefusedRelationship, RemoveFromWorkspaceRequest, RemoveMemberRequest, RemovePersonRequest,
+    RemovePersonResponse, SavedCopy, SetChatSyncRequest, SetMemberRequest, SetPersonRoleRequest,
+    SignOutRequest, SignOutResponse, SyncStatusEvent, TenantMember, TriggerSyncRequest,
+    TriggerSyncResponse, WatchConflictsRequest, WatchIntentsRequest, WatchSyncStatusRequest,
+    WorkspaceInfo,
 };
 use chrono::{Duration as ChronoDuration, Utc};
 use nodespace_sync::membership_read_cache::{self, PersonRow, RosterRow};
@@ -121,6 +125,34 @@ async fn copy_matches_current_note(
     match sync_state {
         Some(st) => !st.lock().await.first_contact_text_held_back(&copy.node_id),
         None => true,
+    }
+}
+
+/// The most refused relationships one `ListRefusedRelationships` answer carries.
+const MAX_LISTED_REFUSALS: usize = 200;
+/// The most characters of a node's first line a refused relationship's row shows.
+const REFUSED_END_TITLE_CHARS: usize = 80;
+
+/// The first non-empty line of node `id`'s text on this device, cut short; empty when the
+/// node is not here or no node service could be opened.
+async fn refused_end_title(ns: Option<&Arc<nodespace_core::NodeService>>, id: &str) -> String {
+    let Some(ns) = ns else {
+        return String::new();
+    };
+    let Ok(Some(node)) = ns.get_node(id).await else {
+        return String::new();
+    };
+    let line = node
+        .content
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or_default();
+    if line.chars().count() > REFUSED_END_TITLE_CHARS {
+        let cut: String = line.chars().take(REFUSED_END_TITLE_CHARS).collect();
+        format!("{cut}…")
+    } else {
+        line.to_string()
     }
 }
 
@@ -421,6 +453,84 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
             .map_err(|e| Status::internal(format!("could not clear the saved copies: {e}")))?;
         Ok(Response::new(ClearSavedCopiesResponse {
             removed: u32::try_from(removed).unwrap_or(u32::MAX),
+        }))
+    }
+
+    /// The active database's refused relationships the person has not dismissed, with the
+    /// first line of each end's text when the node is on this device. Reads this device's
+    /// sync state only, so it answers signed out too.
+    async fn list_refused_relationships(
+        &self,
+        _req: Request<ListRefusedRelationshipsRequest>,
+    ) -> Result<Response<ListRefusedRelationshipsResponse>, Status> {
+        let state = self
+            .sync_state_of(&self.active_or_default_db_id().await)
+            .await
+            .map_err(|e| Status::internal(format!("could not read the sync state: {e}")))?;
+        let listed = state.lock().await.listed_refused_edges();
+        let total = listed.len();
+        let ns = self.active_node_service_best_effort().await;
+        let mut relationships = Vec::with_capacity(total.min(MAX_LISTED_REFUSALS));
+        for edge in listed.into_iter().take(MAX_LISTED_REFUSALS) {
+            relationships.push(RefusedRelationship {
+                edge_id: edge.id(),
+                from_title: refused_end_title(ns.as_ref(), &edge.in_node).await,
+                to_title: refused_end_title(ns.as_ref(), &edge.out_node).await,
+                rel_type: edge.rel_type,
+                from_id: edge.in_node,
+                to_id: edge.out_node,
+                reason: edge.reason,
+            });
+        }
+        Ok(Response::new(ListRefusedRelationshipsResponse {
+            relationships,
+            total: u32::try_from(total).unwrap_or(u32::MAX),
+        }))
+    }
+
+    /// The person dismissed one refused relationship in the sync settings. Writes only this
+    /// device's sync state: no node, no relationship and nothing in the workspace changes.
+    async fn dismiss_refused_relationship(
+        &self,
+        req: Request<DismissRefusedRelationshipRequest>,
+    ) -> Result<Response<DismissRefusedRelationshipResponse>, Status> {
+        let edge_id = req.into_inner().edge_id;
+        if edge_id.is_empty() {
+            return Err(Status::invalid_argument("edge_id is required"));
+        }
+        let state = self
+            .sync_state_of(&self.active_or_default_db_id().await)
+            .await
+            .map_err(|e| Status::internal(format!("could not read the sync state: {e}")))?;
+        let dismissed = state.lock().await.dismiss_refused_edge(&edge_id);
+        if dismissed {
+            info!(edge_id = %edge_id, "a refused relationship was dismissed");
+            self.recheck_status_notice();
+        }
+        Ok(Response::new(DismissRefusedRelationshipResponse {
+            dismissed,
+        }))
+    }
+
+    /// "Dismiss all" in the sync settings: every listed refused relationship at once.
+    async fn dismiss_all_refused_relationships(
+        &self,
+        _req: Request<DismissAllRefusedRelationshipsRequest>,
+    ) -> Result<Response<DismissAllRefusedRelationshipsResponse>, Status> {
+        let state = self
+            .sync_state_of(&self.active_or_default_db_id().await)
+            .await
+            .map_err(|e| Status::internal(format!("could not read the sync state: {e}")))?;
+        let dismissed = state.lock().await.dismiss_all_refused_edges();
+        if dismissed > 0 {
+            info!(
+                count = dismissed,
+                "the refused relationships were dismissed"
+            );
+            self.recheck_status_notice();
+        }
+        Ok(Response::new(DismissAllRefusedRelationshipsResponse {
+            dismissed: u32::try_from(dismissed).unwrap_or(u32::MAX),
         }))
     }
 
@@ -2925,6 +3035,9 @@ mod tests {
             "ListSavedCopies",
             "DeleteSavedCopy",
             "ClearSavedCopies",
+            "ListRefusedRelationships",
+            "DismissRefusedRelationship",
+            "DismissAllRefusedRelationships",
             "ListIntents",
             "CancelIntent",
             "ConfirmIntent",
@@ -14831,6 +14944,134 @@ mod tests {
             .unwrap()
             .into_inner();
         assert_eq!(one.copies.len(), 1);
+    }
+
+    /// The refused relationships of the active database come back with the first line of
+    /// each end that is on this device; dismissing one, then all, takes them off the list
+    /// and wakes the status watchers, and changes no node and no relationship.
+    #[tokio::test]
+    async fn refused_relationships_are_listed_and_dismissed_on_this_device_only() {
+        use nodespace_sync::state::TypedEdge;
+
+        let (svc, _dir) = make_test_svc().await;
+        let ns = registry_ns(&svc, &svc.default_db_id).await;
+        let from = ns
+            .create_node(nodespace_core::Node::new(
+                "text".into(),
+                "\nA spec\nmore text".into(),
+                serde_json::json!({}),
+            ))
+            .await
+            .unwrap();
+        let state = svc.sync_state_of(&svc.default_db_id).await.unwrap();
+        {
+            let mut st = state.lock().await;
+            st.set_typed_edge(&TypedEdge::refused(
+                &from,
+                "not-here",
+                "tasks",
+                "not accepted",
+            ));
+            st.set_typed_edge(&TypedEdge::refused(
+                &from,
+                "other",
+                "blocks",
+                "not accepted",
+            ));
+        }
+        let mut status = svc.status_tx.subscribe();
+        status.borrow_and_update();
+
+        let list = svc
+            .list_refused_relationships(Request::new(ListRefusedRelationshipsRequest {}))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(list.total, 2);
+        let first = &list.relationships[0];
+        assert_eq!(
+            (
+                first.rel_type.as_str(),
+                first.from_id.as_str(),
+                first.to_id.as_str(),
+                first.from_title.as_str(),
+                first.to_title.as_str(),
+                first.reason.as_str()
+            ),
+            (
+                "tasks",
+                from.as_str(),
+                "not-here",
+                "A spec",
+                "",
+                "not accepted"
+            )
+        );
+
+        let one = svc
+            .dismiss_refused_relationship(Request::new(DismissRefusedRelationshipRequest {
+                edge_id: first.edge_id.clone(),
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(one.dismissed);
+        assert!(status.has_changed().unwrap(), "the notice is read again");
+        status.borrow_and_update();
+        let again = svc
+            .dismiss_refused_relationship(Request::new(DismissRefusedRelationshipRequest {
+                edge_id: first.edge_id.clone(),
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!again.dismissed);
+        assert!(!status.has_changed().unwrap());
+        let left = svc
+            .list_refused_relationships(Request::new(ListRefusedRelationshipsRequest {}))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(left.total, 1);
+        assert_eq!(left.relationships[0].rel_type, "blocks");
+
+        let all = svc
+            .dismiss_all_refused_relationships(Request::new(
+                DismissAllRefusedRelationshipsRequest {},
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(all.dismissed, 1);
+        assert!(status.has_changed().unwrap());
+        let none = svc
+            .list_refused_relationships(Request::new(ListRefusedRelationshipsRequest {}))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!((none.total, none.relationships.len()), (0, 0));
+
+        // The records and the graph are as they were.
+        let st = state.lock().await;
+        assert_eq!(
+            st.typed_edges_in(nodespace_sync::state::TypedEdgeState::Refused)
+                .len(),
+            2
+        );
+        assert!(st.status_notice().is_none());
+        drop(st);
+        assert_eq!(
+            ns.get_node(&from).await.unwrap().unwrap().content,
+            "\nA spec\nmore text"
+        );
+
+        let empty = svc
+            .dismiss_refused_relationship(Request::new(DismissRefusedRelationshipRequest {
+                edge_id: String::new(),
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(empty.code(), tonic::Code::InvalidArgument);
     }
 
     /// A built-in root yielded to the workspace's row at first contact keeps the person's

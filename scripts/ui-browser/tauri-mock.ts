@@ -34,7 +34,8 @@ const ARG_KEYS: Record<string, string> = {
   remove_member: 'collectionId,personId',
   open_collection_to_everyone: 'collectionId',
   collection_admin_state: 'collectionId',
-  delete_saved_copy: 'entryId'
+  delete_saved_copy: 'entryId',
+  dismiss_refused_relationship: 'edgeId'
 };
 
 const PREFIX = 'plugin:nodespace-sync|';
@@ -178,6 +179,10 @@ const handlers: Record<string, Handler> = {
   list_saved_copies: () => ({ copies: [], total: 0 }),
   delete_saved_copy: () => 1,
   clear_saved_copies: () => 0,
+  // Nothing was refused here; the section hides itself while nothing is.
+  list_refused_relationships: () => ({ relationships: [], total: 0 }),
+  dismiss_refused_relationship: () => false,
+  dismiss_all_refused_relationships: () => 0,
   switch_workspace: (args) => {
     // The daemon activates that workspace's database: it becomes the one this device is bound to.
     const id = String(args?.databaseId ?? '');
