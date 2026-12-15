@@ -177,11 +177,18 @@ singleton never leave the device. An edge is readable when both ends are readabl
   in the workspace (never more than `MAX_INFERRED_CLOUD_REMOVALS` at once; a refused delete is recorded and shown). Here, gone
   there: removed elsewhere, deleted here, but only when both nodes are still visible in the workspace. A workspace below the edge
   level refuses the read, so nothing is judged (an empty answer is never read as "all removed"). A failed read judges nothing.
-  The read names exactly the edges asked about (an `or` of `and(in_node, out_node, relationship_type)` terms, a few at a
-  time, so the database looks each up by index), asks for no count and pages by id until an empty page (a short page is
-  not the end: the server clamps to its `max-rows`). A reconcile whose read failed (a slow database timing out) stays
+  The read names exactly the edges asked about, one kind and up to 50 edges per read (`relationship_type=eq.K` and an `or`
+  of `and(in_node, out_node)` terms, so the database looks each up by index), with `limit` = the edges asked about and no
+  count: one statement per read. Typed kinds hold at most one row per edge (the workspace's unique index), so fewer rows
+  than edges means the rest are absent; a structural kind is refused before reading. A reconcile whose read failed (a slow database timing out) stays
   pending and waits before it reads again (`ReconcileBackoff`: 30 s doubling to 15 minutes, shared across reconnects,
   cleared by a success), and the refused-link check does not ask about the same links again within 15 minutes.
+- **PostgREST max-rows floor** (`MAX_ROWS_FLOOR` = 500, in `postgrest_filter.rs`): Sync assumes every workspace's PostgREST
+  `max-rows` is at least 500 (hosted Supabase answers up to 1000); never lower it below that. The presence reads
+  (`member_of_edges_present`, `typed_edges_present`, `relationships_by_end`) rely on it: they ask for `limit` at most the
+  floor, take a page with fewer rows as the end of the answer (one statement in the usual case, no `Prefer: count=exact`),
+  and read on by id (`order=id.asc`, `id=gt.<last>`) only after a full page. A page with more rows than asked for, a repeated
+  page or a row with no id is an error, never a complete answer.
 - **One-valued relationships** (`cardinality: one` forward, or `reverse_cardinality: one` such as a task's assignee or project):
   two devices may set different values, and the workspace then holds both rows. Every device keeps the row with the highest
   `sync_seq` (recorded with each edge: read back from the upsert on a push, carried by the row on a pull), so they converge

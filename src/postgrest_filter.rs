@@ -1,5 +1,12 @@
 //! Shared PostgREST filter-value helpers (used by push and pull).
 
+/// The fewest rows the workspace's PostgREST answers one request with (its `max-rows`). Sync
+/// assumes `max-rows` is at least this: a read asks for at most this many rows per page and
+/// takes a page with fewer as the end of the answer. Hosted Supabase answers up to 1000 and
+/// this is never lowered; lowering it below this floor would make the presence reads take a
+/// clamped page as complete.
+pub const MAX_ROWS_FLOOR: usize = 500;
+
 /// Build a PostgREST `in.(...)` filter value from raw ids.
 ///
 /// Per PostgREST's list rules, each value is double-quoted with `"` and `\`
@@ -16,14 +23,13 @@ fn quoted(value: &str) -> String {
     format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
-/// One relationship asked for by its two ends and its kind, as a term of a PostgREST logic
-/// tree: `and(in_node.eq."A",out_node.eq."B",relationship_type.eq."K")`.
-pub(crate) fn edge_term(in_node: &str, out_node: &str, kind: &str) -> String {
+/// One relationship asked for by its two ends, as a term of a PostgREST logic tree:
+/// `and(in_node.eq."A",out_node.eq."B")` (the kind is filtered once for the whole read).
+pub(crate) fn edge_term(in_node: &str, out_node: &str) -> String {
     format!(
-        "and(in_node.eq.{},out_node.eq.{},relationship_type.eq.{})",
+        "and(in_node.eq.{},out_node.eq.{})",
         quoted(in_node),
-        quoted(out_node),
-        quoted(kind)
+        quoted(out_node)
     )
 }
 
@@ -65,27 +71,27 @@ mod tests {
     }
 
     #[test]
-    fn edge_term_names_both_ends_and_the_kind_quoted() {
+    fn edge_term_names_both_ends_quoted() {
         assert_eq!(
-            edge_term("a", "b", "blocks"),
-            r#"and(in_node.eq."a",out_node.eq."b",relationship_type.eq."blocks")"#
+            edge_term("a", "b"),
+            r#"and(in_node.eq."a",out_node.eq."b")"#
         );
     }
 
     #[test]
     fn edge_term_keeps_reserved_characters_inside_one_value() {
         assert_eq!(
-            edge_term("a,b", "c)d", r#"k."x"\"#),
-            r#"and(in_node.eq."a,b",out_node.eq."c)d",relationship_type.eq."k.\"x\"\\")"#
+            edge_term("a,b.c:d", r#"e)f"g\"#),
+            r#"and(in_node.eq."a,b.c:d",out_node.eq."e)f\"g\\")"#
         );
     }
 
     #[test]
     fn or_filter_wraps_the_terms_in_one_list() {
-        let terms = vec![edge_term("a", "b", "k"), edge_term("c", "d", "k")];
+        let terms = vec![edge_term("a", "b"), edge_term("c", "d")];
         assert_eq!(
             or_filter(&terms),
-            r#"(and(in_node.eq."a",out_node.eq."b",relationship_type.eq."k"),and(in_node.eq."c",out_node.eq."d",relationship_type.eq."k"))"#
+            r#"(and(in_node.eq."a",out_node.eq."b"),and(in_node.eq."c",out_node.eq."d"))"#
         );
     }
 

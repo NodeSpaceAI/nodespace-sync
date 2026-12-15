@@ -9020,11 +9020,21 @@ mod tests {
                     if let Some(hook) = cloud.on_read.lock().unwrap().as_ref() {
                         hook();
                     }
+                    // The held links among those the read names in its `or` filter.
+                    let url = reqwest::Url::parse(&format!("http://cloud{path}")).unwrap();
+                    let asked = url
+                        .query_pairs()
+                        .find(|(k, _)| k == "or")
+                        .map(|(_, v)| v.into_owned())
+                        .unwrap_or_default();
                     let rows: Vec<String> = cloud
                         .held
                         .lock()
                         .unwrap()
                         .iter()
+                        .filter(|(a, b)| {
+                            asked.contains(&format!(r#"and(in_node.eq."{a}",out_node.eq."{b}")"#))
+                        })
                         .map(|(a, b)| cloud_row_item(a, b, "tasks", 5))
                         .collect();
                     (200, format!("[{}]", rows.join(",")))
