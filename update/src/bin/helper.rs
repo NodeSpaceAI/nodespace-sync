@@ -26,7 +26,8 @@ fn main() -> ExitCode {
         plist: args.plist.clone(),
         socket: args.socket.clone(),
         team: args.team.clone(),
-        requester_uid: uid,
+        install_step: std::path::Path::new("/").join(nodespace_sync_update::system::INSTALL_STEP),
+        trusted_uid: 0,
     };
     eprintln!(
         "nodespace-update-helper: installing {} by {:?}, then {:?}",

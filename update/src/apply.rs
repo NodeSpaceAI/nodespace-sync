@@ -8,13 +8,15 @@
 //! installs it later.
 //!
 //! **Swap** (no administrator password): the installed app belongs to the person (the installer
-//! gives it to whoever installed it). The helper stops the daemon (`launchctl bootout`), records
-//! the swap in `journal.json` in the update's directory, exchanges the installed `Contents` with
+//! gives it to whoever installed it). The helper records the swap in `journal.json` in the
+//! update's directory, stops the daemon (`launchctl bootout`), exchanges the installed `Contents` with
 //! the checked one in a single `renamex_np(RENAME_SWAP)` (the bundle is one whole version or the
 //! other at every instant, and the old `Contents` ends up where the new one was, kept), starts
 //! the daemon, and checks that the process answering is the new bundle's daemon. If that fails it
 //! exchanges them back and starts the old daemon. A helper that dies in the middle leaves the
-//! journal; [`recover`] (run at the app's next start) finishes the swap or undoes it.
+//! journal; [`recover`] (run at the app's next start) finishes the swap or undoes it. The helper
+//! holds the directory's [`InstallLock`] throughout, and recovery skips a directory whose lock a
+//! live helper holds.
 //!
 //! **Installer** (the fallback): when the swap is not allowed here or the release changes
 //! something the swap cannot (outside the bundle, or the install scripts), the helper runs
@@ -162,8 +164,51 @@ pub fn route_for(checked: Route, app: &Path, new_app: &Path, stage: &Path) -> Ro
     }
 }
 
-/// Run `plan` on `sys`.
+/// The lock a helper holds on an update's directory for as long as it installs from it
+/// (`install.lock`, an `flock`). [`recover`] takes it first, so it never acts on a swap a live
+/// helper is still doing; the kernel drops it when the helper exits, however it exits.
+pub struct InstallLock {
+    _file: std::fs::File,
+}
+
+impl InstallLock {
+    /// The lock on `stage`, or None while another process holds it.
+    pub fn try_take(stage: &Path) -> std::io::Result<Option<Self>> {
+        use std::os::fd::AsRawFd;
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(stage.join("install.lock"))?;
+        // SAFETY: a valid open descriptor.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            return Ok(Some(Self { _file: file }));
+        }
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EWOULDBLOCK) {
+            Ok(None)
+        } else {
+            Err(err)
+        }
+    }
+}
+
+/// Run `plan` on `sys`, holding the update directory's [`InstallLock`] throughout.
 pub fn apply(plan: &Plan, sys: &dyn System) -> Outcome {
+    let _lock = match InstallLock::try_take(&plan.stage) {
+        Ok(Some(lock)) => lock,
+        // Another helper is installing this update: leave everything to it.
+        Ok(None) => {
+            return Outcome::NotInstalled {
+                reason: "another install of this update is running".into(),
+            }
+        }
+        Err(e) => {
+            return nothing_installed(plan, sys, format!("could not lock the update: {e}"));
+        }
+    };
     if let Some(pid) = plan.app_pid {
         if !sys.wait_for_exit(pid, plan.exit_limit) {
             return Outcome::NotInstalled {
@@ -278,9 +323,8 @@ fn swap(plan: &Plan, sys: &dyn System) -> Outcome {
     if let Err(e) = sys.check_bundle(&plan.new_app, &plan.version) {
         return nothing_installed(plan, sys, format!("the checked app changed: {e}"));
     }
-    if let Err(e) = sys.stop_daemon() {
-        return nothing_installed(plan, sys, format!("the daemon did not stop: {e}"));
-    }
+    // The journal goes first: a helper that dies after stopping the daemon leaves it, and the
+    // recovery starts the daemon again.
     let journal = Journal {
         app: plan.app.clone(),
         new_app: plan.new_app.clone(),
@@ -289,6 +333,10 @@ fn swap(plan: &Plan, sys: &dyn System) -> Outcome {
     };
     if let Err(e) = write_journal(&plan.stage, &journal) {
         return nothing_installed(plan, sys, format!("could not record the swap: {e}"));
+    }
+    if let Err(e) = sys.stop_daemon() {
+        let _ = std::fs::remove_file(journal_path(&plan.stage));
+        return nothing_installed(plan, sys, format!("the daemon did not stop: {e}"));
     }
     if let Err(e) = exchange(&contents, &new_contents) {
         let _ = std::fs::remove_file(journal_path(&plan.stage));
@@ -380,6 +428,18 @@ pub fn recover(updates_dir: &Path, health_limit: Duration, sys: &dyn System) -> 
     let mut outcomes = Vec::new();
     for stage in entries.filter_map(Result::ok).map(|e| e.path()) {
         let path = journal_path(&stage);
+        if !path.exists() {
+            continue;
+        }
+        // A live helper holds the lock: the swap is its to finish.
+        let _lock = match InstallLock::try_take(&stage) {
+            Ok(Some(lock)) => lock,
+            Ok(None) => continue,
+            Err(e) => {
+                tracing::warn!(stage = %stage.display(), error = %e, "an interrupted update could not be locked");
+                continue;
+            }
+        };
         let Ok(bytes) = std::fs::read(&path) else {
             continue;
         };
@@ -392,8 +452,10 @@ pub fn recover(updates_dir: &Path, health_limit: Duration, sys: &dyn System) -> 
             finish_swap(&journal, &stage, health_limit, sys)
         } else {
             let _ = std::fs::remove_file(&path);
+            // The helper may have died before or after it stopped the daemon: restart it either
+            // way (registering it when it is not loaded).
             if !journal.daemon_stopped {
-                let _ = sys.start_daemon();
+                let _ = sys.restart_daemon();
             }
             Outcome::NotInstalled {
                 reason: "the install was interrupted before the app was swapped".into(),
@@ -929,7 +991,7 @@ mod tests {
             matches!(out.as_slice(), [Outcome::NotInstalled { .. }]),
             "{out:?}"
         );
-        assert_eq!(*sys.calls.borrow(), vec!["start"]);
+        assert_eq!(*sys.calls.borrow(), vec!["kickstart"]);
         assert_eq!(daemon_of(&s.plan.app), "old daemon");
         assert!(!journal_path(&s.plan.stage).exists());
         // Meant to stay stopped: nothing is started.
@@ -937,6 +999,114 @@ mod tests {
         let sys = fake(&s);
         recover(s.plan.stage.parent().unwrap(), Duration::from_secs(1), &sys);
         assert!(sys.calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn recovery_leaves_alone_a_swap_a_live_helper_is_doing() {
+        let s = setup(Route::Swap, After::Quit);
+        write_journal(&s.plan.stage, &journal_of(&s, false)).unwrap();
+        exchange(
+            &s.plan.app.join("Contents"),
+            &s.plan.new_app.join("Contents"),
+        )
+        .unwrap();
+        let updates = s.plan.stage.parent().unwrap();
+        // The helper (here: this test) holds the lock.
+        let held = InstallLock::try_take(&s.plan.stage).unwrap().unwrap();
+        let sys = fake(&s);
+        *sys.unhealthy.borrow_mut() = 1;
+        assert!(recover(updates, Duration::from_secs(1), &sys).is_empty());
+        assert!(sys.calls.borrow().is_empty());
+        assert_eq!(daemon_of(&s.plan.app), "new daemon");
+        assert!(journal_path(&s.plan.stage).exists());
+        // A second helper for the same update leaves it to the first, touching nothing.
+        let sys = fake(&s);
+        assert_eq!(
+            apply(&s.plan, &sys),
+            Outcome::NotInstalled {
+                reason: "another install of this update is running".into()
+            }
+        );
+        assert!(sys.calls.borrow().is_empty());
+        // Another update's interrupted swap, beside the locked one, is still recovered.
+        let other = updates.join("0.1.19");
+        std::fs::create_dir_all(&other).unwrap();
+        let mut stale = journal_of(&s, false);
+        stale.version = "0.1.19".into();
+        write_journal(&other, &stale).unwrap();
+        let sys = fake(&s);
+        let out = recover(updates, Duration::from_secs(1), &sys);
+        assert!(
+            matches!(out.as_slice(), [Outcome::NotInstalled { .. }]),
+            "{out:?}"
+        );
+        assert!(!journal_path(&other).exists());
+        assert!(journal_path(&s.plan.stage).exists());
+        // Once the helper is gone, recovery acts.
+        drop(held);
+        let sys = fake(&s);
+        assert_eq!(
+            recover(updates, Duration::from_secs(1), &sys),
+            vec![installed(Route::Swap)]
+        );
+    }
+
+    #[test]
+    fn the_swap_is_recorded_before_the_daemon_is_stopped() {
+        let s = setup(Route::Swap, After::Quit);
+        let journal = journal_path(&s.plan.stage);
+        let seen = RefCell::new(None);
+        struct Watch<'a> {
+            inner: Fake,
+            journal: &'a Path,
+            seen: &'a RefCell<Option<bool>>,
+        }
+        impl System for Watch<'_> {
+            fn wait_for_exit(&self, pid: u32, l: Duration) -> bool {
+                self.inner.wait_for_exit(pid, l)
+            }
+            fn stop_daemon(&self) -> Result<(), String> {
+                self.seen.borrow_mut().get_or_insert(self.journal.exists());
+                self.inner.stop_daemon()
+            }
+            fn start_daemon(&self) -> Result<(), String> {
+                self.inner.start_daemon()
+            }
+            fn restart_daemon(&self) -> Result<(), String> {
+                self.inner.restart_daemon()
+            }
+            fn daemon_healthy(&self, exe: &Path, l: Duration) -> bool {
+                self.inner.daemon_healthy(exe, l)
+            }
+            fn launch_app(&self, app: &Path) -> Result<(), String> {
+                self.inner.launch_app(app)
+            }
+            fn run_installer(&self, p: &Path, h: &str, v: &str) -> Result<(), String> {
+                self.inner.run_installer(p, h, v)
+            }
+            fn check_bundle(&self, app: &Path, v: &str) -> Result<(), String> {
+                self.inner.check_bundle(app, v)
+            }
+            fn bundle_version(&self, app: &Path) -> Option<String> {
+                self.inner.bundle_version(app)
+            }
+        }
+        let sys = Watch {
+            inner: fake(&s),
+            journal: &journal,
+            seen: &seen,
+        };
+        assert_eq!(apply(&s.plan, &sys), installed(Route::Swap));
+        assert_eq!(*seen.borrow(), Some(true));
+        assert!(!journal.exists());
+        // A daemon that does not stop: the journal is removed again.
+        let s = setup(Route::Swap, After::Quit);
+        let sys = Fake {
+            stop_fails: true,
+            ..fake(&s)
+        };
+        apply(&s.plan, &sys);
+        assert!(!journal_path(&s.plan.stage).exists());
     }
 
     #[test]

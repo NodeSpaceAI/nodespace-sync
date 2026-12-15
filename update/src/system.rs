@@ -33,8 +33,41 @@ pub struct MacSystem {
     pub socket: PathBuf,
     /// The Apple Developer team that signs releases.
     pub team: String,
-    /// The person who asked for the update (their uid): the installer gives the app to them.
-    pub requester_uid: u32,
+    /// The root step of the installer route the package installed,
+    /// `/Library/Application Support/NodeSpace/install-update.sh` ([`INSTALL_STEP`]).
+    pub install_step: PathBuf,
+    /// Besides root, the owner the trust check accepts (root's own uid, 0, in the helper; a
+    /// test's own uid in tests).
+    pub trusted_uid: u32,
+}
+
+/// Where the package installs the root step of the installer route, relative to `/`.
+pub const INSTALL_STEP: &str = "Library/Application Support/NodeSpace/install-update.sh";
+
+/// Whether `path` may be run as root: it and every directory above it up to `/` are owned by root
+/// (or `trusted_uid`), writable by neither group nor others, and not symbolic links, so nobody but
+/// root can change it between the check and the run. The uninstaller's rule.
+pub fn check_trusted(path: &Path, trusted_uid: u32) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    if !path.is_absolute() {
+        return Err(format!("{} is not an absolute path", path.display()));
+    }
+    let mut current = Some(path);
+    while let Some(p) = current {
+        let meta = std::fs::symlink_metadata(p)
+            .map_err(|e| format!("{} could not be inspected: {e}", p.display()))?;
+        if meta.file_type().is_symlink()
+            || (meta.uid() != 0 && meta.uid() != trusted_uid)
+            || meta.mode() & 0o022 != 0
+        {
+            return Err(format!(
+                "{} is not root's alone, so it is not run as administrator",
+                p.display()
+            ));
+        }
+        current = p.parent();
+    }
+    Ok(())
 }
 
 impl MacSystem {
@@ -179,8 +212,12 @@ impl System for MacSystem {
     }
 
     fn run_installer(&self, pkg: &Path, sha256: &str, version: &str) -> Result<(), String> {
-        // Every value is an argument, quoted by AppleScript and checked again by the script;
-        // nothing is spliced into the script text.
+        check_trusted(&self.install_step, self.trusted_uid).map_err(|e| {
+            format!("this Mac has no trusted installer step for updates ({e}); install the update from the download page")
+        })?;
+        // Every value is an argument, quoted by AppleScript and checked again by the step;
+        // nothing is spliced into the script text. Nothing of this process's environment reaches
+        // osascript ([`run`] clears it), and the root shell starts the step under `env -i`.
         let prompt = format!("NodeSpace Sync wants to install version {version}.");
         let ran = run(
             &self.tools.osascript,
@@ -191,11 +228,10 @@ impl System for MacSystem {
                 INSTALLER_APPLESCRIPT.into(),
                 "-e".into(),
                 "end run".into(),
-                PRIVILEGED_SCRIPT.into(),
+                self.install_step.as_os_str().to_owned(),
                 pkg.as_os_str().to_owned(),
                 sha256.into(),
                 self.team.clone().into(),
-                self.requester_uid.to_string().into(),
                 prompt.into(),
             ],
         );
@@ -217,47 +253,11 @@ impl System for MacSystem {
     }
 }
 
-/// The AppleScript line that runs [`PRIVILEGED_SCRIPT`] as root behind the administrator
-/// prompt, which names NodeSpace Sync. Its arguments: the script, the package, its SHA-256, the
-/// team, the requester's uid, the prompt.
-pub const INSTALLER_APPLESCRIPT: &str = "do shell script \"/bin/sh -c \" & quoted form of (item 1 of argv) & \" nodespace-update \" & quoted form of (item 2 of argv) & \" \" & quoted form of (item 3 of argv) & \" \" & quoted form of (item 4 of argv) & \" \" & quoted form of (item 5 of argv) with prompt (item 6 of argv) with administrator privileges";
-
-/// What runs as root: copy the package into a new root-only directory, check the copy again (its
-/// SHA-256, signed for distribution, notarized, the team's Developer ID Installer certificate),
-/// record who asked for the update in a root-owned file for the package's postinstall (it gives
-/// the app to that person), install the copy, and remove both. Nothing the person's account can
-/// change is installed: the package they own is only read once, by the copy.
-pub const PRIVILEGED_SCRIPT: &str = r#"set -u
-PATH=/usr/bin:/bin:/usr/sbin:/sbin
-export LC_ALL=C
-PKGUTIL=/usr/sbin/pkgutil
-INSTALLER=/usr/sbin/installer
-SHARED_DIR="/Library/Application Support/NodeSpace"
-TMP_BASE=/private/var/tmp
-src=$1 sha=$2 team=$3 requester=$4
-fail() { echo "NodeSpace Sync update: $1" >&2; exit "$2"; }
-case "$sha" in *[!0-9a-f]*|'') fail "the checksum is not a SHA-256" 64;; esac
-[ "${#sha}" -eq 64 ] || fail "the checksum is not a SHA-256" 64
-case "$team" in *[!A-Z0-9]*|'') fail "the team is not a team identifier" 64;; esac
-[ "${#team}" -eq 10 ] || fail "the team is not a team identifier" 64
-case "$requester" in *[!0-9]*|''|0) fail "the requester is not a person's uid" 64;; esac
-umask 077
-work=$(/usr/bin/mktemp -d "$TMP_BASE/nodespace-update.XXXXXXXX") || fail "no private directory" 65
-req="$SHARED_DIR/update-requester"
-trap '/bin/rm -rf "$work"; /bin/rm -f "$req"' EXIT
-pkg="$work/NodeSpace-Sync.pkg"
-/bin/cp "$src" "$pkg" || fail "the package could not be copied" 65
-got=$(/usr/bin/shasum -a 256 "$pkg" | /usr/bin/awk '{print $1}')
-[ "$got" = "$sha" ] || fail "the package changed after it was checked" 66
-sig=$("$PKGUTIL" --check-signature "$pkg") || fail "the package is not signed" 67
-printf '%s\n' "$sig" | /usr/bin/grep -q '^ *Status: signed by a developer certificate issued by Apple for distribution$' || fail "the package is not signed for distribution" 67
-printf '%s\n' "$sig" | /usr/bin/grep -q '^ *Notarization: trusted by the Apple notary service$' || fail "the package is not notarized" 67
-printf '%s\n' "$sig" | /usr/bin/grep -Eq "^ *1\. Developer ID Installer: .* \($team\)$" || fail "the package is not signed by the team" 67
-/bin/mkdir -p "$SHARED_DIR" || fail "no shared directory" 65
-/bin/rm -f "$req"
-(umask 022; printf '%s\n' "$requester" > "$req") || fail "could not record who asked" 65
-"$INSTALLER" -pkg "$pkg" -target / || fail "the installer failed" 70
-"#;
+/// The AppleScript line that runs the installed step as root behind the administrator prompt,
+/// which names NodeSpace Sync, with an empty environment but a fixed PATH and the C locale. Its
+/// arguments: the step, the package, its SHA-256, the team, the prompt. The step takes who asked
+/// from the package file's owner.
+pub const INSTALLER_APPLESCRIPT: &str = "do shell script \"/usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_ALL=C /bin/bash \" & quoted form of (item 1 of argv) & \" \" & quoted form of (item 2 of argv) & \" \" & quoted form of (item 3 of argv) & \" \" & quoted form of (item 4 of argv) with prompt (item 5 of argv) with administrator privileges";
 
 #[cfg(test)]
 mod tests {
@@ -296,7 +296,9 @@ mod tests {
             plist: "/Library/LaunchAgents/app.nodespace.daemon.plist".into(),
             socket: dir.join("daemon.sock"),
             team: "ABCDE12345".into(),
-            requester_uid: 501,
+            install_step: trusted_step(dir),
+            // SAFETY: getuid has no preconditions.
+            trusted_uid: unsafe { libc::getuid() },
         }
     }
 
@@ -388,6 +390,23 @@ mod tests {
         assert!(start.elapsed() >= Duration::from_millis(400));
     }
 
+    /// A stand-in for the installed root step, under a directory chain this test owns (resolved,
+    /// so no symlink such as /var is in it); it writes its arguments and its environment.
+    fn trusted_step(dir: &Path) -> PathBuf {
+        let dir = dir.canonicalize().unwrap();
+        let step = dir.join("step/install-update.sh");
+        std::fs::create_dir_all(step.parent().unwrap()).unwrap();
+        std::fs::write(
+            &step,
+            format!(
+                "printf '%s\\n' \"$@\" > '{d}/step.args'; /usr/bin/env > '{d}/step.env'\n",
+                d = dir.display()
+            ),
+        )
+        .unwrap();
+        step
+    }
+
     #[test]
     fn the_installer_is_asked_for_with_every_value_as_an_argument() {
         let dir = tempfile::tempdir().unwrap();
@@ -402,196 +421,134 @@ mod tests {
             INSTALLER_APPLESCRIPT,
             "-e",
             "end run",
+            sys.install_step.to_str().unwrap(),
+            pkg.to_str().unwrap(),
+            &"ab".repeat(32),
+            "ABCDE12345",
+            "NodeSpace Sync wants to install version 0.1.21.",
         ]
         .join("\n")
-            + "\n"
-            + PRIVILEGED_SCRIPT
-            + "\n"
-            + pkg.to_str().unwrap()
-            + "\n"
-            + &"ab".repeat(32)
-            + "\nABCDE12345\n501\nNodeSpace Sync wants to install version 0.1.21.\n";
+            + "\n";
         assert_eq!(args, expected);
         assert!(INSTALLER_APPLESCRIPT.contains("with administrator privileges"));
-        assert!(INSTALLER_APPLESCRIPT.contains("with prompt (item 6 of argv)"));
-        for i in 1..=5 {
+        assert!(INSTALLER_APPLESCRIPT.contains("with prompt (item 5 of argv)"));
+        assert!(INSTALLER_APPLESCRIPT.starts_with("do shell script \"/usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_ALL=C /bin/bash \""));
+        for i in 1..=4 {
             assert!(INSTALLER_APPLESCRIPT.contains(&format!("quoted form of (item {i} of argv)")));
         }
     }
 
-    /// The privileged script with its tools and directories pointed into `dir`, run unprivileged.
-    struct Privileged {
-        dir: tempfile::TempDir,
+    #[test]
+    fn an_installer_step_that_is_not_roots_alone_is_never_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut sys = system(dir.path(), "exit 0");
+        let pkg = Path::new("/x.pkg");
+        // Writable by others.
+        std::fs::set_permissions(
+            &sys.install_step,
+            std::os::unix::fs::PermissionsExt::from_mode(0o666),
+        )
+        .unwrap();
+        let err = sys
+            .run_installer(pkg, &"ab".repeat(32), "0.1.21")
+            .unwrap_err();
+        assert!(err.contains("download page"), "{err}");
+        assert!(!dir.path().join("osascript.args").exists());
+        std::fs::set_permissions(
+            &sys.install_step,
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .unwrap();
+        // Owned by someone else (here: anyone but root and this test's user).
+        sys.trusted_uid = 4_000_000;
+        assert!(sys.run_installer(pkg, &"ab".repeat(32), "0.1.21").is_err());
+        sys.trusted_uid = unsafe { libc::getuid() };
+        // Missing (a Mac installed before the step shipped), or reached through a link.
+        let real = sys.install_step.clone();
+        sys.install_step = real.with_file_name("missing.sh");
+        assert!(sys.run_installer(pkg, &"ab".repeat(32), "0.1.21").is_err());
+        let link = real.with_file_name("link.sh");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        sys.install_step = link;
+        assert!(sys.run_installer(pkg, &"ab".repeat(32), "0.1.21").is_err());
+        sys.install_step = PathBuf::from("relative/install-update.sh");
+        assert!(sys.run_installer(pkg, &"ab".repeat(32), "0.1.21").is_err());
+        assert!(!dir.path().join("osascript.args").exists());
+        // A directory above it others may change.
+        sys.install_step = real.clone();
+        std::fs::set_permissions(
+            real.parent().unwrap(),
+            std::os::unix::fs::PermissionsExt::from_mode(0o777),
+        )
+        .unwrap();
+        assert!(sys.run_installer(pkg, &"ab".repeat(32), "0.1.21").is_err());
+        assert!(!dir.path().join("osascript.args").exists());
     }
 
-    impl Privileged {
-        fn new(pkgutil_output: &str) -> Self {
-            let dir = tempfile::tempdir().unwrap();
-            let d = dir.path();
-            std::fs::create_dir_all(d.join("tmp")).unwrap();
-            std::fs::create_dir_all(d.join("shared")).unwrap();
-            std::fs::write(d.join("pkgutil.out"), pkgutil_output).unwrap();
-            script(
-                d,
-                "pkgutil",
-                &format!("cat '{}'", d.join("pkgutil.out").display()),
+    /// The AppleScript, really run by osascript (without the administrator clause, which needs
+    /// the prompt), under a hostile environment: the step sees only the fixed one.
+    #[test]
+    fn nothing_of_the_callers_environment_reaches_the_installer_step() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path().canonicalize().unwrap();
+        let step = trusted_step(&d);
+        let unprivileged = INSTALLER_APPLESCRIPT.replace(
+            " with prompt (item 5 of argv) with administrator privileges",
+            "",
+        );
+        assert_ne!(unprivileged, INSTALLER_APPLESCRIPT);
+        // What `run` passes osascript (a cleared environment) is what the step sees, even though
+        // this process's own environment is hostile: run osascript through a shell that sets it.
+        let osascript = script(
+            &d,
+            "osascript-hostile",
+            "export PERL5OPT=-MNOPE PERL5LIB=/x DYLD_INSERT_LIBRARIES=/x.dylib BASH_ENV=/x/env.sh HOME=/x NS_EVIL=1\nexec /usr/bin/osascript \"$@\"",
+        );
+        let ran = run(
+            &osascript,
+            [
+                "-e",
+                "on run argv",
+                "-e",
+                &unprivileged,
+                "-e",
+                "end run",
+                step.to_str().unwrap(),
+                "/x.pkg",
+                &"ab".repeat(32),
+                "ABCDE12345",
+                "prompt",
+            ],
+        );
+        assert!(ran.ok, "{}", ran.stderr);
+        let env = std::fs::read_to_string(d.join("step.env")).unwrap();
+        let names: Vec<&str> = env.lines().filter_map(|l| l.split('=').next()).collect();
+        for name in &names {
+            assert!(
+                ["PATH", "LC_ALL", "PWD", "SHLVL", "_", "OLDPWD"].contains(name),
+                "{name} reached the step:\n{env}"
             );
-            // The fake installer records the package it was given, its bytes, and the requester
-            // file as it is during the install.
-            script(
-                d,
-                "installer",
-                &format!(
-                    "echo \"$2\" > '{o}/installed.path'; cat \"$2\" > '{o}/installed.bytes'; cat '{o}/shared/update-requester' > '{o}/requester.seen'; [ -e '{o}/installer.fails' ] && exit 1; exit 0",
-                    o = d.display()
-                ),
-            );
-            Self { dir }
         }
-
-        fn script_text(&self) -> String {
-            let d = self.dir.path();
-            PRIVILEGED_SCRIPT
-                .replace(
-                    "PKGUTIL=/usr/sbin/pkgutil",
-                    &format!("PKGUTIL='{}'", d.join("pkgutil").display()),
-                )
-                .replace(
-                    "INSTALLER=/usr/sbin/installer",
-                    &format!("INSTALLER='{}'", d.join("installer").display()),
-                )
-                .replace(
-                    "SHARED_DIR=\"/Library/Application Support/NodeSpace\"",
-                    &format!("SHARED_DIR='{}'", d.join("shared").display()),
-                )
-                .replace(
-                    "TMP_BASE=/private/var/tmp",
-                    &format!("TMP_BASE='{}'", d.join("tmp").display()),
-                )
-        }
-
-        fn run(&self, pkg: &Path, sha: &str, team: &str, requester: &str) -> std::process::Output {
-            let text = self.script_text();
-            assert_ne!(text, PRIVILEGED_SCRIPT);
-            std::process::Command::new("/bin/sh")
-                .arg("-c")
-                .arg(text)
-                .arg("nodespace-update")
-                .args([
-                    pkg.as_os_str(),
-                    sha.as_ref(),
-                    team.as_ref(),
-                    requester.as_ref(),
-                ])
-                .output()
-                .unwrap()
-        }
-
-        fn path(&self, name: &str) -> PathBuf {
-            self.dir.path().join(name)
-        }
-    }
-
-    const SIGNED: &str = "Package \"NodeSpace-Sync.pkg\":\n   Status: signed by a developer certificate issued by Apple for distribution\n   Notarization: trusted by the Apple notary service\n   Certificate Chain:\n    1. Developer ID Installer: NodeSpace (ABCDE12345)\n    2. Developer ID Certification Authority\n";
-
-    fn sha_of(bytes: &[u8]) -> String {
-        use sha2::Digest;
-        sha2::Sha256::digest(bytes)
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect()
+        assert!(env.contains("PATH=/usr/bin:/bin:/usr/sbin:/sbin\n"));
+        assert_eq!(
+            std::fs::read_to_string(d.join("step.args")).unwrap(),
+            format!("/x.pkg\n{}\nABCDE12345\n", "ab".repeat(32))
+        );
     }
 
     #[test]
-    fn the_privileged_script_installs_a_checked_private_copy_and_records_the_requester() {
-        let p = Privileged::new(SIGNED);
-        let pkg = p.path("NodeSpace-Sync.pkg");
-        std::fs::write(&pkg, b"the package").unwrap();
-        let out = p.run(&pkg, &sha_of(b"the package"), "ABCDE12345", "501");
+    fn the_programs_it_runs_get_no_environment_of_this_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let env_dump = script(dir.path(), "dump", "/usr/bin/env");
+        std::env::set_var("NS_UPDATE_TEST_LEAK", "1");
+        let ran = run(&env_dump, std::iter::empty::<&str>());
+        std::env::remove_var("NS_UPDATE_TEST_LEAK");
         assert!(
-            out.status.success(),
+            !ran.stdout.contains("NS_UPDATE_TEST_LEAK"),
             "{}",
-            String::from_utf8_lossy(&out.stderr)
+            ran.stdout
         );
-        let installed = std::fs::read_to_string(p.path("installed.path")).unwrap();
-        assert!(
-            installed.starts_with(p.path("tmp/nodespace-update.").to_str().unwrap()),
-            "{installed}"
-        );
-        assert_eq!(
-            std::fs::read(p.path("installed.bytes")).unwrap(),
-            b"the package"
-        );
-        assert_eq!(
-            std::fs::read_to_string(p.path("requester.seen")).unwrap(),
-            "501\n"
-        );
-        // Both are gone afterwards.
-        assert!(!p.path("shared/update-requester").exists());
-        assert_eq!(std::fs::read_dir(p.path("tmp")).unwrap().count(), 0);
-    }
-
-    #[test]
-    fn the_privileged_script_refuses_a_package_that_changed_or_is_not_the_teams() {
-        // The package was replaced after the app checked it.
-        let p = Privileged::new(SIGNED);
-        let pkg = p.path("NodeSpace-Sync.pkg");
-        std::fs::write(&pkg, b"another package").unwrap();
-        let out = p.run(&pkg, &sha_of(b"the package"), "ABCDE12345", "501");
-        assert_eq!(out.status.code(), Some(66));
-        assert!(!p.path("installed.path").exists());
-        assert_eq!(std::fs::read_dir(p.path("tmp")).unwrap().count(), 0);
-        let sha = sha_of(b"another package");
-        for (output, team) in [
-            (SIGNED.replace("ABCDE12345", "ZZZZZ99999"), "ABCDE12345"),
-            (
-                SIGNED.replace("   Notarization: trusted by the Apple notary service\n", ""),
-                "ABCDE12345",
-            ),
-            (
-                SIGNED.replace("for distribution", "for development"),
-                "ABCDE12345",
-            ),
-            (
-                SIGNED.replace("Developer ID Installer", "Developer ID Application"),
-                "ABCDE12345",
-            ),
-        ] {
-            let p = Privileged::new(&output);
-            let pkg = p.path("NodeSpace-Sync.pkg");
-            std::fs::write(&pkg, b"another package").unwrap();
-            let out = p.run(&pkg, &sha, team, "501");
-            assert_eq!(out.status.code(), Some(67), "{output}");
-            assert!(!p.path("installed.path").exists());
-        }
-        // Arguments that are not what the app passes.
-        let p = Privileged::new(SIGNED);
-        std::fs::write(&pkg, b"x").unwrap();
-        for (sha, team, req) in [
-            ("ab", "ABCDE12345", "501"),
-            (&"AB".repeat(32)[..], "ABCDE12345", "501"),
-            (&sha_of(b"x")[..], "ABC.*", "501"),
-            (&sha_of(b"x")[..], "ABCDE12345", "0"),
-            (&sha_of(b"x")[..], "ABCDE12345", "me"),
-        ] {
-            assert_eq!(
-                p.run(&pkg, sha, team, req).status.code(),
-                Some(64),
-                "{sha} {team} {req}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_failed_install_reports_and_still_cleans_up() {
-        let p = Privileged::new(SIGNED);
-        std::fs::write(p.path("installer.fails"), "").unwrap();
-        let pkg = p.path("NodeSpace-Sync.pkg");
-        std::fs::write(&pkg, b"pkg").unwrap();
-        let out = p.run(&pkg, &sha_of(b"pkg"), "ABCDE12345", "501");
-        assert_eq!(out.status.code(), Some(70));
-        assert!(!p.path("shared/update-requester").exists());
-        assert_eq!(std::fs::read_dir(p.path("tmp")).unwrap().count(), 0);
+        assert!(ran.stdout.contains("LC_ALL=C"));
     }
 
     #[test]

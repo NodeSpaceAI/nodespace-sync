@@ -16,14 +16,17 @@
 //! 2. **apply** (the app is about to quit): [`prepare::load`] reads the record back and checks
 //!    the package's SHA-256 and the unpacked app's signature and version again; the route is the
 //!    bundle swap, with no administrator password, when the installed app belongs to the person
-//!    and the package changes nothing the swap cannot reproduce, otherwise the installer behind
-//!    the macOS password prompt ([`apply::route_for`]). The app starts the helper
+//!    and the package changes nothing the swap cannot reproduce (its install stamp is the one
+//!    installed here), otherwise the installer behind the macOS password prompt
+//!    ([`apply::route_for`]), which runs only the root-owned step the package installed
+//!    ([`system::INSTALL_STEP`], checked by [`system::check_trusted`]) under an empty environment. The app starts the helper
 //!    (`nodespace-update-helper`) with the [`helper_args::HelperArgs`] and quits. The helper waits
 //!    for the app to exit and installs ([`apply`]); how it ends depends on why the app quit
 //!    ([`apply::After`]). A quit because the Mac logs out or shuts down starts no helper: the
 //!    staged update stays and is installed later.
 //! 3. **recover** (the app's next start): [`apply::recover`] finishes or undoes a swap whose
-//!    helper died in the middle.
+//!    helper died in the middle, and leaves alone one whose helper still holds its
+//!    [`apply::InstallLock`].
 //!
 //! The app never stops or restarts the daemon; only the helper does, after the app has exited.
 //!

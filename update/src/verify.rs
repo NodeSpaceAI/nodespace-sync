@@ -12,9 +12,10 @@
 //!
 //! Then the route: the bundle swap may install the package only when everything it carries
 //! outside `Applications/NodeSpace.app` (the LaunchAgent, the daemon's launcher, the links in
-//! /usr/local/bin, the uninstaller, the stamp of its install scripts) is already on this Mac
-//! exactly as the package has it, and its install scripts are the ones this Mac's release ran
-//! (the stamp; [`same_scripts`]); otherwise only the installer can install it.
+//! /usr/local/bin, the uninstaller, the root step of the installer route, the install stamp) is
+//! already on this Mac exactly as the package has it, and the package's install stamp (its
+//! scripts, and every entry outside the app with its mode, owner and content) is the one this
+//! Mac's release installed ([`stamp_differs`]); otherwise only the installer can install it.
 
 use std::path::{Path, PathBuf};
 
@@ -322,7 +323,9 @@ fn walk(dir: &Path, payload: &Path, system_root: &Path, differ: &mut Vec<String>
         let Ok(rel) = path.strip_prefix(payload) else {
             continue;
         };
-        if rel == Path::new(APP_IN_PAYLOAD) {
+        // pkgbuild's record of a build machine's extended attributes, not a file it installs.
+        if rel == Path::new(APP_IN_PAYLOAD) || entry.file_name().to_string_lossy().starts_with("._")
+        {
             continue;
         }
         let installed = system_root.join(rel);
@@ -355,35 +358,110 @@ fn walk(dir: &Path, payload: &Path, system_root: &Path, differ: &mut Vec<String>
     }
 }
 
-/// Where the installer records the SHA-256 of the install scripts it ran (written by the package,
-/// outside the bundle).
-pub const SCRIPTS_STAMP: &str = "Library/Application Support/NodeSpace/install-scripts.sha256";
+/// Where the package records everything it installs outside the bundle (its install scripts,
+/// and each payload entry outside the app with its mode, owner and content): the build writes
+/// it into the payload, so the installed one is the stamp of the release this Mac ran.
+pub const INSTALL_STAMP: &str = "Library/Application Support/NodeSpace/install-stamp";
 
-/// The stamp of a package's install scripts, as the build writes it: `<sha256>  <name>` for each
-/// file in the component's `Scripts` directory, by name.
-pub fn scripts_stamp(scripts: &Path) -> Result<String, Refused> {
-    let mut names: Vec<String> = std::fs::read_dir(scripts)
-        .map_err(|e| Refused::Unpack(format!("no install scripts: {e}")))?
-        .filter_map(Result::ok)
-        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .collect();
-    names.sort();
-    let mut out = String::new();
-    for name in names {
-        let sha = crate::download::sha256_of(&scripts.join(&name))
-            .map_err(|e| Refused::Unpack(e.to_string()))?;
-        out.push_str(&format!("{sha}  {name}\n"));
+/// Why a swap cannot install the package as far as the install stamp tells, or None: the
+/// package's stamp is the one installed here, and it describes the package (its install scripts
+/// and every payload entry outside the app, by content). A swap runs no install script and
+/// writes nothing outside the bundle, so any difference, a Mac with no stamp (installed before
+/// there was one), or a stamp that does not describe its package takes the installer.
+pub fn stamp_differs(payload: &Path, scripts: &Path, system_root: &Path) -> Option<String> {
+    let Ok(stamp) = std::fs::read_to_string(payload.join(INSTALL_STAMP)) else {
+        return Some("the package has no install stamp".into());
+    };
+    if let Err(why) = stamp_describes(&stamp, payload, scripts) {
+        return Some(format!(
+            "the package's install stamp does not describe it: {why}"
+        ));
     }
-    Ok(out)
+    match std::fs::read_to_string(system_root.join(INSTALL_STAMP)) {
+        Ok(installed) if installed == stamp => None,
+        Ok(_) => Some("install stamp".into()),
+        Err(_) => Some("install stamp (none on this Mac)".into()),
+    }
 }
 
-/// Whether the install scripts of the release on this Mac (its stamp under `system_root`) are the
-/// package's. A swap runs no script, so a release whose scripts changed (or a Mac with no stamp)
-/// takes the installer.
-pub fn same_scripts(scripts: &Path, system_root: &Path) -> bool {
-    let installed = std::fs::read_to_string(system_root.join(SCRIPTS_STAMP));
-    matches!((scripts_stamp(scripts), installed), (Ok(a), Ok(b)) if a == b)
+/// Whether `stamp` lists exactly the package's install scripts (by SHA-256) and exactly the
+/// payload's entries outside the app (each with its content); modes and owners are not in an
+/// unpacked payload and are taken as stamped.
+fn stamp_describes(stamp: &str, payload: &Path, scripts: &Path) -> Result<(), String> {
+    use std::collections::BTreeSet;
+    let mut stamped_scripts = BTreeSet::new();
+    let mut stamped_entries = BTreeSet::new();
+    for line in stamp.lines() {
+        let fields: Vec<&str> = line.split('\t').collect();
+        match fields.as_slice() {
+            ["script", name, sha] => {
+                stamped_scripts.insert(format!("{name}\t{sha}"));
+            }
+            ["entry", path, _mode, _uid, _gid, content] => {
+                let at = payload.join(path);
+                let meta = std::fs::symlink_metadata(&at)
+                    .map_err(|_| format!("{path} is not in the payload"))?;
+                let same = if *content == "dir" {
+                    meta.is_dir()
+                } else if let Some(target) = content.strip_prefix("link:") {
+                    meta.file_type().is_symlink()
+                        && std::fs::read_link(&at).ok().as_deref() == Some(Path::new(target))
+                } else if let Some(sha) = content.strip_prefix("sha256:") {
+                    meta.is_file() && crate::download::sha256_of(&at).ok().as_deref() == Some(sha)
+                } else {
+                    false
+                };
+                if !same {
+                    return Err(format!("{path} is not as stamped"));
+                }
+                stamped_entries.insert(path.to_string());
+            }
+            _ => return Err("a line is not a stamp line".into()),
+        }
+    }
+    let mut found_scripts = BTreeSet::new();
+    for entry in std::fs::read_dir(scripts)
+        .map_err(|_| "no install scripts".to_string())?
+        .filter_map(Result::ok)
+    {
+        if entry.file_type().is_ok_and(|t| t.is_file()) {
+            let sha = crate::download::sha256_of(&entry.path()).map_err(|e| e.to_string())?;
+            found_scripts.insert(format!("{}\t{sha}", entry.file_name().to_string_lossy()));
+        }
+    }
+    if found_scripts != stamped_scripts {
+        return Err("the install scripts are not as stamped".into());
+    }
+    let mut found_entries = BTreeSet::new();
+    outside_entries(payload, payload, &mut found_entries);
+    if found_entries != stamped_entries {
+        return Err("the payload's entries outside the app are not the stamped ones".into());
+    }
+    Ok(())
+}
+
+/// Every payload path outside the app, relative (the stamp itself and pkgbuild's
+/// extended-attribute records left out).
+fn outside_entries(dir: &Path, payload: &Path, out: &mut std::collections::BTreeSet<String>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.filter_map(Result::ok) {
+        let path = entry.path();
+        let Ok(rel) = path.strip_prefix(payload) else {
+            continue;
+        };
+        if rel == Path::new(APP_IN_PAYLOAD)
+            || rel == Path::new(INSTALL_STAMP)
+            || entry.file_name().to_string_lossy().starts_with("._")
+        {
+            continue;
+        }
+        out.insert(rel.to_string_lossy().into_owned());
+        if entry.file_type().is_ok_and(|t| t.is_dir()) {
+            outside_entries(&path, payload, out);
+        }
+    }
 }
 
 /// How a checked package is installed.
@@ -406,7 +484,7 @@ pub struct Checked {
     pub version: Version,
     pub route: Route,
     /// Why the installer is needed, when it is (the paths outside the bundle that differ, and
-    /// "install scripts" when those differ).
+    /// "install stamp ..." when the install stamps differ or do not describe the package).
     pub outside: Vec<String>,
 }
 
@@ -436,9 +514,8 @@ pub fn check_update(
     let facts = bundle_facts(tools, &app)?;
     check_versions(&offer.version, policy, &facts)?;
     let mut outside = outside_bundle_matches(&payload, system_root);
-    let scripts = payload.with_file_name("Scripts");
-    if !same_scripts(&scripts, system_root) {
-        outside.push("install scripts".into());
+    if let Some(why) = stamp_differs(&payload, &payload.with_file_name("Scripts"), system_root) {
+        outside.push(why);
     }
     let route = if outside.is_empty() {
         Route::Swap
@@ -562,7 +639,7 @@ pub(crate) mod tests {
                     root.join("usr/local/bin/nodespace"),
                 )
                 .unwrap();
-                let stamp = root.join(SCRIPTS_STAMP);
+                let stamp = root.join(INSTALL_STAMP);
                 std::fs::create_dir_all(stamp.parent().unwrap()).unwrap();
                 std::fs::write(&stamp, installed_stamp()).unwrap();
             }
@@ -597,9 +674,6 @@ pub(crate) mod tests {
                     template.join("usr/local/bin/nodespace"),
                 )
                 .unwrap();
-                let stamp = template.join(SCRIPTS_STAMP);
-                std::fs::create_dir_all(stamp.parent().unwrap()).unwrap();
-                std::fs::write(&stamp, installed_stamp()).unwrap();
                 let scripts = template.with_file_name("Scripts");
                 std::fs::create_dir_all(&scripts).unwrap();
                 std::fs::write(scripts.join("preinstall"), "pre v1").unwrap();
@@ -614,6 +688,9 @@ pub(crate) mod tests {
                     std::fs::create_dir_all(p.parent().unwrap()).unwrap();
                     std::fs::write(p, text).unwrap();
                 }
+                let stamp = template.join(INSTALL_STAMP);
+                std::fs::create_dir_all(stamp.parent().unwrap()).unwrap();
+                std::fs::write(&stamp, make_stamp(&template, &scripts)).unwrap();
                 std::fs::create_dir_all(self.dir.path().join("template/Resources")).unwrap();
             }
             let template_root = self.dir.path().join("template");
@@ -671,12 +748,52 @@ pub(crate) mod tests {
         }
     }
 
-    /// The stamp of the scripts "pre v1" and "post v1".
+    /// The install stamp the build writes for `payload` and its `scripts` (modes as the files
+    /// have them, root's owner and group), in its format: tab-separated, sorted.
+    pub fn make_stamp(payload: &Path, scripts: &Path) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let mut lines = Vec::new();
+        for entry in std::fs::read_dir(scripts).unwrap().filter_map(Result::ok) {
+            let sha = crate::download::sha256_of(&entry.path()).unwrap();
+            lines.push(format!(
+                "script\t{}\t{sha}",
+                entry.file_name().to_string_lossy()
+            ));
+        }
+        let mut paths = std::collections::BTreeSet::new();
+        outside_entries(payload, payload, &mut paths);
+        for rel in paths {
+            let at = payload.join(&rel);
+            let meta = std::fs::symlink_metadata(&at).unwrap();
+            let (kind, content) = if meta.file_type().is_symlink() {
+                (
+                    "12",
+                    format!("link:{}", std::fs::read_link(&at).unwrap().display()),
+                )
+            } else if meta.is_dir() {
+                ("4", "dir".to_string())
+            } else {
+                (
+                    "10",
+                    format!("sha256:{}", crate::download::sha256_of(&at).unwrap()),
+                )
+            };
+            let mode = format!("{kind}{:04o}", meta.permissions().mode() & 0o7777);
+            lines.push(format!("entry\t{rel}\t{mode}\t0\t0\t{content}"));
+        }
+        lines.sort();
+        lines.iter().map(|l| format!("{l}\n")).collect()
+    }
+
+    /// The install stamp of the release installed on the World's Mac: the default package's.
     fn installed_stamp() -> String {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("preinstall"), "pre v1").unwrap();
-        std::fs::write(dir.path().join("postinstall"), "post v1").unwrap();
-        scripts_stamp(dir.path()).unwrap()
+        let w = World::new();
+        w.tools();
+        let template = w
+            .dir
+            .path()
+            .join("template/NodeSpace-Sync-component.pkg/Payload");
+        make_stamp(&template, &template.with_file_name("Scripts"))
     }
 
     pub fn policy() -> Policy {
@@ -858,6 +975,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_release_that_changes_files_outside_the_bundle_or_its_scripts_takes_the_installer() {
+        const STAMP_FILE: &str = "Library/Application Support/NodeSpace/install-stamp";
         let mut w = World::new();
         w.extra_payload = Some((
             "Library/LaunchAgents/app.nodespace.daemon.plist".into(),
@@ -865,41 +983,116 @@ pub(crate) mod tests {
         ));
         let checked = w.check().unwrap();
         assert_eq!(checked.route, Route::Installer);
-        assert_eq!(
-            checked.outside,
-            vec!["Library/LaunchAgents/app.nodespace.daemon.plist".to_string()]
-        );
+        assert!(checked
+            .outside
+            .contains(&"Library/LaunchAgents/app.nodespace.daemon.plist".to_string()));
+        assert!(checked.outside.contains(&"install stamp".to_string()));
         let mut w = World::new();
         w.extra_payload = Some(("usr/local/bin/new-tool".into(), "x".into()));
-        assert_eq!(
-            w.check().unwrap().outside,
-            vec!["usr/local/bin/new-tool".to_string()]
-        );
+        let checked = w.check().unwrap();
+        assert!(checked
+            .outside
+            .contains(&"usr/local/bin/new-tool".to_string()));
+        assert!(checked.outside.contains(&"install stamp".to_string()));
+        // Only the install scripts changed: the stamp says so.
         let mut w = World::new();
         w.scripts_changed = true;
         let checked = w.check().unwrap();
         assert_eq!(checked.route, Route::Installer);
-        assert_eq!(checked.outside, vec!["install scripts".to_string()]);
+        assert_eq!(
+            checked.outside,
+            vec![STAMP_FILE.to_string(), "install stamp".to_string()]
+        );
         // A Mac whose release wrote no stamp (installed before there was one).
         let w = World::new();
-        std::fs::remove_file(w.root().join(SCRIPTS_STAMP)).unwrap();
+        std::fs::remove_file(w.root().join(INSTALL_STAMP)).unwrap();
         let checked = w.check().unwrap();
         assert_eq!(checked.route, Route::Installer);
-        assert!(checked.outside.contains(&"install scripts".to_string()));
+        assert!(checked
+            .outside
+            .contains(&"install stamp (none on this Mac)".to_string()));
     }
 
     #[test]
-    fn the_scripts_stamp_is_what_shasum_writes() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("preinstall"), "pre v1").unwrap();
-        std::fs::write(dir.path().join("postinstall"), "post v1").unwrap();
-        let ours = scripts_stamp(dir.path()).unwrap();
-        let theirs = std::process::Command::new("/usr/bin/shasum")
-            .args(["-a", "256", "postinstall", "preinstall"])
-            .current_dir(dir.path())
-            .output()
-            .unwrap();
-        assert_eq!(ours, String::from_utf8(theirs.stdout).unwrap());
+    fn a_change_only_the_stamp_records_still_takes_the_installer() {
+        // A mode or owner change outside the bundle leaves the unpacked files the same; only the
+        // stamp (from the bill of materials) shows it.
+        let w = World::new();
+        w.tools();
+        let template = w
+            .dir
+            .path()
+            .join("template/NodeSpace-Sync-component.pkg/Payload");
+        let stamp = template.join(INSTALL_STAMP);
+        let text = std::fs::read_to_string(&stamp).unwrap().replace(
+            "entry\tusr/local/bin/nodespaced\t100644\t0\t0",
+            "entry\tusr/local/bin/nodespaced\t100755\t0\t0",
+        );
+        assert_ne!(text, std::fs::read_to_string(&stamp).unwrap());
+        std::fs::write(&stamp, &text).unwrap();
+        let checked = w.check().unwrap();
+        assert_eq!(checked.route, Route::Installer);
+        assert!(checked.outside.contains(&"install stamp".to_string()));
+    }
+
+    #[test]
+    fn a_stamp_that_does_not_describe_its_package_takes_the_installer() {
+        let payload_of = |w: &World| {
+            w.tools();
+            w.dir
+                .path()
+                .join("template/NodeSpace-Sync-component.pkg/Payload")
+        };
+        type Change = Box<dyn Fn(&Path)>;
+        let cases: Vec<Change> = vec![
+            // A file's content, a link's target, a missing entry, an extra one, a script.
+            Box::new(|p| {
+                std::fs::write(p.join("usr/local/bin/nodespaced"), "launcher v9").unwrap()
+            }),
+            Box::new(|p| {
+                std::fs::remove_file(p.join("usr/local/bin/nodespace")).unwrap();
+                symlink("/elsewhere", p.join("usr/local/bin/nodespace")).unwrap();
+            }),
+            Box::new(|p| std::fs::remove_file(p.join("usr/local/bin/nodespaced")).unwrap()),
+            Box::new(|p| std::fs::write(p.join("usr/local/bin/unstamped"), "x").unwrap()),
+            Box::new(|p| {
+                std::fs::write(p.with_file_name("Scripts").join("postinstall"), "post v9").unwrap()
+            }),
+            Box::new(|p| std::fs::write(p.join(INSTALL_STAMP), "garbage\n").unwrap()),
+            Box::new(|p| std::fs::remove_file(p.join(INSTALL_STAMP)).unwrap()),
+        ];
+        for (i, change) in cases.iter().enumerate() {
+            let w = World::new();
+            let payload = payload_of(&w);
+            change(&payload);
+            let checked = w.check().unwrap();
+            assert_eq!(checked.route, Route::Installer, "case {i}");
+            assert!(
+                checked.outside.iter().any(|o| o
+                    .starts_with("the package's install stamp does not describe it")
+                    || o == "the package has no install stamp"),
+                "case {i}: {:?}",
+                checked.outside
+            );
+        }
+        // Untouched, it describes its package and matches this Mac's.
+        let w = World::new();
+        assert_eq!(w.check().unwrap().route, Route::Swap);
+    }
+
+    #[test]
+    fn pkgbuilds_extended_attribute_records_are_not_payload_entries() {
+        let w = World::new();
+        let payload = payload_of_world(&w);
+        std::fs::write(payload.join("usr/local/bin/._nodespaced"), "xattrs").unwrap();
+        assert_eq!(w.check().unwrap().route, Route::Swap);
+    }
+
+    fn payload_of_world(w: &World) -> PathBuf {
+        w.tools();
+        w.dir
+            .path()
+            .join("template/NodeSpace-Sync-component.pkg/Payload")
     }
 
     #[test]
@@ -937,9 +1130,15 @@ pub(crate) mod tests {
         );
         let mut w = World::new();
         w.extra_payload = Some(("Applications/Other.app/x".into(), "x".into()));
+        let mut outside = w.check().unwrap().outside;
+        outside.sort();
         assert_eq!(
-            w.check().unwrap().outside,
-            vec!["Applications/Other.app".to_string()]
+            outside,
+            vec![
+                "Applications/Other.app".to_string(),
+                "Library/Application Support/NodeSpace/install-stamp".to_string(),
+                "install stamp".to_string()
+            ]
         );
     }
 

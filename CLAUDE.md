@@ -590,9 +590,15 @@ in short:
   again and the helper `nodespace-update-helper` takes over after the app has exited: it swaps the bundle's
   `Contents` with `renamex_np(RENAME_SWAP)` under a journal (`apply::recover` finishes or undoes a swap at
   the next start), checks that the answering daemon runs from the new bundle, and swaps back on failure;
-  anything the swap cannot reproduce (files outside the bundle, changed install scripts, a bundle this
-  user cannot swap) goes through `installer` behind the administrator prompt, on a root-owned copy checked
-  again as root. Only "restart to update" relaunches; a quit that stopped the daemon leaves it stopped; a
+  anything the swap cannot reproduce (a package whose install stamp, the build's record of its install
+  scripts and of every entry outside the bundle with its mode, owner and content, is not the one installed
+  here; a bundle this user cannot swap) goes through `installer` behind the administrator prompt. That
+  route runs only the root step the package installed, `/Library/Application Support/NodeSpace/install-update.sh`,
+  and only when root alone owns it and every directory above it, under `env -i`; the step installs a
+  root-owned copy checked again as root and names the package file's owner as the person to hand the app
+  to. A Mac whose release has no such step (0.1.19 and older) gets the download link instead. The helper
+  holds a lock on the update's directory, so recovery never acts on a live swap; the journal is written
+  before the daemon is stopped, and a directory with a journal is never cleaned up. Only "restart to update" relaunches; a quit that stopped the daemon leaves it stopped; a
   logout or shutdown installs nothing. The app never stops or restarts the daemon. The daemon's
   `PrepareForUpdate` (an optional early drain) pauses sync and always ends: `ReleaseUpdateHold`, its hold
   deadline (10 minutes by default), or the daemon being stopped.

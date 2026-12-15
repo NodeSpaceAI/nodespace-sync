@@ -45,8 +45,9 @@ impl Ran {
     }
 }
 
-/// Run `program` with `args`, a fixed PATH and the C locale (the parsers read English), wait
-/// for it, and capture its output. A program that cannot be started is a failed run.
+/// Run `program` with `args`, wait for it, and capture its output. It gets no environment of
+/// this process: only a fixed PATH and the C locale (the parsers read English). A program that
+/// cannot be started is a failed run.
 pub fn run<I, S>(program: &Path, args: I) -> Ran
 where
     I: IntoIterator<Item = S>,
@@ -54,6 +55,7 @@ where
 {
     match Command::new(program)
         .args(args)
+        .env_clear()
         .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
         .env("LC_ALL", "C")
         .output()

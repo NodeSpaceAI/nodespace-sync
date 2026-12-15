@@ -28,6 +28,21 @@ pub struct Context {
     pub system_root: PathBuf,
     /// Admit an `http://127.0.0.1` download (tests and debug builds against a local Worker).
     pub allow_loopback_http: bool,
+    /// The root step of the installer route the package installed
+    /// (`/` + [`INSTALL_STEP`](crate::system::INSTALL_STEP)).
+    pub install_step: PathBuf,
+    /// Besides root, the owner the step's trust check accepts (0 in the app; tests' own uid).
+    pub trusted_uid: u32,
+}
+
+/// What an update that needs the installer says when this Mac cannot run it: a release from
+/// before the root step shipped, or a step that is not root's alone.
+pub const NO_INSTALL_STEP: &str =
+    "this update needs the administrator installer, which this Mac does not have in a trusted place; install it from the download page";
+
+fn installer_usable(ctx: &Context) -> Result<(), PrepareError> {
+    crate::system::check_trusted(&ctx.install_step, ctx.trusted_uid)
+        .map_err(|e| PrepareError::Staged(format!("{NO_INSTALL_STEP} ({e})")))
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -137,6 +152,9 @@ pub async fn stage(
     })
     .await
     .map_err(|e| PrepareError::Interrupted(e.to_string()))??;
+    if checked.route == Route::Installer {
+        installer_usable(ctx)?;
+    }
     let record = Record {
         version: version.clone(),
         pkg: checked.pkg,
@@ -177,6 +195,9 @@ pub fn load(ctx: &Context, staged: &StagedUpdate) -> Result<Prepared, PrepareErr
     }
     recheck_app(&ctx.tools, &record.new_app, &ctx.policy.team_id, &version)?;
     let route = route_for(record.route, &ctx.app, &record.new_app, &staged.path);
+    if route == Route::Installer {
+        installer_usable(ctx)?;
+    }
     Ok(Prepared {
         stage: staged.path.clone(),
         route,
@@ -189,6 +210,11 @@ pub fn load(ctx: &Context, staged: &StagedUpdate) -> Result<Prepared, PrepareErr
 pub fn discard(ctx: &Context, staged: &StagedUpdate) -> std::io::Result<()> {
     match Version::parse(&staged.version) {
         Some(v) if staged.path == ctx.updates_dir.join(v.to_string()) => {
+            if crate::apply::journal_path(&staged.path).exists() {
+                return Err(std::io::Error::other(
+                    "a swap of this update is in progress or must be recovered",
+                ));
+            }
             match std::fs::remove_dir_all(&staged.path) {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
                 _ => Ok(()),
@@ -210,6 +236,8 @@ pub fn clean_old(updates_dir: &Path, current: &Version) {
             let v = Version::parse(&name)?;
             (v.to_string() == name && &v != current).then(|| (v, e.path()))
         })
+        // A folder with a journal holds a swap in progress or one to recover: never removed.
+        .filter(|(_, path)| !crate::apply::journal_path(path).exists())
         .collect();
     others.sort_by(|a, b| a.0.cmp(&b.0));
     others.pop();
@@ -234,7 +262,19 @@ mod tests {
             app,
             system_root: w.root(),
             allow_loopback_http: true,
+            install_step: trusted_step(w),
+            // SAFETY: getuid has no preconditions.
+            trusted_uid: unsafe { libc::getuid() },
         }
+    }
+
+    /// A stand-in for the installed root step, under a resolved directory chain this test owns.
+    fn trusted_step(w: &World) -> PathBuf {
+        let dir = w.dir.path().canonicalize().unwrap().join("step");
+        std::fs::create_dir_all(&dir).unwrap();
+        let step = dir.join("install-update.sh");
+        std::fs::write(&step, "exit 0\n").unwrap();
+        step
     }
 
     fn offer(url: &str, bytes: &[u8]) -> Offer {
@@ -326,6 +366,32 @@ mod tests {
         let prepared = load(&ctx, &staged).unwrap();
         assert_eq!(prepared.record.route, Route::Swap);
         assert_eq!(prepared.route, Route::Installer);
+        // A Mac without a trusted root step (one installed before it shipped) cannot take it:
+        // the update is refused before the app quits, so the download link is offered.
+        let mut no_step = ctx.clone();
+        no_step.install_step = w.dir.path().join("missing/install-update.sh");
+        let err = load(&no_step, &staged).unwrap_err().to_string();
+        assert!(err.contains("download page"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_release_that_needs_the_installer_on_a_mac_without_its_step_is_refused_when_staged() {
+        let mut w = World::new();
+        w.scripts_changed = true;
+        let bytes = b"pkg".to_vec();
+        let (url, _) = server(bytes.clone(), vec![Serve::Ranges]).await;
+        let mut ctx = context(&w, installed_app(&w));
+        ctx.install_step = w.dir.path().join("missing/install-update.sh");
+        let err = stage_it(&offer(&url, &bytes), &ctx)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("download page"), "{err}");
+        assert!(!w.dir.path().join("updates/0.1.21/staged.json").exists());
+        // With the step in place it stages, for the installer.
+        let ctx = context(&w, installed_app(&w));
+        let staged = stage_it(&offer(&url, &bytes), &ctx).await.unwrap();
+        assert_eq!(load(&ctx, &staged).unwrap().route, Route::Installer);
     }
 
     #[tokio::test]
@@ -389,6 +455,15 @@ mod tests {
             .collect();
         left.sort();
         assert_eq!(left, vec!["0.1.20", "0.1.21", "notes"]);
+        // A folder with a journal (a swap in progress or to recover) is never removed.
+        for name in ["0.1.17", "0.1.18"] {
+            std::fs::create_dir_all(dir.path().join(name)).unwrap();
+        }
+        std::fs::write(dir.path().join("0.1.17/journal.json"), "{}").unwrap();
+        clean_old(dir.path(), &Version::parse("0.1.21").unwrap());
+        assert!(dir.path().join("0.1.17").exists());
+        assert!(!dir.path().join("0.1.18").exists());
+        assert!(dir.path().join("0.1.20").exists());
     }
 
     #[test]
@@ -410,5 +485,10 @@ mod tests {
         };
         assert!(discard(&ctx, &outside).is_err());
         assert!(w.dir.path().exists());
+        // Not while a swap of it is in progress or to be recovered.
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(crate::apply::journal_path(&path), "{}").unwrap();
+        assert!(discard(&ctx, &staged).is_err());
+        assert!(path.exists());
     }
 }
