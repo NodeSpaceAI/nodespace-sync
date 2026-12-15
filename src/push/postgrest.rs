@@ -606,6 +606,39 @@ fn edge_read_batches(terms: &[String]) -> Vec<&[String]> {
     batches
 }
 
+/// What a relationship write does when the workspace already holds a row with the edge's id
+/// (the INSERT answered `23505`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExistingEdge {
+    /// Leave the row as it is: the edge is already there (`Applied`), and nothing is written.
+    Keep,
+    /// Write the edge's columns over the row, so a change to its properties lands.
+    Overwrite,
+}
+
+/// The primary key of `relationships`: the key a `23505` on the edge's id names.
+const RELATIONSHIPS_PKEY: &str = "relationships_pkey";
+
+/// Did this `23505` come from the edge's id (its primary key)? Under row-level security
+/// Postgres leaves the key values out, so PostgREST's body carries `details: null` and names
+/// the constraint only in `message` (`duplicate key value violates unique constraint
+/// "relationships_pkey"`). A message that names another constraint (`relationships_typed_unique`)
+/// is not the id; one that names none is read as the id, the only unique key the old kinds of
+/// edge have.
+fn unique_violation_on_id(body: &str) -> bool {
+    let message = serde_json::from_str::<Value>(body)
+        .ok()
+        .and_then(|v| v.get("message").and_then(Value::as_str).map(str::to_string))
+        .unwrap_or_default();
+    match message
+        .split_once("unique constraint \"")
+        .and_then(|(_, rest)| rest.split_once('"'))
+    {
+        Some((constraint, _)) => constraint == RELATIONSHIPS_PKEY,
+        None => true,
+    }
+}
+
 /// Is this answer to a write the database's final refusal, one a retry cannot change?
 /// Any client error except a 401 (the token expired or was not accepted, so the
 /// database never judged the request: a refreshed token can change the answer), a 408
@@ -1707,12 +1740,12 @@ impl PostgrestWriter {
 
     /// Idempotently ensure a `member_of(collection → node)` edge exists. Uses a
     /// deterministic edge id, so a re-run lands on the same row and, being create-only,
-    /// leaves it alone (a stray 23505 is still success to the edge classifier). Needed when a node already exists in
+    /// leaves it alone (its 23505 is success to the edge classifier). Needed when a node already exists in
     /// cloud without its membership edge — otherwise its children's has_child
     /// edges RLS-reject.
     ///
-    /// Both forms are written create-only (`ignore-duplicates`): an edge the cloud
-    /// already holds is left alone. A content membership has no properties to merge,
+    /// Both forms are written create-only ([`ExistingEdge::Keep`]: a plain INSERT, whose
+    /// `23505` is "already there"): an edge the cloud already holds is left alone. A content membership has no properties to merge,
     /// and re-writing the row would fire the cloud's `touch_node_on_relationship_change`
     /// (a new `modified_at` and `sync_seq` on the member node, an event to every peer).
     ///
@@ -1721,7 +1754,7 @@ impl PostgrestWriter {
     /// (the cloud reads the first and falls back to the second), because a row without it reads as
     /// the cloud default `modify` — a `readOnly` grant would otherwise land one
     /// tier too high. A permission-bearing edge is written create-only
-    /// (`ignore-duplicates`): memberships are changed server-side through the
+    /// ([`ExistingEdge::Keep`]): memberships are changed server-side through the
     /// membership RPCs, so a stale local copy must never overwrite the tier the
     /// cloud holds. The flip side: a local-only edit of an existing membership's
     /// tier is not propagated — tier changes must go through those RPCs.
@@ -1756,22 +1789,19 @@ impl PostgrestWriter {
             // cloud holds (the membership sweep, the 23505 branch of the atomic insert),
             // and each re-send would otherwise make the node look freshly written to
             // every peer and to the last-write-wins check.
-            return self
-                .post_relationship(jwt, &edge, "return=minimal, resolution=ignore-duplicates")
-                .await;
+            return self.post_relationship(jwt, &edge, ExistingEdge::Keep).await;
         };
         // The tier at the Sync path only: the workspace refuses a top-level `permission`
         // (`post_relationship` also removes one an edge built elsewhere carries).
         edge["properties"] = serde_json::json!({
             "sync": { "permission": permission.as_str() },
         });
-        self.post_relationship(jwt, &edge, "return=minimal, resolution=ignore-duplicates")
-            .await
+        self.post_relationship(jwt, &edge, ExistingEdge::Keep).await
     }
 
     /// INSERT an edge row that never changes once written (a `mentions` edge: its id is
     /// derived from its endpoints and it carries no properties). A row that already
-    /// exists is left alone (`ignore-duplicates`), so a repeat push does not write the
+    /// exists is left alone ([`ExistingEdge::Keep`]), so a repeat push does not write the
     /// row again and re-deliver it to every device under a new `sync_seq`.
     pub async fn insert_immutable_relationship(
         &self,
@@ -1787,8 +1817,7 @@ impl PostgrestWriter {
                 .unwrap_or_default(),
         )
         .await?;
-        self.post_relationship(jwt, edge, "return=minimal, resolution=ignore-duplicates")
-            .await
+        self.post_relationship(jwt, edge, ExistingEdge::Keep).await
     }
 
     /// DELETE a typed edge by its two ends and its kind (see [`Self::upsert_typed_edge`]), not by
@@ -1848,6 +1877,12 @@ impl PostgrestWriter {
     /// asked) nothing is sent and the call refuses with [`WorkspaceNotUpgraded`], so the
     /// edge stays owed. `merge-duplicates`, so a change to the properties of an edge the
     /// workspace holds lands.
+    ///
+    /// Still an upsert, unlike the other kinds' plain INSERT ([`Self::post_relationship`]):
+    /// the write must come back with the `sync_seq` it was given, and reading a row back
+    /// applies the table's read policy whatever the statement, so an INSERT that returns
+    /// the row costs what this upsert costs, and one found already there would need a
+    /// second statement.
     pub async fn upsert_typed_edge(&self, jwt: &str, edge: &Value) -> Result<WriteOutcome> {
         self.permit_edge(
             edge.get("in_node")
@@ -2190,15 +2225,14 @@ impl PostgrestWriter {
         }
     }
 
-    /// UPSERT a relationship edge (`has_child` / `member_of`). `42501` →
-    /// `NotApplied`. Uses `return=minimal` + `resolution=merge-duplicates`.
+    /// Write a relationship edge (`has_child` / `member_of`) whose properties may change.
+    /// `42501` → `NotApplied`.
     ///
     /// The edge `id` is a deterministic UUIDv5 of its endpoints, so a re-pushed edge
-    /// hits the same PK row. A plain INSERT then 23505-conflicts and the existing
-    /// row is left untouched — which silently drops a **reorder** (a has_child whose
-    /// only change is `properties.order`), since the row already exists (S2).
-    /// `merge-duplicates` turns the conflict into an UPDATE so the new order
-    /// lands. INSERT of a brand-new edge is unaffected.
+    /// hits the same PK row. The INSERT then 23505-conflicts, and leaving the existing
+    /// row untouched would silently drop a **reorder** (a has_child whose only change
+    /// is `properties.order`) (S2), so the edge's columns are written over that row
+    /// ([`ExistingEdge::Overwrite`]). A brand-new edge is one INSERT.
     pub async fn insert_relationship(&self, jwt: &str, edge: &Value) -> Result<WriteOutcome> {
         self.permit_edge(
             edge.get("in_node")
@@ -2226,20 +2260,44 @@ impl PostgrestWriter {
                 }
             }
         }
-        self.post_relationship(jwt, edge, "return=minimal, resolution=merge-duplicates")
+        self.post_relationship(jwt, edge, ExistingEdge::Overwrite)
             .await
     }
 
-    /// POST one edge to `relationships` with the given `Prefer` (its conflict
-    /// resolution) and classify the response.
+    /// Write one edge to `relationships`: a plain INSERT with `return=minimal`, then, only
+    /// when the workspace already holds a row with the edge's id and `existing` says so,
+    /// a write of the edge's columns over that row ([`Self::overwrite_edge`]).
+    ///
+    /// Not an upsert (`on_conflict` / `resolution=...`): Postgres applies the table's read
+    /// policy to every `INSERT ... ON CONFLICT`, DO NOTHING included, and for a member
+    /// outside most collections that policy is most of the statement's cost (about 150 ms
+    /// against about 10 ms for the plain INSERT). The INSERT's own access check runs
+    /// before the unique check, so an edge the person may not write is refused (`42501`,
+    /// `NotApplied`) whether or not the row is there, exactly as under the upsert.
     async fn post_relationship(
         &self,
         jwt: &str,
         edge: &Value,
-        prefer: &str,
+        existing: ExistingEdge,
     ) -> Result<WriteOutcome> {
         self.require_upgraded(jwt).await?;
         let edge = &*crate::typed_wire::TypedWire::conform_edge(edge);
+        let (status, body) = self.send_edge_insert(jwt, edge).await?;
+        if is_unique_violation(status, &body) && existing == ExistingEdge::Overwrite {
+            if let Some(id) = edge.get("id").and_then(Value::as_str) {
+                if unique_violation_on_id(&body) {
+                    return self.overwrite_edge(jwt, id, edge).await;
+                }
+            }
+        }
+        // A 23505 left here is the edge already there: the row with its id is kept as it
+        // is, or (a key other than the id) no row with its id exists for an overwrite to
+        // reach, which is what the upsert on the id answered too.
+        classify_edge_insert(status, &body)
+    }
+
+    /// One plain `POST relationships` of `edge` (`return=minimal`) → `(status, body)`.
+    async fn send_edge_insert(&self, jwt: &str, edge: &Value) -> Result<(u16, String)> {
         let resp = self
             .auth(
                 self.http
@@ -2247,14 +2305,59 @@ impl PostgrestWriter {
                 jwt,
             )
             .header("Content-Profile", &self.config.schema)
-            .header("Prefer", prefer)
+            .header("Prefer", "return=minimal")
             .json(edge)
             .send()
             .await
             .context("POST relationships request")?;
         let status = resp.status().as_u16();
         let body = resp.text().await.unwrap_or_default();
-        // A stray 23505 is still idempotent under either resolution.
+        Ok((status, body))
+    }
+
+    /// Write an edge's columns over the row with its id, the update half of the upsert this
+    /// replaces: the same columns (the new `order` of a reorder lands, the row's `sync_seq`
+    /// moves as on any write), sent only after the INSERT found the row there. The rows
+    /// written come back (`return=representation`; the filter on the id already makes the
+    /// read policy apply, so reading them costs nothing more).
+    ///
+    /// A write that reaches no row is followed by the INSERT once more: the row may have been
+    /// deleted between the two statements (another device moved or removed the node), and
+    /// the upsert would then have created it again. That INSERT is judged as the first one
+    /// (`Applied` when it lands, `NotApplied` on a refusal, an error on a fault or a missing
+    /// end), except that a second `23505` is `NotApplied`: the row is there and the write over
+    /// it reached nothing, so the policies hide it from this person, which the upsert refused
+    /// too. A refusal of the write itself (`42501`) is `NotApplied` with no second INSERT.
+    async fn overwrite_edge(&self, jwt: &str, id: &str, edge: &Value) -> Result<WriteOutcome> {
+        let mut columns = edge.clone();
+        if let Some(row) = columns.as_object_mut() {
+            row.remove("id");
+        }
+        let resp = self
+            .auth(
+                self.http
+                    .patch(table_url(&self.config.base_url, "relationships")),
+                jwt,
+            )
+            .query(&[("id", format!("eq.{id}")), ("select", "id".to_string())])
+            .header("Content-Profile", &self.config.schema)
+            .header("Accept-Profile", &self.config.schema)
+            .header("Prefer", "return=representation")
+            .json(&columns)
+            .send()
+            .await
+            .context("PATCH relationships request")?;
+        let status = resp.status().as_u16();
+        let body = resp.text().await.unwrap_or_default();
+        let wrote_no_row = (200..300).contains(&status)
+            && serde_json::from_str::<Vec<Value>>(&body).is_ok_and(|rows| rows.is_empty());
+        if !wrote_no_row {
+            return classify_mutation(status, &body, 1);
+        }
+        let (status, body) = self.send_edge_insert(jwt, edge).await?;
+        if is_unique_violation(status, &body) {
+            return Ok(WriteOutcome::NotApplied);
+        }
         classify_edge_insert(status, &body)
     }
 
@@ -2304,9 +2407,9 @@ impl PostgrestWriter {
     /// `sync_seq` — not `created_at` — is the guard key, deliberately: every
     /// `relationships` row is BEFORE INSERT-OR-UPDATE triggered
     /// (`relationships_sync_seq` in the tenant schema) to stamp a fresh,
-    /// monotonic `nextval()` on ANY write, including an ordinary UPSERT
-    /// re-affirmation of the SAME logical edge (`insert_relationship`'s
-    /// `resolution=merge-duplicates`) that leaves `created_at` untouched.
+    /// monotonic `nextval()` on ANY write, including an ordinary
+    /// re-affirmation of the SAME logical edge (`insert_relationship`'s write
+    /// over the row it finds there) that leaves `created_at` untouched.
     /// `created_at` is the right signal for the *decision* of whether an edge is
     /// stale (see `CloudNodeProbe::parent_edge_created_at`'s doc comment — it is
     /// deliberately stable across a same-parent reorder), but that stability is
@@ -2471,7 +2574,7 @@ impl PostgrestWriter {
     /// relationship_type)` (`crate::push::supabase::edge_id`), so a genuine
     /// reparent always creates a brand-new row (a different `in_node` hashes to a
     /// different id) while a reorder hits the existing row through
-    /// `insert_relationship`'s `resolution=merge-duplicates` UPSERT, which only
+    /// `insert_relationship`'s write over the row it finds there, which only
     /// ever touches the columns the client actually sends (`properties`) —
     /// `created_at` is never in that payload, so it never moves on a reorder.
     ///
@@ -2890,7 +2993,7 @@ pub struct CloudNodeProbe {
     /// (`crate::push::supabase::edge_id`), so a genuine reparent always lands
     /// as a brand-new row (a different `in_node` hashes to a different id)
     /// while a same-parent reorder hits the SAME row through
-    /// `insert_relationship`'s `resolution=merge-duplicates` UPSERT, which only
+    /// `insert_relationship`'s write over the row it finds there, which only
     /// touches the columns the client actually sends (`properties`) —
     /// `created_at` is never in that payload, so a reorder never moves it. This
     /// is a Postgres-assigned server timestamp (immune to a writer's own clock
@@ -2905,8 +3008,8 @@ pub struct CloudNodeProbe {
     /// The parent `has_child` edge's own `sync_seq` — the row's write-generation
     /// counter, bumped by a `relationships_sync_seq` `BEFORE INSERT OR UPDATE`
     /// trigger on EVERY write to the row, including an ordinary same-edge UPSERT
-    /// re-affirmation (`insert_relationship`'s `resolution=merge-duplicates`)
-    /// that leaves `created_at` untouched. `None` under the same conditions as
+    /// re-affirmation (`insert_relationship`'s write over the row it finds
+    /// there) that leaves `created_at` untouched. `None` under the same conditions as
     /// `parent_edge_created_at` (no parent edge, or a missing/unparseable
     /// value) — never defaulted, for the same reason: a caller using this as a
     /// compare-and-delete guard
@@ -4877,10 +4980,11 @@ mod tests {
             .collect();
         assert_eq!(edge_posts.len(), 2, "{requests:?}");
         for r in edge_posts {
+            assert!(r.head.starts_with("POST "), "{}", r.head);
             let prefer = r.header("Prefer").unwrap_or_default();
-            assert!(
-                prefer.contains("resolution=ignore-duplicates"),
-                "a membership already in the cloud is left untouched: {prefer}"
+            assert_eq!(
+                prefer, "return=minimal",
+                "a membership already in the cloud is left untouched"
             );
         }
     }
@@ -6247,9 +6351,9 @@ mod tests {
     }
 
     /// A mention row never changes once written, so a repeat must not write it again:
-    /// the request asks the database to leave an existing row alone.
+    /// the request is a plain INSERT, which leaves an existing row alone.
     #[tokio::test]
-    async fn an_immutable_edge_is_sent_with_ignore_duplicates() {
+    async fn an_immutable_edge_is_sent_as_a_plain_insert() {
         let (writer, requests) = recording_writer(ChatGate::by_type_only()).await;
         let mention = json!({
             "id": "m-1", "in_node": "n-1", "out_node": "n-2",
@@ -6261,9 +6365,12 @@ mod tests {
             .unwrap();
         let sent = requests.lock().unwrap();
         assert_eq!(sent.len(), 1);
-        let prefer = sent[0].header("prefer").unwrap();
-        assert!(prefer.contains("resolution=ignore-duplicates"), "{prefer}");
-        assert!(!prefer.contains("merge-duplicates"), "{prefer}");
+        assert!(
+            sent[0].head.starts_with("POST /rest/v1/relationships "),
+            "{}",
+            sent[0].head
+        );
+        assert_eq!(sent[0].header("prefer"), Some("return=minimal"));
     }
 
     /// The gates judge an immutable edge like any other: an edge touching a chat, or a
@@ -6750,6 +6857,323 @@ mod tests {
             PostgrestConfig::new(base, "anon", "tenant_test"),
             Arc::new(EchoGuard::new()),
         )
+    }
+
+    /// The `23505` PostgREST returns for a row already held under the edge's id.
+    /// As PostgREST sends it to a caller under row-level security: no `details`, the constraint
+    /// named only in `message`.
+    const EDGE_PKEY_BODY: &str = r#"{"code":"23505","details":null,"hint":null,"message":"duplicate key value violates unique constraint \"relationships_pkey\""}"#;
+    /// The row-level-security refusal of an edge INSERT or UPDATE.
+    const EDGE_RLS_BODY: &str = r#"{"code":"42501","details":null,"hint":null,"message":"new row violates row-level security policy for table \"relationships\""}"#;
+
+    fn has_child_edge(order: f64) -> Value {
+        json!({
+            "id": "e1", "in_node": "p1", "out_node": "c1", "relationship_type": "has_child",
+            "properties": { "order": order }
+        })
+    }
+
+    /// A writer whose `POST relationships` answers `post` and whose `PATCH` of an edge row
+    /// answers `patch`, recording every request.
+    async fn edge_writer(
+        post: (u16, &'static str),
+        patch: (u16, &'static str),
+    ) -> (
+        PostgrestWriter,
+        Arc<std::sync::Mutex<Vec<crate::push::test_server::Recorded>>>,
+    ) {
+        use crate::push::test_server;
+        let script: Arc<test_server::Script> = Arc::new(move |_, path| match path {
+            "/rest/v1/relationships" => (post.0, post.1.to_string()),
+            p if p.starts_with("/rest/v1/relationships?") => (patch.0, patch.1.to_string()),
+            _ => (500, format!("unexpected request: {path}")),
+        });
+        let (base, _seen, requests) = test_server::spawn_recording(script).await;
+        (
+            writer_with_level(base, crate::typed_wire::REQUIRED_LEVEL),
+            requests,
+        )
+    }
+
+    /// Every edge write but the typed one is a plain INSERT that returns nothing: no conflict
+    /// target and no resolution, so the database does not apply the read policy an
+    /// `INSERT .. ON CONFLICT` pays for. A new edge is that one statement.
+    #[tokio::test]
+    async fn a_new_edge_is_one_plain_insert_that_returns_nothing() {
+        let (writer, requests) = edge_writer((201, ""), (500, "no patch expected")).await;
+        let mention = json!({
+            "id": "m-1", "in_node": "n-1", "out_node": "n-2",
+            "relationship_type": "mentions", "properties": {}
+        });
+        let outcomes = vec![
+            writer
+                .insert_relationship("jwt", &has_child_edge(1.5))
+                .await
+                .unwrap(),
+            writer
+                .ensure_member_of("jwt", "n1", "c1", None)
+                .await
+                .unwrap(),
+            writer
+                .ensure_member_of("jwt", "p1", "c1", Some(MemberPermission::ReadOnly))
+                .await
+                .unwrap(),
+            writer
+                .insert_immutable_relationship("jwt", &mention)
+                .await
+                .unwrap(),
+        ];
+        for out in outcomes {
+            assert!(matches!(out, WriteOutcome::Applied { .. }), "{out:?}");
+        }
+        let requests = requests.lock().unwrap();
+        assert_eq!(
+            requests.len(),
+            4,
+            "one statement per new edge: {requests:?}"
+        );
+        for r in requests.iter() {
+            assert!(
+                r.head.starts_with("POST /rest/v1/relationships HTTP/1.1"),
+                "no query string (no on_conflict): {}",
+                r.head
+            );
+            assert_eq!(r.header("Prefer"), Some("return=minimal"), "{}", r.head);
+            let head = r.head.to_lowercase();
+            assert!(!head.contains("resolution="), "{head}");
+            assert!(!head.contains("on_conflict"), "{head}");
+        }
+        let edge: Value = serde_json::from_str(&requests[0].body).unwrap();
+        assert_eq!(edge, has_child_edge(1.5), "the row is sent whole");
+    }
+
+    /// A membership or a mention the workspace already holds answers the INSERT with `23505`:
+    /// that is "already there", and nothing more is sent (the row is left as it is).
+    #[tokio::test]
+    async fn a_create_only_edge_already_there_is_applied_with_no_second_statement() {
+        let (writer, requests) = edge_writer((409, EDGE_PKEY_BODY), (500, "no patch")).await;
+        let mention = json!({
+            "id": "e1", "in_node": "n-1", "out_node": "n-2",
+            "relationship_type": "mentions", "properties": {}
+        });
+        let outcomes = vec![
+            writer.ensure_member_of("jwt", "n1", "c1", None).await,
+            writer
+                .ensure_member_of("jwt", "p1", "c1", Some(MemberPermission::Admin))
+                .await,
+            writer.insert_immutable_relationship("jwt", &mention).await,
+        ];
+        for out in outcomes {
+            let out = out.unwrap();
+            assert!(matches!(out, WriteOutcome::Applied { .. }), "{out:?}");
+        }
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 3, "{requests:?}");
+        assert!(requests.iter().all(|r| r.head.starts_with("POST ")));
+    }
+
+    /// A has_child the workspace already holds (a reorder, a re-push) answers the INSERT with
+    /// `23505` on its id: the edge's columns are then written over that row by id, so the new
+    /// order lands as it did under the upsert. The answer carries the rows written.
+    #[tokio::test]
+    async fn an_edge_already_there_is_written_over_by_its_id() {
+        let (writer, requests) =
+            edge_writer((409, EDGE_PKEY_BODY), (200, r#"[{"id":"e1"}]"#)).await;
+        let out = writer
+            .insert_relationship("jwt", &has_child_edge(2.5))
+            .await
+            .unwrap();
+        assert!(matches!(out, WriteOutcome::Applied { .. }), "{out:?}");
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 2, "{requests:?}");
+        let patch = &requests[1];
+        assert!(
+            patch
+                .head
+                .starts_with("PATCH /rest/v1/relationships?id=eq.e1&select=id HTTP/1.1"),
+            "{}",
+            patch.head
+        );
+        assert_eq!(patch.header("Prefer"), Some("return=representation"));
+        assert_eq!(patch.header("Content-Profile"), Some("tenant_test"));
+        let columns: Value = serde_json::from_str(&patch.body).unwrap();
+        assert_eq!(
+            columns,
+            json!({
+                "in_node": "p1", "out_node": "c1", "relationship_type": "has_child",
+                "properties": { "order": 2.5 }
+            }),
+            "every column of the edge but its id"
+        );
+    }
+
+    /// The write over an existing row is judged like the upsert's update was: a row the
+    /// person may not change (filtered out, which the INSERT sent once more finds still there,
+    /// or refused with `42501`, which sends nothing more) is `NotApplied`, never "already
+    /// there"; a fault is an error, so the edge stays owed.
+    #[tokio::test]
+    async fn a_refused_write_over_an_existing_edge_is_not_applied() {
+        for (label, patch, statements) in [
+            ("filtered out", (200, "[]"), 3),
+            ("refused", (403, EDGE_RLS_BODY), 2),
+        ] {
+            let (writer, requests) = edge_writer((409, EDGE_PKEY_BODY), patch).await;
+            let out = writer
+                .insert_relationship("jwt", &has_child_edge(1.0))
+                .await
+                .unwrap();
+            assert_eq!(out, WriteOutcome::NotApplied, "{label}");
+            assert_eq!(requests.lock().unwrap().len(), statements, "{label}");
+        }
+        let (writer, _requests) = edge_writer((409, EDGE_PKEY_BODY), (503, "down")).await;
+        writer
+            .insert_relationship("jwt", &has_child_edge(1.0))
+            .await
+            .expect_err("a fault on the write over the row is an error");
+    }
+
+    /// The INSERT checks access before the unique key, so a refused edge is refused whether
+    /// or not the row is there: `NotApplied` on every path, never "already there", and no
+    /// write over a row follows.
+    #[tokio::test]
+    async fn a_refused_edge_insert_stays_a_refusal() {
+        let (writer, requests) = edge_writer((403, EDGE_RLS_BODY), (500, "no patch")).await;
+        let mention = json!({
+            "id": "e1", "in_node": "n-1", "out_node": "n-2",
+            "relationship_type": "mentions", "properties": {}
+        });
+        let outcomes = vec![
+            writer
+                .insert_relationship("jwt", &has_child_edge(1.0))
+                .await,
+            writer.ensure_member_of("jwt", "n1", "c1", None).await,
+            writer.insert_immutable_relationship("jwt", &mention).await,
+        ];
+        for out in outcomes {
+            assert_eq!(out.unwrap(), WriteOutcome::NotApplied);
+        }
+        let requests = requests.lock().unwrap();
+        assert!(
+            requests.iter().all(|r| r.head.starts_with("POST ")),
+            "{requests:?}"
+        );
+    }
+
+    /// A `23505` on a key other than the id means no row holds the edge's id, so there is no
+    /// row to write over (the upsert on the id answered the same): `Applied`, one statement.
+    #[tokio::test]
+    async fn a_unique_violation_on_another_key_is_not_written_over() {
+        const OTHER_KEY: &str = r#"{"code":"23505","details":null,"hint":null,"message":"duplicate key value violates unique constraint \"relationships_typed_unique\""}"#;
+        let (writer, requests) = edge_writer((409, OTHER_KEY), (500, "no patch")).await;
+        let out = writer
+            .insert_relationship("jwt", &has_child_edge(1.0))
+            .await
+            .unwrap();
+        assert!(matches!(out, WriteOutcome::Applied { .. }), "{out:?}");
+        assert_eq!(requests.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_unique_violation_is_told_on_the_id_from_the_constraint_its_message_names() {
+        assert!(unique_violation_on_id(EDGE_PKEY_BODY));
+        assert!(!unique_violation_on_id(
+            r#"{"code":"23505","details":null,"hint":null,"message":"duplicate key value violates unique constraint \"relationships_typed_unique\""}"#
+        ));
+        // No constraint named: the id, the only unique key the old kinds have.
+        assert!(unique_violation_on_id(
+            r#"{"code":"23505","message":"dup key"}"#
+        ));
+        assert!(unique_violation_on_id(r#"{"code":"23505","details":null}"#));
+    }
+
+    /// A writer whose `POST relationships` answers the `n`-th insert with `posts[n - 1]` and
+    /// whose `PATCH` of an edge row answers `[]` (it reached no row), recording every request.
+    async fn deleted_between_writer(
+        posts: Vec<(u16, &'static str)>,
+    ) -> (
+        PostgrestWriter,
+        Arc<std::sync::Mutex<Vec<crate::push::test_server::Recorded>>>,
+    ) {
+        use crate::push::test_server;
+        let script: Arc<test_server::Script> = Arc::new(move |nth, path| match path {
+            "/rest/v1/relationships" => posts
+                .get(nth - 1)
+                .map(|(status, body)| (*status, body.to_string()))
+                .unwrap_or((500, "no further insert expected".to_string())),
+            p if p.starts_with("/rest/v1/relationships?") => (200, "[]".to_string()),
+            _ => (500, format!("unexpected request: {path}")),
+        });
+        let (base, _seen, requests) = test_server::spawn_recording(script).await;
+        (
+            writer_with_level(base, crate::typed_wire::REQUIRED_LEVEL),
+            requests,
+        )
+    }
+
+    /// The row is deleted between the INSERT that found it and the write over it (another
+    /// device moved or removed the node): the write reaches no row, so the INSERT is sent once
+    /// more and the edge lands, as the upsert re-created it.
+    #[tokio::test]
+    async fn an_edge_deleted_between_insert_and_write_over_it_is_inserted_again() {
+        let (writer, requests) =
+            deleted_between_writer(vec![(409, EDGE_PKEY_BODY), (201, "")]).await;
+        let out = writer
+            .insert_relationship("jwt", &has_child_edge(3.5))
+            .await
+            .unwrap();
+        assert!(matches!(out, WriteOutcome::Applied { .. }), "{out:?}");
+        let requests = requests.lock().unwrap();
+        let lines: Vec<&str> = requests
+            .iter()
+            .map(|r| r.head.lines().next().unwrap_or_default())
+            .collect();
+        assert_eq!(
+            lines,
+            vec![
+                "POST /rest/v1/relationships HTTP/1.1",
+                "PATCH /rest/v1/relationships?id=eq.e1&select=id HTTP/1.1",
+                "POST /rest/v1/relationships HTTP/1.1",
+            ]
+        );
+        let again: Value = serde_json::from_str(&requests[2].body).unwrap();
+        assert_eq!(again, has_child_edge(3.5), "the row is sent whole again");
+        assert_eq!(requests[2].header("Prefer"), Some("return=minimal"));
+    }
+
+    /// The second INSERT is judged like the first: a refusal is `NotApplied`, a missing end is
+    /// the foreign-key error the heal reads, and a row that is there again while the write
+    /// over it reached nothing is `NotApplied` (the policies hide it, which the upsert
+    /// refused too). There is no third INSERT.
+    #[tokio::test]
+    async fn the_insert_after_a_write_that_reached_no_row_is_judged_like_the_first() {
+        const FK: &str = r#"{"code":"23503","details":null,"hint":null,"message":"insert or update on table \"relationships\" violates foreign key constraint \"relationships_out_node_fkey\""}"#;
+        for (label, second, want) in [
+            (
+                "refused",
+                (403, EDGE_RLS_BODY),
+                Some(WriteOutcome::NotApplied),
+            ),
+            (
+                "there again",
+                (409, EDGE_PKEY_BODY),
+                Some(WriteOutcome::NotApplied),
+            ),
+            ("missing end", (409, FK), None),
+        ] {
+            let (writer, requests) =
+                deleted_between_writer(vec![(409, EDGE_PKEY_BODY), second]).await;
+            let out = writer
+                .insert_relationship("jwt", &has_child_edge(1.0))
+                .await;
+            match want {
+                Some(want) => assert_eq!(out.unwrap(), want, "{label}"),
+                None => {
+                    let e = out.expect_err(label);
+                    assert!(e.downcast_ref::<FkViolation>().is_some(), "{label}: {e:#}");
+                }
+            }
+            assert_eq!(requests.lock().unwrap().len(), 3, "{label}");
+        }
     }
 
     /// A typed edge goes to a workspace at the edge level with its properties, and the
