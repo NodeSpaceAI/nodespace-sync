@@ -754,6 +754,23 @@ pub(crate) mod tests {
         assert!(matches!(w.check(), Err(Refused::NotNotarized(_))));
     }
 
+    #[test]
+    fn a_rejected_verdict_is_refused_whatever_the_exit_status_and_the_other_lines() {
+        let w = World::new();
+        let tools = Tools {
+            spctl: script(
+                w.dir.path(),
+                "spctl-rejected",
+                "printf '/x/NodeSpace.app: rejected\\nsource=Notarized Developer ID\\norigin=Developer ID Application: NodeSpace (ABCDE12345)\\n' >&2",
+            ),
+            ..w.tools()
+        };
+        assert!(matches!(
+            check_app_notarized(&tools, Path::new("/x/NodeSpace.app"), TEAM),
+            Err(Refused::NotNotarized(_))
+        ));
+    }
+
     /// What the tools print for the released 0.1.19 package (team F4M5J7YNLS) on macOS 27.
     #[test]
     fn the_real_release_output_passes_the_checks() {

@@ -15353,6 +15353,22 @@ mod tests {
     #[tokio::test]
     async fn prepare_for_update_waits_for_the_session_and_saves_what_it_recorded() {
         let (svc, _dir) = make_test_svc().await;
+        // The database that syncs is bound, so resuming it starts a session.
+        let id = svc
+            .manager
+            .resolve_database_id(Some(svc.default_db_id.as_str()))
+            .await
+            .unwrap();
+        let ns = svc
+            .manager
+            .get_or_open(&id)
+            .await
+            .unwrap()
+            .node_service_grpc
+            .node_service();
+        crate::sync_settings::set_bound_tenant(&ns, "tenant_demo", "c-demo")
+            .await
+            .unwrap();
         let session = svc
             .session_registrar()
             .begin(svc.default_db_id.clone(), "tenant_demo".into())
@@ -15421,6 +15437,14 @@ mod tests {
                 .is_none_or(|c| !c.is_cancelled()),
             "not the session that was cancelled as it began while paused"
         );
+        assert!(
+            svc.active
+                .lock()
+                .await
+                .as_ref()
+                .is_some_and(|a| a.cancel.is_some()),
+            "a session was started for the bound database"
+        );
         assert_ne!(
             svc.status_tx.borrow().detail,
             super::super::update_gate::PAUSED_DETAIL
@@ -15436,6 +15460,7 @@ mod tests {
             .expect("release answers")
             .into_inner();
         assert!(!twice.released, "nothing was paused any more");
+        svc.deactivate_locked().await;
     }
 
     #[tokio::test]
