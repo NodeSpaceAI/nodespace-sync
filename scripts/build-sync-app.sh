@@ -13,7 +13,7 @@
 # The assembly (ADR-082 section 1): this repo's app crate depends on core's app library by
 # git revision; core's frontend is built in the pinned core checkout <repo>/.core with the Sync
 # frontend injected through NODESPACE_EXTENSIONS; the Sync daemon is staged as core's
-# `binaries/nodespaced` sidecar; core's CLI and skill installer are fetched from core's
+# `binaries/nodespaced` sidecar and the update helper as `binaries/nodespace-update-helper`; core's CLI and skill installer are fetched from core's
 # release. Needs: bun, rustc/cargo, and a clone of nodespace-core checked out at the revision
 # in Cargo.toml at <repo>/.core:
 #
@@ -42,6 +42,10 @@ if [ "$PROFILE" = release ]; then
   # A release bundle ships the embedding model: fail before the long compile if it is not staged
   # (ns_stage_model_dir checks it again when staging; this is the early fail-fast).
   ns_require_model_in "$REPO/app/resources/models" "the staged models directory" || exit 1
+  # The app installs its own updates only from packages signed by this Developer ID team
+  # (app/src/update_installer.rs); it is compiled in, so a release bundle without it would never update.
+  [[ "${NODESPACE_RELEASE_TEAM_ID:-}" =~ ^[A-Z0-9]{10}$ ]] || { echo "error: NODESPACE_RELEASE_TEAM_ID must be the release's 10-character Developer ID team" >&2; exit 1; }
+  export NODESPACE_RELEASE_TEAM_ID
 fi
 TRIPLE="$(rustc -vV | sed -n 's/^host: //p')"
 START=$SECONDS
@@ -78,6 +82,11 @@ step "the Sync daemon, staged as core's nodespaced sidecar"
 mkdir -p "$REPO/app/binaries"
 cp "$REPO/target/$PROFILE/nodespaced" "$REPO/app/binaries/nodespaced-$TRIPLE"
 chmod +x "$REPO/app/binaries/nodespaced-$TRIPLE"
+
+step "the update helper, staged as the nodespace-update-helper sidecar"
+(cd "$REPO" && cargo build $CARGO_PROFILE_FLAG -p nodespace-sync-update --bin nodespace-update-helper)
+cp "$REPO/target/$PROFILE/nodespace-update-helper" "$REPO/app/binaries/nodespace-update-helper-$TRIPLE"
+chmod +x "$REPO/app/binaries/nodespace-update-helper-$TRIPLE"
 
 # The embedding model is not staged by this script (a release build stages it from the model
 # store). The bundler fails on core's `resources/models/**/*` entry when nothing matches it, so a

@@ -7,9 +7,9 @@ use std::env;
 use std::path::PathBuf;
 
 /// The sidecars this workspace itself builds, without the `binaries/` prefix or the platform
-/// triple. Only the Sync daemon: core's CLI and the skill installer come from core's release
+/// triple: the Sync daemon and the update helper. Core's CLI and the skill installer come from core's release
 /// (scripts/fetch-core-artifacts.ts), so there is no workspace build output to compare with.
-const EXTERNAL_BIN_NAMES: &[&str] = &["nodespaced"];
+const EXTERNAL_BIN_NAMES: &[&str] = &["nodespaced", "nodespace-update-helper"];
 
 // MIRRORS core's `sync_external_bin_staging` and the order of its `main` in
 // packages/desktop-app/src-tauri/build.rs (registered in canary/mirrors.json: the whole file). Core's copy

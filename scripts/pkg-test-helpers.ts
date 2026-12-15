@@ -80,6 +80,7 @@ export interface AppOptions {
   identifier?: string;
   model?: boolean | 'placeholder';    // ship the embedding model, a sparse file over the size floor (default true)
   skill?: boolean | 'installer-only'; // ship the skill installer sidecar and its resources (default true)
+  updateHelper?: boolean;        // ship the update helper sidecar (default true)
 }
 
 /** Writes a bundle's Info.plist. */
@@ -117,7 +118,9 @@ export function editionBinary(): string | null {
 export function makeSyncApp(root: string, bin: string, o: AppOptions = {}): string {
   const app = join(root, 'NodeSpace.app');
   writeInfoPlist(app, o);
-  for (const name of ['nodespace-sync-app', 'nodespaced', 'nodespace']) {
+  const names = ['nodespace-sync-app', 'nodespaced', 'nodespace'];
+  if (o.updateHelper !== false) names.push('nodespace-update-helper');
+  for (const name of names) {
     const dest = join(app, 'Contents', 'MacOS', name);
     mkdirSync(dirname(dest), { recursive: true });
     writeFileSync(dest, readFileSync(bin));

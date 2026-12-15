@@ -9,9 +9,9 @@
  * and locally as `bun run canary`.
  *
  * What it does
- *   1. Records the current core pin (all eight rev entries in three manifests).
+ *   1. Records the current core pin (all nine rev entries in three manifests).
  *   2. Picks the target: the tip of core's `main`, or `--core-ref <rev|tag|branch>`.
- *   3. Moves all eight pins to it WITHOUT committing, through scripts/bump-core-rev.ts
+ *   3. Moves all nine pins to it WITHOUT committing, through scripts/bump-core-rev.ts
  *      (which also re-resolves Cargo.lock). The canary never commits or pushes; in CI
  *      the checkout is thrown away, locally pass `--restore` to undo the edit.
  *   4. Runs the checks (see CHECKS below), each one independent of the others.

@@ -4,10 +4,10 @@
  *
  * The sync crates depend on nodespace-core (and its sibling crates
  * nodespace-daemon / nodespace-agent / nodespace-nlp-engine / nodespace-proto / nodespace-app-lib /
- * nodespace-app-build) by an EXACT git revision, pinned in eight places across three
+ * nodespace-app-build) by an EXACT git revision, pinned in nine places across three
  * manifests: Cargo.toml, nodespaced-sync/Cargo.toml and app/Cargo.toml. Bumping them by
  * hand is an error-prone find-and-replace ritual — miss one line and the workspace silently
- * builds two copies of core at different revisions. This script advances all eight pins
+ * builds two copies of core at different revisions. This script advances all nine pins
  * atomically and refreshes the (tracked) lockfile so the transitive graph is captured.
  *
  * The app needs two more steps that depend on a checkout of core AT THE NEW PIN (<repo>/.core;
@@ -50,7 +50,7 @@ const args = rawArgs.filter((a) => a !== '--pins-only');
 if (args.includes('--help') || args.includes('-h')) {
   console.log(
     [
-      'Bump the pinned nodespace-core git revision across all eight pins.',
+      'Bump the pinned nodespace-core git revision across all nine pins.',
       '',
       'Usage:',
       '  bun run bump:core-rev              bump to the current tip of core\'s main',

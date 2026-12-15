@@ -3,6 +3,7 @@
 
 mod service_config;
 mod update_feed;
+mod update_installer;
 
 #[cfg(test)]
 use nodespace_app_lib::LatestVersionSource;
@@ -40,15 +41,27 @@ fn daemon_profile() -> DaemonProfile {
 }
 
 /// Where the update check looks and what the banner's Download button opens: the Sync host this
-/// build signs in against (ADR-096), so a dev-host build asks the dev Worker. There is no
-/// auto-update; the banner links to the download page.
+/// build signs in against (ADR-096), so a dev-host build asks the dev Worker. A release build
+/// installs the update itself (`update_installer`); the download link stays for when it cannot.
 fn update_source() -> UpdateSource {
     update_feed::source_for_host(option_env!("NODESPACED_SYNC_HOST"))
 }
 
+/// The Developer ID team a release is signed by, set by the release build
+/// (scripts/build-sync-app.sh). A build without it installs no update itself.
+const RELEASE_TEAM_ID: Option<&str> = option_env!("NODESPACE_RELEASE_TEAM_ID");
+
 /// What the Sync app adds to core's app (ADR-082 section 4.2).
 fn extensions() -> AppExtensions {
-    AppExtensions::none()
+    let extensions = with_sync(AppExtensions::none());
+    match update_installer::SyncUpdateInstaller::for_this_app(RELEASE_TEAM_ID) {
+        Some(installer) => extensions.update_installer(installer),
+        None => extensions,
+    }
+}
+
+fn with_sync(extensions: AppExtensions) -> AppExtensions {
+    extensions
         .daemon_profile(daemon_profile())
         .update_source(update_source())
         .plugin(update_feed::poller_plugin())
@@ -69,6 +82,12 @@ fn extensions() -> AppExtensions {
 }
 
 fn main() {
+    // Before core starts the daemon: a swap an update helper left half done is finished or undone.
+    if let Some(team) = RELEASE_TEAM_ID {
+        if update_installer::SyncUpdateInstaller::for_this_app(Some(team)).is_some() {
+            update_installer::recover_interrupted_update(team);
+        }
+    }
     nodespace_app_lib::run(extensions(), context())
 }
 

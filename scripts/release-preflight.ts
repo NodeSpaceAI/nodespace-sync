@@ -383,9 +383,9 @@ export function checkConfig(s: Pick<Sources, 'tauriConf' | 'appCargo' | 'manifes
   out.push(minMacos ? ok('tauri.min-macos', `minimum macOS ${minMacos}`) : fail('tauri.min-macos', 'bundle.macOS.minimumSystemVersion is unset'));
   out.push(conf.identifier === 'com.nodespace.desktop' ? ok('tauri.identifier', 'bundle identifier is com.nodespace.desktop (replaces core\'s app in place)') : fail('tauri.identifier', `bundle identifier is '${conf.identifier}', expected com.nodespace.desktop`));
   const bins: string[] = bundle.externalBin ?? [];
-  const want = ['binaries/nodespaced', 'binaries/nodespace', 'binaries/nodespace-skill-installer'];
+  const want = ['binaries/nodespaced', 'binaries/nodespace', 'binaries/nodespace-skill-installer', 'binaries/nodespace-update-helper'];
   const missingBins = want.filter((b) => !bins.includes(b));
-  out.push(missingBins.length ? fail('tauri.external-bin', `externalBin lacks ${missingBins.join(', ')}`) : ok('tauri.external-bin', 'the daemon, CLI and skill installer sidecars are bundled'));
+  out.push(missingBins.length ? fail('tauri.external-bin', `externalBin lacks ${missingBins.join(', ')}`) : ok('tauri.external-bin', 'the daemon, CLI, skill installer and update helper sidecars are bundled'));
   const res: string[] = bundle.resources ?? [];
   out.push(res.some((r) => r.startsWith('resources/models')) && res.some((r) => r.startsWith('resources/skill')) ? ok('tauri.resources', 'the model and skill resources are bundled') : fail('tauri.resources', 'bundle.resources must include resources/models and resources/skill'));
   const ent: string | undefined = bundle.macOS?.entitlements;
