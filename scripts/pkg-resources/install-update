@@ -1,0 +1,121 @@
+#!/bin/bash
+# install-update — the one thing the app's updater runs as root, behind the administrator prompt,
+# when an update cannot be installed by swapping the bundle (ADR-084 section 6.1 rules: the app
+# runs it only when root owns it and every directory above it, and nobody else can change them).
+# The package installs it at /Library/Application Support/NodeSpace/install-update.sh, so the
+# script that runs as root is the one root installed, never one from the person's bundle.
+#
+#   install-update.sh <package> <sha256> <team>
+#
+# What it installs is decided here, never by its caller: the package must be signed for
+# distribution by the Developer ID team built into this script, notarized, NodeSpace Sync's
+# package (com.nodespace.sync.pkg), and newer than the NodeSpace Sync on this Mac. An older one is
+# never installed through it: an older postinstall may do as root what this release no longer
+# does. The team argument must equal the built-in team; it stays so the arguments are the same
+# from release to release (the updater of a newer release runs the script an older release
+# installed).
+#
+# The package is opened once. Its owner, read from that open file, is who asked for the update;
+# the copy is read from the same open file, so the path cannot be swapped between the two. The
+# package must be a plain file with one link, named by an absolute path, in a directory its owner
+# owns and nobody else can write: the updater's own download directory. Its owner is never root.
+#
+# It copies the package into a new root-only directory, checks the copy (its SHA-256, the
+# signature, the notarization, the team, the package and its version), records who asked for the
+# update for the package's postinstall (which gives the app to that person and removes the
+# record), installs the copy, and removes the copy and the record on every path.
+#
+# Exit status: 0 installed; 64 bad arguments; 65 could not prepare; 66 the package changed after
+# it was checked; 67 not signed for distribution, not notarized or not the team's; 68 not a newer
+# NodeSpace Sync; 70 the installer failed.
+#
+# Nothing of the caller's environment is used: the updater starts it under `env -i`, and it starts
+# itself again with an empty environment when anything else is set (PERL5OPT, DYLD_*, BASH_ENV and
+# the like would otherwise reach programs run as root). No program it runs is a script.
+if [ "${NS_INSTALL_UPDATE_CLEAN:-}" != 1 ]; then
+    exec /usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_ALL=C NS_INSTALL_UPDATE_CLEAN=1 /bin/bash "$0" "$@"
+fi
+set -u
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+export LC_ALL=C
+PKGUTIL=/usr/sbin/pkgutil
+INSTALLER=/usr/sbin/installer
+XAR=/usr/bin/xar
+STAT=/usr/bin/stat
+SHARED_DIR="/Library/Application Support/NodeSpace"
+TMP_BASE=/private/var/tmp
+TEAM='__NODESPACE_TEAM_ID__'
+PRODUCT=com.nodespace.sync.pkg
+fail() { echo "NodeSpace Sync update: $1" >&2; exit "$2"; }
+# 0 when version $1 is newer than $2 (both dot-separated numbers; `[` compares them as decimal).
+newer() {
+    local IFS=. i x y
+    local -a a b
+    read -r -a a <<<"$1"
+    read -r -a b <<<"$2"
+    for ((i = 0; i < ${#a[@]} || i < ${#b[@]}; i++)); do
+        x=${a[i]:-0} y=${b[i]:-0}
+        [ "$x" -gt "$y" ] && return 0
+        [ "$x" -lt "$y" ] && return 1
+    done
+    return 1
+}
+# One version, of at most four numbers (two versions read from the package are two lines: refused).
+version_ok() { [[ "$1" =~ ^[0-9]{1,9}(\.[0-9]{1,9}){0,3}$ ]]; }
+
+[ "$#" -eq 3 ] || fail "expected a package, its SHA-256 and a team" 64
+src=$1 sha=$2 team=$3
+case "$src" in /*) ;; *) fail "the package is not named by an absolute path" 64;; esac
+case "$sha" in *[!0-9a-f]*|'') fail "the checksum is not a SHA-256" 64;; esac
+[ "${#sha}" -eq 64 ] || fail "the checksum is not a SHA-256" 64
+[[ "$TEAM" =~ ^[A-Z0-9]{10}$ ]] || fail "this NodeSpace Sync was built without a Developer ID team; install the update from the download page" 67
+[ "$team" = "$TEAM" ] || fail "the team is not the one this NodeSpace Sync was built for" 64
+
+# One open of the package: who owns it and what is copied both come from this descriptor.
+[ -f "$src" ] && [ ! -L "$src" ] || fail "the package is not a file" 64
+exec 3<"$src" || fail "the package could not be opened" 64
+opened=$("$STAT" -f '%d:%i %u %l %HT' <&3) || fail "the package could not be read" 64
+named=$("$STAT" -f '%d:%i' "$src") || fail "the package could not be read" 64
+read -r where requester links kind <<<"$opened"
+[ "$where" = "$named" ] && [ ! -L "$src" ] || fail "the package changed while it was opened" 64
+[ "$kind" = "Regular File" ] || fail "the package is not a file" 64
+[ "$links" = 1 ] || fail "the package has more than one name" 64
+case "$requester" in *[!0-9]*|''|0) fail "the package does not belong to a person" 64;; esac
+dir=${src%/*}
+[ -n "$dir" ] || dir=/
+[ -d "$dir" ] && [ ! -L "$dir" ] || fail "the package's directory is not a directory" 64
+read -r dir_owner dir_mode <<<"$("$STAT" -f '%u %Lp' "$dir")"
+[ "$dir_owner" = "$requester" ] || fail "the package is not in its owner's own directory" 64
+case "$dir_mode" in *[0-7][2367][0-7]|*[0-7][0-7][2367]) fail "others can write to the package's directory" 64;; esac
+case "$dir_mode" in [0-7][0-7][0-7]|[0-7][0-7][0-7][0-7]) ;; *) fail "the package's directory could not be read" 64;; esac
+
+umask 077
+work=$(/usr/bin/mktemp -d "$TMP_BASE/nodespace-update.XXXXXXXX") || fail "no private directory" 65
+req="$SHARED_DIR/update-requester"
+trap '/bin/rm -rf "$work"; /bin/rm -f "$req"' EXIT
+pkg="$work/NodeSpace-Sync.pkg"
+/bin/cat <&3 > "$pkg" || fail "the package could not be copied" 65
+exec 3<&-
+got=$(/usr/bin/openssl dgst -sha256 -r "$pkg" | /usr/bin/awk '{print $1}')
+[ "$got" = "$sha" ] || fail "the package changed after it was checked" 66
+sig=$("$PKGUTIL" --check-signature "$pkg") || fail "the package is not signed" 67
+printf '%s\n' "$sig" | /usr/bin/grep -q '^ *Status: signed by a developer certificate issued by Apple for distribution$' || fail "the package is not signed for distribution" 67
+printf '%s\n' "$sig" | /usr/bin/grep -q '^ *Notarization: trusted by the Apple notary service$' || fail "the package is not notarized" 67
+printf '%s\n' "$sig" | /usr/bin/grep -Eq "^ *1\. Developer ID Installer: .* \($TEAM\)$" || fail "the package is not signed by the team" 67
+
+# The package must be NodeSpace Sync's and newer than the one installed here.
+/bin/mkdir "$work/dist" && (cd "$work/dist" && "$XAR" -xf "$pkg" Distribution) || fail "the package's distribution could not be read" 68
+dist="$work/dist/Distribution"
+[ -f "$dist" ] && [ ! -L "$dist" ] || fail "the package has no distribution" 68
+refs=$(/usr/bin/grep -o '<pkg-ref [^>]*>' "$dist" | /usr/bin/grep -o ' id="[^"]*"' | /usr/bin/sort -u)
+[ "$refs" = " id=\"$PRODUCT\"" ] || fail "the package is not NodeSpace Sync's" 68
+offered=$(/usr/bin/grep -o '<pkg-ref [^>]* version="[^"]*"' "$dist" | /usr/bin/sed -n 's/.* version="\([^"]*\)"$/\1/p')
+version_ok "$offered" || fail "the package's version could not be read" 68
+installed=$("$PKGUTIL" --pkg-info "$PRODUCT" 2>/dev/null | /usr/bin/sed -n 's/^version: //p')
+version_ok "$installed" || fail "no installed NodeSpace Sync to update; install it from the download page" 68
+newer "$offered" "$installed" || fail "the package ($offered) is not newer than the NodeSpace Sync on this Mac ($installed)" 68
+
+/bin/mkdir -p "$SHARED_DIR" || fail "no shared directory" 65
+/bin/rm -f "$req"
+(umask 022; printf '%s\n' "$requester" > "$req") || fail "could not record who asked" 65
+"$INSTALLER" -pkg "$pkg" -target / || fail "the installer failed" 70

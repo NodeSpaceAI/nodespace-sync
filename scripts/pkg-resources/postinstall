@@ -2,14 +2,34 @@
 # postinstall — runs as root after the Sync .pkg payload is extracted (ADR-084 section 3.2).
 #
 # Payload layout (relative to the install location /):
-#   usr/local/bin/nodespace          (core's CLI, from the core release the package is built on)
-#   usr/local/bin/nodespaced         (the Sync daemon; the ONE daemon name, replaces core's)
-#   Applications/NodeSpace.app       (the Sync app, same bundle identifier as core's)
+#   Applications/NodeSpace.app       (the Sync app, same bundle identifier as core's; the daemon,
+#                                     the CLI and the skill installer are in Contents/MacOS)
+#   usr/local/bin/nodespaced         (the root-owned launcher of the bundle's daemon; nodespaced is
+#                                     the ONE daemon name and replaces core's)
+#   usr/local/bin/nodespace, nodespace-skill-installer, skill
+#                                    (relative symlinks into the bundle)
 #   Library/LaunchAgents/app.nodespace.daemon.plist
+#   Library/Application Support/NodeSpace/uninstall-sync.sh
+#   Library/Application Support/NodeSpace/install-update.sh
+#                                    (what the app's updater runs as root when an update needs the
+#                                     installer; it writes the update-requester file read below)
+#   Library/Application Support/NodeSpace/install-stamp
+#                                    (what the package puts outside the bundle: this script and
+#                                     preinstall, and every payload entry outside the app with its
+#                                     mode, owner and content; the app's updater installs a release
+#                                     whose stamp differs from this Mac's with the installer)
 #
 # Steps:
 #   Q1  check /Applications/NodeSpace.app declares NodeSpaceProduct = sync; report and stop
-#       before Q2 otherwise (running the installer again retries)
+#       before Q2 otherwise (running the installer again retries). The check reads the bundle's
+#       Info.plist and looks at the launcher; it executes nothing from the bundle, which (after
+#       the ownership step) the installing user can write to, so running it as root would run
+#       that user's code as root
+#   Q1a give /Applications/NodeSpace.app to the installing user, so the app can later replace
+#       it with a newer verified bundle without administrator rights. Only a bundle that is
+#       entirely root's and that nobody else can change is handed over (and only then are its
+#       executables made executable): anything else is left as it is, and an update then asks
+#       for an administrator password. With no console user it stays root's
 #   Q2  boot out the shared label for the installing user (ignored if nothing was loaded)
 #   Q3  delete the installing user's per-user app.nodespace.daemon.plist, whatever it runs: the
 #       machine-wide registration serves the label, and two plists under one label leave launchd
@@ -18,12 +38,12 @@
 #       "already loaded" as success; a failure is a warning (the app registers the service on
 #       first launch)
 #   Q5  leave ~/.nodespace data and the login keychain untouched
-# plus file permissions and a warning if the installed daemon reports a product other than
-# `sync` (it is the payload's own binary, installed a moment ago). No log directory is made
+# plus a warning if /usr/local/bin/nodespaced is not the root-owned launcher. No log directory is made
 # here: the machine-wide plist has no log path (launchd does not expand ~), and the daemon
 # opens ~/.nodespace/logs/nodespaced.log itself for whichever user it runs as.
 #
-# Test seam: NS_TEST_BIN, NS_TEST_USER and NS_TEST_USER_HOME, which tests set; the installer
+# Test seam: NS_TEST_BIN (launchctl, plutil, id, stat, dscl, chown, chmod), NS_TEST_USER,
+# NS_TEST_USER_HOME and NS_TEST_ROOT_UID (the owner that counts as root), which tests set; the installer
 # sets none of them. $3 is the target volume, as for preinstall.
 
 set -euo pipefail
@@ -31,8 +51,9 @@ set -euo pipefail
 # Test seams are for unprivileged test runs only: as root they are dropped, so an inherited
 # environment can never redirect what this script removes or runs.
 if [[ "${EUID}" -eq 0 ]]; then
-    unset NS_TEST_BIN NS_TEST_ROOT NS_TEST_USERS NS_TEST_USER NS_TEST_USER_HOME NS_TEST_SLEEP
+    unset NS_TEST_BIN NS_TEST_ROOT NS_TEST_USERS NS_TEST_USER NS_TEST_USER_HOME NS_TEST_SLEEP NS_TEST_ROOT_UID
 fi
+ROOT_UID="${NS_TEST_ROOT_UID:-0}"
 
 INSTALL_PREFIX="/usr/local/bin"
 LAUNCHD_PLIST="/Library/LaunchAgents/app.nodespace.daemon.plist"
@@ -48,6 +69,8 @@ PLUTIL="$(tool plutil /usr/bin/plutil)"
 ID="$(tool id /usr/bin/id)"
 STAT="$(tool stat /usr/bin/stat)"
 DSCL="$(tool dscl /usr/bin/dscl)"
+CHOWN="$(tool chown /usr/sbin/chown)"
+CHMOD="$(tool chmod /bin/chmod)"
 
 VOLUME="${3:-/}"
 VOL="${VOLUME%/}"
@@ -62,19 +85,58 @@ if [[ "${PRODUCT}" != "${EXPECTED_PRODUCT}" ]]; then
     exit 1
 fi
 
-# The payload replaced core's daemon at this path. Warn (do not abort the install) if what is
-# now there does not report the Sync product.
-if [[ -x "${VOL}${SYNC_DAEMON}" ]]; then
-    INSTALLED_PRODUCT="$("${VOL}${SYNC_DAEMON}" --edition 2>/dev/null || echo "unknown")"
-    if [[ "${INSTALLED_PRODUCT}" != "${EXPECTED_PRODUCT}" ]]; then
-        echo "NodeSpace Sync: ${SYNC_DAEMON} reports product '${INSTALLED_PRODUCT}', expected '${EXPECTED_PRODUCT}'." >&2
-    fi
+# The payload replaced core's daemon at this path with the launcher, a root-owned file that runs
+# the bundle's daemon for the bundle's owner only. Warn (do not abort the install) if it is
+# anything else. Nothing is run.
+LAUNCHER="${VOL}${SYNC_DAEMON}"
+LAUNCHER_OWNER="$("${STAT}" -f %u "${LAUNCHER}" 2>/dev/null || true)"
+if [[ -L "${LAUNCHER}" || ! -f "${LAUNCHER}" || "${LAUNCHER_OWNER}" != "${ROOT_UID}" ]]; then
+    echo "NodeSpace Sync: ${SYNC_DAEMON} is not the root-owned launcher the installer writes; run the installer again." >&2
+elif [[ ! -f "${APP}/Contents/MacOS/nodespaced" ]]; then
+    echo "NodeSpace Sync: the app has no Contents/MacOS/nodespaced for ${SYNC_DAEMON} to run." >&2
 fi
 
 # ---------------------------------------------------------------------------
-# The installing user (Installer sets $USER; fall back to the console owner).
+# The installing user. When the app's updater runs this installer behind the administrator
+# prompt, everything runs as root, so it names the person who asked for the update in a file
+# it writes as root just before: only a regular, root-owned file with one link that nobody else
+# can change, written in the last 30 minutes, holding a uid other than root's, counts. The file
+# is removed here once read, whatever it held, so it never names the person for a later install.
+# Otherwise Installer's $USER, and failing that (or when it is root) the console owner. Root is
+# never the installing user.
 # ---------------------------------------------------------------------------
-INSTALLING_USER="${NS_TEST_USER:-${USER:-}}"
+REQUESTER_FILE="${VOL}/Library/Application Support/NodeSpace/update-requester"
+REQUESTER_UID=""
+if [[ -e "${REQUESTER_FILE}" || -L "${REQUESTER_FILE}" ]]; then
+    REQUESTER_META=""
+    [[ -f "${REQUESTER_FILE}" && ! -L "${REQUESTER_FILE}" ]] \
+        && REQUESTER_META="$("${STAT}" -f '%u %Lp %l %m' "${REQUESTER_FILE}" 2>/dev/null || true)"
+    read -r REQUESTER_OWNER REQUESTER_MODE REQUESTER_LINKS REQUESTER_MTIME <<< "${REQUESTER_META}"
+    REQUESTER_AGE=-1
+    [[ "${REQUESTER_MTIME:-}" =~ ^[0-9]+$ ]] && REQUESTER_AGE=$(( $(date +%s) - REQUESTER_MTIME ))
+    if [[ "${REQUESTER_OWNER:-}" == "${ROOT_UID}" && "${REQUESTER_MODE:-}" =~ ^[0-7]+$ ]] \
+        && (( (8#${REQUESTER_MODE} & 8#022) == 0 )) \
+        && [[ "${REQUESTER_LINKS:-}" == "1" ]] \
+        && (( REQUESTER_AGE >= 0 && REQUESTER_AGE <= 1800 )); then
+        REQUESTER_LINE="$(head -n 1 "${REQUESTER_FILE}" 2>/dev/null || true)"
+        if [[ "${REQUESTER_LINE}" =~ ^[0-9]+$ && "${REQUESTER_LINE}" != "0" ]]; then
+            REQUESTER_UID="${REQUESTER_LINE}"
+        fi
+    fi
+    if [[ -z "${REQUESTER_UID}" ]]; then
+        echo "NodeSpace Sync: ignored ${REQUESTER_FILE}: it is not a recent root-owned file naming a person." >&2
+    fi
+    # Read once: it names the person for this install only. The directory is root's alone.
+    rm -f "${REQUESTER_FILE}" \
+        || echo "NodeSpace Sync: could not remove ${REQUESTER_FILE}." >&2
+fi
+INSTALLING_USER=""
+if [[ -n "${REQUESTER_UID}" ]]; then
+    INSTALLING_USER="$("${ID}" -un "${REQUESTER_UID}" 2>/dev/null || true)"
+fi
+if [[ -z "${INSTALLING_USER}" || "${INSTALLING_USER}" == "root" ]]; then
+    INSTALLING_USER="${NS_TEST_USER:-${USER:-}}"
+fi
 if [[ -z "${INSTALLING_USER}" || "${INSTALLING_USER}" == "root" ]]; then
     INSTALLING_USER="$("${STAT}" -f %Su /dev/console 2>/dev/null || true)"
 fi
@@ -86,20 +148,54 @@ if [[ -n "${INSTALLING_USER}" && "${INSTALLING_USER}" != "root" ]]; then
 fi
 
 # ---------------------------------------------------------------------------
-# Permissions: binaries must be executable by all users; the bundle's own executables
-# (the app and the sidecars beside it) get the same defense against a lost executable bit
-# between the build and this machine.
+# Q1a: the app belongs to the installing user, who can then replace it with a newer verified
+# bundle (the app's own updater) with no administrator password.
+#
+# Root acts on the bundle's paths only when nobody but root can change any of them: the bundle
+# and every entry in it must be owned by root and writable by neither group nor others. An install
+# over a bundle a user already owns (the administrator-prompt install over an updated app, an app
+# dragged in, a leftover) keeps that user's directories (the package upgrades the bundle in place),
+# and a user who can write a directory could swap a path between the listing and the chown or chmod
+# (an intermediate symlink, a hard link) and point root at a file outside the bundle. Such a bundle
+# is left exactly as it is; its owner can still update it, and anyone else's update asks for an
+# administrator password. The bundle is not removed and reinstalled instead: removing a tree a user
+# can write is the same kind of walk.
+#
+# In a bundle nobody else can change: the executables in Contents/MacOS are made executable by all
+# (a defense against a bit lost between the build and this machine; regular files only, never
+# through a link), then every entry is handed over with chown -h (a symlink itself, never what it
+# points to), contents before their directory (-depth), so a directory becomes the user's only once
+# everything in it has been handed over. "Nobody else can change" means: every entry is root's,
+# with no group or other write bit and no ACL (an ACL can grant write with neither), and no regular
+# file has a second hard link (the Installer writes single-link files; a second link can name a
+# root-only file outside the bundle, which the chmod would then make readable). The chown also
+# skips multi-linked files, should one appear after the check.
 # ---------------------------------------------------------------------------
-for bin in "${VOL}${INSTALL_PREFIX}/nodespace" "${VOL}${SYNC_DAEMON}"; do
-    chmod 755 "${bin}" || true
-    chown root:wheel "${bin}" 2>/dev/null || true
-done
-if [[ -d "${APP}/Contents/MacOS" ]]; then
-    shopt -s nullglob
-    APP_MACOS_BINS=("${APP}/Contents/MacOS/"*)
-    shopt -u nullglob
-    if [[ ${#APP_MACOS_BINS[@]} -gt 0 ]]; then
-        chmod 755 "${APP_MACOS_BINS[@]}" || echo "Warning: failed to chmod ${APP}/Contents/MacOS/* — continuing install" >&2
+BUNDLE_ROOT_ONLY=0
+if [[ -d "${APP}" && ! -L "${APP}" ]]; then
+    if NOT_ROOT_ONLY="$(find -P "${APP}" -xdev \( ! -user "${ROOT_UID}" -o -perm -g+w -o -perm -o+w -o -acl -o \( -type f -links +1 \) \) -print -quit 2>/dev/null)" \
+        && [[ -z "${NOT_ROOT_ONLY}" ]]; then
+        BUNDLE_ROOT_ONLY=1
+    else
+        echo "Warning: ${APP} has entries that are not root's, that others can change (mode or ACL), or with more than one hard link (${NOT_ROOT_ONLY:-it could not be read}); it was left as it is, and updates by anyone but its owner will ask for an administrator password." >&2
+    fi
+fi
+if [[ "${BUNDLE_ROOT_ONLY}" == 1 && -d "${APP}/Contents/MacOS" ]]; then
+    if ! find -P "${APP}/Contents/MacOS" -xdev -mindepth 1 -maxdepth 1 -type f -exec "${CHMOD}" 755 {} + ; then
+        echo "Warning: failed to make the executables in ${APP}/Contents/MacOS executable; continuing install" >&2
+    fi
+fi
+if [[ "${BUNDLE_ROOT_ONLY}" == 1 && -n "${USER_UID}" ]]; then
+    USER_GID="$("${ID}" -g "${INSTALLING_USER}" 2>/dev/null || true)"
+    if [[ -n "${USER_GID}" ]]; then
+        if ! find -P "${APP}" -xdev -depth \( -type d -o -type l -o \( -type f -links 1 \) \) \
+            -exec "${CHOWN}" -h "${USER_UID}:${USER_GID}" {} + ; then
+            echo "Warning: could not give ${APP} to ${INSTALLING_USER}; updates will ask for an administrator password." >&2
+        fi
+        MULTI_LINKED="$(find -P "${APP}" -xdev -type f -links +1 -print 2>/dev/null || true)"
+        if [[ -n "${MULTI_LINKED}" ]]; then
+            echo "Warning: left with their owner (more than one hard link): ${MULTI_LINKED}" >&2
+        fi
     fi
 fi
 

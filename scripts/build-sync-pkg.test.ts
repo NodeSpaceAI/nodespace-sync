@@ -48,9 +48,11 @@ describe.skipIf(!can)('--dry-run', () => {
   });
 
   test('lists every executable it would sign, the Contents/MacOS sidecars included', () => {
-    for (const p of ['/Contents/MacOS/nodespaced', '/Contents/MacOS/nodespace', '/Contents/MacOS/nodespace-sync-app', '/usr/local/bin/nodespaced', '/usr/local/bin/nodespace']) {
+    for (const p of ['/Contents/MacOS/nodespaced', '/Contents/MacOS/nodespace', '/Contents/MacOS/nodespace-sync-app']) {
       expect(d.r.out).toContain(p);
     }
+    // /usr/local/bin holds the launcher (a script) and symlinks: nothing of its own to sign.
+    expect(d.r.out).not.toContain('/usr/local/bin/');
   });
 
   test('the package is not signed, and only the dry run produces that', () => {
@@ -64,23 +66,103 @@ describe.skipIf(!can)('--dry-run', () => {
     expect(plutil(plist, 'EnvironmentVariables.NODESPACED_SYNC_ANON_KEY')).toBe(CONFIG.SYNC_ANON_KEY);
     expect(plutil(plist, 'EnvironmentVariables.NODESPACED_SYNC_HOST')).toBe('sync.nodespace.ai');
     expect(plutil(plist, 'Label')).toBe('app.nodespace.daemon');
+    // The program is the launcher script: the login item is attributed to the app.
+    expect(plutil(plist, 'AssociatedBundleIdentifiers.0')).toBe('com.nodespace.desktop');
     expect(read(plist)).not.toMatch(/__[A-Z][A-Z0-9_]*__/);
   });
 
-  test('the payload has the app, both binaries, and the uninstaller inside the bundle', () => {
+  test('the payload has the app, the launcher, the CLI link, and the uninstaller outside the bundle', () => {
     const p = join(component, 'Payload');
-    for (const f of ['Applications/NodeSpace.app/Contents/Info.plist', 'usr/local/bin/nodespaced', 'usr/local/bin/nodespace', 'Applications/NodeSpace.app/Contents/Resources/uninstall-sync.sh']) {
+    for (const f of ['Applications/NodeSpace.app/Contents/Info.plist', 'usr/local/bin/nodespaced', 'usr/local/bin/nodespace', 'Library/Application Support/NodeSpace/uninstall-sync.sh']) {
       expect(existsSync(join(p, f))).toBe(true);
     }
-    expect(statSync(join(p, 'Applications/NodeSpace.app/Contents/Resources/uninstall-sync.sh')).mode & 0o111).not.toBe(0);
+    expect(statSync(join(p, 'Library/Application Support/NodeSpace/uninstall-sync.sh')).mode & 0o111).not.toBe(0);
+    expect(read(join(p, 'Library/Application Support/NodeSpace/uninstall-sync.sh'))).toBe(read(join(REPO, 'scripts/uninstall-sync.sh')));
+    // What the updater runs as root sits beside it, never in the bundle.
+    // A dry run without a team builds in none, so its step installs nothing.
+    const step = read(join(p, 'Library/Application Support/NodeSpace/install-update.sh'));
+    expect(step).toBe(read(join(REPO, 'scripts/pkg-resources/install-update')).replace("TEAM='__NODESPACE_TEAM_ID__'", "TEAM=''"));
+    expect(existsSync(join(p, 'Applications/NodeSpace.app/Contents/Resources/install-update.sh'))).toBe(false);
+    // Nothing the app runs as administrator is in the bundle the person will own.
+    expect(existsSync(join(p, 'Applications/NodeSpace.app/Contents/Resources/uninstall-sync.sh'))).toBe(false);
     expect(plutil(join(p, 'Applications/NodeSpace.app/Contents/Info.plist'), 'NodeSpaceProduct')).toBe('sync');
   });
 
-  test('the CLI finds the skill installer and the skill beside it in /usr/local/bin, through symlinks into the bundle', () => {
+  test('the payload stamps everything the package puts outside the bundle: the scripts, and each entry with its mode, owner and content', () => {
+    const p = join(component, 'Payload');
+    const stamp = read(join(p, 'Library/Application Support/NodeSpace/install-stamp'));
+    const lines = stamp.trimEnd().split('\n');
+    expect([...lines].sort()).toEqual(lines);
+    const scripts = join(component, 'Scripts');
+    const sha = (f: string) => Bun.spawnSync(['/usr/bin/shasum', '-a', '256', f]).stdout.toString().split(' ')[0];
+    expect(lines.filter((l) => l.startsWith('script\t'))).toEqual(
+      ['postinstall', 'preinstall'].map((n) => `script\t${n}\t${sha(join(scripts, n))}`),
+    );
+    // Every entry of the package's own bill of materials outside the app, and nothing else.
+    const bom = Bun.spawnSync(['/usr/bin/lsbom', '-p', 'fmugl', join(component, 'Bom')]).stdout.toString();
+    const want = bom
+      .split('\n')
+      .filter(Boolean)
+      .map((l) => l.split('\t'))
+      .map(([f, m, u, g, link]) => [f.replace(/^\.\//, ''), m, u, g, link] as const)
+      .filter(([f]) => !/(^|\/)\._/.test(f))
+      .filter(([f]) => f !== '.' && f !== 'Applications/NodeSpace.app' && !f.startsWith('Applications/NodeSpace.app/') && f !== 'Library/Application Support/NodeSpace/install-stamp')
+      .map(([f, m, u, g, link]) => {
+        const content = m.startsWith('4') ? 'dir' : m.startsWith('12') ? `link:${link}` : `sha256:${sha(join(p, f))}`;
+        return `entry\t${f}\t${m}\t${u}\t${g}\t${content}`;
+      })
+      .sort();
+    expect(lines.filter((l) => l.startsWith('entry\t'))).toEqual(want);
+    for (const f of ['usr/local/bin/nodespaced', 'usr/local/bin/nodespace', 'Library/LaunchAgents/app.nodespace.daemon.plist', 'Library/Application Support/NodeSpace/uninstall-sync.sh', 'Library/Application Support/NodeSpace/install-update.sh', 'Library/Application Support/NodeSpace']) {
+      expect(lines.some((l) => l.startsWith(`entry\t${f}\t`))).toBe(true);
+    }
+    expect(lines.find((l) => l.startsWith('entry\tusr/local/bin/nodespaced\t'))).toBe(
+      `entry\tusr/local/bin/nodespaced\t100755\t0\t0\tsha256:${sha(join(REPO, 'scripts/pkg-resources/nodespaced-launcher'))}`,
+    );
+    expect(lines.find((l) => l.startsWith('entry\tusr/local/bin/nodespace\t'))).toBe(
+      'entry\tusr/local/bin/nodespace\t120755\t0\t0\tlink:../../../Applications/NodeSpace.app/Contents/MacOS/nodespace',
+    );
+    // The working copies the stamp was made from are gone.
+    expect(readdirSync(join(d.root, 'b')).filter((f) => f.startsWith('outside'))).toEqual([]);
+  });
+
+  test('a release with another configuration has another stamp: only the rendered plist differs', () => {
+    const other = build(['--dry-run'], { SYNC_HOST: 'sync.example.org' });
+    expect(other.r.status).toBe(0);
+    const x = join(tmp('exp2-'), 'x');
+    Bun.spawnSync(['/usr/sbin/pkgutil', '--expand-full', other.pkg, x]);
+    const stampOf = (c: string) => read(join(c, 'Payload/Library/Application Support/NodeSpace/install-stamp')).trimEnd().split('\n');
+    const a = stampOf(component);
+    const b = stampOf(join(x, 'NodeSpace-Sync-component.pkg'));
+    const changed = a.filter((l) => !b.includes(l)).map((l) => l.split('\t')[1]);
+    expect(changed).toEqual(['Library/LaunchAgents/app.nodespace.daemon.plist']);
+  });
+
+  test('the package installs the launcher and the uninstaller root-owned and writable by root only', () => {
+    // What Installer writes: the owners and modes recorded in the package's bill of materials.
+    const bom = Bun.spawnSync(['/usr/bin/lsbom', '-p', 'fMUG', join(component, 'Bom')]).stdout.toString();
+    // Each line: path, mode, owner, group (tab-separated; lsbom pads the mode).
+    const entry = (path: string) => bom.split('\n').map((l) => l.split('\t').map((f) => f.trim())).find((f) => f[0] === `./${path}`)?.slice(1);
+    for (const path of ['usr/local/bin/nodespaced', 'Library/Application Support/NodeSpace/uninstall-sync.sh', 'Library/Application Support/NodeSpace/install-update.sh']) {
+      expect(entry(path)).toEqual(['-rwxr-xr-x', 'root', 'wheel']);
+    }
+    for (const dir of ['Library', 'Library/Application Support', 'Library/Application Support/NodeSpace']) {
+      const [mode, owner] = entry(dir) ?? [];
+      expect([mode, owner]).toEqual(['drwxr-xr-x', 'root']);
+    }
+  });
+
+  test('/usr/local/bin holds the daemon launcher, the CLI and the skill tools as symlinks into the bundle, and nothing else', () => {
     const p = join(component, 'Payload');
     const binDir = join(p, 'usr/local/bin');
     const app = join(p, 'Applications/NodeSpace.app');
+    expect(readdirSync(binDir).sort()).toEqual(['nodespace', 'nodespace-skill-installer', 'nodespaced', 'skill']);
+    // The daemon: the launcher, the same bytes in every release, not a link a bundle owner controls.
+    expect(lstatSync(join(binDir, 'nodespaced')).isFile()).toBe(true);
+    expect(read(join(binDir, 'nodespaced'))).toBe(read(join(REPO, 'scripts/pkg-resources/nodespaced-launcher')));
+    expect(statSync(join(binDir, 'nodespaced')).mode & 0o777).toBe(0o755);
     for (const [name, target] of [
+      ['nodespace', 'Contents/MacOS/nodespace'],
       ['nodespace-skill-installer', 'Contents/MacOS/nodespace-skill-installer'],
       ['skill', 'Contents/Resources/resources/skill'],
     ]) {
@@ -168,17 +250,14 @@ describe.skipIf(!can)('failures before anything is built', () => {
     expect(noResources.pkgs).toEqual([]);
   });
 
-  test('a stale core daemon (one that does not report sync) fails the build', () => {
+  test('a stale core daemon in the bundle (one that does not report sync) fails the build', () => {
     const root = tmp('bld-');
     const app = makeSyncApp(root, bin!);
-    const fake = join(root, 'core-daemon.sh');
-    plainFile(fake, '#!/bin/bash\n[ "$1" = --edition ] && echo community\n', 0o755);
-    // A Mach-O with a script body is enough for the magic check; give it the arm64 binary's
-    // behaviour for `community` by pointing the daemon override at a real binary that says so.
+    // A real arm64 binary that reports `community`, in the bundle's daemon slot.
     const cc = join(root, 'c.c');
     plainFile(cc, '#include <stdio.h>\nint main(){puts("community");return 0;}\n');
-    Bun.spawnSync(['cc', '-arch', 'arm64', '-o', join(root, 'core-daemon'), cc]);
-    const r = runFile(BUILD, { SYNC_APP: app, SYNC_DAEMON_BIN: join(root, 'core-daemon'), PKG_BUILD_DIR: join(root, 'b'), PKG_OUTPUT_DIR: join(root, 'o'), ...CONFIG }, ['--dry-run']);
+    Bun.spawnSync(['cc', '-arch', 'arm64', '-o', join(app, 'Contents/MacOS/nodespaced'), cc]);
+    const r = runFile(BUILD, { SYNC_APP: app, PKG_BUILD_DIR: join(root, 'b'), PKG_OUTPUT_DIR: join(root, 'o'), ...CONFIG }, ['--dry-run']);
     expect(r.status).toBe(1);
     expect(r.err).toContain("reports product 'community', expected 'sync'");
   });
@@ -248,12 +327,33 @@ exec /usr/bin/productbuild "\${args[@]}"`;
     for (const p of ['Contents/MacOS/nodespaced', 'Contents/MacOS/nodespace', 'Contents/MacOS/nodespace-sync-app']) {
       expect(signs.some((s) => s.endsWith(`/Applications/NodeSpace.app/${p}`))).toBe(true);
     }
-    expect(signs.some((s) => s.endsWith('/usr/local/bin/nodespaced'))).toBe(true);
-    expect(signs.some((s) => s.endsWith('/usr/local/bin/nodespace'))).toBe(true);
+    expect(signs.some((s) => s.includes('/usr/local/bin/'))).toBe(false);
     expect(signs.some((s) => s.endsWith('/Applications/NodeSpace.app'))).toBe(true);
     expect(calls.every((c) => !c.startsWith('--force') || (c.includes('--options runtime') && c.includes('--timestamp')))).toBe(true);
     expect(b.r.out).toContain('Asserting nothing executable in the payload is unsigned');
     expect(b.r.out).toContain('NOT notarized');
+  });
+
+  test('builds the signing identity\'s team into the updater\'s root step', () => {
+    const { b } = signed({ APPLE_INSTALLER_IDENTITY: 'Developer ID Installer: Test (ABCDE12345)' });
+    expect(b.r.status).toBe(0);
+    const x = join(tmp('exp-'), 'x');
+    Bun.spawnSync(['/usr/sbin/pkgutil', '--expand-full', b.pkg, x]);
+    const step = read(join(x, 'NodeSpace-Sync-component.pkg/Payload/Library/Application Support/NodeSpace/install-update.sh'));
+    expect(step).toContain("\nTEAM='ABCDE12345'\n");
+    expect(step).not.toContain('__NODESPACE_TEAM_ID__');
+  });
+
+  test('a dry run builds in APPLE_TEAM_ID when given one, and refuses one that is not a team', () => {
+    const ok = build(['--dry-run'], { APPLE_TEAM_ID: 'ZYXWV54321' });
+    expect(ok.r.status).toBe(0);
+    const x = join(tmp('exp-'), 'x');
+    Bun.spawnSync(['/usr/sbin/pkgutil', '--expand-full', ok.pkg, x]);
+    expect(read(join(x, 'NodeSpace-Sync-component.pkg/Payload/Library/Application Support/NodeSpace/install-update.sh'))).toContain("\nTEAM='ZYXWV54321'\n");
+    const bad = build(['--dry-run'], { APPLE_TEAM_ID: "X' ; id ; '" });
+    expect(bad.r.status).not.toBe(0);
+    expect(bad.r.err).toContain('APPLE_TEAM_ID must be a 10-character Developer ID team');
+    expect(bad.pkgs).toEqual([]);
   });
 
   test('signs the copy in the payload, never the build output', () => {
@@ -279,7 +379,7 @@ exec /usr/bin/productbuild "\${args[@]}"`;
 });
 
 describe('what the scripts and the build refer to', () => {
-  const files = ['scripts/build-sync-pkg.sh', 'scripts/build-sync-app.sh', 'scripts/pkg-lib.sh', 'scripts/uninstall-sync.sh', 'scripts/pkg-resources/app.nodespace.daemon.plist', 'scripts/pkg-resources/component.plist', 'scripts/pkg-resources/distribution.xml.in', 'scripts/pkg-resources/preinstall', 'scripts/pkg-resources/postinstall', '.github/workflows/release.yml'];
+  const files = ['scripts/build-sync-pkg.sh', 'scripts/build-sync-app.sh', 'scripts/pkg-lib.sh', 'scripts/uninstall-sync.sh', 'scripts/pkg-resources/app.nodespace.daemon.plist', 'scripts/pkg-resources/component.plist', 'scripts/pkg-resources/distribution.xml.in', 'scripts/pkg-resources/preinstall', 'scripts/pkg-resources/postinstall', 'scripts/pkg-resources/nodespaced-launcher', '.github/workflows/release.yml'];
 
   test('no retired host, route or build path appears in the packaging scripts or the workflow', () => {
     const banned = [/pro\.nodespace\.ai/, /\/pro\/latest-version/, /cloud-worker\.nodespace\.ai/, /NODESPACE_PRO_/, /tauri\.pro\.conf/, /universal-apple-darwin/, /com\.nodespace\.daemon/, /daemon-pro/, /\.pro\b/];
@@ -333,5 +433,60 @@ describe.skipIf(!can)('the embedding model', () => {
     expect(b.r.status).not.toBe(0);
     expect(b.r.err).toContain('too small to be the embedding model');
     expect(b.pkgs).toEqual([]);
+  });
+});
+
+// ns_install_stamp on a small payload: what changes the stamp, and what it refuses.
+describe.skipIf(!onMac)('the install stamp', () => {
+  function stampOf(edit?: (root: string) => void, editAfterBom?: (root: string) => void) {
+    const dir = tmp('stamp-');
+    const root = join(dir, 'root');
+    const scripts = join(dir, 'Scripts');
+    plainFile(join(scripts, 'postinstall'), '#!/bin/bash\nexit 0\n');
+    plainFile(join(root, 'usr/local/bin/nodespaced'), '#!/bin/bash\necho launcher\n');
+    chmodSync(join(root, 'usr/local/bin/nodespaced'), 0o755);
+    plainFile(join(root, 'Library/LaunchAgents/app.nodespace.daemon.plist'), '<plist/>\n');
+    plainFile(join(root, 'Applications/NodeSpace.app/Contents/Info.plist'), '<plist/>\n');
+    Bun.spawnSync(['/bin/ln', '-s', '../../../Applications/NodeSpace.app/Contents/MacOS/nodespace', join(root, 'usr/local/bin/nodespace')]);
+    edit?.(root);
+    const pkg = join(dir, 'p.pkg');
+    expect(Bun.spawnSync(['/usr/bin/pkgbuild', '--quiet', '--root', root, '--identifier', 't.stamp', '--version', '1', '--install-location', '/', pkg]).exitCode).toBe(0);
+    expect(Bun.spawnSync(['/usr/sbin/pkgutil', '--expand', pkg, join(dir, 'x')]).exitCode).toBe(0);
+    editAfterBom?.(root);
+    const r = Bun.spawnSync(['/bin/bash', '-c', `source "${join(SCRIPTS, 'pkg-lib.sh')}" && ns_install_stamp "$1" "$2" "$3"`, '_', scripts, root, join(dir, 'x/Bom')]);
+    return { ok: r.exitCode === 0, out: r.stdout.toString(), err: r.stderr.toString() };
+  }
+
+  test('a changed launcher, a changed mode, a new file or a changed link target each change it; the bundle does not', () => {
+    const base = stampOf();
+    expect(base.ok).toBe(true);
+    expect(base.out).toContain('entry\tusr/local/bin/nodespaced\t100755\t0\t0\tsha256:');
+    expect(base.out.split('\n').filter((l) => l.split('\t')[1]?.startsWith('Applications/NodeSpace.app'))).toEqual([]);
+    expect(stampOf().out).toBe(base.out);
+    const changes = [
+      (r: string) => plainFile(join(r, 'usr/local/bin/nodespaced'), '#!/bin/bash\necho fixed launcher\n', 0o755),
+      (r: string) => chmodSync(join(r, 'usr/local/bin/nodespaced'), 0o775),
+      (r: string) => plainFile(join(r, 'Library/Application Support/NodeSpace/uninstall-sync.sh'), 'x\n'),
+      (r: string) => {
+        Bun.spawnSync(['/bin/rm', join(r, 'usr/local/bin/nodespace')]);
+        Bun.spawnSync(['/bin/ln', '-s', '../../../Applications/NodeSpace.app/Contents/MacOS/other', join(r, 'usr/local/bin/nodespace')]);
+      },
+    ];
+    for (const change of changes) {
+      const s = stampOf(change);
+      expect(s.ok).toBe(true);
+      expect(s.out).not.toBe(base.out);
+    }
+    const bundleOnly = stampOf((r) => plainFile(join(r, 'Applications/NodeSpace.app/Contents/Other'), 'y\n'));
+    expect(bundleOnly.out).toBe(base.out);
+  });
+
+  test('a payload that no longer matches its bill of materials is refused', () => {
+    const swapped = stampOf(undefined, (r) => {
+      Bun.spawnSync(['/bin/rm', join(r, 'usr/local/bin/nodespace')]);
+      plainFile(join(r, 'usr/local/bin/nodespace'), 'not a link\n');
+    });
+    expect(swapped.ok).toBe(false);
+    expect(swapped.err).toContain('usr/local/bin/nodespace');
   });
 });

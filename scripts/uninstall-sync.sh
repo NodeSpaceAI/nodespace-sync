@@ -1,9 +1,12 @@
 #!/bin/bash
-# Uninstall NodeSpace Sync (ADR-084 section 6.1). Shipped inside the app bundle
-# (Contents/Resources/uninstall-sync.sh, copied there by build-sync-pkg.sh) for the app's
+# Uninstall NodeSpace Sync (ADR-084 section 6.1). Installed root-owned, outside the app bundle
+# (which belongs to the person who installed it), at
+# /Library/Application Support/NodeSpace/uninstall-sync.sh by build-sync-pkg.sh, for the app's
 # "Uninstall NodeSpace Sync..." command, and runnable by hand:
 #
-#   sudo /Applications/NodeSpace.app/Contents/Resources/uninstall-sync.sh
+#   sudo "/Library/Application Support/NodeSpace/uninstall-sync.sh"
+#
+# Never run a copy inside the app bundle as root: the person who owns the bundle can change it.
 #
 # It needs administrator rights for the machine-wide pieces (the app, /usr/local/bin/nodespaced,
 # /Library/LaunchAgents, the package receipt). Run without them it still does the user-level
@@ -15,15 +18,16 @@
 #     user (service nodespace.<tenant schema>), even offline; the best-effort sign-out at the
 #     server (scope local) is the app's step, made through the running daemon before this runs
 #   - removes the Sync registrations (/Library/LaunchAgents and each user's own) and the Sync
-#     daemon binaries (/usr/local/bin/nodespaced and each user's ~/.nodespace/bin/nodespaced), and
+#     daemon binaries (the launcher /usr/local/bin/nodespaced and each user's
+#     ~/.nodespace/bin/nodespaced), and
 #     each user's ~/.nodespace/bin/nodespace when it is identical to the app's bundled CLI
-#   - removes /Applications/NodeSpace.app only when it declares NodeSpaceProduct = sync, and the
-#     package receipt
-#   - removes the two symlinks the package adds beside the CLI so `nodespace skill ...` works
-#     (/usr/local/bin/nodespace-skill-installer and /usr/local/bin/skill), only when they are
-#     symlinks into NodeSpace.app
+#   - removes /Applications/NodeSpace.app only when it declares NodeSpaceProduct = sync, the
+#     package receipt, and itself with its directory
+#   - removes the package's symlinks into the bundle (/usr/local/bin/nodespace, the CLI, and
+#     /usr/local/bin/nodespace-skill-installer and /usr/local/bin/skill, which `nodespace skill ...`
+#     looks for beside it), only when they are symlinks into NodeSpace.app
 #   - points the person to core's download
-# What it never touches: /usr/local/bin/nodespace (core's CLI) and everything under
+# What it never touches: a /usr/local/bin/nodespace that is not a symlink into NodeSpace.app, and everything under
 # ~/.nodespace except the daemon's own runtime files (socket, lock) and the staged daemon
 # binary. Databases, the registry, models and local-only AI chats stay.
 #
@@ -46,18 +50,6 @@
 set -uo pipefail
 PATH="/usr/bin:/bin:/usr/sbin:/sbin"
 
-# The script lives inside the app it removes: run from a copy so deleting the bundle cannot pull
-# the script out from under the shell.
-case "${BASH_SOURCE[0]}" in
-    *.app/Contents/*)
-        if [[ -z "${NS_UNINSTALL_COPY:-}" ]]; then
-            copy="$(mktemp -t nodespace-uninstall-sync)" && cp "${BASH_SOURCE[0]}" "${copy}" \
-                && NS_UNINSTALL_COPY="${copy}" exec /bin/bash "${copy}" "$@"
-        fi
-        ;;
-esac
-[[ "${NS_UNINSTALL_COPY:-}" != */nodespace-uninstall-sync.* ]] || trap 'rm -f "${NS_UNINSTALL_COPY}"' EXIT
-
 # Test seams are for unprivileged test runs only: as root they are dropped, so an inherited
 # environment can never redirect what this script removes or runs.
 if [[ "${EUID}" -eq 0 ]]; then
@@ -70,8 +62,14 @@ PKG_ID="com.nodespace.sync.pkg"
 APP="${ROOT}/Applications/NodeSpace.app"
 SYSTEM_PLIST="${ROOT}/Library/LaunchAgents/app.nodespace.daemon.plist"
 SYSTEM_DAEMON="${ROOT}/usr/local/bin/nodespaced"
-# The package's symlinks into the app bundle, where core's CLI looks for the skill installer.
-SKILL_LINKS=("${ROOT}/usr/local/bin/nodespace-skill-installer" "${ROOT}/usr/local/bin/skill")
+# This script, where the package installs it (removed last; bash keeps reading the open file).
+SELF_DIR="${ROOT}/Library/Application Support/NodeSpace"
+SELF="${SELF_DIR}/uninstall-sync.sh"
+INSTALL_STAMP="${SELF_DIR}/install-stamp"
+INSTALL_UPDATE="${SELF_DIR}/install-update.sh"
+# The package's symlinks into the app bundle besides the daemon's: the CLI, and the skill installer
+# and skill it looks for beside itself.
+BUNDLE_LINKS=("${ROOT}/usr/local/bin/nodespace" "${ROOT}/usr/local/bin/nodespace-skill-installer" "${ROOT}/usr/local/bin/skill")
 CORE_DOWNLOAD="https://github.com/NodeSpaceAI/nodespace-core/releases/latest"
 NOTHING_TO_REMOVE_EXIT=3
 
@@ -143,12 +141,12 @@ HAS_RECEIPT=0
 # True when the path exists at all (a dangling symlink counts).
 exists() { [[ -e "$1" || -L "$1" ]]; }
 
-# Removes the package's skill symlinks; a path that is not a symlink into NodeSpace.app (another
-# install's real file or directory, or a link elsewhere) is never touched. readlink prints
-# nothing for a path that is not a symlink.
-remove_skill_links() {
+# Removes the package's symlinks into the bundle; a path that is not a symlink into NodeSpace.app
+# (another install's real file or directory, or a link elsewhere) is never touched. readlink
+# prints nothing for a path that is not a symlink.
+remove_bundle_links() {
     local link target
-    for link in "${SKILL_LINKS[@]}"; do
+    for link in "${BUNDLE_LINKS[@]}"; do
         target="$(readlink "${link}" 2>/dev/null || true)"
         [[ "${target}" == *NodeSpace.app/Contents/* ]] || continue
         remove_file "${link#"${ROOT}"}" "${link}"
@@ -289,7 +287,7 @@ if [[ "${SYNC_PRESENT}" == 1 ]]; then
                 remove_file "${SYSTEM_PLIST#"${ROOT}"}" "${SYSTEM_PLIST}"
             fi
             remove_file "${SYSTEM_DAEMON#"${ROOT}"}" "${SYSTEM_DAEMON}"
-            remove_skill_links
+            remove_bundle_links
         fi
         if [[ "${APP_PRODUCT}" == "sync" ]]; then
             if rm -rf "${APP}"; then
@@ -298,6 +296,10 @@ if [[ "${SYNC_PRESENT}" == 1 ]]; then
                 fail_step "remove /Applications/NodeSpace.app"
             fi
         fi
+        remove_file "${INSTALL_STAMP#"${ROOT}"}" "${INSTALL_STAMP}"
+        remove_file "${INSTALL_UPDATE#"${ROOT}"}" "${INSTALL_UPDATE}"
+        remove_file "${SELF#"${ROOT}"}" "${SELF}"
+        rmdir "${SELF_DIR}" 2>/dev/null || true
         if [[ "${HAS_RECEIPT}" == 1 ]]; then
             if "${PKGUTIL}" --forget "${PKG_ID}" >/dev/null 2>&1 \
                 && ! "${PKGUTIL}" --pkg-info "${PKG_ID}" >/dev/null 2>&1; then
@@ -361,7 +363,7 @@ if [[ ${#FAILED[@]} -gt 0 || -n "${LEFT}" ]]; then
     warn "NodeSpace Sync was NOT completely removed."
     exit 1
 fi
-say "Your databases and everything else under ~/.nodespace stay on this Mac, and /usr/local/bin/nodespace (the NodeSpace command) is unchanged."
+say "Your databases and everything else under ~/.nodespace stay on this Mac."
 say "Databases that were connected to NodeSpace Sync cannot be opened by the free NodeSpace until you reinstall NodeSpace Sync or export their content from it."
 say "To go back to the free NodeSpace, download it from ${CORE_DOWNLOAD}"
 exit 0

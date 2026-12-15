@@ -270,20 +270,69 @@ ns_assert_arm64_only() {
     [ "$bad" = 0 ]
 }
 
-# The skill installer and its resources, as core's CLI looks for them: `nodespace skill ...`
-# resolves the running executable's directory and wants `nodespace-skill-installer` and a
-# `skill/` directory (with SKILL.md) in it. Both already ship inside the app bundle (the
-# installer in Contents/MacOS, the resources in Contents/Resources/resources/skill), where the
-# bundle must stay as signed. So /usr/local/bin gets two relative symlinks into the bundle
-# instead of copies: nothing is added to the sealed app and the CLI always sees the installed
-# app's own installer and skill.
-#   ns_link_skill_tools <app bundle> <bin dir in the payload> <the app, relative to the bin dir>
+# Prints the install stamp (see build-sync-pkg.sh): the install scripts in <scripts>, then each
+# entry of the bill of materials <bom> outside Applications/NodeSpace.app with its mode, owner and
+# content read from the payload <root> (extended-attribute records left out). Sorted,
+# tab-separated, LC_ALL=C. Fails on an entry the
+# payload does not hold as the bill of materials says.
+ns_install_stamp() {
+    local scripts="$1" root="$2" bom="$3" name path mode uid gid link content sha listing
+    listing="$(/usr/bin/lsbom -p fmugl "$bom")" || { echo "error: cannot read $bom" >&2; return 1; }
+    {
+        for name in $(cd "$scripts" && LC_ALL=C ls); do
+            [ -f "$scripts/$name" ] || continue
+            sha="$(/usr/bin/shasum -a 256 "$scripts/$name" | awk '{print $1}')" || return 1
+            printf 'script\t%s\t%s\n' "$name" "$sha"
+        done
+        while IFS=$'\t' read -r path mode uid gid link; do
+            [ -n "$path" ] || continue
+            path="${path#./}"
+            case "$path" in
+                .|Applications/NodeSpace.app|Applications/NodeSpace.app/*) continue ;;
+                "Library/Application Support/NodeSpace/install-stamp") continue ;;
+                # pkgbuild's AppleDouble record of a file's extended attributes (a build machine's
+                # own, such as com.apple.provenance), not a file the payload puts anywhere.
+                ._*|*/._*) continue ;;
+            esac
+            case "$mode" in
+                4*) [ -d "$root/$path" ] && [ ! -L "$root/$path" ] || { echo "error: $path is not a directory in the payload" >&2; return 1; }
+                    content="dir" ;;
+                12*) [ -L "$root/$path" ] && [ "$(readlink "$root/$path")" = "$link" ] || { echo "error: $path is not the link the bill of materials records" >&2; return 1; }
+                    content="link:$link" ;;
+                10*) [ -f "$root/$path" ] && [ ! -L "$root/$path" ] || { echo "error: $path is not a file in the payload" >&2; return 1; }
+                    sha="$(/usr/bin/shasum -a 256 "$root/$path" | awk '{print $1}')" || return 1
+                    content="sha256:$sha" ;;
+                *) echo "error: $path has a type the stamp does not record ($mode)" >&2; return 1 ;;
+            esac
+            printf 'entry\t%s\t%s\t%s\t%s\t%s\n' "$path" "$mode" "$uid" "$gid" "$content"
+        done <<< "$listing"
+    } | LC_ALL=C sort
+    [ "${PIPESTATUS[0]}" = 0 ]
+}
+
+# What /usr/local/bin holds: relative symlinks into the app bundle, never copies, so the bundle is
+# the one place the installed code lives and replacing the bundle replaces all of it (an update
+# swaps the bundle; nothing outside it needs administrator rights). The links are:
+#   nodespaced                 Contents/MacOS/nodespaced, what the LaunchAgent runs
+#   nodespace                  Contents/MacOS/nodespace, the CLI
+#   nodespace-skill-installer  Contents/MacOS/nodespace-skill-installer
+#   skill                      Contents/Resources/resources/skill
+# `nodespace skill ...` resolves the running executable's directory and wants
+# `nodespace-skill-installer` and a `skill/` directory (with SKILL.md) in it; the links give it the
+# installed app's own installer and skill, and nothing is added to the sealed app.
+#   ns_link_bundle_tools <app bundle> <bin dir in the payload> <the app, relative to the bin dir>
 # (the last is ../../../Applications/NodeSpace.app for /usr/local/bin and /Applications).
-ns_link_skill_tools() {
-    local app="$1" bindir="$2" rel="$3"
-    [ -x "$app/Contents/MacOS/nodespace-skill-installer" ] || { echo "error: $app has no executable Contents/MacOS/nodespace-skill-installer (the CLI's skill commands need it)" >&2; return 1; }
+ns_link_bundle_tools() {
+    local app="$1" bindir="$2" rel="$3" name
+    for name in nodespaced nodespace nodespace-skill-installer; do
+        [ -x "$app/Contents/MacOS/$name" ] || { echo "error: $app has no executable Contents/MacOS/$name" >&2; return 1; }
+    done
     [ -f "$app/Contents/Resources/resources/skill/SKILL.md" ] || { echo "error: $app has no Contents/Resources/resources/skill/SKILL.md (the CLI's skill commands need it)" >&2; return 1; }
-    ln -sfn "$rel/Contents/MacOS/nodespace-skill-installer" "$bindir/nodespace-skill-installer" || return 1
+    # The daemon is not linked: /usr/local/bin/nodespaced is the root-owned launcher
+    # (pkg-resources/nodespaced-launcher), which runs it only for the bundle's owner.
+    for name in nodespace nodespace-skill-installer; do
+        ln -sfn "$rel/Contents/MacOS/$name" "$bindir/$name" || return 1
+    done
     ln -sfn "$rel/Contents/Resources/resources/skill" "$bindir/skill" || return 1
 }
 

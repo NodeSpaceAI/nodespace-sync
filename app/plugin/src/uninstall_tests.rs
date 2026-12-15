@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::uninstall::{
     check_trusted, classify_failure, osascript_args, perform, script_status_of, AdminRunner,
-    RunResult, UninstallReport, NOTHING_TO_REMOVE_STATUS, NOTHING_TO_REMOVE_TEXT, SCRIPT_NAME,
+    RunResult, UninstallReport, NOTHING_TO_REMOVE_STATUS, NOTHING_TO_REMOVE_TEXT, SCRIPT_PATH,
 };
 
 /// Records every script it is asked to run (and what happened before it) and answers `result`.
@@ -41,7 +41,7 @@ impl AdminRunner for Recording {
 /// A script file that exists, in a scratch directory.
 fn script_file() -> (tempdir::Dir, PathBuf) {
     let dir = tempdir::Dir::new();
-    let path = dir.path.join(SCRIPT_NAME);
+    let path = dir.path.join("uninstall-sync.sh");
     std::fs::write(&path, "#!/bin/bash\n").unwrap();
     (dir, path)
 }
@@ -281,9 +281,48 @@ async fn a_missing_script_fails_before_anything_is_run() {
 }
 
 #[test]
-fn the_script_name_is_the_one_the_installer_copies_into_the_bundle() {
+fn the_script_path_is_where_the_installer_puts_it_outside_the_bundle() {
+    // The installer gives /Applications/NodeSpace.app to the person who installed it, so a script
+    // in the bundle could never pass `check_trusted`: the app runs the root-owned copy outside it.
     let build_script = include_str!("../../../scripts/build-sync-pkg.sh");
-    assert!(build_script.contains(&format!("Contents/Resources/{SCRIPT_NAME}")));
+    let (dir, name) = SCRIPT_PATH.rsplit_once('/').unwrap();
+    assert!(build_script.contains(&format!("UNINSTALLER_DIR=\"$PAYLOAD_ROOT{dir}\"")));
+    assert!(build_script.contains(&format!("\"$UNINSTALLER_DIR/{name}\"")));
+    assert!(!SCRIPT_PATH.contains(".app/"));
+    assert!(!build_script.contains(&format!("Contents/Resources/{name}")));
+    // The postinstall hands over only the bundle.
+    let postinstall = include_str!("../../../scripts/pkg-resources/postinstall");
+    assert!(postinstall.contains("APP=\"${VOL}/Applications/NodeSpace.app\""));
+}
+
+#[test]
+fn a_root_owned_script_in_root_owned_directories_may_run() {
+    // /bin/sh, /bin and / are root's and 755.
+    assert_eq!(check_trusted(Path::new("/bin/sh")), Ok(()));
+}
+
+#[test]
+fn a_script_in_a_bundle_the_person_owns_is_refused() {
+    // The layout the installer leaves: the bundle and everything in it belong to the person.
+    let dir = tempdir::Dir::new();
+    // The real path (the temporary directory is under /var, a link to /private/var), so only the
+    // owner refuses it.
+    let script = std::fs::canonicalize(&dir.path)
+        .unwrap()
+        .join("NodeSpace.app/Contents/Resources/uninstall-sync.sh");
+    std::fs::create_dir_all(script.parent().unwrap()).unwrap();
+    std::fs::write(&script, "#!/bin/bash\n").unwrap();
+    assert!(check_trusted(&script)
+        .unwrap_err()
+        .contains("not owned by root"));
+}
+
+#[test]
+fn a_directory_others_can_change_or_a_link_on_the_way_is_refused() {
+    // /Applications is root's but group-writable (admin); /tmp is a link to /private/tmp.
+    assert!(check_trusted(Path::new("/Applications")).is_err());
+    assert!(check_trusted(Path::new("/tmp")).is_err());
+    assert!(check_trusted(Path::new("bin/sh")).is_err());
 }
 
 // ─── the script must not be swappable ────────────────────────────────────────────────────
@@ -295,14 +334,6 @@ fn a_script_the_current_user_owns_is_not_run_as_administrator() {
     assert!(check_trusted(&script)
         .unwrap_err()
         .contains("not owned by root"));
-}
-
-#[test]
-fn a_script_outside_an_app_bundle_is_refused() {
-    // /bin/sh is root-owned and not group/world-writable, but is in no .app.
-    assert!(check_trusted(Path::new("/bin/sh"))
-        .unwrap_err()
-        .contains("not inside an installed NodeSpace app"));
 }
 
 #[test]
