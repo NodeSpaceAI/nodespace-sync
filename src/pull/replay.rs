@@ -2256,4 +2256,41 @@ mod tests {
             format!("PostgREST replay failed: HTTP 400: {other}")
         );
     }
+
+    /// A page with more rows than the read asked for (a server that ignores `limit`) is
+    /// refused, never taken as the end of the answer.
+    #[tokio::test]
+    async fn an_edge_read_by_end_refuses_a_page_with_more_rows_than_asked_for() {
+        use crate::push::test_server;
+        let page = crate::postgrest_filter::MAX_ROWS_FLOOR;
+        let rows: Vec<serde_json::Value> = (0..=page)
+            .map(|i| {
+                json!({
+                    "id": format!("00000000-0000-4000-8000-{i:012}"),
+                    "in_node": "a", "out_node": format!("b{i}"),
+                    "relationship_type": "has_child", "properties": {}, "sync_seq": 1
+                })
+            })
+            .collect();
+        let body = serde_json::Value::Array(rows).to_string();
+        let script: std::sync::Arc<test_server::Script> =
+            std::sync::Arc::new(move |_, _| (200, body.clone()));
+        let (base, _seen) = test_server::spawn(script).await;
+        let e = relationships_by_end(
+            &reqwest::Client::new(),
+            &base,
+            "anon",
+            "t",
+            "jwt",
+            EdgeEnd::In,
+            &["a".to_string()],
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            format!("{e:#}").contains("more rows than asked for"),
+            "{e:#}"
+        );
+    }
 }
