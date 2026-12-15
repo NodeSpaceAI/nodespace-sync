@@ -7703,16 +7703,18 @@ mod tests {
     /// A person `member_of` edge carries its tier in `permission`. The push must
     /// send that tier (projected alone — `order` is local-only), because a row
     /// without it reads as the cloud default `modify`: a `readOnly` grant would
-    /// land one tier too high. It must also be create-only (`ignore-duplicates`),
-    /// so a stale local copy of a membership never overwrites the tier the cloud
-    /// holds — memberships are changed server-side (`set_member` and friends).
+    /// land one tier too high. It must also be create-only (a plain INSERT, and nothing
+    /// written over the row when the cloud already holds it), so a stale local copy of a
+    /// membership never overwrites the tier the cloud holds — memberships are changed
+    /// server-side (`set_member` and friends).
     #[tokio::test]
     async fn person_member_of_event_pushes_its_permission_create_only() {
         use crate::push::test_server;
 
         for tier in ["readOnly", "admin"] {
+            // The cloud already holds the membership.
             let script: Arc<test_server::Script> = Arc::new(|_, path| match path {
-                "/rest/v1/relationships" => (201, String::new()),
+                "/rest/v1/relationships" => (409, PKEY_23505.to_string()),
                 _ => (500, format!("unexpected request: {path}")),
             });
             let (base, _seen, requests) = test_server::spawn_recording(script).await;
@@ -7733,13 +7735,16 @@ mod tests {
                 json!({ "sync": { "permission": tier } }),
                 "the tier is carried at the Sync path only, and only the tier"
             );
-            let prefer = requests[0].header("Prefer").unwrap_or_default();
-            assert!(
-                prefer.contains("resolution=ignore-duplicates"),
-                "a permission-bearing edge is create-only, never an overwrite: {prefer}"
+            assert_eq!(
+                requests[0].header("Prefer"),
+                Some("return=minimal"),
+                "a permission-bearing edge is create-only, never an overwrite"
             );
         }
     }
+
+    /// The `23505` PostgREST returns for an edge already held under its id.
+    const PKEY_23505: &str = r#"{"code":"23505","details":null,"hint":null,"message":"duplicate key value violates unique constraint \"relationships_pkey\""}"#;
 
     /// A local edge that carries its tier at the Sync path only is pushed with the tier at
     /// the Sync path only: the workspace refuses a top-level `permission`.
@@ -7804,7 +7809,8 @@ mod tests {
         use crate::push::test_server;
 
         let script: Arc<test_server::Script> = Arc::new(|_, path| match path {
-            "/rest/v1/relationships" => (201, String::new()),
+            // The cloud already holds the membership.
+            "/rest/v1/relationships" => (409, PKEY_23505.to_string()),
             _ => (500, format!("unexpected request: {path}")),
         });
         let (base, _seen, requests) = test_server::spawn_recording(script).await;
@@ -7819,10 +7825,10 @@ mod tests {
         assert_eq!(requests.len(), 1);
         let body: Value = serde_json::from_str(&requests[0].body).expect("JSON body");
         assert!(body.get("properties").is_none(), "no properties: {body}");
-        let prefer = requests[0].header("Prefer").unwrap_or_default();
-        assert!(
-            prefer.contains("resolution=ignore-duplicates") && !prefer.contains("merge-duplicates"),
-            "a content membership is create-only, never an upsert: {prefer}"
+        assert_eq!(
+            requests[0].header("Prefer"),
+            Some("return=minimal"),
+            "a content membership is create-only, never an upsert"
         );
     }
 
