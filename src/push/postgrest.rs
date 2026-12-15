@@ -2076,6 +2076,10 @@ impl PostgrestWriter {
         jwt: &str,
         edges: &[(String, String, String)],
     ) -> Result<std::collections::HashMap<(String, String, String), i64>> {
+        // One row per edge holds only under the workspace's `relationships_typed_unique` index,
+        // whose predicate excludes exactly `STRUCTURAL_KINDS`. This refusal must stay the exact
+        // complement of that predicate: a kind the schema leaves out of the index (so it may
+        // hold duplicates) must be added to `STRUCTURAL_KINDS` too.
         if let Some((_, _, kind)) = edges
             .iter()
             .find(|(_, _, kind)| crate::typed_edges::STRUCTURAL_KINDS.contains(&kind.as_str()))
@@ -2496,10 +2500,11 @@ impl PostgrestWriter {
 
     /// Which of the given `(member, collection)` memberships the cloud still holds
     /// (RLS-gated, so an edge the person can no longer see reads as absent), read by
-    /// member in batches of 50, every page read by key until an empty one
-    /// ([`Self::relationships_by_key`]: a short page proves nothing, and no count is asked
-    /// for). A failed or cut-short read is an error, never an empty answer: an empty answer
-    /// would read as "every edge was removed".
+    /// member in batches of 50 ([`Self::relationships_by_key`]: pages of
+    /// [`crate::postgrest_filter::MAX_ROWS_FLOOR`] rows, a page with fewer rows ends the read,
+    /// only a full page reads on by key, and no count is asked for). A failed or cut-short read
+    /// is an error, never an empty answer: an empty answer would read as "every edge was
+    /// removed".
     pub async fn member_of_edges_present(
         &self,
         jwt: &str,
