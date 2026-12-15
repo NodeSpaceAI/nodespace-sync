@@ -8442,6 +8442,167 @@ mod tests {
         assert!(apply.ns.get_node(PEER).await.unwrap().is_none());
     }
 
+    /// A cloud row as another device wrote it (with the properties core gives a text
+    /// note): created and last changed at the given times, long before this device
+    /// pulls it.
+    fn upsert_written_at(
+        id: &str,
+        content: &str,
+        created_at: &str,
+        modified_at: &str,
+        sync_seq: i64,
+    ) -> RemoteApply {
+        RemoteApply::NodeUpsert {
+            node: Box::new(
+                serde_json::from_value(serde_json::json!({
+                    "id": id, "node_type": "text", "properties": { "text": {} },
+                    "content": content, "version": 2, "created_at": created_at,
+                    "modified_at": modified_at,
+                    "sync_seq": sync_seq,
+                }))
+                .unwrap(),
+            ),
+        }
+    }
+
+    /// A note created on another device keeps the creation time it has there: the live
+    /// apply of one row and the page apply of a catch-up both create it with the cloud
+    /// row's `created_at` and `modified_at`, not the time it arrived here.
+    #[tokio::test]
+    async fn a_pulled_note_keeps_the_creation_time_it_has_on_the_other_device() {
+        const CREATED: &str = "2026-03-01T09:15:30.123456Z";
+        const MODIFIED: &str = "2026-03-02T10:00:00.654321Z";
+        const LIVE: &str = "00000000-0000-4000-8000-000000c000a1";
+        const PAGE: [&str; 2] = [
+            "00000000-0000-4000-8000-000000c000a2",
+            "00000000-0000-4000-8000-000000c000a3",
+        ];
+        let (apply, _dir) = daemon_apply(0).await;
+        apply
+            .apply(upsert_written_at(LIVE, "live", CREATED, MODIFIED, 1))
+            .await
+            .unwrap();
+        let pe = Arc::new(Mutex::new(PendingEdges::default()));
+        let page: Vec<RemoteApply> = PAGE
+            .iter()
+            .zip(2..)
+            .map(|(id, seq)| upsert_written_at(id, "paged", CREATED, MODIFIED, seq))
+            .collect();
+        let out = apply_node_upserts_batched(&apply.ns, &pe, &apply.order_cache, &page).await;
+        assert!(!out.halted);
+        assert_eq!(out.applied_count, 2);
+
+        for id in std::iter::once(LIVE).chain(PAGE) {
+            let node = apply.ns.get_node(id).await.unwrap().unwrap();
+            assert_eq!(
+                (node.created_at, node.modified_at),
+                (ts(CREATED), ts(MODIFIED)),
+                "{id}"
+            );
+        }
+    }
+
+    /// A pulled note keeps a creation time from before this device bound, so the
+    /// removal wipe cannot tell it from the person's own pre-bind notes by its time. It
+    /// finds it by its sync state instead: a settled pull by its sync mark, and a pull
+    /// the daemon stopped in the middle of (the note written, the write-ahead flag on
+    /// disk, no mark) by that flag. Both go, and neither is journaled: the cloud holds
+    /// them.
+    #[tokio::test]
+    async fn a_note_pulled_with_a_creation_time_before_the_bind_is_wiped_at_removal() {
+        const SETTLED: &str = "00000000-0000-4000-8000-000000c000b1";
+        const UNSETTLED: &str = "00000000-0000-4000-8000-000000c000b2";
+        const BEFORE_BIND: &str = "2020-01-01T00:00:00Z";
+        let (apply, dir) = daemon_apply(0).await;
+        bind_now(&apply).await;
+        apply
+            .apply(upsert_written_at(
+                SETTLED,
+                PEER_TEXT,
+                BEFORE_BIND,
+                BEFORE_BIND,
+                1,
+            ))
+            .await
+            .unwrap();
+        let unsettled = upsert_written_at(UNSETTLED, PEER_TEXT, BEFORE_BIND, BEFORE_BIND, 2);
+        {
+            let mut st = apply.sync_state.lock().await;
+            st.note_incoming(&[(UNSETTLED.to_string(), unsettled.synced_content())]);
+            st.flush_node_marks().unwrap();
+        }
+        let pe = Arc::new(Mutex::new(PendingEdges::default()));
+        apply_change(&apply.ns, &pe, &apply.order_cache, unsettled)
+            .await
+            .unwrap();
+        for id in [SETTLED, UNSETTLED] {
+            assert_eq!(
+                apply.ns.get_node(id).await.unwrap().unwrap().created_at,
+                ts(BEFORE_BIND),
+                "{id}"
+            );
+        }
+
+        let state = restarted_state(&dir);
+        let saved = wipe_and_read(&apply, &state, &dir).await;
+
+        assert!(
+            saved.is_empty(),
+            "the cloud's text was journaled: {saved:?}"
+        );
+        for id in [SETTLED, UNSETTLED] {
+            assert!(
+                apply.ns.get_node(id).await.unwrap().is_none(),
+                "{id} survived the removal wipe"
+            );
+        }
+    }
+
+    /// A pull from before the bind time the daemon stopped in the middle of, and the
+    /// person then edited the note here: the edit is theirs, so it is journaled before
+    /// the note goes.
+    #[tokio::test]
+    async fn an_edit_to_an_unsettled_pull_from_before_the_bind_is_journaled_and_wiped() {
+        const EDITED: &str = "00000000-0000-4000-8000-000000c000b3";
+        const BEFORE_BIND: &str = "2020-01-01T00:00:00Z";
+        let (apply, dir) = daemon_apply(0).await;
+        bind_now(&apply).await;
+        let row = upsert_written_at(EDITED, PEER_TEXT, BEFORE_BIND, BEFORE_BIND, 1);
+        {
+            let mut st = apply.sync_state.lock().await;
+            st.note_incoming(&[(EDITED.to_string(), row.synced_content())]);
+            st.flush_node_marks().unwrap();
+        }
+        let pe = Arc::new(Mutex::new(PendingEdges::default()));
+        apply_change(&apply.ns, &pe, &apply.order_cache, row)
+            .await
+            .unwrap();
+        let v = apply.ns.get_node(EDITED).await.unwrap().unwrap().version;
+        apply
+            .ns
+            .update_node(
+                EDITED,
+                v,
+                nodespace_core::NodeUpdate {
+                    content: Some("my edit after the pull".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let state = restarted_state(&dir);
+        let saved = wipe_and_read(&apply, &state, &dir).await;
+
+        assert!(
+            saved
+                .iter()
+                .any(|n| n.node_id == EDITED && n.content == "my edit after the pull"),
+            "the person's edit was not journaled: {saved:?}"
+        );
+        assert!(apply.ns.get_node(EDITED).await.unwrap().is_none());
+    }
+
     /// The flag stands for the row that was coming, not for whatever the note holds
     /// later: a pull wrote the peer's text and stopped before settling, then the person
     /// edited the note here. That edit is theirs and is saved.
