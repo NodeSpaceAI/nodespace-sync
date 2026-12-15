@@ -1,0 +1,63 @@
+#!/bin/bash
+# install-update — the one thing the app's updater runs as root, behind the administrator prompt,
+# when an update cannot be installed by swapping the bundle (ADR-084 section 6.1 rules: the app
+# runs it only when root owns it and every directory above it, and nobody else can change them).
+# The package installs it at /Library/Application Support/NodeSpace/install-update.sh, so the
+# script that runs as root is the one root installed, never one from the person's bundle.
+#
+#   install-update.sh <package> <sha256> <team>
+#
+# It copies the package into a new root-only directory, checks the copy again (its SHA-256,
+# signed for distribution, notarized, the team's Developer ID Installer certificate), records
+# who asked for the update for the package's postinstall (which gives the app to that person and
+# removes the record), installs the copy, and removes the copy and the record on every path.
+# Who asked is the owner of the package file: the kernel recorded it when the person's updater
+# downloaded it, and no argument the app passes can name someone else.
+#
+# The arguments stay the same from release to release: the updater of a newer release runs the
+# script an older release installed.
+#
+# Exit status: 0 installed; 64 bad arguments; 65 could not prepare; 66 the package changed after
+# it was checked; 67 not signed for distribution, not notarized or not the team's; 70 the
+# installer failed.
+#
+# Nothing of the caller's environment is used: the updater starts it under `env -i`, and it starts
+# itself again with an empty environment when anything else is set (PERL5OPT, DYLD_*, BASH_ENV and
+# the like would otherwise reach programs run as root). No program it runs is a script.
+if [ "${NS_INSTALL_UPDATE_CLEAN:-}" != 1 ]; then
+    exec /usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_ALL=C NS_INSTALL_UPDATE_CLEAN=1 /bin/bash "$0" "$@"
+fi
+set -u
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+export LC_ALL=C
+PKGUTIL=/usr/sbin/pkgutil
+INSTALLER=/usr/sbin/installer
+STAT=/usr/bin/stat
+SHARED_DIR="/Library/Application Support/NodeSpace"
+TMP_BASE=/private/var/tmp
+fail() { echo "NodeSpace Sync update: $1" >&2; exit "$2"; }
+[ "$#" -eq 3 ] || fail "expected a package, its SHA-256 and a team" 64
+src=$1 sha=$2 team=$3
+case "$sha" in *[!0-9a-f]*|'') fail "the checksum is not a SHA-256" 64;; esac
+[ "${#sha}" -eq 64 ] || fail "the checksum is not a SHA-256" 64
+case "$team" in *[!A-Z0-9]*|'') fail "the team is not a team identifier" 64;; esac
+[ "${#team}" -eq 10 ] || fail "the team is not a team identifier" 64
+[ -f "$src" ] && [ ! -L "$src" ] || fail "the package is not a file" 64
+requester=$("$STAT" -f %u "$src") || fail "the package's owner could not be read" 64
+case "$requester" in *[!0-9]*|''|0) fail "the package does not belong to a person" 64;; esac
+umask 077
+work=$(/usr/bin/mktemp -d "$TMP_BASE/nodespace-update.XXXXXXXX") || fail "no private directory" 65
+req="$SHARED_DIR/update-requester"
+trap '/bin/rm -rf "$work"; /bin/rm -f "$req"' EXIT
+pkg="$work/NodeSpace-Sync.pkg"
+/bin/cp "$src" "$pkg" || fail "the package could not be copied" 65
+got=$(/usr/bin/openssl dgst -sha256 -r "$pkg" | /usr/bin/awk '{print $1}')
+[ "$got" = "$sha" ] || fail "the package changed after it was checked" 66
+sig=$("$PKGUTIL" --check-signature "$pkg") || fail "the package is not signed" 67
+printf '%s\n' "$sig" | /usr/bin/grep -q '^ *Status: signed by a developer certificate issued by Apple for distribution$' || fail "the package is not signed for distribution" 67
+printf '%s\n' "$sig" | /usr/bin/grep -q '^ *Notarization: trusted by the Apple notary service$' || fail "the package is not notarized" 67
+printf '%s\n' "$sig" | /usr/bin/grep -Eq "^ *1\. Developer ID Installer: .* \($team\)$" || fail "the package is not signed by the team" 67
+/bin/mkdir -p "$SHARED_DIR" || fail "no shared directory" 65
+/bin/rm -f "$req"
+(umask 022; printf '%s\n' "$requester" > "$req") || fail "could not record who asked" 65
+"$INSTALLER" -pkg "$pkg" -target / || fail "the installer failed" 70

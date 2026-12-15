@@ -10,6 +10,9 @@
 #                                    (relative symlinks into the bundle)
 #   Library/LaunchAgents/app.nodespace.daemon.plist
 #   Library/Application Support/NodeSpace/uninstall-sync.sh
+#   Library/Application Support/NodeSpace/install-update.sh
+#                                    (what the app's updater runs as root when an update needs the
+#                                     installer; it writes the update-requester file read below)
 #   Library/Application Support/NodeSpace/install-stamp
 #                                    (what the package puts outside the bundle: this script and
 #                                     preinstall, and every payload entry outside the app with its

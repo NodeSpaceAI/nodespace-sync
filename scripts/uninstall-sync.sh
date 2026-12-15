@@ -66,6 +66,7 @@ SYSTEM_DAEMON="${ROOT}/usr/local/bin/nodespaced"
 SELF_DIR="${ROOT}/Library/Application Support/NodeSpace"
 SELF="${SELF_DIR}/uninstall-sync.sh"
 INSTALL_STAMP="${SELF_DIR}/install-stamp"
+INSTALL_UPDATE="${SELF_DIR}/install-update.sh"
 # The package's symlinks into the app bundle besides the daemon's: the CLI, and the skill installer
 # and skill it looks for beside itself.
 BUNDLE_LINKS=("${ROOT}/usr/local/bin/nodespace" "${ROOT}/usr/local/bin/nodespace-skill-installer" "${ROOT}/usr/local/bin/skill")
@@ -296,6 +297,7 @@ if [[ "${SYNC_PRESENT}" == 1 ]]; then
             fi
         fi
         remove_file "${INSTALL_STAMP#"${ROOT}"}" "${INSTALL_STAMP}"
+        remove_file "${INSTALL_UPDATE#"${ROOT}"}" "${INSTALL_UPDATE}"
         remove_file "${SELF#"${ROOT}"}" "${SELF}"
         rmdir "${SELF_DIR}" 2>/dev/null || true
         if [[ "${HAS_RECEIPT}" == 1 ]]; then

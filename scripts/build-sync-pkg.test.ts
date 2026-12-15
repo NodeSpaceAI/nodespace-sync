@@ -78,6 +78,9 @@ describe.skipIf(!can)('--dry-run', () => {
     }
     expect(statSync(join(p, 'Library/Application Support/NodeSpace/uninstall-sync.sh')).mode & 0o111).not.toBe(0);
     expect(read(join(p, 'Library/Application Support/NodeSpace/uninstall-sync.sh'))).toBe(read(join(REPO, 'scripts/uninstall-sync.sh')));
+    // What the updater runs as root sits beside it, never in the bundle.
+    expect(read(join(p, 'Library/Application Support/NodeSpace/install-update.sh'))).toBe(read(join(REPO, 'scripts/pkg-resources/install-update')));
+    expect(existsSync(join(p, 'Applications/NodeSpace.app/Contents/Resources/install-update.sh'))).toBe(false);
     // Nothing the app runs as administrator is in the bundle the person will own.
     expect(existsSync(join(p, 'Applications/NodeSpace.app/Contents/Resources/uninstall-sync.sh'))).toBe(false);
     expect(plutil(join(p, 'Applications/NodeSpace.app/Contents/Info.plist'), 'NodeSpaceProduct')).toBe('sync');
@@ -108,7 +111,7 @@ describe.skipIf(!can)('--dry-run', () => {
       })
       .sort();
     expect(lines.filter((l) => l.startsWith('entry\t'))).toEqual(want);
-    for (const f of ['usr/local/bin/nodespaced', 'usr/local/bin/nodespace', 'Library/LaunchAgents/app.nodespace.daemon.plist', 'Library/Application Support/NodeSpace/uninstall-sync.sh', 'Library/Application Support/NodeSpace']) {
+    for (const f of ['usr/local/bin/nodespaced', 'usr/local/bin/nodespace', 'Library/LaunchAgents/app.nodespace.daemon.plist', 'Library/Application Support/NodeSpace/uninstall-sync.sh', 'Library/Application Support/NodeSpace/install-update.sh', 'Library/Application Support/NodeSpace']) {
       expect(lines.some((l) => l.startsWith(`entry\t${f}\t`))).toBe(true);
     }
     expect(lines.find((l) => l.startsWith('entry\tusr/local/bin/nodespaced\t'))).toBe(
@@ -138,7 +141,7 @@ describe.skipIf(!can)('--dry-run', () => {
     const bom = Bun.spawnSync(['/usr/bin/lsbom', '-p', 'fMUG', join(component, 'Bom')]).stdout.toString();
     // Each line: path, mode, owner, group (tab-separated; lsbom pads the mode).
     const entry = (path: string) => bom.split('\n').map((l) => l.split('\t').map((f) => f.trim())).find((f) => f[0] === `./${path}`)?.slice(1);
-    for (const path of ['usr/local/bin/nodespaced', 'Library/Application Support/NodeSpace/uninstall-sync.sh']) {
+    for (const path of ['usr/local/bin/nodespaced', 'Library/Application Support/NodeSpace/uninstall-sync.sh', 'Library/Application Support/NodeSpace/install-update.sh']) {
       expect(entry(path)).toEqual(['-rwxr-xr-x', 'root', 'wheel']);
     }
     for (const dir of ['Library', 'Library/Application Support', 'Library/Application Support/NodeSpace']) {

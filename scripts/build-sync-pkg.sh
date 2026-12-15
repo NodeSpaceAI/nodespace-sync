@@ -162,6 +162,10 @@ ns_link_bundle_tools "$PAYLOAD_ROOT/Applications/NodeSpace.app" "$PAYLOAD_ROOT/u
 # and the bundle belongs to the person.
 cp -X "$SCRIPTS_DIR/uninstall-sync.sh" "$UNINSTALLER_DIR/uninstall-sync.sh"
 chmod 755 "$UNINSTALLER_DIR/uninstall-sync.sh"
+# What the app's updater runs as root when an update needs the installer: root-owned, beside the
+# uninstaller and under the same rule, never in the person's bundle.
+cp -X "$PKG_RESOURCES/install-update" "$UNINSTALLER_DIR/install-update.sh"
+chmod 755 "$UNINSTALLER_DIR/install-update.sh"
 
 step "Rendering the LaunchAgent plist from the release configuration"
 ns_render_daemon_plist "$PKG_RESOURCES/app.nodespace.daemon.plist" \
