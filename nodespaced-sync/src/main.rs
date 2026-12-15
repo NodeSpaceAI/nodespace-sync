@@ -82,6 +82,7 @@ use tracing::{error, info, warn};
 
 mod auth;
 mod cloud_sync;
+mod comment_editors;
 mod launch;
 #[cfg(target_os = "macos")]
 mod service_log;

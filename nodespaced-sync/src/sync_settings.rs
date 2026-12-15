@@ -127,14 +127,16 @@ impl NodeBehavior for SyncDatabaseSettingsBehavior {
 /// as a reserved one: Sync's own writer is in-process and never presents it, so
 /// any gRPC client that sends it as `x-ns-client-id` (a CLI, an agent, the app)
 /// is refused instead of being treated as the Sync service. The writes made on this device
-/// are by the person signed in to the database's workspace (see [`crate::write_author`]).
+/// are by the person signed in to the database's workspace (see [`crate::write_author`]), and
+/// the comments that person may not change are locked (see [`crate::comment_editors`]).
 pub fn daemon_extensions() -> DaemonExtensions {
     crate::sync_types::register(
         DaemonExtensions::none()
             .supported_extension(SYNC_EXTENSION_ID)
             .behavior(Arc::new(SyncDatabaseSettingsBehavior))
             .reserved_client_id(nodespace_sync::echo::SYNC_SERVICE_CLIENT_ID)
-            .write_author(Arc::new(crate::write_author::SignedInPerson)),
+            .write_author(Arc::new(crate::write_author::SignedInPerson))
+            .comment_editors(Arc::new(crate::comment_editors::SignedInEditors)),
     )
 }
 

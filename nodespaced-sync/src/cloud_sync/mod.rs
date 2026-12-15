@@ -1326,6 +1326,8 @@ pub async fn load_sync_state_for_db(
     // The writes made to the database from now on are by the person this state names as
     // signed in.
     crate::write_author::follow(db_file, &loaded.bound_person_handle());
+    // The comments that person may change are decided for the same person.
+    crate::comment_editors::follow(db_file, &loaded);
     let sync_state = Arc::new(Mutex::new(loaded));
     let db_epoch = std::fs::metadata(db_file)
         .and_then(|m| m.created().or_else(|_| m.modified()))
