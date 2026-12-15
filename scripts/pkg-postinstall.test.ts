@@ -60,7 +60,7 @@ case "$1" in
   print) ${o.loadedAfterFailure ? 'exit 0' : 'exit 113'};;
   *) exit 0;;
 esac`,
-    id: o.noUser ? 'exit 1' : 'echo 501',
+    id: o.noUser ? 'echo 0' : 'echo 501',
     stat: o.noUser ? 'echo root' : 'echo someuser',
     chown: `for a in "$@"; do echo "chown $a" >> "${chowns}"; done`,
   });
@@ -104,6 +104,7 @@ describe.skipIf(!onMac)('postinstall', () => {
 
   test('Q1: executes nothing from the bundle, the daemon included (it runs as root over a bundle the user will own)', () => {
     const t = setup();
+    chmodSync(join(t.app, 'Contents/MacOS/nodespaced'), 0o755); // runnable, had anything tried
     expect(t.run().status).toBe(0);
     expect(t.ran()).toBe('');
   });

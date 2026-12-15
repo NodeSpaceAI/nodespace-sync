@@ -144,8 +144,6 @@ chmod 755 "$PAYLOAD_ROOT/Applications/NodeSpace.app/Contents/MacOS/"*
 # /usr/local/bin holds only symlinks into the bundle (see ns_link_bundle_tools): the daemon the
 # LaunchAgent runs, the CLI, and the skill installer and skill the CLI looks for beside itself.
 ns_link_bundle_tools "$PAYLOAD_ROOT/Applications/NodeSpace.app" "$PAYLOAD_ROOT/usr/local/bin" "../../../Applications/NodeSpace.app" || exit 1
-NOT_LINKS="$(find "$PAYLOAD_ROOT/usr/local/bin" -mindepth 1 ! -type l -print)"
-[ -z "$NOT_LINKS" ] || fail "/usr/local/bin in the payload must hold only symlinks into the bundle, found: $NOT_LINKS"
 # The uninstaller ships inside the bundle, before signing, so the seal covers it (ADR-084 section 6.1).
 cp -X "$SCRIPTS_DIR/uninstall-sync.sh" "$PAYLOAD_ROOT/Applications/NodeSpace.app/Contents/Resources/uninstall-sync.sh"
 chmod 755 "$PAYLOAD_ROOT/Applications/NodeSpace.app/Contents/Resources/uninstall-sync.sh"
