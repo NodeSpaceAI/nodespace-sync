@@ -7091,7 +7091,7 @@ mod tests {
     async fn push_sweep_never_sends_the_members_local_seeded_person() {
         let dir = tempfile::tempdir().unwrap();
         let (ns, other) = local_node_with_edits(dir.path(), &[]).await;
-        let seed = super::super::bind::first_local_person(&ns)
+        let seed = super::super::bind::local_person(&ns)
             .await
             .unwrap()
             .expect("core seeds a person")
@@ -20591,7 +20591,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (ns, _own) = local_node_with_edits(dir.path(), &[]).await;
         // Core seeds a person node in every database.
-        let person = super::super::bind::first_local_person(&ns)
+        let person = super::super::bind::local_person(&ns)
             .await
             .unwrap()
             .expect("core seeds a person")

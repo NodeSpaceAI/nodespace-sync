@@ -780,6 +780,13 @@ where
     all_done
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Make the read of a page's local versions fail on this test thread.
+    pub(crate) static FAIL_PAGE_VERSION_READ: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
 /// Reconnect replay (T9, uses T10's primitive): pull every `nodes` row with
 /// `sync_seq > cursor` and apply it locally. Runs at the top of each orchestrator
 /// iteration so a freshly-(re)connected session closes the gap the down socket
@@ -1128,10 +1135,25 @@ pub async fn run_reconnect_replay(
                 // skip the read and the lock rather than round-trip on an empty id set.
                 let marked_ids: std::collections::HashSet<String> =
                     marked.iter().map(|(id, _)| id.clone()).collect();
+                // Set when the local versions cannot be read: the page's rows were written
+                // but get no mark, so their write-ahead flags stay. A pulled note keeps the
+                // creation time it has in the workspace, so the flag (or the mark) is the
+                // only thing that tells the removal wipe it is the workspace's.
+                let mut unmarked = false;
                 if !marked.is_empty() {
                     let ids: Vec<String> = marked.iter().map(|(id, _)| id.clone()).collect();
-                    let local_versions =
-                        ns.store().get_nodes_by_ids(&ids).await.unwrap_or_default();
+                    let read = ns.store().get_nodes_by_ids(&ids).await;
+                    #[cfg(test)]
+                    let read = if FAIL_PAGE_VERSION_READ.with(std::cell::Cell::get) {
+                        Err(anyhow::anyhow!("the page's version read failed"))
+                    } else {
+                        read
+                    };
+                    let local_versions = read.unwrap_or_else(|e| {
+                        warn!(error = %e, "reconnect: could not read the page's local versions — its rows stay flagged as the cloud's until a later pull or push marks them");
+                        unmarked = true;
+                        Default::default()
+                    });
                     let mut st = sync_state.lock().await;
                     for (id, cloud_v) in marked {
                         // Absent locally (the row failed to write, or a later
@@ -1167,9 +1189,10 @@ pub async fn run_reconnect_replay(
                 let settle_ids: Vec<String> = page_ids
                     .iter()
                     .filter(|id| {
-                        !outcome.halted
-                            || marked_ids.contains(*id)
-                            || outcome.gate_declined.contains(*id)
+                        !(unmarked && marked_ids.contains(*id))
+                            && (!outcome.halted
+                                || marked_ids.contains(*id)
+                                || outcome.gate_declined.contains(*id))
                     })
                     .cloned()
                     .collect();
@@ -4887,6 +4910,61 @@ mod tests {
         st.save().unwrap();
         let reloaded = SyncStateManager::load(dir.path().join("state.json")).unwrap();
         assert_eq!(reloaded.held_tombstones(), [REPLAY_PARENT], "durable");
+    }
+
+    /// A page whose rows were written but whose local versions cannot be read leaves
+    /// them without a sync mark. A pulled note keeps the creation time it has in the
+    /// workspace, here from before this device bound, so its write-ahead flag stays: a
+    /// removal after a restart still wipes it, without journaling the cloud's text.
+    #[tokio::test]
+    async fn a_pulled_note_the_page_could_not_mark_is_still_wiped_at_removal() {
+        const PULLED: &str = "00000000-0000-4000-8000-0000000009c1";
+        let since = format!(
+            r#"[{{"id":"{PULLED}","node_type":"text","content":"written elsewhere","properties":{{"text":{{}}}},"version":1,"created_at":"2020-01-01T00:00:00Z","modified_at":"2020-01-01T00:00:00Z","sync_seq":5,"is_deleted":false}}]"#
+        );
+        let (ns, sync_state, config, dir, _requests) =
+            replay_fixture(since, "[]".into(), "[]".into()).await;
+        {
+            let mut st = sync_state.lock().await;
+            st.set_bound_person_id("00000000-0000-4000-8000-000000c0ffee", "uid-me");
+            st.save().unwrap();
+        }
+        super::FAIL_PAGE_VERSION_READ.with(|f| f.set(true));
+        let mut live = LiveEdges::empty();
+        live.order_cache = Arc::new(Mutex::new(EdgeCache::persistent(&sync_state).await));
+        let (tx, _rx) = watch::channel(String::new());
+        let replay = run_reconnect_replay(
+            &config,
+            "jwt",
+            &ns,
+            &sync_state,
+            CycleToken::mint(),
+            &tx,
+            &live,
+        )
+        .await;
+        super::FAIL_PAGE_VERSION_READ.with(|f| f.set(false));
+        let _pending = replay.expect("the replay ran");
+        let pulled = ns.get_node(PULLED).await.unwrap().expect("written");
+        assert_eq!(pulled.created_at.to_rfc3339(), "2020-01-01T00:00:00+00:00");
+        assert!(!sync_state.lock().await.has_synced_id(PULLED), "no mark");
+
+        let restarted = Arc::new(Mutex::new(
+            SyncStateManager::load(dir.path().join("state.json")).unwrap(),
+        ));
+        let journal = Arc::new(nodespace_sync::conflict_journal::ConflictJournal::at(
+            dir.path().join("journal.jsonl"),
+            nodespace_sync::conflict_journal::ConflictJournal::DEFAULT_MAX_BYTES,
+            nodespace_sync::conflict_journal::notice_channel(),
+        ));
+        super::super::status::wipe_workspace_data(&ns, &restarted, &journal)
+            .await
+            .unwrap();
+        assert!(
+            ns.get_node(PULLED).await.unwrap().is_none(),
+            "the pulled note survived the removal wipe"
+        );
+        assert!(journal.read_unsynced_notes().is_empty());
     }
 
     /// The settling read of the notes below the cursor halts on a row that committed late below

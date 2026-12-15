@@ -1590,7 +1590,7 @@ mod tests {
     /// Archive the database's seeded person and record it as the seed the bound session
     /// withheld (what session start does), returning its id.
     async fn archive_recorded_seed(db: &Db) -> String {
-        let seed = super::super::bind::first_local_person(&db.ns)
+        let seed = super::super::bind::local_person(&db.ns)
             .await
             .unwrap()
             .expect("seeded person");
