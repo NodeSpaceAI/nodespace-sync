@@ -14,6 +14,15 @@ pub const PHX_HEARTBEAT_TOPIC: &str = "phoenix";
 
 /// A Phoenix channel message (both directions). `ref` is renamed because it is
 /// a Rust keyword.
+///
+/// `join_ref` names the channel instance a message belongs to: the ref of the
+/// `phx_join` that opened it. The client sends it on every message to a channel, as
+/// the Supabase and Phoenix JavaScript clients do, so the server keeps it for the
+/// channel and stamps it as the `ref` of the `phx_close` / `phx_error` that later
+/// ends that instance. That is what lets the client tell the close of a channel it
+/// already left from the close of the one it has just joined on the same topic.
+/// Without it the server keeps no join ref and every close arrives with a null `ref`.
+/// The server does not send `join_ref` back in this protocol version.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PhxMessage {
     pub topic: String,
@@ -21,6 +30,8 @@ pub struct PhxMessage {
     pub payload: Value,
     #[serde(rename = "ref")]
     pub msg_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub join_ref: Option<String>,
 }
 
 impl PhxMessage {
@@ -64,16 +75,34 @@ pub fn join_message(schema: &str, table: &str, jwt: &str, msg_ref: &str) -> PhxM
             "access_token": jwt
         }),
         msg_ref: Some(msg_ref.to_string()),
+        // The join opens the instance its own ref names.
+        join_ref: Some(msg_ref.to_string()),
     }
 }
 
-/// `phx_leave` for a channel topic.
-pub fn leave_message(topic: &str, msg_ref: &str) -> PhxMessage {
+/// `phx_leave` for the channel instance `join_ref` on `topic`.
+pub fn leave_message(topic: &str, msg_ref: &str, join_ref: Option<&str>) -> PhxMessage {
     PhxMessage {
         topic: topic.to_string(),
         event: "phx_leave".to_string(),
         payload: json!({}),
         msg_ref: Some(msg_ref.to_string()),
+        join_ref: join_ref.map(str::to_string),
+    }
+}
+
+/// `access_token` for the joined channel instance `join_ref` on `topic`: hands the
+/// channel a refreshed token without leaving it. Supabase Realtime verifies the token,
+/// re-binds the channel's `postgres_changes` subscription to its claims and keeps the
+/// channel open, answering nothing; a token it refuses ends the channel (a `system`
+/// error, then `phx_close`), which the client handles like any channel the server ends.
+pub fn access_token_message(topic: &str, jwt: &str, msg_ref: &str, join_ref: &str) -> PhxMessage {
+    PhxMessage {
+        topic: topic.to_string(),
+        event: "access_token".to_string(),
+        payload: json!({ "access_token": jwt }),
+        msg_ref: Some(msg_ref.to_string()),
+        join_ref: Some(join_ref.to_string()),
     }
 }
 
@@ -85,6 +114,7 @@ pub fn heartbeat_message(msg_ref: &str) -> PhxMessage {
         event: "heartbeat".to_string(),
         payload: json!({}),
         msg_ref: Some(msg_ref.to_string()),
+        join_ref: None,
     }
 }
 
@@ -151,8 +181,13 @@ pub enum Inbound {
     /// `system` event, e.g. `{"message":"Subscribed to PostgreSQL","status":"ok"}`.
     System(Value),
     /// The server closed (`phx_close`) or errored (`phx_error`) a channel after
-    /// the join. The subscription is gone, whatever the client thinks.
-    ChannelEnded { topic: String, event: String },
+    /// the join. `join_ref` is the join ref of the channel instance that ended (the
+    /// message's `ref`), `None` when the server sent none.
+    ChannelEnded {
+        topic: String,
+        event: String,
+        join_ref: Option<String>,
+    },
     /// Anything we don't act on (presence, unknown event).
     Other { event: String },
 }
@@ -182,6 +217,7 @@ pub fn classify(msg: &PhxMessage) -> Inbound {
         "phx_close" | "phx_error" => Inbound::ChannelEnded {
             topic: msg.topic.clone(),
             event: msg.event.clone(),
+            join_ref: msg.msg_ref.clone(),
         },
         other => Inbound::Other {
             event: other.to_string(),
@@ -276,9 +312,31 @@ mod tests {
         let h = heartbeat_message("3");
         assert_eq!(h.topic, "phoenix");
         assert_eq!(h.event, "heartbeat");
-        let l = leave_message("realtime:tenant_demo:nodes", "4");
+        let l = leave_message("realtime:tenant_demo:nodes", "4", Some("1"));
         assert_eq!(l.event, "phx_leave");
         assert_eq!(l.topic, "realtime:tenant_demo:nodes");
+        assert_eq!(l.join_ref.as_deref(), Some("1"));
+        // A heartbeat belongs to no channel, so it carries no join ref on the wire.
+        assert!(!h.encode().unwrap().contains("join_ref"));
+    }
+
+    /// A join names itself as the channel instance, and a token refresh names the
+    /// instance it is for, so the server applies it to that channel and not to a
+    /// later one on the same topic.
+    #[test]
+    fn join_and_access_token_carry_the_join_ref() {
+        let j = join_message("s", "t", "jwt.old", "7");
+        let wire: Value = serde_json::from_str(&j.encode().unwrap()).unwrap();
+        assert_eq!(wire["join_ref"], "7");
+        assert_eq!(wire["ref"], "7");
+
+        let a = access_token_message("realtime:s:t", "jwt.new", "9", "7");
+        let wire: Value = serde_json::from_str(&a.encode().unwrap()).unwrap();
+        assert_eq!(wire["event"], "access_token");
+        assert_eq!(wire["topic"], "realtime:s:t");
+        assert_eq!(wire["payload"]["access_token"], "jwt.new");
+        assert_eq!(wire["ref"], "9");
+        assert_eq!(wire["join_ref"], "7");
     }
 
     #[test]
@@ -389,8 +447,14 @@ mod tests {
             );
             assert!(matches!(
                 classify(&PhxMessage::decode(&raw).unwrap()),
-                Inbound::ChannelEnded { .. }
+                Inbound::ChannelEnded { join_ref: None, .. }
             ));
+        }
+        // The server stamps the ended instance's join ref as the message's `ref`.
+        let raw = r#"{"topic":"realtime:s:t","event":"phx_close","ref":"7","payload":{}}"#;
+        match classify(&PhxMessage::decode(raw).unwrap()) {
+            Inbound::ChannelEnded { join_ref, .. } => assert_eq!(join_ref.as_deref(), Some("7")),
+            other => panic!("expected ChannelEnded, got {other:?}"),
         }
     }
 

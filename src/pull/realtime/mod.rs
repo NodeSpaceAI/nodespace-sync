@@ -18,8 +18,8 @@
 //!
 //! ## Subscription gaps
 //! Realtime delivers only rows committed **while a channel is subscribed**, and
-//! this client self-heals both socket drops (reconnect + re-join) and token
-//! rotations (leave + re-join) without its `run` ever returning. Every one of
+//! this client self-heals both socket drops (reconnect + re-join) and identity
+//! changes (leave + re-join) without its `run` ever returning. Every one of
 //! those interruptions is therefore a window of cloud writes that simply never
 //! arrive. So the transport does not just carry rows — it carries the coverage
 //! transitions around them, in band on the same channel: a
@@ -31,17 +31,39 @@
 //! instead of letting the next live row advance the watermark past them — which
 //! would put them permanently out of reach of the `sync_seq > cursor` replay.
 //!
-//! ## Token source & identity reset (T9)
-//! The user JWT is carried in every `phx_join`, so it must stay valid across the
-//! socket's lifetime. The client reads its token from one of two sources: a fixed
-//! string ([`RealtimeConfig::jwt`], used by tests / single-shot probes) or — when
-//! [`RealtimeClient::with_token_source`] is set — a [`watch`] receiver fed by the
-//! auth refresh loop ([`crate::auth::refresh`]). On a token change the client
-//! `phx_leave`s every channel and, once each leave is acknowledged, re-`phx_join`s
-//! that channel with the new token, so WALRUS re-binds Postgres RLS to the fresh
-//! identity rather than letting the old token expire mid-session. Re-joining only
-//! after the leave is acked keeps the old subscription's teardown observable and
-//! avoids discarding a channel's join ref while its `phx_leave` is still in flight.
+//! ## Token source, in-place refresh & identity reset (T9)
+//! The user JWT is carried in every `phx_join`, and the server ends a channel whose
+//! token expires, so the channels must be handed each refreshed token. The client
+//! reads its token from one of two sources: a fixed string ([`RealtimeConfig::jwt`],
+//! used by tests / single-shot probes) or — when [`RealtimeClient::with_token_source`]
+//! is set — a [`watch`] receiver fed by the auth refresh loop ([`crate::auth::refresh`]).
+//!
+//! A refresh of the same sign-in (the new token names the same `sub` and `role` as
+//! the one the channels hold) is handed to every channel **in place**: an
+//! `access_token` message on each channel's topic, which Supabase Realtime verifies,
+//! re-binds the channel's `postgres_changes` subscription (and so its RLS) to the new
+//! claims and answers with nothing. The channels stay joined throughout, so the
+//! subscription never stops covering the tables and no gap opens: nothing is
+//! replayed. A token the server refuses ends the channel (a `system` error, then
+//! `phx_close`), which the client handles like any channel the server ends: it
+//! re-joins with the current token, and the gap that opens is replayed.
+//!
+//! A token for another identity, or one whose identity cannot be read, is a reset:
+//! the client `phx_leave`s every channel and, once each leave is acknowledged,
+//! re-`phx_join`s that channel with the new token. Re-joining only after the leave is
+//! acked keeps the old subscription's teardown observable and avoids discarding a
+//! channel's join ref while its `phx_leave` is still in flight.
+//!
+//! ## Which channel instance a close belongs to
+//! Every message to a channel carries its `join_ref` (the ref of the join that opened
+//! it), and the server stamps the ended instance's join ref on the `phx_close` /
+//! `phx_error` it sends. After a leave and a re-join on the same topic the server
+//! closes the instance that was left, and a re-join that reaches a topic still held
+//! closes the instance it replaces; those closes arrive while the new join is in
+//! flight. A close whose join ref names an instance other than the channel's current
+//! one is therefore not a loss and is ignored. Counted as one, it re-joined the
+//! channel, whose join closed the previous instance again, until five closes forced a
+//! reconnect.
 //!
 //! ## No join with an expired token
 //! A `phx_join` carrying an expired token can only be refused, and refusing it
@@ -106,18 +128,41 @@ const REJOIN_BACKOFF: Duration = Duration::from_millis(100);
 /// accept now and drop a moment later.
 const JOIN_EXPIRY_MARGIN: Duration = Duration::from_secs(60);
 
-/// The `exp` claim (seconds since the epoch) of an access token, read without
-/// verifying the signature: only used to decide whether a join could succeed, never
-/// for access (the server verifies the token on every join). `None` when the token
-/// is not a JWT or carries no `exp`.
-fn token_expiry(jwt: &str) -> Option<i64> {
+/// The claims of an access token, read without verifying the signature: only used to
+/// decide how to present the token (whether a join could succeed, whether a refresh
+/// is for the same identity), never for access (the server verifies every token it is
+/// given). `None` when the token is not a JWT.
+fn token_claims(jwt: &str) -> Option<serde_json::Value> {
     use base64::Engine as _;
     let payload = jwt.split('.').nth(1)?;
     let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(payload.trim_end_matches('='))
         .ok()?;
-    let claims: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-    claims.get("exp")?.as_i64()
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// The `exp` claim (seconds since the epoch) of an access token. `None` when the token
+/// is not a JWT or carries no `exp`.
+fn token_expiry(jwt: &str) -> Option<i64> {
+    token_claims(jwt)?.get("exp")?.as_i64()
+}
+
+/// Who a token is for: its `sub` (the person) and `role` claims, which are what the
+/// server's RLS reads. `None` when either cannot be read.
+fn token_identity(jwt: &str) -> Option<(String, String)> {
+    let claims = token_claims(jwt)?;
+    let sub = claims.get("sub")?.as_str()?.to_string();
+    let role = claims.get("role")?.as_str()?.to_string();
+    Some((sub, role))
+}
+
+/// Whether the channels joined with `previous` can be handed `next` in place: both name
+/// the same person and role, and `next` is not expired for a join. Anything else (another
+/// identity, a token whose identity cannot be read, an expired one) takes the full
+/// leave and re-join.
+fn refresh_in_place(previous: &str, next: &str, now: i64) -> bool {
+    !expired_for_join(next, now)
+        && token_identity(next).is_some_and(|id| token_identity(previous) == Some(id))
 }
 
 /// Whether `jwt` has expired, or expires within [`JOIN_EXPIRY_MARGIN`], at `now`
@@ -155,8 +200,8 @@ pub enum PullEvent {
     /// A decoded `postgres_changes` row.
     Change(PostgresChange),
     /// The subscription stopped covering every replicated table — the socket
-    /// dropped, a channel was `phx_leave`d for a token rotation, or a `phx_join`
-    /// was rejected. Rows committed on cloud from here until the matching
+    /// dropped, a channel was `phx_leave`d for an identity change, the server ended
+    /// a channel, or a `phx_join` was rejected. Rows committed on cloud from here until the matching
     /// [`Self::Subscribed`] are **not** delivered by Realtime.
     SubscriptionLost,
     /// Every replicated table is subscribed; rows committed from here on are
@@ -217,8 +262,9 @@ pub struct RealtimeClient {
     /// [`crate::supabase_sync::SupabaseSyncService`]).
     established_tx: Option<tokio::sync::watch::Sender<bool>>,
     /// Optional live token source (auth refresh loop). When present, its current
-    /// value is used for `phx_join` and a change triggers a leave+re-join so RLS
-    /// re-binds to the fresh identity. When absent, [`RealtimeConfig::jwt`] is used.
+    /// value is used for `phx_join`, and a change is handed to the joined channels in
+    /// place (same identity) or drives a leave+re-join (another identity). When
+    /// absent, [`RealtimeConfig::jwt`] is used.
     token_rx: Option<tokio::sync::watch::Receiver<String>>,
     /// Optional: where a join refused for an expired token is recorded, the same
     /// record a PostgREST `JWT expired` refusal sets, so the daemon's in-session
@@ -465,9 +511,10 @@ impl RealtimeClient {
         }
     }
 
-    /// Attach a live token source. Its current value is used for `phx_join`, and
-    /// a change drives a leave+re-join (WALRUS identity reset) — see the module
-    /// docs. Without it the client uses the fixed [`RealtimeConfig::jwt`].
+    /// Attach a live token source. Its current value is used for `phx_join`, and a
+    /// change is handed to the channels in place, or drives a leave+re-join when it
+    /// is for another identity — see the module docs. Without it the client uses the
+    /// fixed [`RealtimeConfig::jwt`].
     pub fn with_token_source(mut self, rx: tokio::sync::watch::Receiver<String>) -> Self {
         self.token_rx = Some(rx);
         self
@@ -628,17 +675,31 @@ impl RealtimeClient {
                 changed = wait_token_change(&mut token_rx) => {
                     match changed {
                         Ok(()) => {
-                            // Identity reset: the access token rotated (auth
-                            // refresh). Leave every live channel with the new
-                            // token pending; each channel re-joins only once its
-                            // `phx_leave` is acknowledged (handled below the
-                            // `select!`, driven by the inbound leave replies), so
-                            // WALRUS re-binds RLS to the fresh identity without
-                            // discarding a join ref whose leave is still in flight.
-                            current_token = self.current_token(&token_rx);
+                            let previous = std::mem::replace(
+                                &mut current_token,
+                                self.current_token(&token_rx),
+                            );
                             state.token_generation += 1;
-                            leave_for_rotation(&mut write, &mut state).await;
-                            info!("realtime: access token refreshed — leaving channels, re-joining with new identity on leave ack");
+                            if refresh_in_place(&previous, &current_token, unix_now()) {
+                                // The same sign-in, renewed: every joined channel takes
+                                // the new token where it stands, so the subscription
+                                // keeps covering every table and no gap opens. A
+                                // channel not joined yet joins with it below.
+                                hand_token_to_channels(&mut write, &current_token, &mut state)
+                                    .await;
+                                info!("realtime: access token refreshed — handed to every joined channel in place");
+                            } else {
+                                // Identity reset: the token is for another identity (or
+                                // its identity cannot be read, or it is expired). Leave
+                                // every live channel with the new token pending; each
+                                // channel re-joins only once its `phx_leave` is
+                                // acknowledged (handled below the `select!`, driven by the
+                                // inbound leave replies), so RLS re-binds to the new
+                                // identity without discarding a join ref whose leave is
+                                // still in flight.
+                                leave_for_rotation(&mut write, &mut state).await;
+                                info!("realtime: access token changed identity — leaving channels, re-joining with the new token on leave ack");
+                            }
                         }
                         // Token bus closed (refresh loop ended) — stop reacting;
                         // the current token rides out the rest of the session.
@@ -856,7 +917,11 @@ impl RealtimeClient {
                     }
                 }
             }
-            Inbound::ChannelEnded { topic, event } => {
+            Inbound::ChannelEnded {
+                topic,
+                event,
+                join_ref,
+            } => {
                 // Only a channel that is up (or being joined) with no leave of ours
                 // in flight has lost its subscription. The server also closes a
                 // channel after a leave we sent (rotation, shutdown), which is not a
@@ -865,6 +930,14 @@ impl RealtimeClient {
                     return Step::Continue;
                 };
                 if ch.leave_ref.is_some() || ch.state == JoinState::Left {
+                    return Step::Continue;
+                }
+                // The end of an earlier instance of this topic: the one a leave
+                // already took down, or the one the current join replaced. It arrives
+                // after the leave was acknowledged, while the new join is in flight;
+                // the current instance is untouched.
+                if join_ref.is_some() && join_ref != ch.join_ref {
+                    debug!(%topic, %event, ended = ?join_ref, current = ?ch.join_ref, "realtime: end of a channel instance already replaced — ignored");
                     return Step::Continue;
                 }
                 let now = std::time::Instant::now();
@@ -889,6 +962,17 @@ impl RealtimeClient {
                 ch.join_ref = None;
                 let wait = REJOIN_BACKOFF * 2u32.pow(ch.ended_count - 1);
                 tokio::time::sleep(wait).await;
+            }
+            // A refused token (in place or on a join) is reported here before the
+            // server ends the channel.
+            Inbound::System(payload)
+                if payload.get("status").and_then(serde_json::Value::as_str) == Some("error") =>
+            {
+                warn!(
+                    topic = %msg.topic,
+                    message = %payload.get("message").and_then(serde_json::Value::as_str).unwrap_or(""),
+                    "realtime: the server reported an error on a channel"
+                );
             }
             Inbound::System(payload) => debug!(%payload, "realtime: system event"),
             Inbound::Other { event } => trace!(%event, "realtime: ignoring event"),
@@ -987,8 +1071,46 @@ where
     for i in live {
         let r = state.alloc_ref();
         let topic = state.channels[i].topic.clone();
-        if send(write, &leave_message(&topic, &r)).await.is_ok() {
+        let join_ref = state.channels[i].join_ref.clone();
+        if send(write, &leave_message(&topic, &r, join_ref.as_deref()))
+            .await
+            .is_ok()
+        {
             state.channels[i].leave_ref = Some(r);
+        }
+    }
+}
+
+/// In-place refresh: send `token` as an `access_token` to every live channel
+/// (`Joining`/`Joined`) that is not being left, addressed to its current instance by
+/// join ref. Nothing changes in the session state: the channels stay as they are, so
+/// coverage is never interrupted. The server answers nothing on success; a refusal ends
+/// the channel, which [`RealtimeClient::on_message`] handles like any channel the
+/// server ends (re-join with the current token, gap replayed). Best-effort: a send that
+/// fails leaves the channel on its old token, and a broken socket surfaces through the
+/// read/heartbeat path.
+async fn hand_token_to_channels<S>(write: &mut S, token: &str, state: &mut SessionState)
+where
+    S: SinkExt<Message> + Unpin,
+    <S as futures::Sink<Message>>::Error: std::error::Error + Send + Sync + 'static,
+{
+    let live: Vec<(usize, String)> = state
+        .channels
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.state != JoinState::Left && c.leave_ref.is_none())
+        .filter_map(|(i, c)| c.join_ref.clone().map(|j| (i, j)))
+        .collect();
+    for (i, join_ref) in live {
+        let r = state.alloc_ref();
+        let topic = state.channels[i].topic.clone();
+        if let Err(e) = send(
+            write,
+            &protocol::access_token_message(&topic, token, &r, &join_ref),
+        )
+        .await
+        {
+            warn!(%topic, error = %e, "realtime: could not hand the refreshed token to a channel");
         }
     }
 }
@@ -1011,14 +1133,16 @@ where
     for i in live {
         let r = state.alloc_ref();
         let topic = state.channels[i].topic.clone();
+        let join_ref = state.channels[i].join_ref.clone();
         state.channels[i].wants_join = false;
-        let _ = send(write, &leave_message(&topic, &r)).await;
+        let _ = send(write, &leave_message(&topic, &r, join_ref.as_deref())).await;
     }
 }
 
 /// Await the next token change. With no token source attached this never
 /// resolves, so the caller's `select!` arm is simply inert. On a change the
-/// caller leaves+re-joins; on sender-drop (`Err`) the caller stops reacting.
+/// caller hands the token over in place or leaves+re-joins; on sender-drop
+/// (`Err`) the caller stops reacting.
 async fn wait_token_change(
     rx: &mut Option<tokio::sync::watch::Receiver<String>>,
 ) -> Result<(), tokio::sync::watch::error::RecvError> {
@@ -1184,6 +1308,7 @@ mod tests {
             event: "phx_reply".into(),
             payload: json!({ "status": if ok { "ok" } else { "error" }, "response": {} }),
             msg_ref: Some(r.into()),
+            join_ref: None,
         }
     }
 
@@ -1196,6 +1321,7 @@ mod tests {
                 "record": { "id": "x" }, "old_record": null,
             }}),
             msg_ref: None,
+            join_ref: None,
         }
     }
 
@@ -1331,6 +1457,7 @@ mod tests {
             event: event.into(),
             payload: json!({}),
             msg_ref: None,
+            join_ref: None,
         }
     }
 
@@ -2205,6 +2332,7 @@ mod tests {
             event: "phx_reply".into(),
             payload: json!({ "status": "error", "response": { "reason": "Subscription expired for this project" } }),
             msg_ref: Some(r0),
+            join_ref: None,
         };
         cli.on_message(&mut state, refusal, &tx).await;
         assert_eq!(attempts_of(&state, 0), 1, "counted toward the reconnect");
@@ -2230,6 +2358,7 @@ mod tests {
             event: "phx_reply".into(),
             payload: json!({ "status": "error", "response": { "reason": "Token has expired 5 seconds ago" } }),
             msg_ref: Some(r0),
+            join_ref: None,
         };
         let step = cli.on_message(&mut state, refusal, &tx).await;
         assert!(matches!(step, Step::Continue), "no reconnect");
@@ -2246,6 +2375,7 @@ mod tests {
             event: "phx_reply".into(),
             payload: json!({ "status": "error", "response": { "reason": "Token has expired 1 seconds ago" } }),
             msg_ref: Some(r0),
+            join_ref: None,
         };
         cli.on_message(&mut state, refusal, &tx).await;
         assert!(!state.joins_allowed("NEW"), "the refused token is held");
@@ -2345,6 +2475,406 @@ mod tests {
             .expect("the wait ends on cancel")
             .unwrap()
             .unwrap();
+        server.abort();
+    }
+
+    // ── token refresh in place, and the closes of replaced channel instances ──
+
+    /// A JWT-shaped token (unsigned: the client never verifies one) for `sub`
+    /// with `role`, expiring at `exp`.
+    fn jwt_for(sub: &str, role: &str, exp: i64) -> String {
+        use base64::Engine as _;
+        let b64 = |v: Value| {
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(v.to_string().as_bytes())
+        };
+        format!(
+            "{}.{}.sig",
+            b64(json!({ "alg": "HS256", "typ": "JWT" })),
+            b64(json!({ "sub": sub, "role": role, "exp": exp }))
+        )
+    }
+
+    /// A token for `sub` that stays valid for the test (an hour ahead).
+    fn fresh_jwt(sub: &str, nonce: u32) -> String {
+        jwt_for(sub, "authenticated", unix_now() + 3600 + i64::from(nonce))
+    }
+
+    #[test]
+    fn a_refresh_is_handed_over_in_place_only_for_the_same_identity() {
+        let now = 1_000_000;
+        let a = jwt_for("u1", "authenticated", now + 3600);
+        let renewed = jwt_for("u1", "authenticated", now + 7200);
+        assert!(refresh_in_place(&a, &renewed, now), "same person and role");
+        assert!(
+            !refresh_in_place(&a, &jwt_for("u2", "authenticated", now + 7200), now),
+            "another person re-joins"
+        );
+        assert!(
+            !refresh_in_place(&a, &jwt_for("u1", "anon", now + 7200), now),
+            "another role re-joins"
+        );
+        assert!(
+            !refresh_in_place(&a, &jwt_for("u1", "authenticated", now - 5), now),
+            "an expired token is not handed over"
+        );
+        assert!(
+            !refresh_in_place("OLD", "NEW", now),
+            "unreadable tokens re-join"
+        );
+        assert!(
+            !refresh_in_place("OLD", &renewed, now),
+            "an unreadable previous token re-joins"
+        );
+    }
+
+    fn server_event_for(topic: &str, event: &str, join_ref: Option<&str>) -> PhxMessage {
+        PhxMessage {
+            msg_ref: join_ref.map(str::to_string),
+            ..server_event(topic, event)
+        }
+    }
+
+    /// A close that names an instance of the topic other than the current one (the
+    /// instance a leave already took down) changes nothing; a close of the current
+    /// instance is still a loss.
+    #[tokio::test]
+    async fn the_close_of_a_replaced_channel_instance_is_not_a_loss() {
+        let mut sink = RecordingSink::default();
+        let mut state = SessionState::new("tenant_demo", &tables());
+        let cli = client(None);
+        let (tx, _rx) = mpsc::channel(16);
+        drive_joins(&mut sink, "tenant_demo", "TOK", &mut state)
+            .await
+            .unwrap();
+        let first = join_ref_of(&state, 0).unwrap();
+        for i in 0..2 {
+            let r = join_ref_of(&state, i).unwrap();
+            cli.on_message(&mut state, reply(&r, true), &tx).await;
+        }
+        // Leave and re-join the nodes channel, as an identity change does.
+        leave_for_rotation(&mut sink, &mut state).await;
+        let l0 = leave_ref_of(&state, 0).unwrap();
+        cli.on_message(&mut state, reply(&l0, true), &tx).await;
+        drive_joins(&mut sink, "tenant_demo", "TOK", &mut state)
+            .await
+            .unwrap();
+        let second = join_ref_of(&state, 0).unwrap();
+        assert_ne!(first, second);
+
+        // The server's close of the instance that was left arrives now.
+        cli.on_message(
+            &mut state,
+            server_event_for("realtime:tenant_demo:nodes", "phx_close", Some(&first)),
+            &tx,
+        )
+        .await;
+        assert_eq!(
+            state_of(&state, 0),
+            JoinState::Joining,
+            "the new join stands"
+        );
+        assert_eq!(join_ref_of(&state, 0), Some(second.clone()));
+        assert_eq!(state.channels[0].ended_count, 0, "not counted as an end");
+
+        // A close of the current instance is a loss and re-joins.
+        cli.on_message(
+            &mut state,
+            server_event_for("realtime:tenant_demo:nodes", "phx_close", Some(&second)),
+            &tx,
+        )
+        .await;
+        assert_eq!(state_of(&state, 0), JoinState::Left);
+        assert_eq!(state.channels[0].ended_count, 1);
+    }
+
+    /// The frames a [`fake_phoenix`] server received, in order: `(event, topic,
+    /// access token)` for joins and token refreshes, `(event, topic, "")` otherwise.
+    #[derive(Default)]
+    struct PhoenixLog {
+        connects: usize,
+        frames: Vec<(String, String, String)>,
+    }
+
+    impl PhoenixLog {
+        fn events(&self, event: &str) -> Vec<String> {
+            self.frames
+                .iter()
+                .filter(|(e, _, _)| e == event)
+                .map(|(_, _, token)| token.clone())
+                .collect()
+        }
+    }
+
+    /// A stand-in for Supabase Realtime that answers the way its Phoenix socket does,
+    /// so the leave, re-join and refresh paths meet the server's real ordering:
+    ///
+    /// - it keeps, per topic, the join ref the join carried (none when the client sent
+    ///   none, as the server does for this protocol version) and stamps it as the `ref`
+    ///   of every `phx_close` that ends that instance;
+    /// - a `phx_leave` is acknowledged, then the left instance is closed;
+    /// - a `phx_join` on a topic it still holds closes the held instance first;
+    /// - an `access_token` is answered with nothing; with `refuse_refresh` it is refused
+    ///   the way a refused token is (a `system` error, then the channel is closed).
+    ///
+    /// Each time every topic is joined it broadcasts a row `r{n}`, and each accepted
+    /// token refresh broadcasts a row `t{n}`, so a test can see which side of an
+    /// interruption a row was delivered on.
+    async fn fake_phoenix(
+        tables: usize,
+        refuse_refresh: bool,
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::Mutex<PhoenixLog>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::accept_async;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        let log = std::sync::Arc::new(std::sync::Mutex::new(PhoenixLog::default()));
+        let seen = log.clone();
+        let server = tokio::spawn(async move {
+            let (mut joins, mut refreshes) = (0u32, 0u32);
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let Ok(mut ws) = accept_async(stream).await else {
+                    continue;
+                };
+                seen.lock().unwrap().connects += 1;
+                // topic -> join ref of the instance the server holds
+                let mut held: std::collections::HashMap<String, Option<String>> =
+                    Default::default();
+                while let Some(Ok(msg)) = ws.next().await {
+                    let Message::Text(text) = msg else { continue };
+                    let Ok(pm) = PhxMessage::decode(&text) else {
+                        continue;
+                    };
+                    let token = pm.payload["access_token"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string();
+                    seen.lock().unwrap().frames.push((
+                        pm.event.clone(),
+                        pm.topic.clone(),
+                        token.clone(),
+                    ));
+                    let frame = |topic: &str, event: &str, r: Option<&String>, payload: Value| {
+                        Message::Text(
+                            json!({ "topic": topic, "event": event, "ref": r, "payload": payload })
+                                .to_string(),
+                        )
+                    };
+                    let ok = json!({ "status": "ok", "response": {} });
+                    let mut out = Vec::new();
+                    match pm.event.as_str() {
+                        "phx_join" => {
+                            if let Some(old) = held.remove(&pm.topic) {
+                                out.push(frame(&pm.topic, "phx_close", old.as_ref(), json!({})));
+                            }
+                            out.push(frame(&pm.topic, "phx_reply", pm.msg_ref.as_ref(), ok));
+                            held.insert(pm.topic.clone(), pm.join_ref.clone());
+                            if held.len() == tables {
+                                joins += 1;
+                                out.push(frame(
+                                    &pm.topic,
+                                    "postgres_changes",
+                                    None,
+                                    json!({ "data": {
+                                        "schema": "tenant_demo", "table": "nodes", "type": "INSERT",
+                                        "record": { "id": format!("r{joins}") }, "old_record": null,
+                                    }}),
+                                ));
+                            }
+                        }
+                        "phx_leave" => {
+                            out.push(frame(&pm.topic, "phx_reply", pm.msg_ref.as_ref(), ok));
+                            if let Some(old) = held.remove(&pm.topic) {
+                                out.push(frame(&pm.topic, "phx_close", old.as_ref(), json!({})));
+                            }
+                        }
+                        "access_token" if refuse_refresh => {
+                            if let Some(old) = held.remove(&pm.topic) {
+                                out.push(frame(
+                                    &pm.topic,
+                                    "system",
+                                    None,
+                                    json!({ "extension": "system", "status": "error",
+                                            "message": "Invalid token", "channel": "x" }),
+                                ));
+                                out.push(frame(&pm.topic, "phx_close", old.as_ref(), json!({})));
+                            }
+                        }
+                        "access_token" => {
+                            refreshes += 1;
+                            out.push(frame(
+                                &pm.topic,
+                                "postgres_changes",
+                                None,
+                                json!({ "data": {
+                                    "schema": "tenant_demo", "table": "nodes", "type": "INSERT",
+                                    "record": { "id": format!("t{refreshes}") }, "old_record": null,
+                                }}),
+                            ));
+                        }
+                        _ => out.push(frame(&pm.topic, "phx_reply", pm.msg_ref.as_ref(), ok)),
+                    }
+                    for m in out {
+                        if ws.send(m).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        (format!("http://{addr}"), log, server)
+    }
+
+    /// Nothing more arrives on the pull stream for `quiet`.
+    async fn stays_quiet(rx: &mut mpsc::Receiver<PullEvent>, quiet: Duration) -> Vec<String> {
+        let mut extra = Vec::new();
+        while let Ok(Some(e)) = tokio::time::timeout(quiet, rx.recv()).await {
+            extra.push(e);
+        }
+        labels(&extra)
+    }
+
+    /// REGRESSION (hourly replay): a refreshed token for the same sign-in is handed to
+    /// the joined channels in place. No channel is left or re-joined, so the
+    /// subscription never stops covering the tables: no `lost` / `subscribed` pair,
+    /// and so no gap catch-up replay, and rows keep arriving throughout.
+    #[tokio::test]
+    async fn a_refresh_of_the_same_sign_in_keeps_every_channel_joined() {
+        let (url, log, server) = fake_phoenix(2, false).await;
+        let (old, new) = (fresh_jwt("u1", 0), fresh_jwt("u1", 1));
+        let (token_tx, token_rx) = watch::channel(old.clone());
+        let client = client_for(&url, tables()).with_token_source(token_rx);
+        let cancel = CancellationToken::new();
+        let (tx, mut rx) = mpsc::channel(16);
+        let run = {
+            let cancel = cancel.clone();
+            tokio::spawn(async move { client.run(cancel, tx).await })
+        };
+        assert_eq!(
+            labels(&drain(&mut rx, 2).await),
+            ["subscribed", "change:r1"]
+        );
+
+        token_tx.send(new.clone()).expect("publish the refresh");
+        assert_eq!(
+            labels(&drain(&mut rx, 2).await),
+            ["change:t1", "change:t2"],
+            "each channel took the new token and kept delivering, with no gap"
+        );
+        assert_eq!(
+            stays_quiet(&mut rx, Duration::from_millis(1500)).await,
+            Vec::<String>::new(),
+            "no coverage change follows: nothing to replay"
+        );
+        {
+            let log = log.lock().unwrap();
+            assert_eq!(log.connects, 1);
+            assert_eq!(log.events("phx_join"), [old.clone(), old.clone()]);
+            assert_eq!(log.events("access_token"), [new.clone(), new.clone()]);
+            assert!(log.events("phx_leave").is_empty(), "no channel was left");
+        }
+
+        cancel.cancel();
+        let _ = run.await;
+        server.abort();
+    }
+
+    /// The fallback: a refreshed token the server refuses in place ends each channel,
+    /// and the client re-joins with the current token. The interruption is announced
+    /// (`lost` then `subscribed`), so the window it opened is replayed.
+    #[tokio::test]
+    async fn a_refresh_the_server_refuses_rejoins_and_opens_a_gap() {
+        let (url, log, server) = fake_phoenix(2, true).await;
+        let (old, new) = (fresh_jwt("u1", 0), fresh_jwt("u1", 1));
+        let (token_tx, token_rx) = watch::channel(old.clone());
+        let client = client_for(&url, tables()).with_token_source(token_rx);
+        let cancel = CancellationToken::new();
+        let (tx, mut rx) = mpsc::channel(16);
+        let run = {
+            let cancel = cancel.clone();
+            tokio::spawn(async move { client.run(cancel, tx).await })
+        };
+        assert_eq!(
+            labels(&drain(&mut rx, 2).await),
+            ["subscribed", "change:r1"]
+        );
+
+        token_tx.send(new.clone()).expect("publish the refresh");
+        assert_eq!(
+            labels(&drain(&mut rx, 3).await),
+            ["lost", "subscribed", "change:r2"],
+            "the refused refresh is a gap, replayed once the channels are back"
+        );
+        {
+            let log = log.lock().unwrap();
+            assert_eq!(log.connects, 1, "re-joined on the same socket");
+            assert_eq!(
+                log.events("phx_join"),
+                [old.clone(), old.clone(), new.clone(), new.clone()],
+                "the re-joins carry the current token"
+            );
+        }
+
+        cancel.cancel();
+        let _ = run.await;
+        server.abort();
+    }
+
+    /// REGRESSION (five closes, then a reconnect): after a leave the server closes the
+    /// instance that was left, and that close arrives while the re-join is in flight.
+    /// Read as the end of the new instance it re-joined the channel, whose join closed
+    /// the instance before it, five times over, until the client reconnected (a second
+    /// gap). The close names the instance it ends, so the re-join stands.
+    #[tokio::test]
+    async fn an_identity_change_rejoins_once_without_a_reconnect() {
+        let (url, log, server) = fake_phoenix(2, false).await;
+        let (old, new) = (fresh_jwt("u1", 0), fresh_jwt("u2", 0));
+        let (token_tx, token_rx) = watch::channel(old.clone());
+        let client = client_for(&url, tables()).with_token_source(token_rx);
+        let cancel = CancellationToken::new();
+        let (tx, mut rx) = mpsc::channel(16);
+        let run = {
+            let cancel = cancel.clone();
+            tokio::spawn(async move { client.run(cancel, tx).await })
+        };
+        assert_eq!(
+            labels(&drain(&mut rx, 2).await),
+            ["subscribed", "change:r1"]
+        );
+
+        token_tx
+            .send(new.clone())
+            .expect("publish the other identity");
+        assert_eq!(
+            labels(&drain(&mut rx, 3).await),
+            ["lost", "subscribed", "change:r2"],
+            "one leave and re-join"
+        );
+        assert_eq!(
+            stays_quiet(&mut rx, Duration::from_secs(3)).await,
+            Vec::<String>::new(),
+            "the closes of the left instances end nothing"
+        );
+        {
+            let log = log.lock().unwrap();
+            assert_eq!(log.connects, 1, "no reconnect");
+            assert_eq!(
+                log.events("phx_join"),
+                [old.clone(), old.clone(), new.clone(), new.clone()],
+                "each channel joined once per identity"
+            );
+            assert!(log.events("access_token").is_empty());
+        }
+
+        cancel.cancel();
+        let _ = run.await;
         server.abort();
     }
 
