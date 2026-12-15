@@ -1100,6 +1100,93 @@ impl SyncStateManager {
         edges
     }
 
+    /// The nodes this device recorded `node_id` as hanging on: the targets of its
+    /// `comment_on` / `reply_to` links (the nodes a comment is on, the comment a reply
+    /// answers). The records outlive the local delete of the comment (deleting a node
+    /// removes its edges with no edge event), so they still answer once it is gone.
+    pub fn recorded_thread_parents_of(&self, node_id: &str) -> Vec<String> {
+        let Ok(mut stmt) = self.conn.prepare_cached(
+            "SELECT out_node FROM typed_edges WHERE in_node = ?1 AND rel_type IN (?2, ?3) \
+             ORDER BY out_node",
+        ) else {
+            return Vec::new();
+        };
+        let Ok(rows) = stmt.query_map(
+            params![
+                node_id,
+                nodespace_core::models::COMMENT_ON,
+                nodespace_core::models::REPLY_TO
+            ],
+            |r| r.get::<_, String>(0),
+        ) else {
+            return Vec::new();
+        };
+        rows.filter_map(Result::ok).collect()
+    }
+
+    /// Every parent this device recorded for `node_id`: the parent of its recorded
+    /// `has_child` edge and its [`Self::recorded_thread_parents_of`].
+    pub fn recorded_parents_of(&self, node_id: &str) -> Vec<String> {
+        let mut parents: Vec<String> = self
+            .edges_by_node
+            .get(node_id)
+            .into_iter()
+            .flatten()
+            .filter_map(|id| {
+                let (parent, child) = self.edge_endpoints.get(id)?;
+                (child == node_id
+                    && *id == crate::push::supabase::edge_id(parent, child, "has_child"))
+                .then(|| parent.clone())
+            })
+            .collect();
+        parents.sort();
+        parents.extend(self.recorded_thread_parents_of(node_id));
+        parents
+    }
+
+    /// `ids` with every id after each of its recorded parents ([`Self::recorded_parents_of`])
+    /// that is also in `ids`, and otherwise in the order given. A delete sent in this order
+    /// reaches the workspace parent first: the workspace takes a comment's delete from
+    /// someone who may not edit it only once its note is deleted, and a reply's once its
+    /// comment is. A cycle in the records is broken where it is met.
+    pub fn parent_first(&self, ids: &[String]) -> Vec<String> {
+        let wanted: HashSet<&str> = ids.iter().map(String::as_str).collect();
+        let mut placed: HashSet<String> = HashSet::with_capacity(ids.len());
+        let mut ordered: Vec<String> = Vec::with_capacity(ids.len());
+        for start in ids {
+            if placed.contains(start) {
+                continue;
+            }
+            // Depth-first, without recursion: a node is placed once every parent of it in
+            // `ids` is. `entered` marks a node on the current path, so a cycle ends there.
+            let mut entered: HashSet<String> = HashSet::new();
+            let mut stack: Vec<(String, bool)> = vec![(start.clone(), false)];
+            while let Some((id, parents_done)) = stack.pop() {
+                if placed.contains(&id) {
+                    continue;
+                }
+                if parents_done {
+                    placed.insert(id.clone());
+                    ordered.push(id);
+                    continue;
+                }
+                if !entered.insert(id.clone()) {
+                    continue;
+                }
+                stack.push((id.clone(), true));
+                for parent in self.recorded_parents_of(&id).into_iter().rev() {
+                    if wanted.contains(parent.as_str())
+                        && !placed.contains(&parent)
+                        && !entered.contains(&parent)
+                    {
+                        stack.push((parent, false));
+                    }
+                }
+            }
+        }
+        ordered
+    }
+
     /// Add the recorded edge `edge_id` to the by-node index (both ends).
     fn index_edge(&mut self, edge_id: &str) {
         if let Some((a, b)) = self.edge_endpoints.get(edge_id) {
@@ -2725,6 +2812,14 @@ impl SyncStateManager {
         self.state.pending_deletes.retain(|id| id != node_id);
     }
 
+    /// Queue `node_id`'s delete last in the outbox, moving it there when it is already
+    /// queued: a delete that waits for its parent's goes behind it. Caller persists via
+    /// `save`.
+    pub fn queue_pending_delete_last(&mut self, node_id: &str) {
+        self.clear_pending_delete(node_id);
+        self.state.pending_deletes.push(node_id.to_owned());
+    }
+
     /// Node ids still owed a cloud delete, oldest first.
     pub fn pending_deletes(&self) -> &[String] {
         &self.state.pending_deletes
@@ -3985,8 +4080,34 @@ fn node_table_path(file_path: &Path) -> PathBuf {
     file_path.with_extension("db")
 }
 
+/// In tests, open one libsql database before the first sync state. libsql (core's store)
+/// sets SQLite's threading mode, which it can only do before SQLite is first used, and it
+/// fails every later store in the process when this table was opened first: a test run
+/// filtered to tests that open sync state before a store would otherwise break.
+#[cfg(test)]
+fn libsql_first() {
+    static OPENED: std::sync::Once = std::sync::Once::new();
+    OPENED.call_once(|| {
+        std::thread::spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .expect("a runtime to open libsql")
+                .block_on(async {
+                    libsql::Builder::new_local(":memory:")
+                        .build()
+                        .await
+                        .expect("open an in-memory libsql database");
+                });
+        })
+        .join()
+        .expect("open libsql first");
+    });
+}
+
 /// Open (creating if absent) the per-node sync-state table.
 fn open_node_table(db_path: &Path) -> Result<Connection, anyhow::Error> {
+    #[cfg(test)]
+    libsql_first();
     let conn = Connection::open(db_path)
         .with_context(|| format!("failed to open node-state DB at {db_path:?}"))?;
     // WAL keeps per-node writes cheap (append, no full-file rewrite) and crash-safe
@@ -4031,6 +4152,7 @@ fn open_node_table(db_path: &Path) -> Result<Connection, anyhow::Error> {
             properties TEXT NOT NULL DEFAULT '{}',
             seq       INTEGER NOT NULL DEFAULT 0
         );
+        CREATE INDEX IF NOT EXISTS typed_edges_by_in_node ON typed_edges (in_node);
         CREATE TABLE IF NOT EXISTS synced_ids (
             node_id TEXT PRIMARY KEY
         );

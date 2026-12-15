@@ -3706,6 +3706,7 @@ dependencies = [
  "chrono",
  "futures",
  "libc",
+ "libsql",
  "libsql-rusqlite",
  "moka",
  "nodespace-core",

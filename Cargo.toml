@@ -83,6 +83,8 @@ tokio-tungstenite = { version = "0.24", features = ["rustls-tls-native-roots"] }
 
 [dev-dependencies]
 tokio-test = "0.4"
+# Opens one local database before any sync state in a test process (see `state::libsql_first`).
+libsql = { version = "0.6", default-features = false, features = ["core"] }
 # reqwest(aws-lc-rs) + tokio-tungstenite(ring) both pull rustls 0.23, so its
 # process-level CryptoProvider is ambiguous and panics unless one is installed
 # explicitly. The example installs the ring provider at startup; the real daemon
