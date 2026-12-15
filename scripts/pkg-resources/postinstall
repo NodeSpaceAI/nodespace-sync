@@ -10,6 +10,9 @@
 #                                    (relative symlinks into the bundle)
 #   Library/LaunchAgents/app.nodespace.daemon.plist
 #   Library/Application Support/NodeSpace/uninstall-sync.sh
+#   Library/Application Support/NodeSpace/install-scripts.sha256
+#                                    (the SHA-256 of this script and preinstall: the app's updater
+#                                     installs a release whose scripts differ with the installer)
 #
 # Steps:
 #   Q1  check /Applications/NodeSpace.app declares NodeSpaceProduct = sync; report and stop
@@ -89,9 +92,38 @@ elif [[ ! -f "${APP}/Contents/MacOS/nodespaced" ]]; then
 fi
 
 # ---------------------------------------------------------------------------
-# The installing user (Installer sets $USER; fall back to the console owner).
+# The installing user. When the app's updater runs this installer behind the administrator
+# prompt, everything runs as root, so it names the person who asked for the update in a file
+# it writes as root just before (and removes after): only a regular, root-owned file that
+# nobody else can change, holding a uid other than root's, counts. Otherwise Installer's $USER,
+# and failing that (or when it is root) the console owner. Root is never the installing user.
 # ---------------------------------------------------------------------------
-INSTALLING_USER="${NS_TEST_USER:-${USER:-}}"
+REQUESTER_FILE="${VOL}/Library/Application Support/NodeSpace/update-requester"
+REQUESTER_UID=""
+if [[ -e "${REQUESTER_FILE}" || -L "${REQUESTER_FILE}" ]]; then
+    REQUESTER_META=""
+    [[ -f "${REQUESTER_FILE}" && ! -L "${REQUESTER_FILE}" ]] \
+        && REQUESTER_META="$("${STAT}" -f '%u %Lp' "${REQUESTER_FILE}" 2>/dev/null || true)"
+    REQUESTER_OWNER="${REQUESTER_META%% *}"
+    REQUESTER_MODE="${REQUESTER_META##* }"
+    if [[ "${REQUESTER_OWNER}" == "${ROOT_UID}" && "${REQUESTER_MODE}" =~ ^[0-7]+$ ]] \
+        && (( (8#${REQUESTER_MODE} & 8#022) == 0 )); then
+        REQUESTER_LINE="$(head -n 1 "${REQUESTER_FILE}" 2>/dev/null || true)"
+        if [[ "${REQUESTER_LINE}" =~ ^[0-9]+$ && "${REQUESTER_LINE}" != "0" ]]; then
+            REQUESTER_UID="${REQUESTER_LINE}"
+        fi
+    fi
+    if [[ -z "${REQUESTER_UID}" ]]; then
+        echo "NodeSpace Sync: ignored ${REQUESTER_FILE}: it is not a root-owned file naming a person." >&2
+    fi
+fi
+INSTALLING_USER=""
+if [[ -n "${REQUESTER_UID}" ]]; then
+    INSTALLING_USER="$("${ID}" -un "${REQUESTER_UID}" 2>/dev/null || true)"
+fi
+if [[ -z "${INSTALLING_USER}" || "${INSTALLING_USER}" == "root" ]]; then
+    INSTALLING_USER="${NS_TEST_USER:-${USER:-}}"
+fi
 if [[ -z "${INSTALLING_USER}" || "${INSTALLING_USER}" == "root" ]]; then
     INSTALLING_USER="$("${STAT}" -f %Su /dev/console 2>/dev/null || true)"
 fi

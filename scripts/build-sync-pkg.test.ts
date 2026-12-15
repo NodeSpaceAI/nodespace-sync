@@ -81,6 +81,14 @@ describe.skipIf(!can)('--dry-run', () => {
     expect(plutil(join(p, 'Applications/NodeSpace.app/Contents/Info.plist'), 'NodeSpaceProduct')).toBe('sync');
   });
 
+  test('the payload stamps the SHA-256 of the install scripts it carries, as shasum writes it', () => {
+    const stamp = read(join(component, 'Payload/Library/Application Support/NodeSpace/install-scripts.sha256'));
+    const scripts = join(component, 'Scripts');
+    const want = Bun.spawnSync(['/usr/bin/shasum', '-a', '256', 'postinstall', 'preinstall'], { cwd: scripts }).stdout.toString();
+    expect(want).toMatch(/^[0-9a-f]{64}  postinstall\n[0-9a-f]{64}  preinstall\n$/);
+    expect(stamp).toBe(want);
+  });
+
   test('the package installs the launcher and the uninstaller root-owned and writable by root only', () => {
     // What Installer writes: the owners and modes recorded in the package's bill of materials.
     const bom = Bun.spawnSync(['/usr/bin/lsbom', '-p', 'fMUG', join(component, 'Bom')]).stdout.toString();

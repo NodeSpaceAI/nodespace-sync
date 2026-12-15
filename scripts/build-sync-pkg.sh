@@ -178,6 +178,14 @@ for s in preinstall postinstall; do
     bash -n "$STAGED_SCRIPTS/$s" || fail "the $s script does not parse"
 done
 
+# The app's updater swaps the bundle only when the release's install scripts are the ones this
+# Mac's release ran (it runs none of them); it compares this stamp, which the payload installs
+# outside the bundle, with the scripts of the package it downloaded.
+step "Stamping the install scripts"
+(cd "$STAGED_SCRIPTS" && LC_ALL=C /usr/bin/shasum -a 256 $(LC_ALL=C ls)) \
+    > "$UNINSTALLER_DIR/install-scripts.sha256" || fail "could not stamp the install scripts"
+chmod 644 "$UNINSTALLER_DIR/install-scripts.sha256"
+
 # ── Sign EVERY executable, wherever it lands, and assert none is left unsigned ─────────────
 if [ "$DRY_RUN" = 1 ]; then
     step "Dry run: these executables would be signed (deepest first), then the app bundle"

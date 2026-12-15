@@ -18,6 +18,7 @@ interface Opts {
   daemon?: 'launcher' | 'symlink' | 'missing'; // what /usr/local/bin/nodespaced is
   noUser?: boolean;            // no console user to register for (a headless install)
   rootUid?: string;            // the owner that counts as root (default: the test's own uid, which owns every fixture file)
+  requester?: { text: string; mode?: number; link?: boolean }; // the update-requester file the updater's privileged step writes
 }
 
 const LAUNCHER = join(RES, 'nodespaced-launcher');
@@ -50,6 +51,16 @@ function setup(o: Opts = {}) {
     );
   }
   plainFile(join(home, '.nodespace/database/nodespace.db'), 'data');
+  if (o.requester) {
+    const file = join(volume, 'Library/Application Support/NodeSpace/update-requester');
+    if (o.requester.link) {
+      plainFile(join(volume, 'elsewhere'), o.requester.text);
+      mkdirSync(join(volume, 'Library/Application Support/NodeSpace'), { recursive: true });
+      symlinkSync(join(volume, 'elsewhere'), file);
+    } else {
+      plainFile(file, o.requester.text, o.requester.mode ?? 0o644);
+    }
+  }
   const log = join(volume, 'calls.log');
   const chowns = join(volume, 'chown.log');
   plainFile(chowns, '');
@@ -64,7 +75,8 @@ case "$1" in
   print) ${o.loadedAfterFailure ? 'exit 0' : 'exit 113'};;
   *) exit 0;;
 esac`,
-    id: o.noUser ? 'echo 0' : 'echo 501',
+    // `id -un <uid>` names requester-<uid>, whose `id -u` is that uid; everyone else is 501.
+    id: o.noUser ? 'echo 0' : `case "$1 $2" in "-un "*) echo "requester-$2";; "-u requester-"*) echo "\${2#requester-}";; *) echo 501;; esac`,
     stat: `case "$*" in *%u*) exec /usr/bin/stat "$@";; *) ${o.noUser ? 'echo root' : 'echo someuser'};; esac`,
     // A test may write <volume>/race.sh: what an attacker does between find's listing and the chown.
     chown: `[ -f "${volume}/race.sh" ] && . "${volume}/race.sh"
@@ -82,6 +94,40 @@ for a in "$@"; do echo "chown $a" >> "${chowns}"; done`,
 }
 
 describe.skipIf(!onMac)('postinstall', () => {
+  test('the password route: the bundle and the service go to the person the root-owned requester file names', () => {
+    const t = setup({ requester: { text: '777\n' } });
+    const r = t.run();
+    expect(r.status).toBe(0);
+    expect(r.err).not.toContain('update-requester');
+    expect(t.calls()).toContain('launchctl bootstrap gui/777 /Library/LaunchAgents/app.nodespace.daemon.plist');
+    expect(t.chowned()[1]).toMatch(/^777:/);
+  });
+
+  test('a requester file anyone else could have written, a link, or one naming root or no uid is ignored', () => {
+    for (const requester of [
+      { text: '777\n', mode: 0o664 },
+      { text: '777\n', mode: 0o646 },
+      { text: '777\n', link: true },
+      { text: '0\n' },
+      { text: 'root\n' },
+      { text: '777; rm -rf /\n' },
+    ]) {
+      const t = setup({ requester });
+      const r = t.run();
+      expect(r.status).toBe(0);
+      expect(r.err).toContain('ignored');
+      expect(t.calls()).toContain('launchctl bootstrap gui/501 /Library/LaunchAgents/app.nodespace.daemon.plist');
+      expect(t.calls().join('\n')).not.toContain('777');
+    }
+  });
+
+  test('a requester file owned by someone other than root is ignored', () => {
+    const t = setup({ requester: { text: '777\n' }, rootUid: '0' });
+    const r = t.run();
+    expect(r.err).toContain('ignored');
+    expect(t.calls().join('\n')).not.toContain('777');
+  });
+
   test('Q1: refuses (exit 1) before any registration when the app does not declare sync', () => {
     for (const product of [null, 'community', 'pro']) {
       const t = setup({ product });
