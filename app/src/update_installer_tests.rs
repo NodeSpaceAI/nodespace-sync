@@ -293,3 +293,151 @@ fn only_a_build_with_a_valid_team_installs_updates() {
     // The test binary is not in an app bundle either.
     assert!(SyncUpdateInstaller::for_this_app(Some(TEAM)).is_none());
 }
+
+/// The app's start-up recovery with the system's steps played: the daemon answers or not, and a
+/// bundle's version is the text of its `Contents/version`.
+mod start_up_recovery {
+    use super::*;
+    use nodespace_sync_update::apply::{
+        daemon_in, exchange, journal_path, InstallLock, Journal, System,
+    };
+    use std::cell::{Cell, RefCell};
+
+    #[derive(Default)]
+    struct Played {
+        unhealthy: Cell<bool>,
+        calls: RefCell<Vec<&'static str>>,
+    }
+
+    impl nodespace_sync_update::apply::System for Played {
+        fn wait_for_exit(&self, _: u32, _: Duration) -> bool {
+            true
+        }
+        fn stop_daemon(&self) -> Result<(), String> {
+            self.calls.borrow_mut().push("stop");
+            Ok(())
+        }
+        fn start_daemon(&self) -> Result<(), String> {
+            self.calls.borrow_mut().push("start");
+            Ok(())
+        }
+        fn restart_daemon(&self) -> Result<(), String> {
+            self.calls.borrow_mut().push("restart");
+            Ok(())
+        }
+        fn daemon_healthy(&self, _: &Path, _: Duration) -> bool {
+            self.calls.borrow_mut().push("health");
+            !self.unhealthy.get()
+        }
+        fn launch_app(&self, _: &Path) -> Result<(), String> {
+            self.calls.borrow_mut().push("launch");
+            Ok(())
+        }
+        fn run_installer(&self, _: &Path, _: &str, _: &str) -> Result<(), String> {
+            Err("not here".into())
+        }
+        fn check_bundle(&self, _: &Path, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn bundle_version(&self, app: &Path) -> Option<String> {
+            std::fs::read_to_string(app.join("Contents/version")).ok()
+        }
+    }
+
+    struct Mac {
+        _dir: tempfile::TempDir,
+        app: PathBuf,
+        updates: PathBuf,
+        stage: PathBuf,
+    }
+
+    fn bundle(app: &Path, version: &str) {
+        std::fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
+        std::fs::write(daemon_in(app), format!("daemon {version}")).unwrap();
+        std::fs::write(app.join("Contents/version"), version).unwrap();
+    }
+
+    /// 0.1.20 installed, 0.1.21 unpacked with a journal; `swapped` exchanges them as a helper
+    /// killed right after the exchange leaves them.
+    fn mac(swapped: bool) -> Mac {
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("Applications/NodeSpace.app");
+        bundle(&app, "0.1.20");
+        let updates = dir.path().join("updates");
+        let stage = updates.join("0.1.21");
+        let new_app = stage.join("expanded/c.pkg/Payload/Applications/NodeSpace.app");
+        bundle(&new_app, "0.1.21");
+        let journal = Journal {
+            app: app.clone(),
+            new_app: new_app.clone(),
+            version: "0.1.21".into(),
+            daemon_stopped: false,
+        };
+        std::fs::write(journal_path(&stage), serde_json::to_vec(&journal).unwrap()).unwrap();
+        if swapped {
+            exchange(&app.join("Contents"), &new_app.join("Contents")).unwrap();
+        }
+        Mac {
+            _dir: dir,
+            app,
+            updates,
+            stage,
+        }
+    }
+
+    #[test]
+    fn a_finished_swap_whose_new_daemon_answers_runs_on_without_reopening() {
+        let m = mac(true);
+        let sys = Played::default();
+        // This process is the new version, started from the swapped bundle.
+        assert!(!recover_and_check(&m.updates, &sys, &m.app, "0.1.21"));
+        assert_eq!(*sys.calls.borrow(), vec!["start", "health"]);
+        assert_eq!(sys.bundle_version(&m.app).as_deref(), Some("0.1.21"));
+        assert!(!journal_path(&m.stage).exists());
+    }
+
+    #[test]
+    fn a_swap_whose_new_daemon_does_not_answer_is_put_back_and_the_app_reopens() {
+        let m = mac(true);
+        let sys = Played::default();
+        sys.unhealthy.set(true);
+        assert!(recover_and_check(&m.updates, &sys, &m.app, "0.1.21"));
+        assert_eq!(sys.bundle_version(&m.app).as_deref(), Some("0.1.20"));
+        assert_eq!(
+            std::fs::read_to_string(daemon_in(&m.app)).unwrap(),
+            "daemon 0.1.20"
+        );
+        assert!(!journal_path(&m.stage).exists());
+    }
+
+    #[test]
+    fn a_swap_that_never_happened_restarts_the_daemon_and_runs_on() {
+        let m = mac(false);
+        let sys = Played::default();
+        assert!(!recover_and_check(&m.updates, &sys, &m.app, "0.1.20"));
+        assert_eq!(*sys.calls.borrow(), vec!["restart"]);
+        assert_eq!(sys.bundle_version(&m.app).as_deref(), Some("0.1.20"));
+        assert!(!journal_path(&m.stage).exists());
+    }
+
+    #[test]
+    fn nothing_to_recover_or_a_live_helpers_swap_changes_nothing() {
+        let m = mac(true);
+        let sys = Played::default();
+        let held = InstallLock::try_take(&m.stage).unwrap().unwrap();
+        // Even run as the old version: nothing was recovered, so nothing reopens.
+        assert!(!recover_and_check(&m.updates, &sys, &m.app, "0.1.20"));
+        assert!(sys.calls.borrow().is_empty());
+        assert!(journal_path(&m.stage).exists());
+        drop(held);
+        std::fs::remove_file(journal_path(&m.stage)).unwrap();
+        assert!(!recover_and_check(&m.updates, &sys, &m.app, "0.1.20"));
+        assert!(!recover_and_check(
+            &m.updates.join("missing"),
+            &sys,
+            &m.app,
+            "0.1.20"
+        ));
+        assert!(sys.calls.borrow().is_empty());
+    }
+}

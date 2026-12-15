@@ -304,35 +304,42 @@ pub fn recover_interrupted_update(team: &str) -> bool {
         install_step: Path::new("/").join(INSTALL_STEP),
         trusted_uid: 0,
     };
+    let Some(app) = running_app() else {
+        return false;
+    };
+    recover_and_check(&updates, &system, &app, env!("CARGO_PKG_VERSION"))
+}
+
+/// Recover every swap under `updates` that no live helper holds, then tell whether `app`, the
+/// bundle this process runs from as `running`, is no longer that version: the recovery put the
+/// previous version back under it. A recovery that finished the swap to `running`, or one that
+/// only dropped a swap that never happened, leaves it as it is.
+fn recover_and_check(
+    updates: &Path,
+    system: &dyn nodespace_sync_update::apply::System,
+    app: &Path,
+    running: &str,
+) -> bool {
     let outcomes = nodespace_sync_update::apply::recover(
-        &updates,
+        updates,
         nodespace_sync_update::helper_args::HEALTH_LIMIT,
-        &system,
+        system,
     );
     for outcome in &outcomes {
         tracing::warn!(?outcome, "finished an update a helper had left half done");
     }
-    !outcomes.is_empty() && bundle_changed_under_us(&system)
+    !outcomes.is_empty() && system.bundle_version(app).as_deref() != Some(running)
 }
 
-/// Whether the installed bundle is no longer the version this process is.
-fn bundle_changed_under_us(system: &nodespace_sync_update::system::MacSystem) -> bool {
-    use nodespace_sync_update::apply::System;
-    let Some(app) = std::env::current_exe()
-        .ok()
-        .and_then(|exe| Some(exe.parent()?.parent()?.parent()?.to_path_buf()))
-    else {
-        return false;
-    };
-    system.bundle_version(&app).as_deref() != Some(env!("CARGO_PKG_VERSION"))
+/// The bundle this process runs from (`<app>/Contents/MacOS/<exe>`).
+fn running_app() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    Some(exe.parent()?.parent()?.parent()?.to_path_buf())
 }
 
 /// Open the installed app again (after the recovery replaced it under this process).
 pub fn reopen_app() {
-    let Some(app) = std::env::current_exe()
-        .ok()
-        .and_then(|exe| Some(exe.parent()?.parent()?.parent()?.to_path_buf()))
-    else {
+    let Some(app) = running_app() else {
         return;
     };
     let _ = Command::new("/usr/bin/open")

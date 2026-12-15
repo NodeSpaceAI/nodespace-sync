@@ -466,12 +466,18 @@ pub fn recover(updates_dir: &Path, health_limit: Duration, sys: &dyn System) -> 
     outcomes
 }
 
-/// At the daemon's start: settle each swap journal no live helper holds. The daemon got this far
-/// from the bundle that is installed, so a swap that happened is finished (its daemon runs) and
-/// one that did not happen is dropped (the old daemon runs); the journal goes either way. A
-/// daemon that cannot start never gets here, and the app's next start ([`recover`]) puts the
-/// previous version back. Returns the versions settled.
-pub fn settle_at_daemon_start(updates_dir: &Path) -> Vec<String> {
+/// At the daemon's start: drop each swap journal whose swap did not happen, when no live helper
+/// holds it. The installed bundle is then still the previous version, which is the daemon that is
+/// starting, so there is nothing to finish or undo. A journal whose swap happened (the installed
+/// bundle is the journal's version), one that cannot be read, and one whose installed version
+/// cannot be read are left to the app's next start: [`recover`] checks the new daemon's health
+/// and puts the previous version back when it does not answer, which this daemon, having only
+/// reached its start, cannot vouch for. `bundle_version` reads an installed bundle's version.
+/// Returns the versions dropped.
+pub fn settle_at_daemon_start(
+    updates_dir: &Path,
+    bundle_version: &dyn Fn(&Path) -> Option<String>,
+) -> Vec<String> {
     let Ok(entries) = std::fs::read_dir(updates_dir) else {
         return Vec::new();
     };
@@ -485,13 +491,18 @@ pub fn settle_at_daemon_start(updates_dir: &Path) -> Vec<String> {
         let Ok(Some(_lock)) = InstallLock::try_take(&stage) else {
             continue;
         };
-        let version = std::fs::read(&path)
+        let Some(journal) = std::fs::read(&path)
             .ok()
             .and_then(|b| serde_json::from_slice::<Journal>(&b).ok())
-            .map(|j| j.version)
-            .unwrap_or_default();
+        else {
+            continue;
+        };
+        match bundle_version(&journal.app) {
+            Some(installed) if installed != journal.version => {}
+            _ => continue,
+        }
         if std::fs::remove_file(&path).is_ok() {
-            settled.push(version);
+            settled.push(journal.version);
         }
     }
     settled
@@ -1141,18 +1152,67 @@ mod tests {
     }
 
     #[test]
-    fn the_daemons_start_settles_a_journal_no_helper_holds() {
+    fn the_daemons_start_drops_a_journal_whose_swap_did_not_happen_and_no_helper_holds() {
         let s = setup(Route::Swap, After::Quit);
         let updates = s.plan.stage.parent().unwrap();
+        let sys = fake(&s);
+        let version = |app: &Path| sys.bundle_version(app);
         write_journal(&s.plan.stage, &journal_of(&s, false)).unwrap();
         let held = InstallLock::try_take(&s.plan.stage).unwrap().unwrap();
-        assert!(settle_at_daemon_start(updates).is_empty());
+        assert!(settle_at_daemon_start(updates, &version).is_empty());
         assert!(journal_path(&s.plan.stage).exists());
         drop(held);
-        assert_eq!(settle_at_daemon_start(updates), vec!["0.1.21".to_string()]);
+        assert_eq!(
+            settle_at_daemon_start(updates, &version),
+            vec!["0.1.21".to_string()]
+        );
         assert!(!journal_path(&s.plan.stage).exists());
-        assert!(settle_at_daemon_start(updates).is_empty());
-        assert!(settle_at_daemon_start(&updates.join("missing")).is_empty());
+        assert!(settle_at_daemon_start(updates, &version).is_empty());
+        assert!(settle_at_daemon_start(&updates.join("missing"), &version).is_empty());
+        // An installed version it cannot read, or a journal it cannot read: left to the app.
+        write_journal(&s.plan.stage, &journal_of(&s, false)).unwrap();
+        assert!(settle_at_daemon_start(updates, &|_: &Path| None).is_empty());
+        assert!(journal_path(&s.plan.stage).exists());
+        std::fs::write(journal_path(&s.plan.stage), "not json").unwrap();
+        assert!(settle_at_daemon_start(updates, &version).is_empty());
+        assert!(journal_path(&s.plan.stage).exists());
+    }
+
+    /// A helper killed right after the exchange: the new daemon's start leaves the journal, and
+    /// the app's next start checks the new daemon and keeps it or puts the previous version back.
+    #[test]
+    fn a_swap_that_happened_is_left_by_the_daemon_for_the_apps_health_checked_recovery() {
+        for healthy in [true, false] {
+            let s = setup(Route::Swap, After::Quit);
+            let updates = s.plan.stage.parent().unwrap();
+            write_journal(&s.plan.stage, &journal_of(&s, false)).unwrap();
+            exchange(
+                &s.plan.app.join("Contents"),
+                &s.plan.new_app.join("Contents"),
+            )
+            .unwrap();
+            let sys = fake(&s);
+            assert!(
+                settle_at_daemon_start(updates, &|app: &Path| sys.bundle_version(app)).is_empty()
+            );
+            assert!(journal_path(&s.plan.stage).exists(), "left for the app");
+            assert!(sys.calls.borrow().is_empty());
+            if !healthy {
+                *sys.unhealthy.borrow_mut() = 1;
+            }
+            let out = recover(updates, Duration::from_secs(1), &sys);
+            if healthy {
+                assert_eq!(out, vec![installed(Route::Swap)]);
+                assert_eq!(daemon_of(&s.plan.app), "new daemon");
+            } else {
+                assert!(
+                    matches!(out.as_slice(), [Outcome::RolledBack { .. }]),
+                    "{out:?}"
+                );
+                assert_eq!(daemon_of(&s.plan.app), "old daemon");
+            }
+            assert!(!journal_path(&s.plan.stage).exists());
+        }
     }
 
     #[test]
