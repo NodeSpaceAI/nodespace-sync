@@ -44,6 +44,7 @@ mod seed_adoption;
 mod signin_cancel;
 mod status;
 mod subtree_gate;
+mod update_gate;
 
 pub use chat_sync::{ChatPolicyHub, ChatSyncError, ChatSyncSnapshot};
 pub use first_sync::{FirstSyncGate, Launch};
@@ -52,6 +53,7 @@ pub use orchestrator::AutoSignin;
 pub use orchestrator::{seed_resumed_session, spawn_orchestrator};
 pub use reattach::ServiceSource;
 pub use subtree_gate::SyncSubtreeAccessGate;
+pub use update_gate::UpdateGate;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -457,6 +459,9 @@ pub struct CloudSyncSvc {
     /// A sign-in that finished its browser step and waits for the person to choose
     /// which local database the bind uses (`ConfirmBind`).
     bind_choice: bind_choice::BindChoiceGate,
+    /// Tracks every cloud-sync session task, and once `PrepareForUpdate` holds it, cancels
+    /// each session as it begins (see [`UpdateGate`]).
+    update_gate: UpdateGate,
 }
 
 /// The database whose cloud-sync session is live (ADR-053 single-active sync).
@@ -481,6 +486,7 @@ pub struct SessionRegistrar {
     cancel: CancellationToken,
     active: Arc<Mutex<Option<ActiveSession>>>,
     tenant_ledger: Arc<Mutex<PersistedTenantLedger>>,
+    update_gate: UpdateGate,
 }
 
 impl SessionRegistrar {
@@ -533,6 +539,11 @@ impl SessionRegistrar {
         }
         let mut slot = self.cancel_current().await;
         let child = self.cancel.child_token();
+        // The daemon is being stopped for an update: the session ends as it begins, so
+        // nothing is pushed again in this process.
+        if self.update_gate.is_held() {
+            child.cancel();
+        }
         *slot = Some(ActiveSession {
             db_id,
             schema,
@@ -576,6 +587,7 @@ impl SessionRegistrar {
             cancel,
             active: Arc::new(Mutex::new(None)),
             tenant_ledger: Arc::new(Mutex::new(PersistedTenantLedger::load(ledger_path))),
+            update_gate: UpdateGate::default(),
         }
     }
 }
@@ -788,6 +800,7 @@ impl CloudSyncSvc {
             first_sync,
             signin: signin_cancel::SigninSlot::default(),
             bind_choice: bind_choice::BindChoiceGate::default(),
+            update_gate: UpdateGate::default(),
         }
     }
 
@@ -828,6 +841,7 @@ impl CloudSyncSvc {
             cancel: self.cancel.clone(),
             active: self.active.clone(),
             tenant_ledger: self.tenant_ledger.clone(),
+            update_gate: self.update_gate.clone(),
         }
     }
 
@@ -891,6 +905,7 @@ impl CloudSyncSvc {
             state_root: self.state_root.clone(),
             transition_lock: self.transition_lock.clone(),
             service_source: None,
+            update_gate: self.update_gate.clone(),
         }
     }
 }
@@ -953,6 +968,8 @@ pub struct OrchestratorHandles {
     /// follows the database when the daemon closes it when idle and reopens it. `None`
     /// runs the session on the service it started with.
     pub service_source: Option<ServiceSource>,
+    /// Every task of the session is spawned on it, so `PrepareForUpdate` can wait for them.
+    pub update_gate: UpdateGate,
 }
 
 /// Record on `sync_state` that the cloud refused a request because the access token
@@ -1511,6 +1528,20 @@ impl SyncStates {
             load_sync_state_for_db(&self.state_root, &self.user_id, db_id, db_file).await?;
         others.insert(db_id.to_string(), loaded.clone());
         Ok(loaded)
+    }
+
+    /// Write every loaded state to its file; true when every write succeeded.
+    pub async fn save_all(&self) -> bool {
+        let mut live = vec![self.boot.clone()];
+        live.extend(self.others.lock().await.values().cloned());
+        let mut saved = true;
+        for state in live {
+            if let Err(e) = state.lock().await.save() {
+                warn!(error = %e, "could not save a sync state");
+                saved = false;
+            }
+        }
+        saved
     }
 
     /// Whether `db_id`'s state is loaded.

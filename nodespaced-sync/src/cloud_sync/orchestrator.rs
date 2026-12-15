@@ -206,7 +206,8 @@ pub fn spawn_orchestrator(
         spawn_session(handles, node_service, config, status_tx, cancel);
         return;
     };
-    tokio::spawn(super::reattach::supervise(
+    let gate = handles.update_gate.clone();
+    gate.spawn(super::reattach::supervise(
         source,
         node_service,
         cancel,
@@ -264,7 +265,8 @@ fn spawn_session(
     // conflict path needs them most.
     let cloud_time = Arc::new(CloudTimeCache::new());
 
-    tokio::spawn(run_orchestrator_loop(OrchestratorContext {
+    let gate = handles.update_gate.clone();
+    gate.spawn(run_orchestrator_loop(OrchestratorContext {
         handles,
         node_service,
         sync_service_local,
@@ -18176,6 +18178,7 @@ mod tests {
             conflict_tx: nodespace_sync::conflict_journal::notice_channel(),
             transition_lock: Arc::new(Mutex::new(())),
             service_source: None,
+            update_gate: Default::default(),
         };
         (handles, dir)
     }

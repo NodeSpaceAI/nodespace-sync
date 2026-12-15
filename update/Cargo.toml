@@ -1,0 +1,26 @@
+[package]
+name = "nodespace-sync-update"
+version = "0.1.0"
+edition = "2021"
+description = "NodeSpace Sync's own update install: download the package the Worker names, check it, and swap the app bundle (or run the installer) with a rollback"
+publish = false
+
+# The helper that installs a checked update after the app has quit: it outlives the app, so it
+# is its own small process.
+[[bin]]
+name = "nodespace-update-helper"
+path = "src/bin/helper.rs"
+
+[dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+tokio = { version = "1", features = ["fs", "io-util", "rt", "time"] }
+sha2 = "0.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tracing = "0.1"
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["fs", "io-util", "time", "macros", "rt-multi-thread", "net"] }

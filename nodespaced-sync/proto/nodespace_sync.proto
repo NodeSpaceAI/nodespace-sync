@@ -208,6 +208,16 @@ service CloudSyncService {
   // nothing.
   rpc GetChatSync (GetChatSyncRequest) returns (ChatSyncInfo);
   rpc SetChatSync (SetChatSyncRequest) returns (ChatSyncInfo);
+
+  // The app is about to install an update, which stops this daemon. Sync stops starting
+  // anything new: the live session ends (its push consumer finishes the change it is
+  // sending, and records the deletes it had not sent yet in the sync state), and no session
+  // starts again in this process. The call waits for the session to end, up to timeout_secs
+  // (0 means 60; at most 300), then saves every loaded sync state. A change made locally and
+  // not sent yet stays in the database and the sync state, and is sent by the next start's
+  // connect sweep. drained is false when the session had not ended within the limit; the
+  // update may go on (what was not sent is sent next start) or stop and restart this daemon.
+  rpc PrepareForUpdate (PrepareForUpdateRequest) returns (PrepareForUpdateResponse);
 }
 
 // --- Messages -----------------------------------------------------
@@ -769,4 +779,15 @@ message PersonEntry {
 }
 message ListPeopleResponse {
   repeated PersonEntry people = 1;
+}
+
+message PrepareForUpdateRequest {
+  uint32 timeout_secs = 1;
+}
+message PrepareForUpdateResponse {
+  // The live session (and every task it started) had ended within the limit.
+  bool drained = 1;
+  // Every loaded sync state was written to its file.
+  bool saved = 2;
+  uint64 waited_ms = 3;
 }

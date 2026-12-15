@@ -50,11 +50,11 @@ use crate::pb::{
     ListRefusedRelationshipsResponse, ListSavedCopiesRequest, ListSavedCopiesResponse,
     ListTenantMembersRequest, ListTenantMembersResponse, ListWorkspacesRequest,
     ListWorkspacesResponse, Member, MembershipAck, OpenCollectionToEveryoneRequest, PersonEntry,
-    RefusedRelationship, RemoveFromWorkspaceRequest, RemoveMemberRequest, RemovePersonRequest,
-    RemovePersonResponse, SavedCopy, SetChatSyncRequest, SetMemberRequest, SetPersonRoleRequest,
-    SignOutRequest, SignOutResponse, SyncStatusEvent, TenantMember, TriggerSyncRequest,
-    TriggerSyncResponse, WatchConflictsRequest, WatchIntentsRequest, WatchSyncStatusRequest,
-    WorkspaceInfo,
+    PrepareForUpdateRequest, PrepareForUpdateResponse, RefusedRelationship,
+    RemoveFromWorkspaceRequest, RemoveMemberRequest, RemovePersonRequest, RemovePersonResponse,
+    SavedCopy, SetChatSyncRequest, SetMemberRequest, SetPersonRoleRequest, SignOutRequest,
+    SignOutResponse, SyncStatusEvent, TenantMember, TriggerSyncRequest, TriggerSyncResponse,
+    WatchConflictsRequest, WatchIntentsRequest, WatchSyncStatusRequest, WorkspaceInfo,
 };
 use chrono::{Duration as ChronoDuration, Utc};
 use nodespace_sync::membership_read_cache::{self, PersonRow, RosterRow};
@@ -850,6 +850,25 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
             "SetChatSync: the Sync AI chats setting was written"
         );
         Ok(Response::new(chat_sync_info(&snapshot)))
+    }
+
+    async fn prepare_for_update(
+        &self,
+        req: Request<PrepareForUpdateRequest>,
+    ) -> Result<Response<PrepareForUpdateResponse>, Status> {
+        let limit = super::update_gate::prepare_limit(req.into_inner().timeout_secs);
+        let started = std::time::Instant::now();
+        let (drained, saved) = self.stop_for_update(limit).await;
+        let waited_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        info!(
+            drained,
+            saved, waited_ms, "PrepareForUpdate: sync stopped for an update"
+        );
+        Ok(Response::new(PrepareForUpdateResponse {
+            drained,
+            saved,
+            waited_ms,
+        }))
     }
 
     async fn add_person(
@@ -3018,6 +3037,7 @@ mod tests {
             "LeaveCollection",
             "ListMembers",
             "OpenCollectionToEveryone",
+            "PrepareForUpdate",
             "GetCollectionAdminState",
             "GetIdentity",
             "ListWorkspaces",
@@ -15310,5 +15330,66 @@ mod tests {
             .unwrap()
             .into_inner();
         assert!(empty.copies.is_empty());
+    }
+
+    /// `PrepareForUpdate` ends the live session, waits while it finishes the change it was
+    /// sending, saves what it recorded, and lets no session start again in this process.
+    #[tokio::test]
+    async fn prepare_for_update_waits_for_the_session_and_saves_what_it_recorded() {
+        let (svc, _dir) = make_test_svc().await;
+        let session = svc
+            .session_registrar()
+            .begin(svc.default_db_id.clone(), "tenant_demo".into())
+            .await;
+        {
+            // A session that, once cancelled, finishes its last change and parks a delete it
+            // had not sent, in memory only: the prepare's save writes it.
+            let (session, state) = (session.clone(), svc.sync_state.clone());
+            svc.update_gate.spawn(async move {
+                session.cancelled().await;
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                state.lock().await.mark_pending_delete("owed-delete");
+            });
+        }
+        let answer = svc
+            .prepare_for_update(Request::new(PrepareForUpdateRequest { timeout_secs: 10 }))
+            .await
+            .expect("prepare answers")
+            .into_inner();
+        assert!(session.is_cancelled(), "the live session was ended");
+        assert!(answer.drained, "the session ended within the limit");
+        assert!(answer.saved);
+        assert!(
+            answer.waited_ms >= 150,
+            "it waited for the change in flight"
+        );
+        let path = svc.sync_state.lock().await.file_path().to_path_buf();
+        let reloaded = SyncStateManager::load(path).expect("the state file reads back");
+        assert!(reloaded
+            .pending_deletes()
+            .contains(&"owed-delete".to_string()));
+        // No session runs in this process any more.
+        let later = svc
+            .session_registrar()
+            .begin(svc.default_db_id.clone(), "tenant_demo".into())
+            .await;
+        assert!(
+            later.is_cancelled(),
+            "a session that begins after it ends at once"
+        );
+    }
+
+    #[tokio::test]
+    async fn prepare_for_update_reports_a_session_that_did_not_end_in_time() {
+        let (svc, _dir) = make_test_svc().await;
+        svc.update_gate.spawn(std::future::pending());
+        let answer = svc
+            .prepare_for_update(Request::new(PrepareForUpdateRequest { timeout_secs: 1 }))
+            .await
+            .expect("prepare answers")
+            .into_inner();
+        assert!(!answer.drained);
+        assert!(answer.saved, "the states are saved either way");
+        assert!(answer.waited_ms >= 1000);
     }
 }

@@ -579,8 +579,21 @@ in short:
   `https://sync.nodespace.ai/`. The running version compared is the Sync release version
   (`app/Cargo.toml`, stamped into `tauri.conf.json`), not `NodeSpaceCoreVersion`. Every failure
   (offline, a non-2xx such as the Worker's 503 `sync_version_unconfigured`, a blank or malformed
-  version) means no banner. There is no auto-update and no other update source in the bundle;
-  `app/src/update_check_tests.rs` and `scripts/update-source.test.ts` hold this.
+  version) means no banner. `app/src/update_check_tests.rs` and `scripts/update-source.test.ts` hold this.
+- **Installing an update.** `update/` (`nodespace-sync-update`) is the only updater (no third-party
+  updater; `app/src/update_check_tests.rs` holds it). It downloads the package the Worker's answer names
+  (`url`, `sha256`; a version-only answer installs nothing) to `~/.nodespace/updates/<version>/`, resuming a
+  partial download, and refuses it unless the SHA-256 matches, `pkgutil --check-signature` names the
+  compiled-in team's Developer ID Installer, `spctl` reads it as notarized, and the app unpacked by
+  `pkgutil --expand-full` (no scripts run) verifies with `codesign` as `com.nodespace.desktop` of that team
+  at the offered version, newer than the running one, on a core no older. The helper
+  `nodespace-update-helper` outlives the app: it swaps the bundle's `Contents` (the installer gives the
+  app to the person who installed it, and the daemon runs from inside it), restarts the daemon, checks
+  it answers, relaunches the app and puts the old version back on any failure; a package that changes
+  anything outside the bundle, a flagged release, or a bundle this user cannot swap goes through
+  `installer` behind the administrator prompt. Before it, the daemon's `PrepareForUpdate` ends the live
+  session (the push in progress finishes, unsent deletes are saved), starts none again and saves the
+  sync states.
 - **Core artifacts.** The CLI and the skill installer are fetched from core's release
   (`bun run fetch:core-artifacts`, checksum-verified), never built from source here.
 - **Lockfile.** `Cargo.lock` must resolve the same Tauri-family and tonic versions as core's lock at the
