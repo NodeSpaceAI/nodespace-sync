@@ -1105,7 +1105,7 @@ impl SyncStateManager {
     /// answers). The records outlive the local delete of the comment (deleting a node
     /// removes its edges with no edge event), so they still answer once it is gone.
     pub fn recorded_thread_parents_of(&self, node_id: &str) -> Vec<String> {
-        let Ok(mut stmt) = self.conn.prepare(
+        let Ok(mut stmt) = self.conn.prepare_cached(
             "SELECT out_node FROM typed_edges WHERE in_node = ?1 AND rel_type IN (?2, ?3) \
              ORDER BY out_node",
         ) else {
@@ -4080,8 +4080,34 @@ fn node_table_path(file_path: &Path) -> PathBuf {
     file_path.with_extension("db")
 }
 
+/// In tests, open one libsql database before the first sync state. libsql (core's store)
+/// sets SQLite's threading mode, which it can only do before SQLite is first used, and it
+/// fails every later store in the process when this table was opened first: a test run
+/// filtered to tests that open sync state before a store would otherwise break.
+#[cfg(test)]
+fn libsql_first() {
+    static OPENED: std::sync::Once = std::sync::Once::new();
+    OPENED.call_once(|| {
+        std::thread::spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .expect("a runtime to open libsql")
+                .block_on(async {
+                    libsql::Builder::new_local(":memory:")
+                        .build()
+                        .await
+                        .expect("open an in-memory libsql database");
+                });
+        })
+        .join()
+        .expect("open libsql first");
+    });
+}
+
 /// Open (creating if absent) the per-node sync-state table.
 fn open_node_table(db_path: &Path) -> Result<Connection, anyhow::Error> {
+    #[cfg(test)]
+    libsql_first();
     let conn = Connection::open(db_path)
         .with_context(|| format!("failed to open node-state DB at {db_path:?}"))?;
     // WAL keeps per-node writes cheap (append, no full-file rewrite) and crash-safe
@@ -4126,6 +4152,7 @@ fn open_node_table(db_path: &Path) -> Result<Connection, anyhow::Error> {
             properties TEXT NOT NULL DEFAULT '{}',
             seq       INTEGER NOT NULL DEFAULT 0
         );
+        CREATE INDEX IF NOT EXISTS typed_edges_by_in_node ON typed_edges (in_node);
         CREATE TABLE IF NOT EXISTS synced_ids (
             node_id TEXT PRIMARY KEY
         );

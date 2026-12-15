@@ -942,6 +942,11 @@ pub async fn retry_pending_deletes_settling_edges(
     (cleared, edges_failed)
 }
 
+/// How many times one drain walks a refused comment or reply delete again while it waits
+/// for its parent's: a thread is two deep (a note, its comments, their replies), so a
+/// reply queued before both its comment and its note needs two.
+const MAX_PUT_BACKS: usize = 2;
+
 /// The most lost deletes parked in one pass; the rest follow on the next.
 const LOST_DELETES_PER_PASS: usize = 5000;
 
@@ -1087,10 +1092,14 @@ async fn drain_pending_deletes_collecting(
     // Refused comment and reply deletes that wait for their parent's: they stay owed,
     // moved behind it in the outbox.
     let mut waiting: Vec<String> = Vec::new();
-    // A refused delete waiting on its parent is walked again after the rest, and again
-    // only once another delete has landed since (so a drain always ends): the count of
-    // answered ids when it was last put back.
-    let mut put_back_at: HashMap<String, usize> = HashMap::new();
+    // Deletes the workspace took in this drain (a refusal is not one).
+    let mut landed: usize = 0;
+    // A refused delete put back to be walked again after the rest: how many times, and
+    // `landed` when it last was. It goes round again only when a delete has landed since,
+    // at most [`MAX_PUT_BACKS`] times, and only once when its parents were already deleted
+    // (sending it again can change the answer once at most), so a drain sends each delete a
+    // bounded number of times however many are refused.
+    let mut put_back: HashMap<String, (usize, usize)> = HashMap::new();
     let mut queue: std::collections::VecDeque<String> = pending.iter().cloned().collect();
     while let Some(node_id) = queue.pop_front() {
         let node_id = &node_id;
@@ -1128,12 +1137,13 @@ async fn drain_pending_deletes_collecting(
                         RefusedDelete::Undecided
                     }
                 };
-                let again = matches!(
-                    verdict,
-                    RefusedDelete::AfterParent | RefusedDelete::SendAgain
-                ) && put_back_at
-                    .get(node_id)
-                    .is_none_or(|at| answered.len() > *at);
+                let again = match (verdict, put_back.get(node_id)) {
+                    (RefusedDelete::AfterParent | RefusedDelete::SendAgain, None) => true,
+                    (RefusedDelete::AfterParent, Some((times, at))) => {
+                        *times < MAX_PUT_BACKS && landed > *at
+                    }
+                    _ => false,
+                };
                 match verdict {
                     // Its parent's delete is later in this drain, or has just landed: it is
                     // sent again once the rest are.
@@ -1143,7 +1153,8 @@ async fn drain_pending_deletes_collecting(
                             ?verdict,
                             "pending delete retry: refused before its parent's delete landed — sent again after the rest"
                         );
-                        put_back_at.insert(node_id.clone(), answered.len());
+                        let times = put_back.get(node_id).map_or(0, |(times, _)| *times);
+                        put_back.insert(node_id.clone(), (times + 1, landed));
                         queue.push_back(node_id.clone());
                     }
                     RefusedDelete::AfterParent | RefusedDelete::Undecided => {
@@ -1165,6 +1176,7 @@ async fn drain_pending_deletes_collecting(
             Ok((outcome, row)) => {
                 debug!(node_id, ?outcome, "pending delete retry: cloud row settled");
                 answered.insert(node_id.clone());
+                landed += 1;
                 if let Some(row) = row {
                     tombstoned.push((node_id.clone(), row));
                 }
@@ -1347,7 +1359,10 @@ async fn judge_refused_delete(
 /// Is a delete of `parent` still owed to the workspace? It is when this device deleted it
 /// and the workspace has not answered for it yet: queued in the outbox, or recorded as held
 /// by the workspace while the local store no longer has it (its delete is still on its way
-/// through the live push). A note that exists here again owes nothing.
+/// through the live push). A note that exists here again owes nothing. A parent held and
+/// absent stops being owed once the lost-delete recovery parks its delete and it lands; while
+/// that recovery refuses to run (most of the record missing, read as a replaced database)
+/// the child waits until a restart reads the record again.
 async fn parent_delete_owed(
     writer: &PostgrestWriter,
     state: Option<&Arc<Mutex<SyncStateManager>>>,
@@ -11880,6 +11895,72 @@ mod tests {
             vec![(THREAD_COMMENT.to_string(), LocalAction::ReplaceWithCloud)]
         );
         assert_eq!(journaled(&h)[0].cause, ConflictCause::Rls);
+    }
+
+    /// A note in the outbox with many comments whose deletes the workspace refuses even
+    /// once the note is deleted: each comment is sent at most twice (once more after the
+    /// note landed), so the drain's requests grow with the number of comments, not with
+    /// its square.
+    #[tokio::test]
+    async fn genuinely_refused_comments_cost_a_bounded_number_of_requests_in_one_drain() {
+        const COMMENTS: usize = 20;
+        let note = "note-0";
+        let comments: Vec<String> = (0..COMMENTS).map(|i| format!("comment-{i:02}")).collect();
+        let note_deleted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sends = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (deleted, sent) = (note_deleted.clone(), sends.clone());
+        let script: Arc<crate::push::test_server::Script> = Arc::new(move |_, path| {
+            use std::sync::atomic::Ordering::SeqCst;
+            if path.starts_with("/rest/v1/relationships") {
+                return (200, json!([{ "out_node": note }]).to_string());
+            }
+            if path.contains("is_deleted=eq.true") {
+                let rows = if deleted.load(SeqCst) {
+                    json!([{ "id": note }])
+                } else {
+                    json!([])
+                };
+                return (200, rows.to_string());
+            }
+            if path.contains("select=") {
+                let row = json!([{ "version": 5, "modified_at": "2027-01-15T08:00:10+00:00",
+                                   "is_deleted": false, "content": "x", "properties": {},
+                                   "node_type": "comment", "lifecycle_status": "active" }]);
+                return (200, row.to_string());
+            }
+            sent.fetch_add(1, SeqCst);
+            if path.contains(&format!("id=eq.{note}")) {
+                deleted.store(true, SeqCst);
+                return (200, json!([{ "id": note, "version": 5 }]).to_string());
+            }
+            (200, "[]".to_string())
+        });
+        let (base, seen) = crate::push::test_server::spawn(script).await;
+        let sdir = tempfile::tempdir().unwrap();
+        let state = thread_state(sdir.path());
+        {
+            let mut st = state.lock().await;
+            // Child first, the hardest order.
+            for c in &comments {
+                st.mark_pending_delete(c);
+            }
+            st.mark_pending_delete(note);
+        }
+
+        retry_pending_deletes(&writer_at(&base), "jwt", &state).await;
+
+        assert!(note_deleted.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(state.lock().await.pending_deletes().is_empty());
+        let sends = sends.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            sends <= 1 + 2 * COMMENTS,
+            "{sends} tombstones sent for one note and {COMMENTS} comments"
+        );
+        let requests = seen.lock().unwrap().len();
+        assert!(
+            requests <= 1 + 12 * COMMENTS,
+            "{requests} requests for one note and {COMMENTS} comments"
+        );
     }
 
     /// The order the drain sends the outbox in: each id after its recorded parents (a

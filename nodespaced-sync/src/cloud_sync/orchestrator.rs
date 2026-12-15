@@ -2969,8 +2969,10 @@ impl PushSweepContext {
             .await;
         retry |= edges_failed;
         // A delete the cloud still has not taken stays in the outbox; nothing else would
-        // ask again, so the retry schedule has to. Refused and withheld deletes leave the
-        // outbox, so this cannot loop on them.
+        // ask again, so the retry schedule has to. That includes a comment or reply waiting
+        // behind its parent's delete, and a refused delete whose row could not be read to
+        // tell why: both are asked again on the backed-off schedule until they settle.
+        // Refused and withheld deletes otherwise leave the outbox.
         if !self.sync_state.lock().await.pending_deletes().is_empty() {
             retry = true;
         }

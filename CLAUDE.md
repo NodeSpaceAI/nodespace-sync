@@ -198,7 +198,10 @@ singleton never leave the device. An edge is readable when both ends are readabl
   its comment is), so deletes go out parent first: the outbox and the lost deletes are ordered by the recorded
   `has_child`, `comment_on` and `reply_to` edges (`SyncStateManager::parent_first`), a delete whose recorded parent's
   delete is queued waits behind it, and a comment or reply refused while its parent's delete is still owed waits for it
-  (or is sent again once that has landed) instead of being restored (`judge_refused_delete`). On the push side a
+  (or is sent again once that has landed) instead of being restored (`judge_refused_delete`). A drain walks such a
+  delete again a bounded number of times (`MAX_PUT_BACKS`). A child waiting on a parent that is only recorded as held
+  and gone here waits for the lost-delete recovery to park the parent; while that recovery refuses (most of the record
+  missing) it waits until a restart. On the push side a
   comment is an ordinary node and its link an ordinary typed edge. Core's node listing leaves comments out, so the push
   sweep and the typed edge sweep read them through their links (`built_in_policy::comment_threads_on`: the `comment_on`
   edges into every listed node, then the `reply_to` edges into each comment found), and a comment or reply written
