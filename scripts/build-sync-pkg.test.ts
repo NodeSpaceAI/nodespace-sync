@@ -79,7 +79,9 @@ describe.skipIf(!can)('--dry-run', () => {
     expect(statSync(join(p, 'Library/Application Support/NodeSpace/uninstall-sync.sh')).mode & 0o111).not.toBe(0);
     expect(read(join(p, 'Library/Application Support/NodeSpace/uninstall-sync.sh'))).toBe(read(join(REPO, 'scripts/uninstall-sync.sh')));
     // What the updater runs as root sits beside it, never in the bundle.
-    expect(read(join(p, 'Library/Application Support/NodeSpace/install-update.sh'))).toBe(read(join(REPO, 'scripts/pkg-resources/install-update')));
+    // A dry run without a team builds in none, so its step installs nothing.
+    const step = read(join(p, 'Library/Application Support/NodeSpace/install-update.sh'));
+    expect(step).toBe(read(join(REPO, 'scripts/pkg-resources/install-update')).replace("TEAM='__NODESPACE_TEAM_ID__'", "TEAM=''"));
     expect(existsSync(join(p, 'Applications/NodeSpace.app/Contents/Resources/install-update.sh'))).toBe(false);
     // Nothing the app runs as administrator is in the bundle the person will own.
     expect(existsSync(join(p, 'Applications/NodeSpace.app/Contents/Resources/uninstall-sync.sh'))).toBe(false);
@@ -330,6 +332,28 @@ exec /usr/bin/productbuild "\${args[@]}"`;
     expect(calls.every((c) => !c.startsWith('--force') || (c.includes('--options runtime') && c.includes('--timestamp')))).toBe(true);
     expect(b.r.out).toContain('Asserting nothing executable in the payload is unsigned');
     expect(b.r.out).toContain('NOT notarized');
+  });
+
+  test('builds the signing identity\'s team into the updater\'s root step', () => {
+    const { b } = signed({ APPLE_INSTALLER_IDENTITY: 'Developer ID Installer: Test (ABCDE12345)' });
+    expect(b.r.status).toBe(0);
+    const x = join(tmp('exp-'), 'x');
+    Bun.spawnSync(['/usr/sbin/pkgutil', '--expand-full', b.pkg, x]);
+    const step = read(join(x, 'NodeSpace-Sync-component.pkg/Payload/Library/Application Support/NodeSpace/install-update.sh'));
+    expect(step).toContain("\nTEAM='ABCDE12345'\n");
+    expect(step).not.toContain('__NODESPACE_TEAM_ID__');
+  });
+
+  test('a dry run builds in APPLE_TEAM_ID when given one, and refuses one that is not a team', () => {
+    const ok = build(['--dry-run'], { APPLE_TEAM_ID: 'ZYXWV54321' });
+    expect(ok.r.status).toBe(0);
+    const x = join(tmp('exp-'), 'x');
+    Bun.spawnSync(['/usr/sbin/pkgutil', '--expand-full', ok.pkg, x]);
+    expect(read(join(x, 'NodeSpace-Sync-component.pkg/Payload/Library/Application Support/NodeSpace/install-update.sh'))).toContain("\nTEAM='ZYXWV54321'\n");
+    const bad = build(['--dry-run'], { APPLE_TEAM_ID: "X' ; id ; '" });
+    expect(bad.r.status).not.toBe(0);
+    expect(bad.r.err).toContain('APPLE_TEAM_ID must be a 10-character Developer ID team');
+    expect(bad.pkgs).toEqual([]);
   });
 
   test('signs the copy in the payload, never the build output', () => {

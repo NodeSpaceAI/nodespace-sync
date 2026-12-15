@@ -55,6 +55,8 @@
 #   APPLE_INSTALLER_IDENTITY  "Developer ID Installer: ... (TEAMID)": the .pkg (productbuild --sign)
 #   APPLE_ID / APPLE_PASSWORD / APPLE_TEAM_ID   notarization (unless SKIP_NOTARIZATION=1, which
 #                                               leaves a package that is not distributable)
+#   The installer identity's team is built into the updater's root step, which installs only
+#   packages signed by that team.
 # EVERY Mach-O in the payload is signed wherever it lands (Contents/MacOS sidecars, resources,
 # libraries) and the build then asserts that none is unsigned or lacks the hardened runtime
 # (scripts/pkg-lib.sh: ns_sign_bundle, ns_assert_all_signed).
@@ -122,7 +124,17 @@ if [ "$DRY_RUN" != 1 ]; then
     fi
     ns_check_identities || exit 1
 fi
+# The Developer ID team the updater's root step accepts packages from: the team of the identity
+# that signs this package (a dry run: APPLE_TEAM_ID, or none, and its step refuses every package).
+if [ "$DRY_RUN" != 1 ]; then
+    [[ "$APPLE_INSTALLER_IDENTITY" =~ \(([A-Z0-9]{10})\)$ ]] || fail "APPLE_INSTALLER_IDENTITY does not end in a (TEAMID)"
+    UPDATE_TEAM_ID="${BASH_REMATCH[1]}"
+else
+    UPDATE_TEAM_ID="${APPLE_TEAM_ID:-}"
+    [ -z "$UPDATE_TEAM_ID" ] || [[ "$UPDATE_TEAM_ID" =~ ^[A-Z0-9]{10}$ ]] || fail "APPLE_TEAM_ID must be a 10-character Developer ID team (got '${UPDATE_TEAM_ID}')"
+fi
 ns_resolve_release_config || exit 1
+echo "    team    : ${UPDATE_TEAM_ID:-none (the update step installs nothing)}"
 echo "    host    : $NS_HOST"
 echo "    supabase: $NS_SUPABASE_URL"
 
@@ -164,7 +176,9 @@ cp -X "$SCRIPTS_DIR/uninstall-sync.sh" "$UNINSTALLER_DIR/uninstall-sync.sh"
 chmod 755 "$UNINSTALLER_DIR/uninstall-sync.sh"
 # What the app's updater runs as root when an update needs the installer: root-owned, beside the
 # uninstaller and under the same rule, never in the person's bundle.
-cp -X "$PKG_RESOURCES/install-update" "$UNINSTALLER_DIR/install-update.sh"
+# It installs only packages signed by this release's Developer ID team, built in here.
+ns_render_template "$PKG_RESOURCES/install-update" "$UNINSTALLER_DIR/install-update.sh" \
+    "NODESPACE_TEAM_ID=$UPDATE_TEAM_ID" || exit 1
 chmod 755 "$UNINSTALLER_DIR/install-update.sh"
 
 step "Rendering the LaunchAgent plist from the release configuration"
