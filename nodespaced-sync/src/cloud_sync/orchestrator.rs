@@ -2323,6 +2323,11 @@ enum ReconcileOutcome {
     /// Not settled, so the node is offered again by the next attempt; the caller
     /// schedules one.
     Failed,
+    /// The writer's built-in gate kept the node on the device: it was held back (a pulled
+    /// row parked, a seeded root held) while this pass waited on the workspace. An answer,
+    /// not a fault: nothing is recorded and no retry is asked, so the next sweep after the
+    /// hold is released offers it again.
+    Withheld,
 }
 
 /// The content verdict of `node` against the cloud's own body, from the content this device
@@ -3467,8 +3472,8 @@ impl PushSweepContext {
                         // Held back after the filter above chose it (a pulled row parked,
                         // a seeded root held, while this pass waited on the cloud): the
                         // writer's built-in gate kept it on the device. An answer, not a
-                        // fault, so no retry is asked; the next sweep's filter leaves it out,
-                        // and the pull that releases the hold settles it.
+                        // fault, so no retry is asked; nothing is recorded, and the next
+                        // sweep after the hold is released offers it again.
                         Err(e) if e.downcast_ref::<BuiltInWithheld>().is_some() => {
                             debug!(node = %id, "unsynced push sweep: withheld as a built-in item at its write");
                         }
@@ -3641,6 +3646,8 @@ impl PushSweepContext {
                         retry = true;
                         failed += 1;
                     }
+                    // Kept on the device by the built-in gate: nothing to record, no retry.
+                    ReconcileOutcome::Withheld => {}
                     // Undecidable this pass. Record the local version it was
                     // undecidable AT, so the node stops being re-probed on every
                     // trigger but starts again the moment a real local edit lands.
@@ -3993,6 +4000,10 @@ impl PushSweepContext {
                 warn!(node = %id, "unsynced push sweep: cloud row present on insert but not readable — deferring");
                 return ReconcileOutcome::Deferred;
             }
+            Err(e) if e.downcast_ref::<BuiltInWithheld>().is_some() => {
+                debug!(node = %id, "unsynced push sweep: reconcile probe withheld as a built-in item");
+                return ReconcileOutcome::Withheld;
+            }
             Err(e) => {
                 warn!(node = %id, error = %e, "unsynced push sweep: cloud probe failed — deferring");
                 return ReconcileOutcome::Failed;
@@ -4288,6 +4299,10 @@ impl PushSweepContext {
             // every retry, so poison it exactly as the insert pass does — otherwise
             // this node is re-inserted, re-probed and re-PATCHed on every trigger
             // for the life of the connection.
+            Err(e) if e.downcast_ref::<BuiltInWithheld>().is_some() => {
+                debug!(node = %id, "unsynced push sweep: reconcile update withheld as a built-in item");
+                ReconcileOutcome::Withheld
+            }
             Err(e) if is_permanent_push_rejection(&e) => {
                 warn!(node = %id, error = %e, "unsynced push sweep: reconcile update permanently rejected — poisoned for this session");
                 self.poisoned
@@ -4327,6 +4342,10 @@ impl PushSweepContext {
             Ok(Some(_)) => {
                 debug!(node = %id, "unsynced push sweep: the cloud row moved during the update — deciding again on the next sweep");
                 return ReconcileOutcome::Failed;
+            }
+            Err(e) if e.downcast_ref::<BuiltInWithheld>().is_some() => {
+                debug!(node = %id, "unsynced push sweep: probe after a missed update withheld as a built-in item");
+                return ReconcileOutcome::Withheld;
             }
             Err(e) => {
                 warn!(node = %id, error = %e, "unsynced push sweep: cloud probe after a missed update failed — retrying");
@@ -7154,6 +7173,85 @@ mod tests {
             "no write of the held node is sent: {requests:?}"
         );
         assert!(!retry, "a node withheld at its write asks for no retry");
+    }
+
+    /// The same hold, landing on the reconcile path: the insert finds the row already in
+    /// the workspace and the sweep writes its edit to that row instead. A node held back
+    /// while the workspace answers the insert is kept on the device by the writer: nothing
+    /// is sent, nothing is recorded and the pass asks no retry. Once the hold is released,
+    /// the next pass sends the edit.
+    #[tokio::test]
+    async fn a_node_held_back_before_its_reconcile_update_does_not_ask_for_a_retry() {
+        const CLOUD_ROW: &str = r#"[{"version":7,"modified_at":"2020-01-01T00:00:00Z","is_deleted":false,"relationships":[]}]"#;
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, id) = local_node_with_edits(dir.path(), &["an offline edit"]).await;
+        // The script runs before the context exists: it is given the held set once there is one.
+        type HeldSet = Arc<std::sync::Mutex<HashSet<String>>>;
+        let held: Arc<std::sync::OnceLock<HeldSet>> = Arc::new(std::sync::OnceLock::new());
+        let first_insert = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let script: Arc<CloudScript> = {
+            let held = held.clone();
+            let id = id.clone();
+            let first_insert = first_insert.clone();
+            Arc::new(move |method, path| {
+                let insert = method == "POST"
+                    && (path.starts_with("/rest/v1/rpc/insert_node") || path == "/rest/v1/nodes");
+                // The hold lands while the sweep waits for the first insert's answer.
+                if insert && first_insert.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                    if let Some(set) = held.get() {
+                        set.lock().unwrap().insert(id.clone());
+                    }
+                }
+                match method {
+                    _ if insert => (409, DUPLICATE_PK.to_string()),
+                    "POST" => (201, String::new()),
+                    "GET" => (200, CLOUD_ROW.to_string()),
+                    "PATCH" => (200, r#"[{"version":8}]"#.to_string()),
+                    _ => (500, format!("unexpected {method} {path}")),
+                }
+            })
+        };
+        let (base, seen) = spawn_scripted_cloud(script).await;
+        let (mut ctx, state) = scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        with_production_gate(&mut ctx, &ns, &state).await;
+        assert!(held
+            .set(state.lock().await.unconfirmed_roots_handle())
+            .is_ok());
+        state.lock().await.mark_synced(&id, 1);
+        let is_insert = |m: &str, p: &str| {
+            m == "POST" && (p.starts_with("/rest/v1/rpc/insert_node") || p == "/rest/v1/nodes")
+        };
+        let is_update = |m: &str, p: &str| m == "PATCH" && p.contains(&id);
+
+        let retry = ctx
+            .push_unsynced_once("jwt", &CancellationToken::new())
+            .await
+            .unwrap();
+
+        let requests = seen.lock().unwrap().clone();
+        assert!(
+            requests.iter().any(|(m, p, _)| is_insert(m, p)),
+            "the sweep tried the insert first: {requests:?}"
+        );
+        assert!(
+            requests.iter().all(|(m, p, _)| !is_update(m, p)),
+            "no update of the held node is sent: {requests:?}"
+        );
+        assert!(!retry, "a node withheld at its reconcile asks for no retry");
+
+        // The hold is released: nothing was recorded for the node, so the next pass
+        // sends the edit.
+        held.get().unwrap().lock().unwrap().remove(&id);
+        let retry = ctx
+            .push_unsynced_once("jwt", &CancellationToken::new())
+            .await
+            .unwrap();
+        let requests = seen.lock().unwrap().clone();
+        assert!(
+            requests.iter().any(|(m, p, _)| is_update(m, p)),
+            "once the hold is released the edit is sent: {requests:?}"
+        );
+        assert!(!retry, "and that pass settles");
     }
 
     fn envelope(event: DomainEvent, source: Option<&str>) -> EventEnvelope {
