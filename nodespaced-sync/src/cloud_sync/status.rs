@@ -24,6 +24,9 @@
 //!
 //! A fetch error is an OUTAGE, never a terminal state: the daemon never guesses
 //! "removed" from a transport failure.
+//!
+//! A row that proves the workspace `active` for the bound account also gives the signed-in
+//! person's role, which the state keeps for the comment rule (`crate::comment_editors`).
 
 use std::collections::HashSet;
 use std::future::Future;
@@ -37,9 +40,9 @@ use nodespace_sync::conflict_journal::{ConflictJournal, UnsyncedNoteAtRemoval, U
 use nodespace_sync::device_local::is_settings_node;
 use nodespace_sync::migration::push::is_ai_chat_type;
 use nodespace_sync::pull::membership::{
-    fetch_my_tenant_memberships, status_for_tenant, MembershipStatus, TerminalState,
+    fetch_my_tenant_memberships, row_for_tenant, MembershipStatus, TerminalState,
 };
-use nodespace_sync::state::{SyncStateManager, WorkspaceTerminal};
+use nodespace_sync::state::{SyncStateManager, WorkspaceRole, WorkspaceTerminal};
 use tokio::sync::{watch, Mutex, Notify};
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
@@ -82,25 +85,83 @@ pub enum WorkspaceStatus {
 
 /// Read the person's own row for `config.schema` from `my_tenant_memberships()`.
 pub async fn check_workspace_status(config: &SyncConfig, jwt: &str) -> WorkspaceStatus {
+    read_workspace_row(config, jwt).await.status
+}
+
+/// One reading of the person's row: its status, and the role and person it names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WorkspaceReading {
+    status: WorkspaceStatus,
+    /// The person's role in the workspace, when the row names one.
+    role: Option<String>,
+    /// The person node the row is for, when it names one.
+    person_node_id: Option<String>,
+}
+
+impl WorkspaceReading {
+    fn unverified() -> Self {
+        Self {
+            status: WorkspaceStatus::Unverified,
+            role: None,
+            person_node_id: None,
+        }
+    }
+}
+
+/// [`check_workspace_status`] with the role and person of the row.
+async fn read_workspace_row(config: &SyncConfig, jwt: &str) -> WorkspaceReading {
     let http = match super::bounded_http_client() {
         Ok(c) => c,
         Err(e) => {
             tracing::warn!(error = %e, "workspace status: no bounded HTTP client — status unverified");
-            return WorkspaceStatus::Unverified;
+            return WorkspaceReading::unverified();
         }
     };
     match fetch_my_tenant_memberships(&http, &config.base_url, &config.anon_key, jwt).await {
-        Ok(rows) => match status_for_tenant(&rows, &config.schema) {
-            Some(MembershipStatus::Active) => WorkspaceStatus::Active,
-            Some(MembershipStatus::Suspended) => WorkspaceStatus::Suspended,
-            Some(MembershipStatus::Removed) => WorkspaceStatus::Removed,
-            Some(MembershipStatus::Unknown(_)) | None => WorkspaceStatus::Unverified,
-        },
+        Ok(rows) => {
+            let row = row_for_tenant(&rows, &config.schema);
+            let status = match row.map(|m| &m.status) {
+                Some(MembershipStatus::Active) => WorkspaceStatus::Active,
+                Some(MembershipStatus::Suspended) => WorkspaceStatus::Suspended,
+                Some(MembershipStatus::Removed) => WorkspaceStatus::Removed,
+                Some(MembershipStatus::Unknown(_)) | None => WorkspaceStatus::Unverified,
+            };
+            WorkspaceReading {
+                status,
+                role: row.and_then(|m| m.role.clone()),
+                person_node_id: row.and_then(|m| m.person_node_id.clone()),
+            }
+        }
         Err(e) => {
             if !nodespace_sync::auth::is_repeat_of_open_expiry(&format!("{e:#}")) {
                 warn!(error = %e, "workspace status: my_tenant_memberships failed — treating as an outage");
             }
-            WorkspaceStatus::Unverified
+            WorkspaceReading::unverified()
+        }
+    }
+}
+
+/// Keep the role an `active` row of the bound account names for the signed-in person. A row
+/// for another person, or nobody signed in, records nothing; a row that names no role
+/// forgets the one kept. Best effort: a role that cannot be saved stays in memory.
+async fn record_workspace_role(
+    sync_state: &Arc<Mutex<SyncStateManager>>,
+    reading: &WorkspaceReading,
+) {
+    let mut st = sync_state.lock().await;
+    let Some(me) = st.bound_person_id().map(str::to_owned) else {
+        return;
+    };
+    if reading.person_node_id.as_deref().is_some_and(|p| p != me) {
+        return;
+    }
+    let role = reading.role.as_ref().map(|role| WorkspaceRole {
+        person_id: me,
+        role: role.clone(),
+    });
+    if st.set_workspace_role(role) {
+        if let Err(e) = st.save() {
+            warn!(error = %e, "workspace status: could not persist the person's role");
         }
     }
 }
@@ -174,13 +235,16 @@ pub async fn evaluate_gate(
     }
 
     let account = account_match(jwt, sync_state).await;
-    let status = if account == AccountMatch::Different {
+    let reading = if account == AccountMatch::Different {
         warn!("workspace status: the signed-in account is not the one this database was bound for — not acting on its row");
-        WorkspaceStatus::Unverified
+        WorkspaceReading::unverified()
     } else {
-        check_workspace_status(config, jwt).await
+        read_workspace_row(config, jwt).await
     };
-    match status {
+    if reading.status == WorkspaceStatus::Active && account == AccountMatch::Same {
+        record_workspace_role(sync_state, &reading).await;
+    }
+    match reading.status {
         WorkspaceStatus::Removed if account != AccountMatch::Same => {
             // Deleting data needs proof the row is the bound account's own.
             warn!("workspace status: removed, but the account cannot be matched to the bound one — nothing wiped");
@@ -909,12 +973,16 @@ impl StatusWatch {
     /// but a proven `active` therefore skips the reconcile outright.
     pub async fn on_trigger(&self, trigger: Trigger) -> WatchOutcome {
         let jwt = self.token_rx.borrow().clone();
-        let status = if account_match(&jwt, &self.sync_state).await == AccountMatch::Different {
-            WorkspaceStatus::Unverified
+        let account = account_match(&jwt, &self.sync_state).await;
+        let reading = if account == AccountMatch::Different {
+            WorkspaceReading::unverified()
         } else {
-            check_workspace_status(&self.config, &jwt).await
+            read_workspace_row(&self.config, &jwt).await
         };
-        match status {
+        if reading.status == WorkspaceStatus::Active && account == AccountMatch::Same {
+            record_workspace_role(&self.sync_state, &reading).await;
+        }
+        match reading.status {
             status @ (WorkspaceStatus::Suspended | WorkspaceStatus::Removed) => {
                 warn!(
                     ?trigger,
@@ -1735,6 +1803,81 @@ mod tests {
             deleted.is_empty(),
             "the wipe's deletes are never pushed: {deleted:?}"
         );
+    }
+
+    /// An active row of the bound account keeps the signed-in person's role for the comment
+    /// rule. A row of another account, or one naming another person, keeps nothing; a row
+    /// without a role forgets the role kept; a sign-out forgets it too.
+    #[tokio::test]
+    async fn an_active_row_keeps_the_signed_in_persons_role() {
+        let me = uid("person-me");
+        let body = Arc::new(StdMutex::new(String::new()));
+        let served = body.clone();
+        let (base, _seen) =
+            spawn_cloud(Arc::new(move |_| (200, served.lock().unwrap().clone()))).await;
+        let serve = |person: &str, role: Option<&str>| {
+            let role = role.map_or("null".to_string(), |r| format!(r#""{r}""#));
+            *body.lock().unwrap() = format!(
+                r#"[{{"tenant":"{A}","display_name":"{A}","person_node_id":"{person}","role":{role},"status":"active","source":"bound"}}]"#
+            );
+        };
+        let db = Db::new().await;
+        db.bind().await; // bound for uid-me
+        let role = || async { db.state.lock().await.workspace_role().cloned() };
+        let gate = |sub: &'static str| {
+            let config = config(&base, A);
+            let db = &db;
+            async move { evaluate_gate(&config, &jwt_for(sub), &db.ns, &db.state, &db.journal).await }
+        };
+
+        serve(&me, Some("owner"));
+        assert_eq!(gate("uid-other").await, Gate::Proceed);
+        assert_eq!(role().await, None, "another account's row keeps nothing");
+        let unreadable = evaluate_gate(
+            &config(&base, A),
+            "not-a-token",
+            &db.ns,
+            &db.state,
+            &db.journal,
+        )
+        .await;
+        assert_eq!(unreadable, Gate::Proceed);
+        assert_eq!(
+            role().await,
+            None,
+            "a row whose account cannot be matched keeps nothing"
+        );
+
+        serve("someone-else", Some("owner"));
+        assert_eq!(gate("uid-me").await, Gate::Proceed);
+        assert_eq!(
+            role().await,
+            None,
+            "a row naming another person keeps nothing"
+        );
+
+        serve(&me, Some("owner"));
+        assert_eq!(gate("uid-me").await, Gate::Proceed);
+        let kept = Some(WorkspaceRole {
+            person_id: me.clone(),
+            role: "owner".into(),
+        });
+        assert_eq!(role().await, kept);
+        let reloaded = SyncStateManager::load(db.state.lock().await.file_path().to_path_buf())
+            .unwrap()
+            .workspace_role()
+            .cloned();
+        assert_eq!(reloaded, kept, "the role is saved");
+
+        serve(&me, None);
+        assert_eq!(gate("uid-me").await, Gate::Proceed);
+        assert_eq!(role().await, None, "a row without a role forgets it");
+
+        serve(&me, Some("member"));
+        gate("uid-me").await;
+        assert!(role().await.is_some());
+        db.state.lock().await.clear_bound_person_id();
+        assert_eq!(role().await, None, "a sign-out forgets it");
     }
 
     /// A row read for a different signed-in account says nothing about the bound one.

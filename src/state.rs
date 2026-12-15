@@ -373,6 +373,13 @@ pub struct SyncStateData {
     #[serde(default)]
     pub workspace_name: Option<String>,
 
+    /// The signed-in person's role in the bound workspace, as the last status check that
+    /// proved the workspace active read it, with the person it was read for. Only a hint
+    /// for which comments the app offers to change (`nodespaced-sync`'s comment rule): the
+    /// cloud decides every change. Cleared with the signed-in person.
+    #[serde(default)]
+    pub workspace_role: Option<WorkspaceRole>,
+
     /// The id of the local person node seeded with this database when a MEMBER
     /// bound it (the member binds the workspace person node `add_person` created,
     /// never this one). It is never pushed: neither the sweep nor the live push
@@ -706,6 +713,24 @@ pub struct SyncStateManager {
     /// which core asks inside a write transaction and which therefore reads it without
     /// taking the state's lock.
     bound_person: Arc<std::sync::RwLock<Option<String>>>,
+    /// Mirror of `state.workspace_role`, read the same way by the daemon's comment rule.
+    workspace_role: Arc<std::sync::RwLock<Option<WorkspaceRole>>>,
+}
+
+/// A person's role in the bound workspace (`owner`, `tenant-admin` or `member`, an open
+/// set), as `my_tenant_memberships()` reported it for that person.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceRole {
+    /// The person node the role was read for.
+    pub person_id: String,
+    pub role: String,
+}
+
+impl WorkspaceRole {
+    /// Is this the workspace owner's role?
+    pub fn is_owner(&self) -> bool {
+        self.role == "owner"
+    }
 }
 
 /// The latest text this device pushed to the cloud for a note it had already synced,
@@ -800,6 +825,7 @@ impl SyncStateManager {
         };
         let unconfirmed: HashSet<String> = state.unconfirmed_roots.iter().cloned().collect();
         let bound_person = Arc::new(std::sync::RwLock::new(state.bound_person_id.clone()));
+        let workspace_role = Arc::new(std::sync::RwLock::new(state.workspace_role.clone()));
         let mut mgr = Self {
             file_path,
             conn,
@@ -852,6 +878,7 @@ impl SyncStateManager {
                 setting
             },
             bound_person,
+            workspace_role,
         };
         mgr.load_parked()?;
         Ok(mgr)
@@ -1997,7 +2024,33 @@ impl SyncStateManager {
     pub fn clear_bound_person_id(&mut self) {
         self.state.bound_person_id = None;
         self.mirror_bound_person();
+        self.set_workspace_role(None);
         self.chat_setting.set_own_collection(None);
+    }
+
+    /// The signed-in person's role in the bound workspace, as last read.
+    pub fn workspace_role(&self) -> Option<&WorkspaceRole> {
+        self.state.workspace_role.as_ref()
+    }
+
+    /// Record the role a status check read (`None`: the check named none). Returns whether
+    /// it changed. Caller persists via `save`.
+    pub fn set_workspace_role(&mut self, role: Option<WorkspaceRole>) -> bool {
+        if self.state.workspace_role == role {
+            return false;
+        }
+        self.state.workspace_role = role;
+        *self
+            .workspace_role
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = self.state.workspace_role.clone();
+        true
+    }
+
+    /// A shared view of [`Self::workspace_role`], for a reader that cannot take the
+    /// state's lock: it follows every change.
+    pub fn workspace_role_handle(&self) -> Arc<std::sync::RwLock<Option<WorkspaceRole>>> {
+        self.workspace_role.clone()
     }
 
     /// A shared view of the bound person ([`Self::bound_person_id`]), for a reader that
