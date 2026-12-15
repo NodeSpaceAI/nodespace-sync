@@ -228,8 +228,10 @@ singleton never leave the device. An edge is readable when both ends are readabl
   place among them. Which comments the app offers to edit and delete is the workspace's rule, decided on this device
   (`nodespaced-sync/src/comment_editors.rs`, core's `CommentEditors`): the author, the workspace owner, or a person with the
   admin tier in every restricted collection the note is in or under. It reads only local data: the person's role, which the
-  status check keeps in the sync state (`workspace_role`), and the collections, their person members and the tiers on the
-  person's `member_of` edges in the database. It locks nothing when it cannot decide (unbound, signed out, role not read,
+  status check keeps in the sync state (`workspace_role`), and the collections and the tiers on the person's `member_of`
+  edges in the database. A collection counts as restricted when it names an owner or the person is a member of it: the
+  workspace shows a restricted collection's members only to its members, so other people's memberships the device holds
+  are of open collections. It locks nothing when it cannot decide (unbound, signed out, role not read,
   a failed read), and never a comment with no recorded author; the workspace still refuses what it must. A workspace without cloud migration 49 refuses every node read for the author columns; the pull says so
   (`MISSING_AUTHOR_COLUMNS`, on the status pill) and does not fall back.
 

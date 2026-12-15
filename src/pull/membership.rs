@@ -543,10 +543,18 @@ pub fn status_for_tenant<'a>(
     memberships: &'a [TenantMembership],
     tenant_or_schema: &str,
 ) -> Option<&'a MembershipStatus> {
+    row_for_tenant(memberships, tenant_or_schema).map(|m| &m.status)
+}
+
+/// The caller's row for one specific tenant among their memberships, matched by tenant id
+/// **or** schema name, as [`status_for_tenant`] matches it.
+pub fn row_for_tenant<'a>(
+    memberships: &'a [TenantMembership],
+    tenant_or_schema: &str,
+) -> Option<&'a TenantMembership> {
     memberships
         .iter()
         .find(|m| m.tenant == tenant_or_schema || m.schema.as_deref() == Some(tenant_or_schema))
-        .map(|m| &m.status)
 }
 
 /// The sign-in tenant-selection outcome (sync#409), derived from the caller's

@@ -13,10 +13,17 @@
 //! - the person's role, kept in the sync state by the last status check that proved the
 //!   workspace active (`cloud_sync::status`);
 //! - the database: the note's parents and the collections it and they are filed in, each
-//!   collection's private owner and person members, and the tier on the person's own
-//!   `member_of` edges (`properties.sync.permission`, `modify` when absent, as the workspace
-//!   reads it). A collection is restricted when it names a private owner or has a person as a
-//!   member; the device cannot tell a registered person from another, so it counts every one.
+//!   collection's private owner, and the tier on the person's own `member_of` edges
+//!   (`properties.sync.permission` as the workspace reads it, plus the older top-level
+//!   `permission` key; `modify` when neither is there).
+//!
+//! A collection is restricted when it names a private owner or the signed-in person is a
+//! member of it. The workspace counts a collection with a registered person as a member, and
+//! it shows the members of a restricted collection only to its own members: so a device holds
+//! a membership in a restricted collection only if its person is a member, and the people
+//! it holds as members of a collection the person is not in are members of an open one
+//! (contacts filed there), which the workspace does not count. Where the device lags the
+//! workspace (a membership not delivered yet), the rule errs toward unlocking.
 //!
 //! When it cannot decide, it locks nothing, and a change the workspace then refuses is
 //! refused there: an unbound database, nobody signed in, a role not read yet, a note this
@@ -131,8 +138,10 @@ struct Walk<'a> {
     ns: &'a NodeService,
     /// The tier of each `member_of` edge from the person, by collection.
     tiers: HashMap<String, String>,
-    /// Whether each collection looked at is restricted.
-    restricted: HashMap<String, bool>,
+    /// What is directly above each node looked at: its parent and, for a node that is not a
+    /// person, the collections it is filed in. Read once per node in a call, so a page with
+    /// many commented blocks reads each shared ancestor once.
+    above: HashMap<String, Vec<Node>>,
     /// What each note looked at decided: may the person change its comments (`None`: the
     /// note is not on this device).
     notes: HashMap<String, Option<bool>>,
@@ -149,7 +158,7 @@ impl<'a> Walk<'a> {
         Ok(Self {
             ns,
             tiers,
-            restricted: HashMap::new(),
+            above: HashMap::new(),
             notes: HashMap::new(),
         })
     }
@@ -180,10 +189,22 @@ impl<'a> Walk<'a> {
                 if self.tiers.get(&node.id).map(String::as_str) == Some(ADMIN_TIER) {
                     // An admin is a member, so the collection is restricted.
                     any_restricted = true;
-                } else if self.is_restricted(&node).await? {
+                } else if self.is_restricted(&node) {
                     return Ok(false);
                 }
             }
+            for next in self.above(&node).await? {
+                if seen.insert(next.id.clone()) {
+                    pending.push(next.clone());
+                }
+            }
+        }
+        Ok(any_restricted)
+    }
+
+    /// The nodes directly above `node`, read once per call.
+    async fn above(&mut self, node: &Node) -> Result<&[Node], NodeServiceError> {
+        if !self.above.contains_key(&node.id) {
             let mut above: Vec<Node> = self.ns.get_parent(&node.id).await?.into_iter().collect();
             if !is_person(&node.node_type) {
                 above.extend(
@@ -192,29 +213,16 @@ impl<'a> Walk<'a> {
                         .await?,
                 );
             }
-            for next in above {
-                if seen.insert(next.id.clone()) {
-                    pending.push(next);
-                }
-            }
+            self.above.insert(node.id.clone(), above);
         }
-        Ok(any_restricted)
+        Ok(self.above.get(&node.id).map_or(&[], Vec::as_slice))
     }
 
-    /// Does `collection` name a private owner or have a person as a member?
-    async fn is_restricted(&mut self, collection: &Node) -> Result<bool, NodeServiceError> {
-        if let Some(known) = self.restricted.get(&collection.id) {
-            return Ok(*known);
-        }
-        let restricted = names_an_owner(&collection.properties)
-            || self
-                .ns
-                .get_related_nodes(&collection.id, "member_of", "in")
-                .await?
-                .iter()
-                .any(|member| is_person(&member.node_type));
-        self.restricted.insert(collection.id.clone(), restricted);
-        Ok(restricted)
+    /// Is `collection` restricted, as far as this device can tell: it names a private owner,
+    /// or the signed-in person is a member of it (see the module documentation for why other
+    /// people's memberships do not count).
+    fn is_restricted(&self, collection: &Node) -> bool {
+        names_an_owner(&collection.properties) || self.tiers.contains_key(&collection.id)
     }
 }
 
@@ -459,6 +467,55 @@ mod tests {
             .await
             .unwrap();
         assert!(rig.locked().await.is_empty());
+    }
+
+    /// A collection whose only person members are contacts is open: the workspace does not
+    /// count it, so an admin of the note's restricted collection may still change every
+    /// comment on it.
+    #[tokio::test]
+    async fn a_collection_with_only_contacts_as_members_does_not_restrict() {
+        let rig = Rig::new().await;
+        member(&rig.ns, &rig.me, &rig.team, Some("admin")).await;
+        let contacts = create(&rig.ns, "collection", json!({})).await;
+        let contact = create(&rig.ns, "person", json!({})).await;
+        member(&rig.ns, &contact, &contacts, None).await;
+        rig.ns
+            .create_relationship(&rig.doc, "member_of", &contacts, json!({}))
+            .await
+            .unwrap();
+        assert!(rig.locked().await.is_empty());
+    }
+
+    /// A page with many commented notes under one shared document is decided once per
+    /// ancestor: the peer's comment on each is locked for a member.
+    #[tokio::test]
+    async fn every_note_of_a_page_is_decided() {
+        let rig = Rig::new().await;
+        member(&rig.ns, &rig.me, &rig.team, Some("modify")).await;
+        let mut shown = Vec::new();
+        for i in 0..20 {
+            let note = rig
+                .ns
+                .create_node_with_parent(CreateNodeParams {
+                    id: None,
+                    node_type: "text".into(),
+                    content: format!("block {i}"),
+                    parent_id: Some(rig.doc.clone()),
+                    position: InsertPositionOwned::End,
+                    properties: json!({}),
+                    lifecycle_status: None,
+                })
+                .await
+                .unwrap();
+            shown.push(ShownComment {
+                id: format!("c{i}"),
+                author_id: Some("someone".into()),
+                node_id: note,
+                reply_to: None,
+            });
+        }
+        let locked = SignedInEditors.locked(&rig.ns, &shown).await;
+        assert_eq!(locked.len(), 20);
     }
 
     /// A comment with no recorded author is never locked, whoever reads it.

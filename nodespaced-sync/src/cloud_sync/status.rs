@@ -40,7 +40,7 @@ use nodespace_sync::conflict_journal::{ConflictJournal, UnsyncedNoteAtRemoval, U
 use nodespace_sync::device_local::is_settings_node;
 use nodespace_sync::migration::push::is_ai_chat_type;
 use nodespace_sync::pull::membership::{
-    fetch_my_tenant_memberships, status_for_tenant, MembershipStatus, TerminalState,
+    fetch_my_tenant_memberships, row_for_tenant, MembershipStatus, TerminalState,
 };
 use nodespace_sync::state::{SyncStateManager, WorkspaceRole, WorkspaceTerminal};
 use tokio::sync::{watch, Mutex, Notify};
@@ -119,15 +119,13 @@ async fn read_workspace_row(config: &SyncConfig, jwt: &str) -> WorkspaceReading 
     };
     match fetch_my_tenant_memberships(&http, &config.base_url, &config.anon_key, jwt).await {
         Ok(rows) => {
-            let status = match status_for_tenant(&rows, &config.schema) {
+            let row = row_for_tenant(&rows, &config.schema);
+            let status = match row.map(|m| &m.status) {
                 Some(MembershipStatus::Active) => WorkspaceStatus::Active,
                 Some(MembershipStatus::Suspended) => WorkspaceStatus::Suspended,
                 Some(MembershipStatus::Removed) => WorkspaceStatus::Removed,
                 Some(MembershipStatus::Unknown(_)) | None => WorkspaceStatus::Unverified,
             };
-            let row = rows.iter().find(|m| {
-                m.tenant == config.schema || m.schema.as_deref() == Some(config.schema.as_str())
-            });
             WorkspaceReading {
                 status,
                 role: row.and_then(|m| m.role.clone()),
