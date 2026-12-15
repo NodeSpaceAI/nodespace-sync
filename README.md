@@ -42,6 +42,24 @@ skill installer come from the release named by `CORE_RELEASE` while the pin is n
 `app/tauri.overlay.json`): `bun run gen:tauri-conf` after a core bump. The nightly canary
 (`bun run canary`, see `CLAUDE.md`) runs these checks against the next core revision.
 
+## Releasing the installer
+
+The release workflow (`.github/workflows/release.yml`, manual dispatch; its header lists the variables
+and secrets) builds, signs and notarizes the installer, publishes it to the public releases repository
+and tags the built commit. Its last job puts the release in the app's update banner and on the download
+page: after checking the public release (published, not a test build, its package hashes to the build's
+SHA-256) it sets `SYNC_LATEST_VERSION` and `SYNC_LATEST_SHA256` on the production Worker
+(`sync.nodespace.ai`) and on the dev Worker, and waits until each answers the new version. There is no
+manual Worker step. Only those two Worker variables change (the Worker's code and other bindings stay as
+they run); a Worker already on the release, or on a newer one, is left alone, so the job can be re-run on
+its own. A test build (`skip_notarization`) never changes a Worker. The same script runs by hand, as a dry
+run unless `--execute` is given:
+
+```bash
+CLOUDFLARE_API_TOKEN=... bun scripts/set-worker-latest-version.ts set --account-id <id> --script cloud-worker \
+  --origin https://sync.nodespace.ai --version <x.y.z> --sha256 <the release's NodeSpace-Sync.pkg.sha256>
+```
+
 ## Browser simulation of the Sync UI
 
 `bun run test:ui-browser` renders the real Sync Svelte components (`app/frontend`) in headless Chromium and

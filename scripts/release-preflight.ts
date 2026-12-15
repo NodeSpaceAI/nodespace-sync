@@ -36,12 +36,14 @@ export const REQUIRED_SECRETS = [
   'APPLE_PASSWORD',
   'APPLE_TEAM_ID',
   'RELEASES_REPO_PAT',
+  'CLOUDFLARE_API_TOKEN',
+  'CLOUDFLARE_DEV_API_TOKEN',
 ];
 /** Secrets with a working fallback (core is public today). */
 export const OPTIONAL_SECRETS = ['CORE_REPO_PAT'];
-export const REQUIRED_VARS = ['SYNC_SUPABASE_URL', 'SYNC_ANON_KEY'];
+export const REQUIRED_VARS = ['SYNC_SUPABASE_URL', 'SYNC_ANON_KEY', 'CLOUDFLARE_DEV_ACCOUNT_ID', 'DEV_WORKER_HOST'];
 /** Variables with a default in the workflow or the scripts. */
-export const OPTIONAL_VARS = ['SYNC_HOST', 'RELEASES_REPO', 'APPLE_SIGNING_IDENTITY', 'APPLE_INSTALLER_IDENTITY'];
+export const OPTIONAL_VARS = ['SYNC_HOST', 'RELEASES_REPO', 'APPLE_SIGNING_IDENTITY', 'APPLE_INSTALLER_IDENTITY', 'CLOUDFLARE_ACCOUNT_ID'];
 /** The public repository the installer is published to when the RELEASES_REPO variable is unset. */
 export const DEFAULT_RELEASES_REPO = 'NodeSpaceAI/nodespace-sync-releases';
 
@@ -85,6 +87,16 @@ export function checkP12(name: string, value: string | undefined): Finding {
     return fail(`env.${name}`, `${name} does not decode to a .p12 file (store it with: base64 -i cert.p12 | pbcopy)`);
   }
   return ok(`env.${name}`, `${name} decodes to a .p12-shaped file`);
+}
+
+/** The dev Worker's account and host, which the workflow cannot default. */
+export function checkDevWorker(env: Record<string, string | undefined>): Finding[] {
+  const account = env.CLOUDFLARE_DEV_ACCOUNT_ID ?? '';
+  const host = env.DEV_WORKER_HOST ?? '';
+  return [
+    /^[0-9a-f]{32}$/.test(account) ? ok('dev-worker.account', 'CLOUDFLARE_DEV_ACCOUNT_ID is a Cloudflare account id') : fail('dev-worker.account', 'CLOUDFLARE_DEV_ACCOUNT_ID must be a 32-character lowercase hex Cloudflare account id'),
+    /^[a-z0-9-]+\.[a-z0-9-]+\.workers\.dev$/.test(host) ? ok('dev-worker.host', 'DEV_WORKER_HOST is a workers.dev host') : fail('dev-worker.host', 'DEV_WORKER_HOST must be the dev Worker\'s host, <name>.<subdomain>.workers.dev (no scheme, no path)'),
+  ];
 }
 
 export function checkNonEmpty(name: string, value: string | undefined): Finding {
@@ -289,7 +301,10 @@ export function checkWorkflow(wfRaw: string, tauriMinMacos: string): Finding[] {
   // Publication: after the signing run, to the public releases repository, with the publishing token,
   // as a published (non-draft, non-prerelease) release so that releases/latest finds it.
   const publish = wf.search(/gh release create/);
-  const create = publish >= 0 ? wf.slice(publish) : '';
+  // The create command to the end of its job: a later job's text is not part of the publish step.
+  let create = publish >= 0 ? wf.slice(publish) : '';
+  const createEnd = create.search(/\n  [a-z][a-z0-9-]*:\s*\n/);
+  if (createEnd >= 0) create = create.slice(0, createEnd);
   const publishOk = publish > real && real >= 0 && /GH_TOKEN:\s*\$\{\{\s*secrets\.RELEASES_REPO_PAT\s*\}\}/.test(wf) && /--repo "\$RELEASES_REPO"/.test(create) && /--latest/.test(create) && !/--draft|--prerelease/.test(create) && /"\$out\/NodeSpace-Sync\.pkg\.sha256"/.test(create);
   out.push(publishOk ? ok('workflow.publish', 'the signed package and its SHA-256 are published to the releases repository after the signing run') : fail('workflow.publish', 'a `gh release create` step must follow the signing run, use RELEASES_REPO_PAT and --repo "$RELEASES_REPO", publish NodeSpace-Sync.pkg and its .sha256 with --latest, and not be a draft or prerelease'));
   // The previous-release gate runs before anything is signed, may not guess the previous commit,
@@ -298,6 +313,18 @@ export function checkWorkflow(wfRaw: string, tauriMinMacos: string): Finding[] {
   const gateLine = wf.split('\n').filter((l) => l.includes('check:previous-release') && !l.includes('--check-tagged')).join('\n');
   const gateOk = gate >= 0 && certs >= 0 && gate < certs && !gateLine.includes('--allow-untagged') && gateLine.includes('--table-out') && /fetch-depth:\s*0/.test(wf.slice(0, gate)) && /--notes-file/.test(create) && /previous-release-table/.test(wf) && !/--notes\s/.test(create);
   out.push(gateOk ? ok('workflow.previous-release-gate', 'the previous-release gate runs before signing, needs the previous release tagged, and its table goes into the release notes') : fail('workflow.previous-release-gate', 'a `bun run check:previous-release --table-out <file>` step must run before the certificate import (without --allow-untagged, on a full-history checkout), and the release notes must be built from its table (--notes-file)'));
+  // The banner: the release is checked and offered by a job after the build, never for a test build,
+  // the production Worker before the dev one, each with its own token.
+  const upd = wf.search(/\n  update-workers:/);
+  let updJob = upd >= 0 ? wf.slice(upd + 1) : '';
+  const nextJob = updJob.search(/\n  [a-z][a-z0-9-]*:\s*\n/);
+  if (nextJob >= 0) updJob = updJob.slice(0, nextJob);
+  updJob = '\n' + updJob;
+  const verifyAt = updJob.indexOf('set-worker-latest-version.ts verify-release');
+  const prodAt = updJob.search(/secrets\.CLOUDFLARE_API_TOKEN[\s\S]*?set-worker-latest-version\.ts set [^\n]*--script cloud-worker [^\n]*--execute/);
+  const devAt = updJob.search(/secrets\.CLOUDFLARE_DEV_API_TOKEN[\s\S]*?set-worker-latest-version\.ts set [^\n]*--script cloud-worker-dev [^\n]*--execute/);
+  const updOk = upd >= 0 && /\n    needs: build-sync-pkg-macos\n/.test(updJob) && /\n    if: \$\{\{ !inputs\.skip_notarization \}\}\n/.test(updJob) && verifyAt >= 0 && prodAt > verifyAt && devAt > prodAt && /sha256:\s*\$\{\{\s*steps\.publish\.outputs\.sha256\s*\}\}/.test(wf);
+  out.push(updOk ? ok('workflow.update-workers', 'an update-workers job checks the published release, then sets the version on the production and the dev Worker; never for a test build') : fail('workflow.update-workers', 'an update-workers job (needs the build job, if !inputs.skip_notarization) must run verify-release, then set --execute on cloud-worker with CLOUDFLARE_API_TOKEN, then on cloud-worker-dev with CLOUDFLARE_DEV_API_TOKEN, from the published SHA-256'));
   out.push(/\n\s+tag-release:[\s\S]*needs:\s*build-sync-pkg-macos[\s\S]*contents:\s*write[\s\S]*git\/refs/.test(wf) ? ok('workflow.tag-release', 'a final job tags the built commit v<version> after the release is published') : fail('workflow.tag-release', 'a tag-release job (needs the build job, contents: write) must create the v<version> tag on the built commit through git/refs'));
   // Nothing may defeat the gate: no continue-on-error anywhere, no condition on the two checks,
   // and the only condition on the tag job is the one that keeps test builds untagged.
@@ -402,7 +429,8 @@ export function run(argv: string[], env: Record<string, string | undefined> = pr
   if (envMode) {
     findings.push(checkP12('APPLE_CERTIFICATE', env.APPLE_CERTIFICATE), checkNonEmpty('APPLE_CERTIFICATE_PASSWORD', env.APPLE_CERTIFICATE_PASSWORD));
     findings.push(checkP12('APPLE_INSTALLER_CERTIFICATE', env.APPLE_INSTALLER_CERTIFICATE), checkNonEmpty('APPLE_INSTALLER_CERTIFICATE_PASSWORD', env.APPLE_INSTALLER_CERTIFICATE_PASSWORD));
-    for (const n of ['APPLE_ID', 'APPLE_PASSWORD', 'APPLE_TEAM_ID', 'RELEASES_REPO_PAT']) findings.push(checkNonEmpty(n, env[n]));
+    for (const n of ['APPLE_ID', 'APPLE_PASSWORD', 'APPLE_TEAM_ID', 'RELEASES_REPO_PAT', 'CLOUDFLARE_API_TOKEN', 'CLOUDFLARE_DEV_API_TOKEN']) findings.push(checkNonEmpty(n, env[n]));
+    findings.push(...checkDevWorker(env));
     findings.push(...checkIdentities(env), checkAnonKey(env.SYNC_ANON_KEY), ...checkReleaseConfig(env));
   } else if (!offline) {
     findings.push(...checkNames('secret', listNames('secret')), ...checkNames('variable', listNames('variable')));
