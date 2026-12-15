@@ -41,11 +41,9 @@ impl tonic::server::NamedService for FakeService {
     const NAME: &'static str = "nodespace.sync.v1.CloudSyncService";
 }
 
-fn refusal(fake: &Fake) -> Result<(), Status> {
-    match fake.refuse.lock().unwrap().clone() {
-        Some(status) => Err(status),
-        None => Ok(()),
-    }
+/// The refusal the fake answers with, when one is set.
+fn refusal(fake: &Fake) -> Option<Status> {
+    fake.refuse.lock().unwrap().clone()
 }
 
 struct ListSvc(Arc<Fake>);
@@ -56,7 +54,9 @@ impl tonic::server::UnaryService<ListRefusedRelationshipsRequest> for ListSvc {
     fn call(&mut self, _request: Request<ListRefusedRelationshipsRequest>) -> Self::Future {
         let fake = self.0.clone();
         Box::pin(async move {
-            refusal(&fake)?;
+            if let Some(status) = refusal(&fake) {
+                return Err(status);
+            }
             Ok(Response::new(fake.answer.lock().unwrap().clone()))
         })
     }
@@ -70,7 +70,9 @@ impl tonic::server::UnaryService<DismissRefusedRelationshipRequest> for DismissS
     fn call(&mut self, request: Request<DismissRefusedRelationshipRequest>) -> Self::Future {
         let fake = self.0.clone();
         Box::pin(async move {
-            refusal(&fake)?;
+            if let Some(status) = refusal(&fake) {
+                return Err(status);
+            }
             let edge_id = request.into_inner().edge_id;
             let dismissed = edge_id == "edge-1";
             fake.dismissed.lock().unwrap().push(edge_id);
@@ -89,7 +91,9 @@ impl tonic::server::UnaryService<DismissAllRefusedRelationshipsRequest> for Dism
     fn call(&mut self, _request: Request<DismissAllRefusedRelationshipsRequest>) -> Self::Future {
         let fake = self.0.clone();
         Box::pin(async move {
-            refusal(&fake)?;
+            if let Some(status) = refusal(&fake) {
+                return Err(status);
+            }
             *fake.dismissed_all.lock().unwrap() += 1;
             Ok(Response::new(DismissAllRefusedRelationshipsResponse {
                 dismissed: 3,
