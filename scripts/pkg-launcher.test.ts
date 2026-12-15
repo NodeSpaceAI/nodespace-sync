@@ -85,6 +85,41 @@ describe.skipIf(!onMac)('nodespaced launcher', () => {
     }
   });
 
+  test('refuses when an ACL lets others change the bundle, a directory in it, the daemon, or anything else in the bundle', () => {
+    for (const rel of ['', 'Contents', 'Contents/MacOS', 'Contents/MacOS/nodespaced', 'Contents/Resources', 'Contents/Resources/model.bin']) {
+      const t = setup();
+      plainFile(join(t.app, 'Contents/Resources/model.bin'), 'weights');
+      const p = rel ? join(t.app, rel) : t.app;
+      const isFile = rel.endsWith('nodespaced') || rel.endsWith('.bin');
+      const acl = isFile ? 'everyone allow write' : 'everyone allow add_file,delete_child';
+      expect(Bun.spawnSync(['/bin/chmod', '+a', acl, p]).exitCode).toBe(0);
+      const r = t.run();
+      expect(r.status).toBe(0);
+      expect(r.out).toBe('');
+      expect(r.err).toContain('can be changed by others');
+    }
+  });
+
+  test('refuses an entry anywhere in the bundle that others can write or that another user owns', () => {
+    const t = setup();
+    plainFile(join(t.app, 'Contents/Resources/model.bin'), 'weights', 0o646);
+    expect(t.run().err).toContain('Contents/Resources/model.bin belongs to another user or can be changed by others');
+    // A root-owned file is fine for anyone; one another user owns is not. Root's file stands in
+    // for "another user" by telling the launcher root is some other uid (skipped where a hard
+    // link to a root-owned file on this volume cannot be made).
+    const u = setup({ root: '99998' });
+    const other = join(u.app, 'Contents/Resources/other');
+    mkdirSync(join(u.app, 'Contents/Resources'), { recursive: true });
+    if (Bun.spawnSync(['/bin/ln', '/private/etc/hosts', other]).exitCode === 0) {
+      try {
+        expect(u.run().err).toContain('belongs to another user or can be changed by others');
+        expect(setup().run().out.trim()).toBe('RAN --tray');
+      } finally {
+        rmSync(other);
+      }
+    }
+  });
+
   test('refuses a symbolic link anywhere on the way, and a missing daemon', () => {
     for (const rel of ['', 'Contents', 'Contents/MacOS', 'Contents/MacOS/nodespaced']) {
       const t = setup();

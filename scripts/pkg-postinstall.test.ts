@@ -94,6 +94,28 @@ for a in "$@"; do echo "chown $a" >> "${chowns}"; done`,
 }
 
 describe.skipIf(!onMac)('postinstall', () => {
+  test('Q1a: a bundle with an ACL anywhere is not handed over and nothing in it is chmod\'ed', () => {
+    const t = setup();
+    expect(Bun.spawnSync(['/bin/chmod', '+a', 'everyone allow add_file,delete_child,add_subdirectory', join(t.app, 'Contents/Resources')]).exitCode).toBe(0);
+    const r = t.run();
+    expect(r.status).toBe(0);
+    expect(r.err).toContain('it was left as it is');
+    expect(t.chowned()).toEqual([]);
+    expect(Bun.spawnSync(['/usr/bin/stat', '-f', '%Lp', join(t.app, 'Contents/MacOS/nodespaced')]).stdout.toString().trim()).toBe('644');
+  });
+
+  test('Q1a: a hard link planted in Contents/MacOS keeps the bundle from being chmod\'ed or handed over', () => {
+    const t = setup();
+    const outside = join(t.volume, 'private/var/db/SystemKey');
+    plainFile(outside, 'secret', 0o400);
+    linkSync(outside, join(t.app, 'Contents/MacOS/x'));
+    const r = t.run();
+    expect(r.status).toBe(0);
+    expect(r.err).toContain('it was left as it is');
+    expect(Bun.spawnSync(['/usr/bin/stat', '-f', '%Lp', outside]).stdout.toString().trim()).toBe('400');
+    expect(t.chowned()).toEqual([]);
+  });
+
   test('the password route: the bundle and the service go to the person the root-owned requester file names', () => {
     const t = setup({ requester: { text: '777\n' } });
     const r = t.run();

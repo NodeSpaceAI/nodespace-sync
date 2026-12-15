@@ -152,16 +152,19 @@ fi
 # (a defense against a bit lost between the build and this machine; regular files only, never
 # through a link), then every entry is handed over with chown -h (a symlink itself, never what it
 # points to), contents before their directory (-depth), so a directory becomes the user's only once
-# everything in it has been handed over. A regular file with more than one hard link is left as it
-# is: the Installer writes single-link files, and a second link could name a file outside the bundle.
+# everything in it has been handed over. "Nobody else can change" means: every entry is root's,
+# with no group or other write bit and no ACL (an ACL can grant write with neither), and no regular
+# file has a second hard link (the Installer writes single-link files; a second link can name a
+# root-only file outside the bundle, which the chmod would then make readable). The chown also
+# skips multi-linked files, should one appear after the check.
 # ---------------------------------------------------------------------------
 BUNDLE_ROOT_ONLY=0
 if [[ -d "${APP}" && ! -L "${APP}" ]]; then
-    if NOT_ROOT_ONLY="$(find -P "${APP}" -xdev \( ! -user "${ROOT_UID}" -o -perm -g+w -o -perm -o+w \) -print -quit 2>/dev/null)" \
+    if NOT_ROOT_ONLY="$(find -P "${APP}" -xdev \( ! -user "${ROOT_UID}" -o -perm -g+w -o -perm -o+w -o -acl -o \( -type f -links +1 \) \) -print -quit 2>/dev/null)" \
         && [[ -z "${NOT_ROOT_ONLY}" ]]; then
         BUNDLE_ROOT_ONLY=1
     else
-        echo "Warning: ${APP} has entries that are not root's or that others can change (${NOT_ROOT_ONLY:-it could not be read}); it was left as it is, and updates by anyone but its owner will ask for an administrator password." >&2
+        echo "Warning: ${APP} has entries that are not root's, that others can change (mode or ACL), or with more than one hard link (${NOT_ROOT_ONLY:-it could not be read}); it was left as it is, and updates by anyone but its owner will ask for an administrator password." >&2
     fi
 fi
 if [[ "${BUNDLE_ROOT_ONLY}" == 1 && -d "${APP}/Contents/MacOS" ]]; then

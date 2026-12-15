@@ -66,6 +66,8 @@ describe.skipIf(!can)('--dry-run', () => {
     expect(plutil(plist, 'EnvironmentVariables.NODESPACED_SYNC_ANON_KEY')).toBe(CONFIG.SYNC_ANON_KEY);
     expect(plutil(plist, 'EnvironmentVariables.NODESPACED_SYNC_HOST')).toBe('sync.nodespace.ai');
     expect(plutil(plist, 'Label')).toBe('app.nodespace.daemon');
+    // The program is the launcher script: the login item is attributed to the app.
+    expect(plutil(plist, 'AssociatedBundleIdentifiers.0')).toBe('com.nodespace.desktop');
     expect(read(plist)).not.toMatch(/__[A-Z][A-Z0-9_]*__/);
   });
 

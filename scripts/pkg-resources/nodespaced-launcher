@@ -6,8 +6,9 @@
 # it, so they (and the app's updater) can replace it without an administrator password. This
 # launcher runs that daemon only for its owner, or for anyone when the bundle is root's: the
 # bundle, its Contents and Contents/MacOS directories and the daemon must each be a real directory
-# or file (no symbolic link), owned by root or by the user running this, and writable by neither
-# group nor others. Otherwise it starts nothing, says why, and exits 0 (the LaunchAgent restarts
+# or file (no symbolic link), and every entry of the bundle (the daemon also reads Contents/Resources
+# and starts the UI binary) must be owned by root or by the user running this, writable by neither
+# group nor others, and carry no ACL (an ACL can grant write with neither). Otherwise it starts nothing, says why, and exits 0 (the LaunchAgent restarts
 # only after a nonzero exit, so it does not try again until the next login). Another user's
 # daemon is never run as you.
 #
@@ -59,5 +60,10 @@ check "${APP}" dir
 check "${APP}/Contents" dir
 check "${APP}/Contents/MacOS" dir
 check "${DAEMON}" file
+
+# The whole bundle, by the same rule, ACLs included (about 100 entries: milliseconds at login).
+OFFENDER="$(/usr/bin/find -P "${APP}" -xdev \( \( ! -user "${ROOT_UID}" ! -user "${ME}" \) -o -perm -g+w -o -perm -o+w -o -acl \) -print -quit 2>/dev/null)" \
+    || refuse "could not inspect ${APP}; the daemon was not started."
+[[ -z "${OFFENDER}" ]] || refuse "${OFFENDER} belongs to another user or can be changed by others; the daemon was not started."
 
 exec -a /usr/local/bin/nodespaced "${DAEMON}" "$@"

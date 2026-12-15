@@ -47,6 +47,13 @@
         <false/>
     </dict>
 
+    <!-- The program is the root-owned launcher script; this attributes the login item to the
+         app, so Login Items and the background-item notification show NodeSpace Sync. -->
+    <key>AssociatedBundleIdentifiers</key>
+    <array>
+        <string>com.nodespace.desktop</string>
+    </array>
+
     <!-- Start at login. -->
     <key>RunAtLoad</key>
     <true/>
