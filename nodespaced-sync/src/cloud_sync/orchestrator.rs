@@ -4295,14 +4295,14 @@ impl PushSweepContext {
                 self.after_missed_reconcile_update(jwt, node, &cloud, base, cloud_modified_at)
                     .await
             }
-            // A class-23 CHECK the daemon can never satisfy fails identically on
-            // every retry, so poison it exactly as the insert pass does — otherwise
-            // this node is re-inserted, re-probed and re-PATCHed on every trigger
-            // for the life of the connection.
             Err(e) if e.downcast_ref::<BuiltInWithheld>().is_some() => {
                 debug!(node = %id, "unsynced push sweep: reconcile update withheld as a built-in item");
                 ReconcileOutcome::Withheld
             }
+            // A class-23 CHECK the daemon can never satisfy fails identically on
+            // every retry, so poison it exactly as the insert pass does — otherwise
+            // this node is re-inserted, re-probed and re-PATCHed on every trigger
+            // for the life of the connection.
             Err(e) if is_permanent_push_rejection(&e) => {
                 warn!(node = %id, error = %e, "unsynced push sweep: reconcile update permanently rejected — poisoned for this session");
                 self.poisoned
@@ -7175,38 +7175,66 @@ mod tests {
         assert!(!retry, "a node withheld at its write asks for no retry");
     }
 
-    /// The same hold, landing on the reconcile path: the insert finds the row already in
-    /// the workspace and the sweep writes its edit to that row instead. A node held back
-    /// while the workspace answers the insert is kept on the device by the writer: nothing
-    /// is sent, nothing is recorded and the pass asks no retry. Once the hold is released,
-    /// the next pass sends the edit.
-    #[tokio::test]
-    async fn a_node_held_back_before_its_reconcile_update_does_not_ask_for_a_retry() {
+    /// Where, on the reconcile path, the hold lands: the insert found the row already in
+    /// the workspace, so the sweep probes that row and writes its edit to it.
+    #[derive(Clone, Copy, PartialEq)]
+    enum HoldAt {
+        /// While the workspace answers the insert: the reconcile probe is refused.
+        Insert,
+        /// While the workspace answers the reconcile probe: the update is refused.
+        ReconcileProbe,
+        /// While the workspace answers an update that matched no row: the probe that
+        /// follows a missed update is refused.
+        MissedUpdate,
+    }
+
+    /// One reconcile pass with a hold landing at `at`, then a pass after the hold is
+    /// released. Returns the requests of each pass and whether each asked for a retry.
+    async fn reconcile_with_a_hold(
+        at: HoldAt,
+    ) -> (Vec<SeenRequest>, bool, Vec<SeenRequest>, bool, String) {
         const CLOUD_ROW: &str = r#"[{"version":7,"modified_at":"2020-01-01T00:00:00Z","is_deleted":false,"relationships":[]}]"#;
         let dir = tempfile::tempdir().unwrap();
         let (ns, id) = local_node_with_edits(dir.path(), &["an offline edit"]).await;
         // The script runs before the context exists: it is given the held set once there is one.
         type HeldSet = Arc<std::sync::Mutex<HashSet<String>>>;
         let held: Arc<std::sync::OnceLock<HeldSet>> = Arc::new(std::sync::OnceLock::new());
-        let first_insert = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let armed = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let probes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let script: Arc<CloudScript> = {
-            let held = held.clone();
-            let id = id.clone();
-            let first_insert = first_insert.clone();
+            let (held, armed, probes, id) =
+                (held.clone(), armed.clone(), probes.clone(), id.clone());
             Arc::new(move |method, path| {
                 let insert = method == "POST"
                     && (path.starts_with("/rest/v1/rpc/insert_node") || path == "/rest/v1/nodes");
-                // The hold lands while the sweep waits for the first insert's answer.
-                if insert && first_insert.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                let probe =
+                    method == "GET" && path.starts_with(&format!("/rest/v1/nodes?id=eq.{id}"));
+                let update = method == "PATCH" && path.contains(&id);
+                // The pre-insert probe is the first probe of a pass; the reconcile probe the second.
+                let nth_probe = if probe {
+                    probes.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1
+                } else {
+                    0
+                };
+                let lands_here = match at {
+                    HoldAt::Insert => insert,
+                    HoldAt::ReconcileProbe => nth_probe == 2,
+                    HoldAt::MissedUpdate => update,
+                };
+                // The hold lands once, while the sweep waits for this answer.
+                let holding = lands_here && armed.swap(false, std::sync::atomic::Ordering::SeqCst);
+                if holding {
                     if let Some(set) = held.get() {
                         set.lock().unwrap().insert(id.clone());
                     }
                 }
                 match method {
                     _ if insert => (409, DUPLICATE_PK.to_string()),
+                    // The update of the held pass matches no row (the cloud moved).
+                    _ if update && holding => (200, "[]".to_string()),
+                    _ if update => (200, r#"[{"version":8}]"#.to_string()),
                     "POST" => (201, String::new()),
                     "GET" => (200, CLOUD_ROW.to_string()),
-                    "PATCH" => (200, r#"[{"version":8}]"#.to_string()),
                     _ => (500, format!("unexpected {method} {path}")),
                 }
             })
@@ -7218,40 +7246,78 @@ mod tests {
             .set(state.lock().await.unconfirmed_roots_handle())
             .is_ok());
         state.lock().await.mark_synced(&id, 1);
-        let is_insert = |m: &str, p: &str| {
-            m == "POST" && (p.starts_with("/rest/v1/rpc/insert_node") || p == "/rest/v1/nodes")
-        };
-        let is_update = |m: &str, p: &str| m == "PATCH" && p.contains(&id);
+        let cancel = CancellationToken::new();
 
-        let retry = ctx
-            .push_unsynced_once("jwt", &CancellationToken::new())
-            .await
-            .unwrap();
-
-        let requests = seen.lock().unwrap().clone();
+        let first = ctx.push_unsynced_once("jwt", &cancel).await.unwrap();
+        let first_requests = seen.lock().unwrap().clone();
         assert!(
-            requests.iter().any(|(m, p, _)| is_insert(m, p)),
-            "the sweep tried the insert first: {requests:?}"
+            !armed.load(std::sync::atomic::Ordering::SeqCst),
+            "the hold landed: {first_requests:?}"
         );
-        assert!(
-            requests.iter().all(|(m, p, _)| !is_update(m, p)),
-            "no update of the held node is sent: {requests:?}"
-        );
-        assert!(!retry, "a node withheld at its reconcile asks for no retry");
-
-        // The hold is released: nothing was recorded for the node, so the next pass
-        // sends the edit.
+        // Released (the pulled row applied, the root confirmed): nothing was recorded for
+        // the node, so the next pass offers it again.
         held.get().unwrap().lock().unwrap().remove(&id);
-        let retry = ctx
-            .push_unsynced_once("jwt", &CancellationToken::new())
-            .await
-            .unwrap();
-        let requests = seen.lock().unwrap().clone();
+        probes.store(0, std::sync::atomic::Ordering::SeqCst);
+        let second = ctx.push_unsynced_once("jwt", &cancel).await.unwrap();
+        let all = seen.lock().unwrap().clone();
+        let second_requests = all[first_requests.len()..].to_vec();
+        (first_requests, first, second_requests, second, id)
+    }
+
+    fn updates_of(requests: &[SeenRequest], id: &str) -> usize {
+        requests
+            .iter()
+            .filter(|(m, p, _)| m == "PATCH" && p.contains(id))
+            .count()
+    }
+
+    /// Held while the workspace answers the insert: the reconcile probe is refused as a
+    /// built-in item. Nothing is updated, no retry is asked, and once the hold is
+    /// released the next pass sends the edit.
+    #[tokio::test]
+    async fn a_node_held_back_during_the_insert_asks_for_no_retry_at_the_reconcile_probe() {
+        let (first_requests, first, second_requests, second, id) =
+            reconcile_with_a_hold(HoldAt::Insert).await;
+        assert_eq!(updates_of(&first_requests, &id), 0, "{first_requests:?}");
         assert!(
-            requests.iter().any(|(m, p, _)| is_update(m, p)),
-            "once the hold is released the edit is sent: {requests:?}"
+            !first,
+            "a node withheld at the reconcile probe asks for no retry"
         );
-        assert!(!retry, "and that pass settles");
+        assert_eq!(updates_of(&second_requests, &id), 1, "{second_requests:?}");
+        assert!(!second, "the pass after the release settles");
+    }
+
+    /// Held while the workspace answers the reconcile probe: the update is refused as a
+    /// built-in item. Nothing is updated, no retry is asked, and once the hold is
+    /// released the next pass sends the edit.
+    #[tokio::test]
+    async fn a_node_held_back_during_the_reconcile_probe_asks_for_no_retry_at_the_update() {
+        let (first_requests, first, second_requests, second, id) =
+            reconcile_with_a_hold(HoldAt::ReconcileProbe).await;
+        assert_eq!(updates_of(&first_requests, &id), 0, "{first_requests:?}");
+        assert!(!first, "a node withheld at its update asks for no retry");
+        assert_eq!(updates_of(&second_requests, &id), 1, "{second_requests:?}");
+        assert!(!second, "the pass after the release settles");
+    }
+
+    /// Held while the workspace answers an update that matched no row: the probe that
+    /// follows a missed update is refused as a built-in item. No retry is asked, and once
+    /// the hold is released the next pass sends the edit again.
+    #[tokio::test]
+    async fn a_node_held_back_during_a_missed_update_asks_for_no_retry_at_the_next_probe() {
+        let (first_requests, first, second_requests, second, id) =
+            reconcile_with_a_hold(HoldAt::MissedUpdate).await;
+        assert_eq!(
+            updates_of(&first_requests, &id),
+            1,
+            "the update was sent and matched no row: {first_requests:?}"
+        );
+        assert!(
+            !first,
+            "a node withheld at the probe after a missed update asks for no retry"
+        );
+        assert_eq!(updates_of(&second_requests, &id), 1, "{second_requests:?}");
+        assert!(!second, "the pass after the release settles");
     }
 
     fn envelope(event: DomainEvent, source: Option<&str>) -> EventEnvelope {
