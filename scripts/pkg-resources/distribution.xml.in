@@ -12,6 +12,13 @@
   hostArchitectures="arm64": Apple Silicon only (ADR-084 section 8). rootVolumeOnly pins the
   target to the startup disk, so the checks look at /Applications there.
 
+  allow-external-scripts="yes" is what lets system.run execute P1 to P3. Without it the Installer
+  logs "Package Authoring Error: system.run()/runOnce() require <options
+  allow-external-scripts='yes'/>" and system.run returns null, so those checks pass and only
+  preinstall refuses, with its message in /var/log/install.log and nothing but "An error occurred
+  while running scripts" in the window. With it, the Installer window asks the person once to
+  allow the package to run a program that checks whether it can be installed.
+
   If the check itself throws, it logs and lets the install go on to preinstall, which decides
   the same way: an Installer quirk must not block every install.
 
@@ -22,7 +29,7 @@
     <title>NodeSpace Sync __PKG_VERSION__</title>
     <organization>com.nodespace</organization>
     <domains enable_localSystem="true"/>
-    <options customize="never" require-scripts="true" rootVolumeOnly="true" hostArchitectures="arm64"/>
+    <options customize="never" require-scripts="true" rootVolumeOnly="true" hostArchitectures="arm64" allow-external-scripts="yes"/>
     <installation-check script="nodespaceSyncInstallationCheck()"/>
     <!-- BEGIN installation-check (run by scripts/pkg-installation-check.test.ts) -->
     <script><![CDATA[
