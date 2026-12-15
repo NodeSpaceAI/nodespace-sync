@@ -1,18 +1,20 @@
 //! What a downloaded package must be before anything is installed from it.
 //!
-//! In order: the installer signature is a Developer ID Installer certificate of the team compiled
-//! into the app, issued by Apple for distribution (`pkgutil --check-signature`); Gatekeeper reads
-//! the package as notarized (`spctl --assess --type install`, source "Notarized Developer ID");
-//! the package unpacks with `pkgutil --expand-full`, which writes the payload and runs none of
-//! its scripts; the unpacked app's code signature verifies, deep and strict, with the team and
-//! the bundle identifier (`codesign`); and its Info.plist declares the Sync product, the version
-//! the Worker offered, newer than the running one, built on a core no older than the running
-//! one. The SHA-256 was checked by the download.
+//! In order: `pkgutil --check-signature` reports the package signed for distribution by a
+//! Developer ID Installer certificate of the team compiled into the app, and notarized by Apple's
+//! notary service; the package unpacks with `pkgutil --expand-full`, which writes the payload and
+//! runs none of its scripts; the unpacked app satisfies the code requirement "Apple anchor, the
+//! Sync app's identifier, a leaf certificate of the team" (`codesign --verify --deep --strict
+//! -R`), and Gatekeeper accepts it as notarized Developer ID code of the team (`spctl --assess
+//! --type exec`); and its Info.plist declares the Sync product, the version the Worker offered,
+//! newer than the running one, built on a core no older than the running one. The SHA-256 was
+//! checked by the download.
 //!
-//! Then [`outside_bundle_matches`] decides whether the bundle swap may install it: everything
-//! the package carries outside `Applications/NodeSpace.app` (the LaunchAgent and the symlinks
-//! in /usr/local/bin) must already be on this Mac exactly as the package has it; otherwise only
-//! the installer can install it.
+//! Then the route: the bundle swap may install the package only when everything it carries
+//! outside `Applications/NodeSpace.app` (the LaunchAgent, the daemon's launcher, the links in
+//! /usr/local/bin, the uninstaller, the stamp of its install scripts) is already on this Mac
+//! exactly as the package has it, and its install scripts are the ones this Mac's release ran
+//! (the stamp; [`same_scripts`]); otherwise only the installer can install it.
 
 use std::path::{Path, PathBuf};
 
@@ -66,8 +68,12 @@ pub fn team_id_valid(team: &str) -> bool {
             .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
 }
 
-/// `pkgutil --check-signature`: signed for distribution, the leaf certificate a Developer ID
-/// Installer certificate of `team`.
+/// The line `pkgutil --check-signature` prints for a package Apple's notary service accepted.
+pub const NOTARIZED_LINE: &str = "Notarization: trusted by the Apple notary service";
+
+/// `pkgutil --check-signature`: signed for distribution, notarized, and the leaf certificate a
+/// Developer ID Installer certificate of `team`. (Gatekeeper's `spctl --assess --type install`
+/// is not used: on current macOS it rejects a notarized package it would install.)
 pub fn check_package_signature(tools: &Tools, pkg: &Path, team: &str) -> Result<(), Refused> {
     let ran = run(
         &tools.pkgutil,
@@ -77,10 +83,15 @@ pub fn check_package_signature(tools: &Tools, pkg: &Path, team: &str) -> Result<
     if !ran.ok {
         return Err(Refused::PackageSignature("pkgutil refused it".into()));
     }
-    if !text.contains("Status: signed by a developer certificate issued by Apple for distribution")
-    {
+    let has_line = |want: &str| text.lines().any(|l| l.trim() == want);
+    if !has_line("Status: signed by a developer certificate issued by Apple for distribution") {
         return Err(Refused::PackageSignature(
             "not signed for distribution".into(),
+        ));
+    }
+    if !has_line(NOTARIZED_LINE) {
+        return Err(Refused::NotNotarized(
+            "pkgutil does not report the package as notarized".into(),
         ));
     }
     let leaf = text
@@ -96,34 +107,41 @@ pub fn check_package_signature(tools: &Tools, pkg: &Path, team: &str) -> Result<
     Ok(())
 }
 
-/// `spctl --assess --type install`: accepted, as a notarized Developer ID package of `team`.
-pub fn check_notarized(tools: &Tools, pkg: &Path, team: &str) -> Result<(), Refused> {
+/// `spctl --assess --type exec -vv` on the unpacked app: accepted, as notarized Developer ID code
+/// of `team`.
+pub fn check_app_notarized(tools: &Tools, app: &Path, team: &str) -> Result<(), Refused> {
     let ran = run(
         &tools.spctl,
         [
             std::ffi::OsStr::new("--assess"),
             std::ffi::OsStr::new("--type"),
-            std::ffi::OsStr::new("install"),
+            std::ffi::OsStr::new("exec"),
             std::ffi::OsStr::new("-vv"),
-            pkg.as_os_str(),
+            app.as_os_str(),
         ],
     );
     let text = ran.text();
-    if !ran.ok {
-        return Err(Refused::NotNotarized("rejected".into()));
-    }
-    let source = text
+    // The verdict is the first line spctl prints: `<path>: accepted`.
+    let accepted = text
         .lines()
-        .find_map(|l| l.trim().strip_prefix("source="))
-        .unwrap_or("");
+        .find(|l| !l.trim().is_empty())
+        .is_some_and(|l| l.trim_end().ends_with(": accepted"));
+    if !ran.ok || !accepted {
+        return Err(Refused::NotNotarized("Gatekeeper rejected the app".into()));
+    }
+    let field = |name: &str| {
+        text.lines()
+            .find_map(|l| l.trim().strip_prefix(name))
+            .unwrap_or("")
+            .to_string()
+    };
+    let source = field("source=");
     if source != "Notarized Developer ID" {
         return Err(Refused::NotNotarized(format!("source '{source}'")));
     }
-    let origin = text
-        .lines()
-        .find_map(|l| l.trim().strip_prefix("origin="))
-        .unwrap_or("");
-    if !origin.ends_with(&format!("({team})")) {
+    let origin = field("origin=");
+    if !origin.starts_with("Developer ID Application: ") || !origin.ends_with(&format!("({team})"))
+    {
         return Err(Refused::NotNotarized(format!("origin '{origin}'")));
     }
     Ok(())
@@ -164,45 +182,40 @@ pub fn expand(tools: &Tools, pkg: &Path, dest: &Path) -> Result<PathBuf, Refused
     }
 }
 
-/// `codesign`: the bundle verifies (deep, strict) and is signed by `team` as [`BUNDLE_ID`].
+/// The code requirement a release satisfies: Apple-anchored, the Sync app's identifier, and a
+/// leaf certificate of `team`.
+pub fn requirement(team: &str) -> String {
+    format!(
+        "anchor apple generic and identifier \"{BUNDLE_ID}\" and certificate leaf[subject.OU] = \"{team}\""
+    )
+}
+
+/// `codesign --verify --deep --strict -R=<requirement>`: the bundle verifies and is signed by
+/// `team` as [`BUNDLE_ID`]. `team` must be valid ([`team_id_valid`]), so it cannot change the
+/// requirement's meaning.
 pub fn check_app_signature(tools: &Tools, app: &Path, team: &str) -> Result<(), Refused> {
+    if !team_id_valid(team) {
+        return Err(Refused::NoTeam);
+    }
     let verify = run(
         &tools.codesign,
         [
-            std::ffi::OsStr::new("--verify"),
-            std::ffi::OsStr::new("--deep"),
-            std::ffi::OsStr::new("--strict"),
-            app.as_os_str(),
+            std::ffi::OsString::from("--verify"),
+            "--deep".into(),
+            "--strict".into(),
+            format!("-R={}", requirement(team)).into(),
+            app.as_os_str().to_owned(),
         ],
     );
     if !verify.ok {
-        return Err(Refused::AppSignature(verify.stderr.trim().to_string()));
-    }
-    let shown = run(
-        &tools.codesign,
-        [
-            std::ffi::OsStr::new("-dv"),
-            std::ffi::OsStr::new("--verbose=2"),
-            app.as_os_str(),
-        ],
-    );
-    let text = shown.text();
-    let field = |name: &str| {
-        text.lines()
-            .find_map(|l| l.trim().strip_prefix(name))
-            .map(str::to_string)
-    };
-    if !shown.ok || field("Identifier=").as_deref() != Some(BUNDLE_ID) {
-        return Err(Refused::AppSignature(format!(
-            "identifier {:?}",
-            field("Identifier=")
-        )));
-    }
-    if field("TeamIdentifier=").as_deref() != Some(team) {
-        return Err(Refused::AppSignature(format!(
-            "team {:?}",
-            field("TeamIdentifier=")
-        )));
+        let why = verify
+            .stderr
+            .trim()
+            .lines()
+            .last()
+            .unwrap_or("")
+            .to_string();
+        return Err(Refused::AppSignature(why));
     }
     Ok(())
 }
@@ -342,13 +355,45 @@ fn walk(dir: &Path, payload: &Path, system_root: &Path, differ: &mut Vec<String>
     }
 }
 
+/// Where the installer records the SHA-256 of the install scripts it ran (written by the package,
+/// outside the bundle).
+pub const SCRIPTS_STAMP: &str = "Library/Application Support/NodeSpace/install-scripts.sha256";
+
+/// The stamp of a package's install scripts, as the build writes it: `<sha256>  <name>` for each
+/// file in the component's `Scripts` directory, by name.
+pub fn scripts_stamp(scripts: &Path) -> Result<String, Refused> {
+    let mut names: Vec<String> = std::fs::read_dir(scripts)
+        .map_err(|e| Refused::Unpack(format!("no install scripts: {e}")))?
+        .filter_map(Result::ok)
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    let mut out = String::new();
+    for name in names {
+        let sha = crate::download::sha256_of(&scripts.join(&name))
+            .map_err(|e| Refused::Unpack(e.to_string()))?;
+        out.push_str(&format!("{sha}  {name}\n"));
+    }
+    Ok(out)
+}
+
+/// Whether the install scripts of the release on this Mac (its stamp under `system_root`) are the
+/// package's. A swap runs no script, so a release whose scripts changed (or a Mac with no stamp)
+/// takes the installer.
+pub fn same_scripts(scripts: &Path, system_root: &Path) -> bool {
+    let installed = std::fs::read_to_string(system_root.join(SCRIPTS_STAMP));
+    matches!((scripts_stamp(scripts), installed), (Ok(a), Ok(b)) if a == b)
+}
+
 /// How a checked package is installed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Route {
     /// Swap the bundle: nothing outside it changes.
     Swap,
-    /// Run the installer: the release is flagged, or it changes something outside the bundle.
+    /// Run the installer: the release changes something outside the bundle, or its install
+    /// scripts differ from the ones this Mac's release ran.
     Installer,
 }
 
@@ -360,7 +405,8 @@ pub struct Checked {
     pub app: PathBuf,
     pub version: Version,
     pub route: Route,
-    /// Why the installer is needed, when it is (the paths outside the bundle that differ).
+    /// Why the installer is needed, when it is (the paths outside the bundle that differ, and
+    /// "install scripts" when those differ).
     pub outside: Vec<String>,
 }
 
@@ -378,7 +424,6 @@ pub fn check_update(
         return Err(Refused::NoTeam);
     }
     check_package_signature(tools, pkg, &policy.team_id)?;
-    check_notarized(tools, pkg, &policy.team_id)?;
     let payload = expand(tools, pkg, &work.join("expanded"))?;
     let app = payload.join(APP_IN_PAYLOAD);
     if !app.is_dir() || app.is_symlink() {
@@ -387,13 +432,18 @@ pub fn check_update(
         )));
     }
     check_app_signature(tools, &app, &policy.team_id)?;
+    check_app_notarized(tools, &app, &policy.team_id)?;
     let facts = bundle_facts(tools, &app)?;
     check_versions(&offer.version, policy, &facts)?;
-    let outside = outside_bundle_matches(&payload, system_root);
-    let route = if offer.full_installer || !outside.is_empty() {
-        Route::Installer
-    } else {
+    let mut outside = outside_bundle_matches(&payload, system_root);
+    let scripts = payload.with_file_name("Scripts");
+    if !same_scripts(&scripts, system_root) {
+        outside.push("install scripts".into());
+    }
+    let route = if outside.is_empty() {
         Route::Swap
+    } else {
+        Route::Installer
     };
     Ok(Checked {
         pkg: pkg.to_path_buf(),
@@ -402,6 +452,25 @@ pub fn check_update(
         route,
         outside,
     })
+}
+
+/// Check again, just before it is installed, the app a staged update unpacked: its signature (the
+/// team, the identifier) and that it is the staged version.
+pub fn recheck_app(
+    tools: &Tools,
+    app: &Path,
+    team: &str,
+    version: &Version,
+) -> Result<(), Refused> {
+    check_app_signature(tools, app, team)?;
+    let facts = bundle_facts(tools, app)?;
+    match Version::parse(&facts.version) {
+        Some(found) if &found == version && facts.identifier == BUNDLE_ID => Ok(()),
+        _ => Err(Refused::OtherVersion {
+            found: facts.version,
+            offered: version.to_string(),
+        }),
+    }
 }
 
 #[cfg(test)]
@@ -445,7 +514,10 @@ pub(crate) mod tests {
     pub struct World {
         pub dir: tempfile::TempDir,
         pub pkgutil_check: String,
+        /// What `spctl --assess --type exec -vv` says about the unpacked app.
         pub spctl: String,
+        /// The package's postinstall differs from the one this Mac's release ran.
+        pub scripts_changed: bool,
         pub codesign_team: String,
         pub codesign_id: String,
         pub codesign_verify_ok: bool,
@@ -460,7 +532,8 @@ pub(crate) mod tests {
             Self {
                 dir: tempfile::tempdir().unwrap(),
                 pkgutil_check: PKG_SIGNED.into(),
-                spctl: "NodeSpace-Sync.pkg: accepted\nsource=Notarized Developer ID\norigin=Developer ID Installer: NodeSpace (ABCDE12345)".into(),
+                spctl: "/x/NodeSpace.app: accepted\nsource=Notarized Developer ID\norigin=Developer ID Application: NodeSpace (ABCDE12345)".into(),
+                scripts_changed: false,
                 codesign_team: TEAM.into(),
                 codesign_id: BUNDLE_ID.into(),
                 codesign_verify_ok: true,
@@ -489,6 +562,9 @@ pub(crate) mod tests {
                     root.join("usr/local/bin/nodespace"),
                 )
                 .unwrap();
+                let stamp = root.join(SCRIPTS_STAMP);
+                std::fs::create_dir_all(stamp.parent().unwrap()).unwrap();
+                std::fs::write(&stamp, installed_stamp()).unwrap();
             }
             root
         }
@@ -521,6 +597,18 @@ pub(crate) mod tests {
                     template.join("usr/local/bin/nodespace"),
                 )
                 .unwrap();
+                let stamp = template.join(SCRIPTS_STAMP);
+                std::fs::create_dir_all(stamp.parent().unwrap()).unwrap();
+                std::fs::write(&stamp, installed_stamp()).unwrap();
+                let scripts = template.with_file_name("Scripts");
+                std::fs::create_dir_all(&scripts).unwrap();
+                std::fs::write(scripts.join("preinstall"), "pre v1").unwrap();
+                let post = if self.scripts_changed {
+                    "post v2"
+                } else {
+                    "post v1"
+                };
+                std::fs::write(scripts.join("postinstall"), post).unwrap();
                 if let Some((rel, text)) = &self.extra_payload {
                     let p = template.join(rel);
                     std::fs::create_dir_all(p.parent().unwrap()).unwrap();
@@ -541,12 +629,13 @@ pub(crate) mod tests {
                         ran_scripts.display()
                     ),
                 ),
-                spctl: script(&bin, "spctl", &format!("cat >&2 <<'EOF'\n{}\nEOF\ncase \"{}\" in *accepted*) exit 0;; *) exit 3;; esac", self.spctl, self.spctl)),
+                spctl: script(&bin, "spctl", &format!("[ \"$3\" = exec ] || exit 9\ncat >&2 <<'EOF'\n{}\nEOF\ncase \"{}\" in *accepted*) exit 0;; *) exit 3;; esac", self.spctl, self.spctl)),
+                // Satisfies exactly the requirement of its identifier and team.
                 codesign: script(
                     &bin,
                     "codesign",
                     &format!(
-                        "case \"$1\" in\n  --verify) exit {};;\n  -dv) printf 'Executable=x\\nIdentifier={}\\nTeamIdentifier={}\\n' >&2;;\nesac",
+                        "[ \"$1 $2 $3\" = '--verify --deep --strict' ] || exit 9\n[ {} = 0 ] || {{ echo 'invalid signature' >&2; exit 1; }}\n[ \"$4\" = '-R=anchor apple generic and identifier \"{}\" and certificate leaf[subject.OU] = \"{}\"' ] || {{ echo 'test-requirement: code failed to satisfy specified code requirement(s)' >&2; exit 3; }}",
                         if self.codesign_verify_ok { 0 } else { 1 },
                         self.codesign_id,
                         self.codesign_team
@@ -565,12 +654,11 @@ pub(crate) mod tests {
             p
         }
 
-        pub fn check(&self, full_installer: bool) -> Result<Checked, Refused> {
+        pub fn check(&self) -> Result<Checked, Refused> {
             let offer = Offer {
                 version: Version::parse("0.1.21").unwrap(),
                 url: "https://example.com/x".into(),
                 sha256: "0".repeat(64),
-                full_installer,
             };
             check_update(
                 &self.tools(),
@@ -581,6 +669,14 @@ pub(crate) mod tests {
                 &self.root(),
             )
         }
+    }
+
+    /// The stamp of the scripts "pre v1" and "post v1".
+    fn installed_stamp() -> String {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("preinstall"), "pre v1").unwrap();
+        std::fs::write(dir.path().join("postinstall"), "post v1").unwrap();
+        scripts_stamp(dir.path()).unwrap()
     }
 
     pub fn policy() -> Policy {
@@ -594,7 +690,7 @@ pub(crate) mod tests {
     #[test]
     fn a_signed_notarized_newer_sync_package_is_checked_for_a_swap() {
         let w = World::new();
-        let checked = w.check(false).unwrap();
+        let checked = w.check().unwrap();
         assert_eq!(checked.route, Route::Swap);
         assert!(checked.app.ends_with("Payload/Applications/NodeSpace.app"));
         assert_eq!(
@@ -611,7 +707,6 @@ pub(crate) mod tests {
             version: Version::parse("0.1.21").unwrap(),
             url: "https://x/y".into(),
             sha256: "0".repeat(64),
-            full_installer: false,
         };
         for team in ["", "abcde12345", "ABCDE1234"] {
             let p = Policy {
@@ -630,39 +725,84 @@ pub(crate) mod tests {
     fn another_team_or_an_unsigned_package_is_refused() {
         let mut w = World::new();
         w.pkgutil_check = PKG_SIGNED.replace("ABCDE12345", "ZZZZZ99999");
-        assert!(matches!(w.check(false), Err(Refused::PackageSignature(_))));
+        assert!(matches!(w.check(), Err(Refused::PackageSignature(_))));
         let mut w = World::new();
         w.pkgutil_check = PKG_SIGNED.replace("Developer ID Installer", "Developer ID Application");
-        assert!(matches!(w.check(false), Err(Refused::PackageSignature(_))));
+        assert!(matches!(w.check(), Err(Refused::PackageSignature(_))));
         let mut w = World::new();
         w.pkgutil_check = "Package \"x.pkg\":\n   Status: no signature".into();
-        assert!(matches!(w.check(false), Err(Refused::PackageSignature(_))));
+        assert!(matches!(w.check(), Err(Refused::PackageSignature(_))));
     }
 
     #[test]
-    fn a_package_that_is_not_notarized_is_refused() {
+    fn a_package_or_an_app_that_is_not_notarized_is_refused() {
         let mut w = World::new();
-        w.spctl = "x.pkg: accepted\nsource=Developer ID\norigin=Developer ID Installer: NodeSpace (ABCDE12345)".into();
-        assert!(matches!(w.check(false), Err(Refused::NotNotarized(_))));
+        w.pkgutil_check =
+            PKG_SIGNED.replace("   Notarization: trusted by the Apple notary service\n", "");
+        assert!(matches!(w.check(), Err(Refused::NotNotarized(_))));
         let mut w = World::new();
-        w.spctl = "x.pkg: rejected\nsource=Unnotarized Developer ID".into();
-        assert!(matches!(w.check(false), Err(Refused::NotNotarized(_))));
+        w.spctl = "/x/NodeSpace.app: accepted\nsource=Developer ID\norigin=Developer ID Application: NodeSpace (ABCDE12345)".into();
+        assert!(matches!(w.check(), Err(Refused::NotNotarized(_))));
         let mut w = World::new();
-        w.spctl = "x.pkg: accepted\nsource=Notarized Developer ID\norigin=Developer ID Installer: Other (ZZZZZ99999)".into();
-        assert!(matches!(w.check(false), Err(Refused::NotNotarized(_))));
+        w.spctl = "/x/NodeSpace.app: rejected\nsource=Notarized Developer ID\norigin=Developer ID Application: NodeSpace (ABCDE12345)".into();
+        assert!(matches!(w.check(), Err(Refused::NotNotarized(_))));
+        let mut w = World::new();
+        w.spctl = "/x/NodeSpace.app: accepted\nsource=Notarized Developer ID\norigin=Developer ID Application: Other (ZZZZZ99999)".into();
+        assert!(matches!(w.check(), Err(Refused::NotNotarized(_))));
+        let mut w = World::new();
+        w.spctl = "/x/NodeSpace.app: accepted\nsource=Notarized Developer ID\norigin=Developer ID Installer: NodeSpace (ABCDE12345)".into();
+        assert!(matches!(w.check(), Err(Refused::NotNotarized(_))));
+    }
+
+    /// What the tools print for the released 0.1.19 package (team F4M5J7YNLS) on macOS 27.
+    #[test]
+    fn the_real_release_output_passes_the_checks() {
+        let dir = tempfile::tempdir().unwrap();
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/fixtures/0.1.19");
+        let tools = Tools {
+            pkgutil: script(
+                dir.path(),
+                "pkgutil",
+                &format!("cat '{}'", fixtures.join("pkgutil.txt").display()),
+            ),
+            spctl: script(
+                dir.path(),
+                "spctl",
+                &format!("cat '{}' >&2", fixtures.join("spctl-exec.txt").display()),
+            ),
+            ..Tools::system()
+        };
+        let team = "F4M5J7YNLS";
+        check_package_signature(&tools, Path::new("/x.pkg"), team).unwrap();
+        check_app_notarized(&tools, Path::new("/x/NodeSpace.app"), team).unwrap();
+        assert!(check_package_signature(&tools, Path::new("/x.pkg"), TEAM).is_err());
+        assert!(check_app_notarized(&tools, Path::new("/x/NodeSpace.app"), TEAM).is_err());
+    }
+
+    #[test]
+    fn the_code_requirement_names_the_identifier_and_the_team() {
+        assert_eq!(
+            requirement("F4M5J7YNLS"),
+            r#"anchor apple generic and identifier "com.nodespace.desktop" and certificate leaf[subject.OU] = "F4M5J7YNLS""#
+        );
+        let w = World::new();
+        assert_eq!(
+            check_app_signature(&w.tools(), Path::new("/x"), "bad\" or true"),
+            Err(Refused::NoTeam)
+        );
     }
 
     #[test]
     fn an_app_signed_by_another_team_or_as_another_app_is_refused() {
         let mut w = World::new();
         w.codesign_team = "ZZZZZ99999".into();
-        assert!(matches!(w.check(false), Err(Refused::AppSignature(_))));
+        assert!(matches!(w.check(), Err(Refused::AppSignature(_))));
         let mut w = World::new();
         w.codesign_id = "com.example.other".into();
-        assert!(matches!(w.check(false), Err(Refused::AppSignature(_))));
+        assert!(matches!(w.check(), Err(Refused::AppSignature(_))));
         let mut w = World::new();
         w.codesign_verify_ok = false;
-        assert!(matches!(w.check(false), Err(Refused::AppSignature(_))));
+        assert!(matches!(w.check(), Err(Refused::AppSignature(_))));
     }
 
     #[test]
@@ -670,7 +810,7 @@ pub(crate) mod tests {
         let mut w = World::new();
         w.version = "0.1.20".into();
         // The offer says 0.1.21; the package carries 0.1.20.
-        assert!(matches!(w.check(false), Err(Refused::OtherVersion { .. })));
+        assert!(matches!(w.check(), Err(Refused::OtherVersion { .. })));
         let facts = |v: &str, core: &str| BundleFacts {
             identifier: BUNDLE_ID.into(),
             version: v.into(),
@@ -693,22 +833,20 @@ pub(crate) mod tests {
     fn a_package_on_an_older_core_or_another_product_is_refused() {
         let mut w = World::new();
         w.core = "0.3.19".into();
-        assert!(matches!(w.check(false), Err(Refused::OlderCore { .. })));
+        assert!(matches!(w.check(), Err(Refused::OlderCore { .. })));
         let mut w = World::new();
         w.product = "community".into();
-        assert!(matches!(w.check(false), Err(Refused::NotSync(_))));
+        assert!(matches!(w.check(), Err(Refused::NotSync(_))));
     }
 
     #[test]
-    fn a_flagged_release_or_one_that_changes_files_outside_the_bundle_takes_the_installer() {
-        let w = World::new();
-        assert_eq!(w.check(true).unwrap().route, Route::Installer);
+    fn a_release_that_changes_files_outside_the_bundle_or_its_scripts_takes_the_installer() {
         let mut w = World::new();
         w.extra_payload = Some((
             "Library/LaunchAgents/app.nodespace.daemon.plist".into(),
             "plist v2".into(),
         ));
-        let checked = w.check(false).unwrap();
+        let checked = w.check().unwrap();
         assert_eq!(checked.route, Route::Installer);
         assert_eq!(
             checked.outside,
@@ -717,9 +855,50 @@ pub(crate) mod tests {
         let mut w = World::new();
         w.extra_payload = Some(("usr/local/bin/new-tool".into(), "x".into()));
         assert_eq!(
-            w.check(false).unwrap().outside,
+            w.check().unwrap().outside,
             vec!["usr/local/bin/new-tool".to_string()]
         );
+        let mut w = World::new();
+        w.scripts_changed = true;
+        let checked = w.check().unwrap();
+        assert_eq!(checked.route, Route::Installer);
+        assert_eq!(checked.outside, vec!["install scripts".to_string()]);
+        // A Mac whose release wrote no stamp (installed before there was one).
+        let w = World::new();
+        std::fs::remove_file(w.root().join(SCRIPTS_STAMP)).unwrap();
+        let checked = w.check().unwrap();
+        assert_eq!(checked.route, Route::Installer);
+        assert!(checked.outside.contains(&"install scripts".to_string()));
+    }
+
+    #[test]
+    fn the_scripts_stamp_is_what_shasum_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("preinstall"), "pre v1").unwrap();
+        std::fs::write(dir.path().join("postinstall"), "post v1").unwrap();
+        let ours = scripts_stamp(dir.path()).unwrap();
+        let theirs = std::process::Command::new("/usr/bin/shasum")
+            .args(["-a", "256", "postinstall", "preinstall"])
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        assert_eq!(ours, String::from_utf8(theirs.stdout).unwrap());
+    }
+
+    #[test]
+    fn a_staged_app_is_checked_again_before_it_is_installed() {
+        let w = World::new();
+        let app = w.check().unwrap().app;
+        let v = |s: &str| Version::parse(s).unwrap();
+        recheck_app(&w.tools(), &app, TEAM, &v("0.1.21")).unwrap();
+        assert!(matches!(
+            recheck_app(&w.tools(), &app, TEAM, &v("0.1.22")),
+            Err(Refused::OtherVersion { .. })
+        ));
+        assert!(matches!(
+            recheck_app(&w.tools(), &app, "ZZZZZ99999", &v("0.1.21")),
+            Err(Refused::AppSignature(_))
+        ));
     }
 
     #[test]
@@ -730,7 +909,7 @@ pub(crate) mod tests {
         std::fs::write(root.join("usr/local/bin/nodespaced"), "launcher v0").unwrap();
         std::fs::remove_file(root.join("usr/local/bin/nodespace")).unwrap();
         std::fs::write(root.join("usr/local/bin/nodespace"), "a copy, not a link").unwrap();
-        let mut outside = w.check(false).unwrap().outside;
+        let mut outside = w.check().unwrap().outside;
         outside.sort();
         assert_eq!(
             outside,
@@ -742,7 +921,7 @@ pub(crate) mod tests {
         let mut w = World::new();
         w.extra_payload = Some(("Applications/Other.app/x".into(), "x".into()));
         assert_eq!(
-            w.check(false).unwrap().outside,
+            w.check().unwrap().outside,
             vec!["Applications/Other.app".to_string()]
         );
     }

@@ -581,19 +581,21 @@ in short:
   (offline, a non-2xx such as the Worker's 503 `sync_version_unconfigured`, a blank or malformed
   version) means no banner. `app/src/update_check_tests.rs` and `scripts/update-source.test.ts` hold this.
 - **Installing an update.** `update/` (`nodespace-sync-update`) is the only updater (no third-party
-  updater; `app/src/update_check_tests.rs` holds it). It downloads the package the Worker's answer names
-  (`url`, `sha256`; a version-only answer installs nothing) to `~/.nodespace/updates/<version>/`, resuming a
-  partial download, and refuses it unless the SHA-256 matches, `pkgutil --check-signature` names the
-  compiled-in team's Developer ID Installer, `spctl` reads it as notarized, and the app unpacked by
-  `pkgutil --expand-full` (no scripts run) verifies with `codesign` as `com.nodespace.desktop` of that team
-  at the offered version, newer than the running one, on a core no older. The helper
-  `nodespace-update-helper` outlives the app: it swaps the bundle's `Contents` (the installer gives the
-  app to the person who installed it, and the daemon runs from inside it), restarts the daemon, checks
-  it answers, relaunches the app and puts the old version back on any failure; a package that changes
-  anything outside the bundle, a flagged release, or a bundle this user cannot swap goes through
-  `installer` behind the administrator prompt. Before it, the daemon's `PrepareForUpdate` ends the live
-  session (the push in progress finishes, unsent deletes are saved), starts none again and saves the
-  sync states.
+  updater; `app/src/update_check_tests.rs` holds it). Staging downloads the package core's offer names to
+  `~/.nodespace/updates/<version>/` (resumable, cancellable, https-only redirects), refuses it unless the
+  SHA-256 matches, `pkgutil --check-signature` reports it notarized and signed by the compiled-in team's
+  Developer ID Installer, and the app unpacked by `pkgutil --expand-full` (no scripts run) satisfies the
+  team's `codesign -R` requirement, is accepted by `spctl --type exec` as notarized, and is the offered
+  version, newer, on a core no older; then records it in `staged.json`. At apply time the record is checked
+  again and the helper `nodespace-update-helper` takes over after the app has exited: it swaps the bundle's
+  `Contents` with `renamex_np(RENAME_SWAP)` under a journal (`apply::recover` finishes or undoes a swap at
+  the next start), checks that the answering daemon runs from the new bundle, and swaps back on failure;
+  anything the swap cannot reproduce (files outside the bundle, changed install scripts, a bundle this
+  user cannot swap) goes through `installer` behind the administrator prompt, on a root-owned copy checked
+  again as root. Only "restart to update" relaunches; a quit that stopped the daemon leaves it stopped; a
+  logout or shutdown installs nothing. The app never stops or restarts the daemon. The daemon's
+  `PrepareForUpdate` (an optional early drain) pauses sync and always ends: `ReleaseUpdateHold`, its hold
+  deadline (10 minutes by default), or the daemon being stopped.
 - **Core artifacts.** The CLI and the skill installer are fetched from core's release
   (`bun run fetch:core-artifacts`, checksum-verified), never built from source here.
 - **Lockfile.** `Cargo.lock` must resolve the same Tauri-family and tonic versions as core's lock at the

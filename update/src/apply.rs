@@ -1,25 +1,31 @@
 //! Installing a checked update, from a process that outlives the app (`nodespace-update-helper`).
 //!
-//! **Swap** (no administrator password): the installed app belongs to the person (the
-//! installer gives it to whoever installed it), so its `Contents` can be renamed. The helper
-//! waits for the app to exit, stops the daemon (`launchctl bootout`), moves the installed
-//! `Contents` aside into the update's directory (kept, not deleted), moves the checked bundle's
-//! `Contents` in, starts the daemon (`launchctl bootstrap` of the registration in effect), checks
-//! that it runs and answers on its socket, and relaunches the app. If any step after the daemon
-//! stopped fails, it puts the old `Contents` back, starts the daemon and relaunches the old app.
-//! Renaming within one volume is atomic, so the bundle is always one whole version or the other.
-//! The daemon runs from inside the bundle (`/usr/local/bin/nodespaced` is a root-owned launcher
-//! that starts the bundle's daemon for the bundle's owner), so the swap replaces it too.
+//! The app hands over and quits; the helper waits for it to exit and only then touches the
+//! daemon. How it ends depends on why the app quit ([`After`]): after "restart" it relaunches
+//! the app; after a plain quit it starts the daemon again and opens nothing; after a quit that
+//! also stopped the daemon (the tray's Quit) it installs and leaves the daemon stopped. A quit
+//! because the Mac logs out or shuts down installs nothing: the app keeps the staged update and
+//! installs it later.
 //!
-//! **Installer** (the fallback): when the swap is not allowed (the app is not the person's, or
-//! is a symlink, or is on another volume than the update's directory) or the release changes
-//! something outside the bundle, the helper runs `installer` behind the macOS administrator
-//! prompt, then relaunches the app. The package's own scripts stop and start the daemon.
+//! **Swap** (no administrator password): the installed app belongs to the person (the installer
+//! gives it to whoever installed it). The helper stops the daemon (`launchctl bootout`), records
+//! the swap in `journal.json` in the update's directory, exchanges the installed `Contents` with
+//! the checked one in a single `renamex_np(RENAME_SWAP)` (the bundle is one whole version or the
+//! other at every instant, and the old `Contents` ends up where the new one was, kept), starts
+//! the daemon, and checks that the process answering is the new bundle's daemon. If that fails it
+//! exchanges them back and starts the old daemon. A helper that dies in the middle leaves the
+//! journal; [`recover`] (run at the app's next start) finishes the swap or undoes it.
 //!
-//! Before either, the app has asked the daemon to finish the push in progress and stop syncing
-//! (`PrepareForUpdate`).
+//! **Installer** (the fallback): when the swap is not allowed here or the release changes
+//! something the swap cannot (outside the bundle, or the install scripts), the helper runs
+//! `installer` behind the macOS administrator prompt ([`System::run_installer`]: a root-owned
+//! copy of the package, checked again as root, is what gets installed), then checks that the
+//! installed app is the new version, signed by the team.
+//!
+//! A path that installs nothing restarts the daemon (`launchctl kickstart -k`), which also ends
+//! any pause the app had asked for, unless the daemon was meant to stay stopped.
 
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -31,7 +37,7 @@ use crate::verify::Route;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
 pub enum Outcome {
-    /// The new version is installed and running.
+    /// The new version is installed (and running, unless the daemon was meant to stay stopped).
     Installed { version: String, route: Route },
     /// Nothing was changed (the app did not exit, the installer prompt was declined or failed).
     NotInstalled { reason: String },
@@ -39,6 +45,17 @@ pub enum Outcome {
     RolledBack { reason: String },
     /// The new version failed and the previous one could not be put back whole.
     RollbackFailed { reason: String },
+}
+
+/// Why the app quit, which decides how the helper ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum After {
+    /// The person chose "restart to update": start the daemon, relaunch the app.
+    Restart,
+    /// The app quit; the daemon was running: start it again, open nothing.
+    Quit,
+    /// The app quit and stopped the daemon (the tray's Quit): leave it stopped.
+    DaemonStopped,
 }
 
 /// The steps that act on the system, so a test can play them.
@@ -49,12 +66,18 @@ pub trait System {
     fn stop_daemon(&self) -> Result<(), String>;
     /// Register and start the daemon's launchd job.
     fn start_daemon(&self) -> Result<(), String>;
-    /// Whether the daemon runs and answers within `limit`.
-    fn daemon_healthy(&self, limit: Duration) -> bool;
+    /// Restart the daemon (`kickstart -k`), registering it first when it is not loaded.
+    fn restart_daemon(&self) -> Result<(), String>;
+    /// Whether the daemon runs from `exe`, answers, and keeps the same process, within `limit`.
+    fn daemon_healthy(&self, exe: &Path, limit: Duration) -> bool;
     /// Open the app.
     fn launch_app(&self, app: &Path) -> Result<(), String>;
-    /// Run `installer -pkg <pkg> -target /` behind the administrator prompt.
-    fn run_installer(&self, pkg: &Path) -> Result<(), String>;
+    /// Install `pkg` (whose SHA-256 is `sha256`) with `installer` behind the administrator prompt.
+    fn run_installer(&self, pkg: &Path, sha256: &str, version: &str) -> Result<(), String>;
+    /// Whether `app` is the release `version`, signed by the team.
+    fn check_bundle(&self, app: &Path, version: &str) -> Result<(), String>;
+    /// The version `app`'s Info.plist declares.
+    fn bundle_version(&self, app: &Path) -> Option<String>;
 }
 
 /// One install.
@@ -66,36 +89,58 @@ pub struct Plan {
     pub new_app: PathBuf,
     /// The checked package (for the installer route).
     pub pkg: PathBuf,
-    /// The update's directory, where the old `Contents` is kept.
+    /// Its SHA-256, checked again by the installer route as root.
+    pub sha256: String,
+    /// The update's directory (the journal lives here).
     pub stage: PathBuf,
     pub version: String,
     pub route: Route,
     /// The app process to wait for.
     pub app_pid: Option<u32>,
+    pub after: After,
     /// How long to wait for the app to exit.
     pub exit_limit: Duration,
     /// How long the daemon has to come up healthy.
     pub health_limit: Duration,
 }
 
-/// Whether the app bundle can be swapped by this process: a real directory (not a symlink; the
-/// metadata is the link's own, so a link is not a directory) that this user may write, with a
-/// `Contents` directory this user owns, on the same volume as `stage`. Only the bundle's own
-/// directory is written, never its parent.
-pub fn swap_allowed(app: &Path, stage: &Path) -> bool {
-    let Ok(meta) = std::fs::symlink_metadata(app) else {
-        return false;
-    };
-    let contents = std::fs::symlink_metadata(app.join("Contents"));
-    let Ok(stage_meta) = std::fs::metadata(stage) else {
+/// The daemon inside a bundle, the program the launcher runs.
+pub fn daemon_in(app: &Path) -> PathBuf {
+    app.join("Contents/MacOS/nodespaced")
+}
+
+/// The rule the daemon's launcher applies, for one path: not a link, a directory (or a file),
+/// owned by this user (or by root, where `root_ok`), and not writable by group or others.
+fn launcher_ok(path: &Path, dir: bool, root_ok: bool) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
         return false;
     };
     // SAFETY: geteuid has no preconditions.
     let me = unsafe { libc::geteuid() };
-    meta.is_dir()
+    let kind = if dir { meta.is_dir() } else { meta.is_file() };
+    kind && (meta.uid() == me || (root_ok && meta.uid() == 0))
+        && meta.permissions().mode() & 0o022 == 0
+}
+
+/// Whether this process may swap the installed `app` for `new_app`: both bundles and their
+/// `Contents` are this user's own real directories that nobody else may change (the bundle
+/// directory writable by this user, so its `Contents` can be exchanged), the new bundle's
+/// `MacOS` and daemon pass the daemon launcher's rule (so the launcher will run the new daemon),
+/// and the installed app is on the same volume as the update's directory.
+pub fn swap_allowed(app: &Path, new_app: &Path, stage: &Path) -> bool {
+    let same_volume = match (std::fs::symlink_metadata(app), std::fs::metadata(stage)) {
+        (Ok(a), Ok(s)) => a.dev() == s.dev(),
+        _ => false,
+    };
+    same_volume
+        && launcher_ok(app, true, false)
         && writable(app)
-        && contents.is_ok_and(|c| c.is_dir() && c.uid() == me)
-        && meta.dev() == stage_meta.dev()
+        && launcher_ok(&app.join("Contents"), true, false)
+        && launcher_ok(new_app, true, false)
+        && writable(new_app)
+        && launcher_ok(&new_app.join("Contents"), true, false)
+        && launcher_ok(&new_app.join("Contents/MacOS"), true, true)
+        && launcher_ok(&daemon_in(new_app), false, true)
 }
 
 /// Whether this process may create and remove entries in `dir`.
@@ -110,9 +155,9 @@ fn writable(dir: &Path) -> bool {
 
 /// The route the install takes: the checked route, or the installer when the swap is not
 /// allowed here.
-pub fn route_for(checked: Route, app: &Path, stage: &Path) -> Route {
+pub fn route_for(checked: Route, app: &Path, new_app: &Path, stage: &Path) -> Route {
     match checked {
-        Route::Swap if swap_allowed(app, stage) => Route::Swap,
+        Route::Swap if swap_allowed(app, new_app, stage) => Route::Swap,
         _ => Route::Installer,
     }
 }
@@ -126,109 +171,195 @@ pub fn apply(plan: &Plan, sys: &dyn System) -> Outcome {
             };
         }
     }
-    let route = route_for(plan.route, &plan.app, &plan.stage);
+    let route = route_for(plan.route, &plan.app, &plan.new_app, &plan.stage);
     match route {
         Route::Installer => install_with_installer(plan, sys),
         Route::Swap => swap(plan, sys),
     }
 }
 
-fn install_with_installer(plan: &Plan, sys: &dyn System) -> Outcome {
-    if let Err(e) = sys.run_installer(&plan.pkg) {
-        // The installer changes nothing it did not finish; the daemon was not stopped by it,
-        // or its own scripts started it again. Bring back what may be stopped.
-        let _ = sys.start_daemon();
-        let _ = sys.launch_app(&plan.app);
-        return Outcome::NotInstalled {
-            reason: format!("the installer did not install it: {e}"),
-        };
+/// Nothing was installed: bring back what ran (unless the daemon is meant to stay stopped).
+fn nothing_installed(plan: &Plan, sys: &dyn System, reason: String) -> Outcome {
+    if plan.after != After::DaemonStopped {
+        if let Err(e) = sys.restart_daemon() {
+            tracing::warn!(error = %e, "the daemon could not be restarted");
+        }
     }
-    let _ = sys.launch_app(&plan.app);
+    relaunch(plan, sys);
+    Outcome::NotInstalled { reason }
+}
+
+fn relaunch(plan: &Plan, sys: &dyn System) {
+    if plan.after == After::Restart {
+        if let Err(e) = sys.launch_app(&plan.app) {
+            tracing::warn!(error = %e, "the app could not be opened");
+        }
+    }
+}
+
+fn install_with_installer(plan: &Plan, sys: &dyn System) -> Outcome {
+    if let Err(e) = sys.run_installer(&plan.pkg, &plan.sha256, &plan.version) {
+        return nothing_installed(plan, sys, format!("the installer did not install it: {e}"));
+    }
+    if let Err(e) = sys.check_bundle(&plan.app, &plan.version) {
+        // The installer said it finished, but the app is not the release: say so, and bring
+        // back a running daemon.
+        return nothing_installed(
+            plan,
+            sys,
+            format!("the installer finished but the app is not the new version: {e}"),
+        );
+    }
+    // The package's own scripts started the daemon.
+    if plan.after == After::DaemonStopped {
+        let _ = sys.stop_daemon();
+    } else if !sys.daemon_healthy(&daemon_in(&plan.app), plan.health_limit) {
+        let _ = sys.restart_daemon();
+    }
+    relaunch(plan, sys);
     Outcome::Installed {
         version: plan.version.clone(),
         route: Route::Installer,
     }
 }
 
+/// The record of a swap in progress, in the update's directory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Journal {
+    pub app: PathBuf,
+    pub new_app: PathBuf,
+    pub version: String,
+    /// Whether the daemon was meant to stay stopped.
+    pub daemon_stopped: bool,
+}
+
+/// The journal's file in `stage`.
+pub fn journal_path(stage: &Path) -> PathBuf {
+    stage.join("journal.json")
+}
+
+fn write_journal(stage: &Path, journal: &Journal) -> std::io::Result<()> {
+    use std::io::Write;
+    let tmp = stage.join("journal.json.tmp");
+    let mut file = std::fs::File::create(&tmp)?;
+    file.write_all(&serde_json::to_vec(journal)?)?;
+    file.sync_all()?;
+    std::fs::rename(&tmp, journal_path(stage))?;
+    sync_dir(stage);
+    Ok(())
+}
+
+fn sync_dir(dir: &Path) {
+    if let Ok(d) = std::fs::File::open(dir) {
+        let _ = d.sync_all();
+    }
+}
+
+/// Exchange two directories in one step (`renamex_np` with `RENAME_SWAP`).
+pub fn exchange(a: &Path, b: &Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let ca = std::ffi::CString::new(a.as_os_str().as_bytes())?;
+    let cb = std::ffi::CString::new(b.as_os_str().as_bytes())?;
+    // SAFETY: valid NUL-terminated paths.
+    let rc = unsafe { libc::renamex_np(ca.as_ptr(), cb.as_ptr(), libc::RENAME_SWAP) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
 fn swap(plan: &Plan, sys: &dyn System) -> Outcome {
     let contents = plan.app.join("Contents");
-    let kept = plan.stage.join("previous");
-    let kept_contents = kept.join("Contents");
     let new_contents = plan.new_app.join("Contents");
-
     if !new_contents.is_dir() {
-        return Outcome::NotInstalled {
-            reason: "the checked app is not there".into(),
-        };
+        return nothing_installed(plan, sys, "the checked app is not there".into());
     }
-    if let Err(e) = prepare_dir(&kept) {
-        return Outcome::NotInstalled {
-            reason: format!("could not make room for the old version: {e}"),
-        };
+    if let Err(e) = sys.check_bundle(&plan.new_app, &plan.version) {
+        return nothing_installed(plan, sys, format!("the checked app changed: {e}"));
     }
     if let Err(e) = sys.stop_daemon() {
-        let _ = sys.start_daemon();
-        let _ = sys.launch_app(&plan.app);
-        return Outcome::NotInstalled {
-            reason: format!("the daemon did not stop: {e}"),
-        };
+        return nothing_installed(plan, sys, format!("the daemon did not stop: {e}"));
     }
-    if let Err(e) = std::fs::rename(&contents, &kept_contents) {
-        return restart_old(
-            plan,
-            sys,
-            format!("could not move the old version aside: {e}"),
-        );
-    }
-    if let Err(e) = std::fs::rename(&new_contents, &contents) {
-        return put_back(plan, sys, format!("could not move the new version in: {e}"));
-    }
-    touch(&plan.app);
-    if let Err(e) = sys.start_daemon() {
-        return put_back(plan, sys, format!("the new daemon did not start: {e}"));
-    }
-    if !sys.daemon_healthy(plan.health_limit) {
-        return put_back(plan, sys, "the new daemon did not answer".into());
-    }
-    if let Err(e) = sys.launch_app(&plan.app) {
-        // The new version runs; only the relaunch failed. The person opens it themselves.
-        tracing::warn!(error = %e, "the updated app could not be opened");
-    }
-    Outcome::Installed {
+    let journal = Journal {
+        app: plan.app.clone(),
+        new_app: plan.new_app.clone(),
         version: plan.version.clone(),
-        route: Route::Swap,
+        daemon_stopped: plan.after == After::DaemonStopped,
+    };
+    if let Err(e) = write_journal(&plan.stage, &journal) {
+        return nothing_installed(plan, sys, format!("could not record the swap: {e}"));
     }
-}
-
-/// Nothing was swapped yet: start the old daemon and app again.
-fn restart_old(plan: &Plan, sys: &dyn System, reason: String) -> Outcome {
-    let _ = sys.start_daemon();
-    let _ = sys.launch_app(&plan.app);
-    Outcome::NotInstalled { reason }
-}
-
-/// Put the old `Contents` back (the failed new one goes to `stage/failed`), start the daemon and
-/// relaunch the old app.
-fn put_back(plan: &Plan, sys: &dyn System, reason: String) -> Outcome {
-    let _ = sys.stop_daemon();
-    let contents = plan.app.join("Contents");
-    let kept_contents = plan.stage.join("previous/Contents");
-    let failed = plan.stage.join("failed");
-    let restored = (|| -> std::io::Result<()> {
-        if std::fs::symlink_metadata(&contents).is_ok() {
-            prepare_dir(&failed)?;
-            std::fs::rename(&contents, failed.join("Contents"))?;
-        }
-        std::fs::rename(&kept_contents, &contents)
-    })();
+    if let Err(e) = exchange(&contents, &new_contents) {
+        let _ = std::fs::remove_file(journal_path(&plan.stage));
+        return nothing_installed(plan, sys, format!("could not swap the app: {e}"));
+    }
+    sync_dir(&plan.app);
     touch(&plan.app);
+    let outcome = finish_swap(&journal, &plan.stage, plan.health_limit, sys);
+    if matches!(
+        outcome,
+        Outcome::Installed { .. } | Outcome::RolledBack { .. }
+    ) {
+        relaunch(plan, sys);
+    }
+    outcome
+}
+
+/// The new `Contents` is in place: start the daemon and check it, or exchange back. Removes the
+/// journal once the bundle is whole again.
+fn finish_swap(
+    journal: &Journal,
+    stage: &Path,
+    health_limit: Duration,
+    sys: &dyn System,
+) -> Outcome {
+    let installed = Outcome::Installed {
+        version: journal.version.clone(),
+        route: Route::Swap,
+    };
+    if journal.daemon_stopped {
+        let _ = std::fs::remove_file(journal_path(stage));
+        return installed;
+    }
+    let failure = match sys.start_daemon() {
+        Err(e) => Some(format!("the new daemon did not start: {e}")),
+        Ok(()) if !sys.daemon_healthy(&daemon_in(&journal.app), health_limit) => {
+            Some("the new daemon did not answer".into())
+        }
+        Ok(()) => None,
+    };
+    let outcome = match failure {
+        None => installed,
+        Some(reason) => put_back(journal, health_limit, sys, reason),
+    };
+    let _ = std::fs::remove_file(journal_path(stage));
+    outcome
+}
+
+/// Exchange the `Contents` back (the failed new one returns to where it was unpacked), start the
+/// daemon and check it.
+fn put_back(
+    journal: &Journal,
+    health_limit: Duration,
+    sys: &dyn System,
+    reason: String,
+) -> Outcome {
+    let _ = sys.stop_daemon();
+    let restored = exchange(
+        &journal.app.join("Contents"),
+        &journal.new_app.join("Contents"),
+    );
+    sync_dir(&journal.app);
+    touch(&journal.app);
     if let Err(e) = restored {
+        let _ = sys.restart_daemon();
         return Outcome::RollbackFailed {
             reason: format!("{reason}; the previous version could not be put back: {e}"),
         };
     }
-    let started = sys.start_daemon().is_ok() && sys.daemon_healthy(plan.health_limit);
-    let _ = sys.launch_app(&plan.app);
+    let started =
+        sys.start_daemon().is_ok() && sys.daemon_healthy(&daemon_in(&journal.app), health_limit);
     if started {
         Outcome::RolledBack { reason }
     } else {
@@ -238,12 +369,39 @@ fn put_back(plan: &Plan, sys: &dyn System, reason: String) -> Outcome {
     }
 }
 
-/// An empty directory at `dir` (what an earlier update left there is removed).
-fn prepare_dir(dir: &Path) -> std::io::Result<()> {
-    if std::fs::symlink_metadata(dir).is_ok() {
-        std::fs::remove_dir_all(dir)?;
+/// At the app's start: finish or undo a swap a helper left half done (its journal is still in an
+/// update's directory under `updates_dir`). When the installed app is the journal's version the
+/// swap happened: the daemon is started and checked, and exchanged back if it does not answer.
+/// Otherwise nothing was swapped: the daemon is started. Returns what each recovery ended in.
+pub fn recover(updates_dir: &Path, health_limit: Duration, sys: &dyn System) -> Vec<Outcome> {
+    let Ok(entries) = std::fs::read_dir(updates_dir) else {
+        return Vec::new();
+    };
+    let mut outcomes = Vec::new();
+    for stage in entries.filter_map(Result::ok).map(|e| e.path()) {
+        let path = journal_path(&stage);
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        let Ok(journal) = serde_json::from_slice::<Journal>(&bytes) else {
+            let _ = std::fs::remove_file(&path);
+            continue;
+        };
+        let swapped = sys.bundle_version(&journal.app).as_deref() == Some(journal.version.as_str());
+        let outcome = if swapped {
+            finish_swap(&journal, &stage, health_limit, sys)
+        } else {
+            let _ = std::fs::remove_file(&path);
+            if !journal.daemon_stopped {
+                let _ = sys.start_daemon();
+            }
+            Outcome::NotInstalled {
+                reason: "the install was interrupted before the app was swapped".into(),
+            }
+        };
+        outcomes.push(outcome);
     }
-    std::fs::create_dir_all(dir)
+    outcomes
 }
 
 /// Update the bundle directory's times, so Launch Services reads the new Info.plist.
@@ -273,6 +431,8 @@ mod tests {
         /// Health checks that fail, from the first.
         unhealthy: RefCell<u32>,
         installer_fails: bool,
+        /// The bundle check fails for every app.
+        bundle_bad: bool,
         /// The daemon file in the bundle at each start (what launchd would run).
         started_with: RefCell<Vec<String>>,
         app: PathBuf,
@@ -293,10 +453,9 @@ mod tests {
         }
         fn start_daemon(&self) -> Result<(), String> {
             self.calls.borrow_mut().push("start".into());
-            self.started_with.borrow_mut().push(
-                std::fs::read_to_string(self.app.join("Contents/MacOS/nodespaced"))
-                    .unwrap_or_default(),
-            );
+            self.started_with
+                .borrow_mut()
+                .push(std::fs::read_to_string(daemon_in(&self.app)).unwrap_or_default());
             let mut n = self.start_fails.borrow_mut();
             if *n > 0 {
                 *n -= 1;
@@ -305,7 +464,16 @@ mod tests {
                 Ok(())
             }
         }
-        fn daemon_healthy(&self, _: Duration) -> bool {
+        fn restart_daemon(&self) -> Result<(), String> {
+            self.calls.borrow_mut().push("kickstart".into());
+            Ok(())
+        }
+        fn daemon_healthy(&self, exe: &Path, _: Duration) -> bool {
+            assert_eq!(
+                exe,
+                daemon_in(&self.app),
+                "health asks for the bundle's daemon"
+            );
             self.calls.borrow_mut().push("health".into());
             let mut n = self.unhealthy.borrow_mut();
             if *n > 0 {
@@ -322,9 +490,9 @@ mod tests {
             ));
             Ok(())
         }
-        fn run_installer(&self, pkg: &Path) -> Result<(), String> {
+        fn run_installer(&self, pkg: &Path, sha256: &str, version: &str) -> Result<(), String> {
             self.calls.borrow_mut().push(format!(
-                "installer {}",
+                "installer {} {sha256} {version}",
                 pkg.file_name().unwrap().to_string_lossy()
             ));
             if self.installer_fails {
@@ -333,6 +501,20 @@ mod tests {
                 Ok(())
             }
         }
+        fn check_bundle(&self, app: &Path, version: &str) -> Result<(), String> {
+            self.calls.borrow_mut().push(format!(
+                "check {}",
+                app.parent().unwrap().file_name().unwrap().to_string_lossy()
+            ));
+            if self.bundle_bad || self.bundle_version(app).as_deref() != Some(version) {
+                Err("not the release".into())
+            } else {
+                Ok(())
+            }
+        }
+        fn bundle_version(&self, app: &Path) -> Option<String> {
+            std::fs::read_to_string(app.join("Contents/version")).ok()
+        }
     }
 
     struct Setup {
@@ -340,18 +522,19 @@ mod tests {
         plan: Plan,
     }
 
-    fn bundle(app: &Path, daemon: &str) {
+    fn bundle(app: &Path, daemon: &str, version: &str) {
         std::fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
-        std::fs::write(app.join("Contents/MacOS/nodespaced"), daemon).unwrap();
+        std::fs::write(daemon_in(app), daemon).unwrap();
+        std::fs::write(app.join("Contents/version"), version).unwrap();
     }
 
-    fn setup(route: Route) -> Setup {
+    fn setup(route: Route, after: After) -> Setup {
         let dir = tempfile::tempdir().unwrap();
         let app = dir.path().join("Applications/NodeSpace.app");
-        bundle(&app, "old daemon");
+        bundle(&app, "old daemon", "0.1.20");
         let stage = dir.path().join("updates/0.1.21");
         let new_app = stage.join("expanded/c.pkg/Payload/Applications/NodeSpace.app");
-        bundle(&new_app, "new daemon");
+        bundle(&new_app, "new daemon", "0.1.21");
         let pkg = stage.join("NodeSpace-Sync.pkg");
         std::fs::write(&pkg, "pkg").unwrap();
         Setup {
@@ -359,10 +542,12 @@ mod tests {
                 app,
                 new_app,
                 pkg,
+                sha256: "ab".repeat(32),
                 stage,
                 version: "0.1.21".into(),
                 route,
                 app_pid: Some(4242),
+                after,
                 exit_limit: Duration::from_secs(1),
                 health_limit: Duration::from_secs(1),
             },
@@ -377,55 +562,79 @@ mod tests {
         }
     }
 
-    fn daemon_in(app: &Path) -> String {
-        std::fs::read_to_string(app.join("Contents/MacOS/nodespaced")).unwrap()
+    fn daemon_of(app: &Path) -> String {
+        std::fs::read_to_string(daemon_in(app)).unwrap()
+    }
+
+    fn installed(route: Route) -> Outcome {
+        Outcome::Installed {
+            version: "0.1.21".into(),
+            route,
+        }
     }
 
     #[test]
-    fn a_swap_stops_the_daemon_swaps_starts_checks_and_relaunches() {
-        let s = setup(Route::Swap);
+    fn a_restart_swaps_starts_the_new_daemon_checks_it_and_relaunches() {
+        let s = setup(Route::Swap, After::Restart);
         let sys = fake(&s);
-        assert_eq!(
-            apply(&s.plan, &sys),
-            Outcome::Installed {
-                version: "0.1.21".into(),
-                route: Route::Swap
-            }
-        );
+        assert_eq!(apply(&s.plan, &sys), installed(Route::Swap));
         assert_eq!(
             *sys.calls.borrow(),
             vec![
                 "wait 4242",
+                "check Applications",
                 "stop",
                 "start",
                 "health",
                 "launch NodeSpace.app"
             ]
         );
-        assert_eq!(daemon_in(&s.plan.app), "new daemon");
+        assert_eq!(daemon_of(&s.plan.app), "new daemon");
+        assert_eq!(*sys.started_with.borrow(), vec!["new daemon"]);
+        // The old version is kept where the new one was unpacked; no journal is left.
+        assert_eq!(daemon_of(&s.plan.new_app), "old daemon");
+        assert!(!journal_path(&s.plan.stage).exists());
+    }
+
+    #[test]
+    fn a_plain_quit_installs_and_starts_the_daemon_but_opens_nothing() {
+        let s = setup(Route::Swap, After::Quit);
+        let sys = fake(&s);
+        assert_eq!(apply(&s.plan, &sys), installed(Route::Swap));
         assert_eq!(
-            *sys.started_with.borrow(),
-            vec!["new daemon"],
-            "launchd started the new daemon"
+            *sys.calls.borrow(),
+            vec!["wait 4242", "check Applications", "stop", "start", "health"]
         );
-        // The old version is kept.
-        assert_eq!(daemon_in(&s.plan.stage.join("previous")), "old daemon");
+    }
+
+    #[test]
+    fn a_quit_that_stopped_the_daemon_installs_and_leaves_it_stopped() {
+        let s = setup(Route::Swap, After::DaemonStopped);
+        let sys = fake(&s);
+        assert_eq!(apply(&s.plan, &sys), installed(Route::Swap));
+        assert_eq!(
+            *sys.calls.borrow(),
+            vec!["wait 4242", "check Applications", "stop"]
+        );
+        assert_eq!(daemon_of(&s.plan.app), "new daemon");
+        assert!(!journal_path(&s.plan.stage).exists());
     }
 
     #[test]
     fn an_unhealthy_new_daemon_puts_the_old_version_back_and_running() {
-        let s = setup(Route::Swap);
+        let s = setup(Route::Swap, After::Restart);
         let sys = fake(&s);
         *sys.unhealthy.borrow_mut() = 1;
         let outcome = apply(&s.plan, &sys);
         assert!(matches!(outcome, Outcome::RolledBack { .. }), "{outcome:?}");
-        assert_eq!(daemon_in(&s.plan.app), "old daemon");
-        assert_eq!(daemon_in(&s.plan.stage.join("failed")), "new daemon");
+        assert_eq!(daemon_of(&s.plan.app), "old daemon");
+        assert_eq!(daemon_of(&s.plan.new_app), "new daemon");
         assert_eq!(*sys.started_with.borrow(), vec!["new daemon", "old daemon"]);
         assert_eq!(
             *sys.calls.borrow(),
             vec![
                 "wait 4242",
+                "check Applications",
                 "stop",
                 "start",
                 "health",
@@ -435,20 +644,21 @@ mod tests {
                 "launch NodeSpace.app"
             ]
         );
+        assert!(!journal_path(&s.plan.stage).exists());
     }
 
     #[test]
     fn a_new_daemon_that_does_not_start_is_rolled_back() {
-        let s = setup(Route::Swap);
+        let s = setup(Route::Swap, After::Quit);
         let sys = fake(&s);
         *sys.start_fails.borrow_mut() = 1;
         assert!(matches!(apply(&s.plan, &sys), Outcome::RolledBack { .. }));
-        assert_eq!(daemon_in(&s.plan.app), "old daemon");
+        assert_eq!(daemon_of(&s.plan.app), "old daemon");
     }
 
     #[test]
     fn a_rollback_whose_daemon_does_not_answer_says_so() {
-        let s = setup(Route::Swap);
+        let s = setup(Route::Swap, After::Quit);
         let sys = fake(&s);
         *sys.unhealthy.borrow_mut() = 2;
         assert!(matches!(
@@ -456,123 +666,138 @@ mod tests {
             Outcome::RollbackFailed { .. }
         ));
         assert_eq!(
-            daemon_in(&s.plan.app),
+            daemon_of(&s.plan.app),
             "old daemon",
             "the files are back either way"
         );
     }
 
     #[test]
-    fn a_new_version_that_cannot_be_moved_in_puts_the_old_one_back() {
-        let s = setup(Route::Swap);
-        let sys = fake(&s);
-        // The checked app goes away after the check (the rename of its Contents fails).
-        let moved = s.plan.stage.join("elsewhere");
-        std::fs::create_dir_all(&moved).unwrap();
-        let plan = Plan {
-            new_app: moved.join("NodeSpace.app"),
-            ..s.plan.clone()
+    fn a_checked_app_that_changed_since_is_not_installed_and_the_daemon_restarts() {
+        let s = setup(Route::Swap, After::Restart);
+        let sys = Fake {
+            bundle_bad: true,
+            ..fake(&s)
         };
-        bundle(&plan.new_app, "new daemon");
-        std::fs::set_permissions(
-            &plan.new_app,
-            std::os::unix::fs::PermissionsExt::from_mode(0o500),
-        )
-        .unwrap();
-        let outcome = apply(&plan, &sys);
-        std::fs::set_permissions(
-            &plan.new_app,
-            std::os::unix::fs::PermissionsExt::from_mode(0o700),
-        )
-        .unwrap();
-        assert!(matches!(outcome, Outcome::RolledBack { .. }), "{outcome:?}");
-        assert_eq!(daemon_in(&s.plan.app), "old daemon");
-        assert_eq!(*sys.started_with.borrow(), vec!["old daemon"]);
+        assert!(matches!(apply(&s.plan, &sys), Outcome::NotInstalled { .. }));
+        assert_eq!(
+            *sys.calls.borrow(),
+            vec![
+                "wait 4242",
+                "check Applications",
+                "kickstart",
+                "launch NodeSpace.app"
+            ]
+        );
+        assert_eq!(daemon_of(&s.plan.app), "old daemon");
     }
 
     #[test]
     fn an_app_that_does_not_quit_changes_nothing() {
-        let s = setup(Route::Swap);
+        let s = setup(Route::Swap, After::Restart);
         let sys = Fake {
             app_stays: true,
             ..fake(&s)
         };
         assert!(matches!(apply(&s.plan, &sys), Outcome::NotInstalled { .. }));
         assert_eq!(*sys.calls.borrow(), vec!["wait 4242"]);
-        assert_eq!(daemon_in(&s.plan.app), "old daemon");
+        assert_eq!(daemon_of(&s.plan.app), "old daemon");
     }
 
     #[test]
-    fn a_daemon_that_does_not_stop_changes_nothing_and_is_started_again() {
-        let s = setup(Route::Swap);
+    fn a_daemon_that_does_not_stop_changes_nothing_and_is_restarted_unless_meant_to_stay_stopped() {
+        let s = setup(Route::Swap, After::Quit);
         let sys = Fake {
             stop_fails: true,
             ..fake(&s)
         };
         assert!(matches!(apply(&s.plan, &sys), Outcome::NotInstalled { .. }));
-        assert_eq!(daemon_in(&s.plan.app), "old daemon");
+        assert_eq!(daemon_of(&s.plan.app), "old daemon");
         assert_eq!(
             *sys.calls.borrow(),
-            vec!["wait 4242", "stop", "start", "launch NodeSpace.app"]
+            vec!["wait 4242", "check Applications", "stop", "kickstart"]
+        );
+        let s = setup(Route::Swap, After::DaemonStopped);
+        let sys = Fake {
+            stop_fails: true,
+            ..fake(&s)
+        };
+        assert!(matches!(apply(&s.plan, &sys), Outcome::NotInstalled { .. }));
+        assert_eq!(
+            *sys.calls.borrow(),
+            vec!["wait 4242", "check Applications", "stop"]
         );
     }
 
     #[test]
-    fn the_installer_route_runs_the_installer_and_never_swaps() {
-        let s = setup(Route::Installer);
+    fn the_installer_route_installs_the_checked_package_then_checks_the_result() {
+        let s = setup(Route::Installer, After::Restart);
+        // The fake installer "installs" by doing nothing; make the app the new version.
+        std::fs::write(s.plan.app.join("Contents/version"), "0.1.21").unwrap();
         let sys = fake(&s);
-        assert_eq!(
-            apply(&s.plan, &sys),
-            Outcome::Installed {
-                version: "0.1.21".into(),
-                route: Route::Installer
-            }
-        );
+        assert_eq!(apply(&s.plan, &sys), installed(Route::Installer));
         assert_eq!(
             *sys.calls.borrow(),
             vec![
                 "wait 4242",
-                "installer NodeSpace-Sync.pkg",
+                format!("installer NodeSpace-Sync.pkg {} 0.1.21", "ab".repeat(32)).as_str(),
+                "check Applications",
+                "health",
                 "launch NodeSpace.app"
             ]
-        );
-        assert_eq!(
-            daemon_in(&s.plan.app),
-            "old daemon",
-            "the fake installer installs nothing"
         );
     }
 
     #[test]
+    fn an_installer_that_leaves_another_version_is_not_reported_installed() {
+        let s = setup(Route::Installer, After::Quit);
+        let sys = fake(&s);
+        let outcome = apply(&s.plan, &sys);
+        assert!(
+            matches!(outcome, Outcome::NotInstalled { .. }),
+            "{outcome:?}"
+        );
+        assert!(sys.calls.borrow().contains(&"kickstart".to_string()));
+    }
+
+    #[test]
+    fn the_installer_route_leaves_a_stopped_daemon_stopped() {
+        let s = setup(Route::Installer, After::DaemonStopped);
+        std::fs::write(s.plan.app.join("Contents/version"), "0.1.21").unwrap();
+        let sys = fake(&s);
+        assert_eq!(apply(&s.plan, &sys), installed(Route::Installer));
+        let calls = sys.calls.borrow();
+        assert_eq!(calls.last().map(String::as_str), Some("stop"));
+        assert!(!calls
+            .iter()
+            .any(|c| c == "health" || c == "kickstart" || c.starts_with("launch")));
+    }
+
+    #[test]
     fn a_declined_password_prompt_installs_nothing_and_restarts_what_ran() {
-        let s = setup(Route::Installer);
+        let s = setup(Route::Installer, After::Restart);
         let sys = Fake {
             installer_fails: true,
             ..fake(&s)
         };
         assert!(matches!(apply(&s.plan, &sys), Outcome::NotInstalled { .. }));
-        assert!(sys
-            .calls
-            .borrow()
-            .contains(&"launch NodeSpace.app".to_string()));
+        let calls = sys.calls.borrow();
+        assert_eq!(
+            calls[calls.len() - 2..],
+            ["kickstart", "launch NodeSpace.app"]
+        );
     }
 
     #[test]
     fn a_swap_that_is_not_allowed_here_takes_the_installer() {
-        let s = setup(Route::Swap);
+        let s = setup(Route::Swap, After::Quit);
         // The installed app is a symlink to a bundle elsewhere.
         let real = s.plan.app.with_file_name("Real.app");
         std::fs::rename(&s.plan.app, &real).unwrap();
         std::os::unix::fs::symlink(&real, &s.plan.app).unwrap();
-        assert!(!swap_allowed(&s.plan.app, &s.plan.stage));
+        assert!(!swap_allowed(&s.plan.app, &s.plan.new_app, &s.plan.stage));
         let sys = fake(&s);
-        assert!(matches!(
-            apply(&s.plan, &sys),
-            Outcome::Installed {
-                route: Route::Installer,
-                ..
-            }
-        ));
+        apply(&s.plan, &sys);
         assert!(sys
             .calls
             .borrow()
@@ -580,40 +805,143 @@ mod tests {
             .any(|c| c.starts_with("installer")));
     }
 
+    fn chmod(p: &Path, mode: u32) {
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
     #[test]
-    fn the_swap_is_allowed_for_the_owners_own_bundle_on_the_same_volume() {
-        let s = setup(Route::Swap);
-        assert!(swap_allowed(&s.plan.app, &s.plan.stage));
+    fn the_swap_follows_the_launchers_rule() {
+        let s = setup(Route::Swap, After::Quit);
+        let (app, new_app, stage) = (&s.plan.app, &s.plan.new_app, &s.plan.stage);
+        assert!(swap_allowed(app, new_app, stage));
         assert!(!swap_allowed(
-            &s.plan.app.with_file_name("Missing.app"),
-            &s.plan.stage
+            &app.with_file_name("Missing.app"),
+            new_app,
+            stage
         ));
         // A bundle this user may not write.
-        std::fs::set_permissions(
-            &s.plan.app,
-            std::os::unix::fs::PermissionsExt::from_mode(0o555),
-        )
-        .unwrap();
-        let allowed = swap_allowed(&s.plan.app, &s.plan.stage);
-        std::fs::set_permissions(
-            &s.plan.app,
-            std::os::unix::fs::PermissionsExt::from_mode(0o755),
-        )
-        .unwrap();
+        chmod(app, 0o555);
+        let allowed = swap_allowed(app, new_app, stage);
+        chmod(app, 0o755);
         assert!(!allowed);
+        // Anything the launcher would refuse: writable by others, anywhere on the way.
+        for p in [
+            app.clone(),
+            app.join("Contents"),
+            new_app.clone(),
+            new_app.join("Contents"),
+            new_app.join("Contents/MacOS"),
+        ] {
+            chmod(&p, 0o775);
+            let allowed = swap_allowed(app, new_app, stage);
+            chmod(&p, 0o755);
+            assert!(!allowed, "{} writable by the group", p.display());
+        }
+        chmod(&daemon_in(new_app), 0o757);
+        let allowed = swap_allowed(app, new_app, stage);
+        chmod(&daemon_in(new_app), 0o755);
+        assert!(!allowed, "a daemon others can change");
+        // A daemon that is a link.
+        let daemon = daemon_in(new_app);
+        std::fs::rename(&daemon, daemon.with_file_name("real")).unwrap();
+        std::os::unix::fs::symlink("real", &daemon).unwrap();
+        assert!(!swap_allowed(app, new_app, stage));
         // A bundle owned by root (the layout before the installer gave the app to the person).
         assert!(!swap_allowed(
             Path::new("/System/Applications/Calculator.app"),
-            &s.plan.stage
+            new_app,
+            stage
         ));
     }
 
     #[test]
-    fn the_outcome_is_written_for_the_app_to_read() {
-        let o = Outcome::Installed {
+    fn exchange_swaps_two_directories_in_one_step() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        std::fs::write(a.join("f"), "A").unwrap();
+        std::fs::write(b.join("f"), "B").unwrap();
+        exchange(&a, &b).unwrap();
+        assert_eq!(std::fs::read_to_string(a.join("f")).unwrap(), "B");
+        assert_eq!(std::fs::read_to_string(b.join("f")).unwrap(), "A");
+        assert!(exchange(&a, &dir.path().join("missing")).is_err());
+    }
+
+    fn journal_of(s: &Setup, daemon_stopped: bool) -> Journal {
+        Journal {
+            app: s.plan.app.clone(),
+            new_app: s.plan.new_app.clone(),
             version: "0.1.21".into(),
-            route: Route::Swap,
-        };
+            daemon_stopped,
+        }
+    }
+
+    #[test]
+    fn a_swap_interrupted_after_the_exchange_is_finished_at_the_next_start() {
+        let s = setup(Route::Swap, After::Quit);
+        write_journal(&s.plan.stage, &journal_of(&s, false)).unwrap();
+        exchange(
+            &s.plan.app.join("Contents"),
+            &s.plan.new_app.join("Contents"),
+        )
+        .unwrap();
+        let sys = fake(&s);
+        let updates = s.plan.stage.parent().unwrap();
+        assert_eq!(
+            recover(updates, Duration::from_secs(1), &sys),
+            vec![installed(Route::Swap)]
+        );
+        assert_eq!(*sys.calls.borrow(), vec!["start", "health"]);
+        assert!(!journal_path(&s.plan.stage).exists());
+        assert!(
+            recover(updates, Duration::from_secs(1), &sys).is_empty(),
+            "once"
+        );
+    }
+
+    #[test]
+    fn an_interrupted_swap_whose_daemon_does_not_answer_is_undone() {
+        let s = setup(Route::Swap, After::Quit);
+        write_journal(&s.plan.stage, &journal_of(&s, false)).unwrap();
+        exchange(
+            &s.plan.app.join("Contents"),
+            &s.plan.new_app.join("Contents"),
+        )
+        .unwrap();
+        let sys = fake(&s);
+        *sys.unhealthy.borrow_mut() = 1;
+        let out = recover(s.plan.stage.parent().unwrap(), Duration::from_secs(1), &sys);
+        assert!(
+            matches!(out.as_slice(), [Outcome::RolledBack { .. }]),
+            "{out:?}"
+        );
+        assert_eq!(daemon_of(&s.plan.app), "old daemon");
+    }
+
+    #[test]
+    fn a_swap_interrupted_before_the_exchange_only_starts_the_daemon() {
+        let s = setup(Route::Swap, After::Quit);
+        write_journal(&s.plan.stage, &journal_of(&s, false)).unwrap();
+        let sys = fake(&s);
+        let out = recover(s.plan.stage.parent().unwrap(), Duration::from_secs(1), &sys);
+        assert!(
+            matches!(out.as_slice(), [Outcome::NotInstalled { .. }]),
+            "{out:?}"
+        );
+        assert_eq!(*sys.calls.borrow(), vec!["start"]);
+        assert_eq!(daemon_of(&s.plan.app), "old daemon");
+        assert!(!journal_path(&s.plan.stage).exists());
+        // Meant to stay stopped: nothing is started.
+        write_journal(&s.plan.stage, &journal_of(&s, true)).unwrap();
+        let sys = fake(&s);
+        recover(s.plan.stage.parent().unwrap(), Duration::from_secs(1), &sys);
+        assert!(sys.calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn the_outcome_is_written_for_the_app_to_read() {
+        let o = installed(Route::Swap);
         let text = serde_json::to_string(&o).unwrap();
         assert_eq!(
             text,

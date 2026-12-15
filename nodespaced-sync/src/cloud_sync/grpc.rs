@@ -51,10 +51,11 @@ use crate::pb::{
     ListTenantMembersRequest, ListTenantMembersResponse, ListWorkspacesRequest,
     ListWorkspacesResponse, Member, MembershipAck, OpenCollectionToEveryoneRequest, PersonEntry,
     PrepareForUpdateRequest, PrepareForUpdateResponse, RefusedRelationship,
-    RemoveFromWorkspaceRequest, RemoveMemberRequest, RemovePersonRequest, RemovePersonResponse,
-    SavedCopy, SetChatSyncRequest, SetMemberRequest, SetPersonRoleRequest, SignOutRequest,
-    SignOutResponse, SyncStatusEvent, TenantMember, TriggerSyncRequest, TriggerSyncResponse,
-    WatchConflictsRequest, WatchIntentsRequest, WatchSyncStatusRequest, WorkspaceInfo,
+    ReleaseUpdateHoldRequest, ReleaseUpdateHoldResponse, RemoveFromWorkspaceRequest,
+    RemoveMemberRequest, RemovePersonRequest, RemovePersonResponse, SavedCopy, SetChatSyncRequest,
+    SetMemberRequest, SetPersonRoleRequest, SignOutRequest, SignOutResponse, SyncStatusEvent,
+    TenantMember, TriggerSyncRequest, TriggerSyncResponse, WatchConflictsRequest,
+    WatchIntentsRequest, WatchSyncStatusRequest, WorkspaceInfo,
 };
 use chrono::{Duration as ChronoDuration, Utc};
 use nodespace_sync::membership_read_cache::{self, PersonRow, RosterRow};
@@ -856,19 +857,33 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
         &self,
         req: Request<PrepareForUpdateRequest>,
     ) -> Result<Response<PrepareForUpdateResponse>, Status> {
-        let limit = super::update_gate::prepare_limit(req.into_inner().timeout_secs);
+        let r = req.into_inner();
+        let limit = super::update_gate::prepare_limit(r.timeout_secs);
+        let hold = super::update_gate::hold_limit(r.hold_secs);
         let started = std::time::Instant::now();
-        let (drained, saved) = self.stop_for_update(limit).await;
+        let (drained, saved) = self.stop_for_update(limit, hold).await;
         let waited_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         info!(
             drained,
-            saved, waited_ms, "PrepareForUpdate: sync stopped for an update"
+            saved,
+            waited_ms,
+            hold_secs = hold.as_secs(),
+            "PrepareForUpdate: sync paused for an update"
         );
         Ok(Response::new(PrepareForUpdateResponse {
             drained,
             saved,
             waited_ms,
         }))
+    }
+
+    async fn release_update_hold(
+        &self,
+        _req: Request<ReleaseUpdateHoldRequest>,
+    ) -> Result<Response<ReleaseUpdateHoldResponse>, Status> {
+        let released = self.resume_after_update(None).await;
+        info!(released, "ReleaseUpdateHold: the update pause ended");
+        Ok(Response::new(ReleaseUpdateHoldResponse { released }))
     }
 
     async fn add_person(
@@ -3038,6 +3053,7 @@ mod tests {
             "ListMembers",
             "OpenCollectionToEveryone",
             "PrepareForUpdate",
+            "ReleaseUpdateHold",
             "GetCollectionAdminState",
             "GetIdentity",
             "ListWorkspaces",
@@ -15352,7 +15368,10 @@ mod tests {
             });
         }
         let answer = svc
-            .prepare_for_update(Request::new(PrepareForUpdateRequest { timeout_secs: 10 }))
+            .prepare_for_update(Request::new(PrepareForUpdateRequest {
+                timeout_secs: 10,
+                hold_secs: 0,
+            }))
             .await
             .expect("prepare answers")
             .into_inner();
@@ -15375,7 +15394,72 @@ mod tests {
             .await;
         assert!(
             later.is_cancelled(),
-            "a session that begins after it ends at once"
+            "a session that begins while paused ends at once"
+        );
+        assert_eq!(
+            svc.status_tx.borrow().detail,
+            super::super::update_gate::PAUSED_DETAIL
+        );
+        // The update did not happen: a release ends the pause, and a session may run again.
+        let released = svc
+            .release_update_hold(Request::new(ReleaseUpdateHoldRequest {}))
+            .await
+            .expect("release answers")
+            .into_inner();
+        assert!(released.released);
+        assert_eq!(
+            svc.active.lock().await.as_ref().map(|a| a.db_id.clone()),
+            Some(svc.default_db_id.clone()),
+            "the database that was syncing is active again"
+        );
+        assert!(
+            svc.active
+                .lock()
+                .await
+                .as_ref()
+                .and_then(|a| a.cancel.clone())
+                .is_none_or(|c| !c.is_cancelled()),
+            "not the session that was cancelled as it began while paused"
+        );
+        assert_ne!(
+            svc.status_tx.borrow().detail,
+            super::super::update_gate::PAUSED_DETAIL
+        );
+        let again = svc
+            .session_registrar()
+            .begin(svc.default_db_id.clone(), "tenant_demo".into())
+            .await;
+        assert!(!again.is_cancelled(), "sync runs again after the release");
+        let twice = svc
+            .release_update_hold(Request::new(ReleaseUpdateHoldRequest {}))
+            .await
+            .expect("release answers")
+            .into_inner();
+        assert!(!twice.released, "nothing was paused any more");
+    }
+
+    #[tokio::test]
+    async fn an_update_pause_ends_by_itself_after_its_hold() {
+        let (svc, _dir) = make_test_svc().await;
+        svc.prepare_for_update(Request::new(PrepareForUpdateRequest {
+            timeout_secs: 1,
+            hold_secs: 1,
+        }))
+        .await
+        .expect("prepare answers");
+        let paused = svc
+            .session_registrar()
+            .begin(svc.default_db_id.clone(), "tenant_demo".into())
+            .await;
+        assert!(paused.is_cancelled());
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let resumed = svc
+            .session_registrar()
+            .begin(svc.default_db_id.clone(), "tenant_demo".into())
+            .await;
+        assert!(
+            !resumed.is_cancelled(),
+            "the pause ended by itself after its hold"
         );
     }
 
@@ -15384,7 +15468,10 @@ mod tests {
         let (svc, _dir) = make_test_svc().await;
         svc.update_gate.spawn(std::future::pending());
         let answer = svc
-            .prepare_for_update(Request::new(PrepareForUpdateRequest { timeout_secs: 1 }))
+            .prepare_for_update(Request::new(PrepareForUpdateRequest {
+                timeout_secs: 1,
+                hold_secs: 0,
+            }))
             .await
             .expect("prepare answers")
             .into_inner();

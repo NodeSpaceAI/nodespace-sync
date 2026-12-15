@@ -1,14 +1,19 @@
-//! Steps 1 to 4 in one call: from the Worker's answer to a checked package and the helper's
-//! arguments. Nothing on the system changes here; only the update's own directory is written.
+//! Staging an update: from core's offer to a downloaded, checked package, recorded in the
+//! update's directory so it can be installed later, by this process or the next one. Nothing on
+//! the system changes here; only the updates directory is written.
 
 use std::path::{Path, PathBuf};
 
-use crate::apply::route_for;
-use crate::download::{download, DownloadError};
+use serde::{Deserialize, Serialize};
+use tokio_util::sync::CancellationToken;
+
+use crate::apply::{route_for, After};
+use crate::download::{download, sha256_of, DownloadError, Progress};
 use crate::helper_args::HelperArgs;
-use crate::offer::{parse, NoOffer};
+use crate::offer::Offer;
 use crate::tools::Tools;
-use crate::verify::{check_update, Checked, Policy, Refused, Route};
+use crate::verify::{check_update, recheck_app, Policy, Refused, Route};
+use crate::version::Version;
 
 /// What the running app knows about where it is and what it trusts.
 #[derive(Debug, Clone)]
@@ -27,23 +32,46 @@ pub struct Context {
 
 #[derive(Debug, thiserror::Error)]
 pub enum PrepareError {
-    #[error("nothing to install: {0}")]
-    NoOffer(#[from] NoOffer),
     #[error("the download failed: {0}")]
     Download(#[from] DownloadError),
     #[error("the package was refused: {0}")]
     Refused(#[from] Refused),
+    #[error("the staged update is not usable: {0}")]
+    Staged(String),
+    #[error("stopped; it resumes next time")]
+    Cancelled,
     #[error("the check did not finish: {0}")]
     Interrupted(String),
 }
 
-/// A downloaded, checked update, ready for the helper.
+/// A staged update, as core holds it: the version and the update's directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StagedUpdate {
+    pub version: String,
+    pub path: PathBuf,
+}
+
+/// What staging recorded, in `<stage>/staged.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Record {
+    pub version: String,
+    pub pkg: PathBuf,
+    pub sha256: String,
+    /// The unpacked, checked app.
+    pub new_app: PathBuf,
+    /// The route the package allows (the swap, or the installer).
+    pub route: Route,
+    pub outside: Vec<String>,
+}
+
+const RECORD: &str = "staged.json";
+
+/// A staged update checked again and ready for the helper.
 #[derive(Debug, Clone)]
 pub struct Prepared {
-    pub checked: Checked,
-    /// The update's directory (`updates_dir/<version>`).
+    pub record: Record,
     pub stage: PathBuf,
-    /// How it will be installed on this Mac: the checked route, or the installer when the
+    /// How it will be installed on this Mac: the recorded route, or the installer when the
     /// installed app cannot be swapped by this user.
     pub route: Route,
     pub app: PathBuf,
@@ -54,18 +82,23 @@ impl Prepared {
     pub fn helper_args(
         &self,
         app_pid: Option<u32>,
+        after: After,
+        team: &str,
         label: &str,
         plist: &Path,
         socket: &Path,
     ) -> HelperArgs {
         HelperArgs {
             app: self.app.clone(),
-            new_app: self.checked.app.clone(),
-            pkg: self.checked.pkg.clone(),
+            new_app: self.record.new_app.clone(),
+            pkg: self.record.pkg.clone(),
+            sha256: self.record.sha256.clone(),
             stage: self.stage.clone(),
-            version: self.checked.version.to_string(),
+            version: self.record.version.clone(),
             route: self.route,
             app_pid,
+            after,
+            team: team.to_string(),
             label: label.to_string(),
             plist: plist.to_path_buf(),
             socket: socket.to_path_buf(),
@@ -74,41 +107,124 @@ impl Prepared {
     }
 }
 
-/// Read the Worker's answer `body`, download the package it names, and check it.
-pub async fn prepare(
-    client: &reqwest::Client,
-    body: &[u8],
+/// Download `offer`'s package, check it, and record it. A cancel (or an exit) leaves the partial
+/// download for the next call to resume. Older update directories are removed first, all but the
+/// newest one (which holds the version the last swap replaced).
+pub async fn stage(
+    offer: &Offer,
     ctx: &Context,
-) -> Result<Prepared, PrepareError> {
-    let offer = parse(body, ctx.allow_loopback_http)?;
-    let stage = ctx.updates_dir.join(offer.version.to_string());
-    let pkg = download(client, &offer, &stage, ctx.allow_loopback_http).await?;
-    let (tools, policy, root, work) = (
+    progress: Progress<'_>,
+    cancel: &CancellationToken,
+) -> Result<StagedUpdate, PrepareError> {
+    let version = offer.version.to_string();
+    let stage = ctx.updates_dir.join(&version);
+    clean_old(&ctx.updates_dir, &offer.version);
+    let pkg = download(offer, &stage, ctx.allow_loopback_http, progress, cancel).await?;
+    if cancel.is_cancelled() {
+        return Err(PrepareError::Cancelled);
+    }
+    let _ = std::fs::remove_file(stage.join(RECORD));
+    let (tools, policy, root, work, offer_c) = (
         ctx.tools.clone(),
         ctx.policy.clone(),
         ctx.system_root.clone(),
         stage.clone(),
+        offer.clone(),
     );
     // The checks run outside programs and wait for them.
     let checked = tokio::task::spawn_blocking(move || {
-        check_update(&tools, &pkg, &offer, &policy, &work, &root)
+        check_update(&tools, &pkg, &offer_c, &policy, &work, &root)
     })
     .await
     .map_err(|e| PrepareError::Interrupted(e.to_string()))??;
-    let route = route_for(checked.route, &ctx.app, &stage);
+    let record = Record {
+        version: version.clone(),
+        pkg: checked.pkg,
+        sha256: offer.sha256.clone(),
+        new_app: checked.app,
+        route: checked.route,
+        outside: checked.outside,
+    };
+    let bytes = serde_json::to_vec(&record).map_err(|e| PrepareError::Staged(e.to_string()))?;
+    std::fs::write(stage.join(RECORD), bytes).map_err(|e| PrepareError::Staged(e.to_string()))?;
+    Ok(StagedUpdate {
+        version,
+        path: stage,
+    })
+}
+
+/// Read a staged update back and check it again, just before it is installed: the record is for
+/// this version and this updates directory, the package still has its checksum, and the unpacked
+/// app is still the version, signed by the team. Blocking (it runs outside programs).
+pub fn load(ctx: &Context, staged: &StagedUpdate) -> Result<Prepared, PrepareError> {
+    let bad = |why: &str| PrepareError::Staged(why.to_string());
+    let version = Version::parse(&staged.version).ok_or_else(|| bad("not a version"))?;
+    if staged.path != ctx.updates_dir.join(version.to_string()) {
+        return Err(bad("not in the updates directory"));
+    }
+    let bytes = std::fs::read(staged.path.join(RECORD)).map_err(|_| bad("nothing was staged"))?;
+    let record: Record =
+        serde_json::from_slice(&bytes).map_err(|_| bad("the record is damaged"))?;
+    if record.version != version.to_string()
+        || !record.pkg.starts_with(&staged.path)
+        || !record.new_app.starts_with(&staged.path)
+    {
+        return Err(bad("the record is not this update's"));
+    }
+    match sha256_of(&record.pkg) {
+        Ok(sha) if sha == record.sha256 => {}
+        _ => return Err(bad("the package changed after it was checked")),
+    }
+    recheck_app(&ctx.tools, &record.new_app, &ctx.policy.team_id, &version)?;
+    let route = route_for(record.route, &ctx.app, &record.new_app, &staged.path);
     Ok(Prepared {
-        checked,
-        stage,
+        stage: staged.path.clone(),
         route,
         app: ctx.app.clone(),
+        record,
     })
+}
+
+/// Remove a staged update's directory (only one inside the updates directory).
+pub fn discard(ctx: &Context, staged: &StagedUpdate) -> std::io::Result<()> {
+    match Version::parse(&staged.version) {
+        Some(v) if staged.path == ctx.updates_dir.join(v.to_string()) => {
+            match std::fs::remove_dir_all(&staged.path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+                _ => Ok(()),
+            }
+        }
+        _ => Err(std::io::Error::other("not a staged update of this app")),
+    }
+}
+
+/// Remove every update directory but `current`'s and the newest other one.
+pub fn clean_old(updates_dir: &Path, current: &Version) {
+    let Ok(entries) = std::fs::read_dir(updates_dir) else {
+        return;
+    };
+    let mut others: Vec<(Version, PathBuf)> = entries
+        .filter_map(Result::ok)
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let v = Version::parse(&name)?;
+            (v.to_string() == name && &v != current).then(|| (v, e.path()))
+        })
+        .collect();
+    others.sort_by(|a, b| a.0.cmp(&b.0));
+    others.pop();
+    for (_, path) in others {
+        if let Err(e) = std::fs::remove_dir_all(&path) {
+            tracing::warn!(path = %path.display(), error = %e, "an old update could not be removed");
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::download::tests::{server, Serve};
-    use crate::verify::tests::{policy, World};
+    use crate::verify::tests::{policy, World, TEAM};
 
     fn context(w: &World, app: PathBuf) -> Context {
         Context {
@@ -121,14 +237,13 @@ mod tests {
         }
     }
 
-    fn answer(url: &str, bytes: &[u8]) -> Vec<u8> {
+    fn offer(url: &str, bytes: &[u8]) -> Offer {
         use sha2::Digest;
-        let sha = hex(&sha2::Sha256::digest(bytes));
-        format!(r#"{{"version":"0.1.21","url":"{url}","sha256":"{sha}"}}"#).into_bytes()
-    }
-
-    fn hex(b: &[u8]) -> String {
-        b.iter().map(|x| format!("{x:02x}")).collect()
+        let sha: String = sha2::Sha256::digest(bytes)
+            .iter()
+            .map(|x| format!("{x:02x}"))
+            .collect();
+        Offer::new("0.1.21", url, &sha, true).unwrap()
     }
 
     fn installed_app(w: &World) -> PathBuf {
@@ -137,27 +252,67 @@ mod tests {
         app
     }
 
+    async fn stage_it(o: &Offer, ctx: &Context) -> Result<StagedUpdate, PrepareError> {
+        stage(o, ctx, &|_, _| {}, &CancellationToken::new()).await
+    }
+
     #[tokio::test]
-    async fn an_offer_is_downloaded_checked_and_ready_for_a_swap() {
+    async fn an_offer_is_staged_and_loaded_again_for_a_swap() {
         let w = World::new();
         let bytes = b"the signed package".to_vec();
         let (url, _) = server(bytes.clone(), vec![Serve::Ranges]).await;
         let ctx = context(&w, installed_app(&w));
-        let prepared = prepare(&reqwest::Client::new(), &answer(&url, &bytes), &ctx)
-            .await
-            .unwrap();
+        let staged = stage_it(&offer(&url, &bytes), &ctx).await.unwrap();
+        assert_eq!(staged.version, "0.1.21");
+        assert_eq!(staged.path, w.dir.path().join("updates/0.1.21"));
+        // A later process rebuilds it from the version and the path alone.
+        let prepared = load(&ctx, &staged).unwrap();
         assert_eq!(prepared.route, Route::Swap);
-        assert_eq!(prepared.stage, w.dir.path().join("updates/0.1.21"));
-        assert_eq!(std::fs::read(&prepared.checked.pkg).unwrap(), bytes);
+        assert_eq!(std::fs::read(&prepared.record.pkg).unwrap(), bytes);
         let args = prepared.helper_args(
             Some(9),
+            After::Restart,
+            TEAM,
             "app.nodespace.daemon",
             Path::new("/Library/LaunchAgents/app.nodespace.daemon.plist"),
             Path::new("/s.sock"),
         );
-        assert_eq!(args.new_app, prepared.checked.app);
+        assert_eq!(args.new_app, prepared.record.new_app);
+        assert_eq!(args.sha256, prepared.record.sha256);
         assert_eq!(args.result, w.dir.path().join("updates/0.1.21/result.json"));
         assert_eq!(HelperArgs::parse(args.to_args()).unwrap(), args);
+    }
+
+    #[tokio::test]
+    async fn a_staged_package_or_app_that_changed_is_not_loaded() {
+        let w = World::new();
+        let bytes = b"pkg".to_vec();
+        let (url, _) = server(bytes.clone(), vec![Serve::Ranges]).await;
+        let ctx = context(&w, installed_app(&w));
+        let staged = stage_it(&offer(&url, &bytes), &ctx).await.unwrap();
+        let record = load(&ctx, &staged).unwrap().record;
+        std::fs::write(&record.pkg, b"other").unwrap();
+        assert!(matches!(load(&ctx, &staged), Err(PrepareError::Staged(_))));
+        std::fs::write(&record.pkg, &bytes).unwrap();
+        load(&ctx, &staged).unwrap();
+        // The unpacked app now says another version.
+        crate::verify::tests::info_plist(
+            &record.new_app,
+            "0.1.22",
+            "0.3.20",
+            "sync",
+            crate::BUNDLE_ID,
+        );
+        assert!(matches!(load(&ctx, &staged), Err(PrepareError::Refused(_))));
+        // A staged update that is not where this app keeps them.
+        let elsewhere = StagedUpdate {
+            version: "0.1.21".into(),
+            path: w.dir.path().join("elsewhere/0.1.21"),
+        };
+        assert!(matches!(
+            load(&ctx, &elsewhere),
+            Err(PrepareError::Staged(_))
+        ));
     }
 
     #[tokio::test]
@@ -167,10 +322,9 @@ mod tests {
         let (url, _) = server(bytes.clone(), vec![Serve::Ranges]).await;
         // A root-owned bundle (the layout before the installer handed the app over).
         let ctx = context(&w, PathBuf::from("/System/Applications/Calculator.app"));
-        let prepared = prepare(&reqwest::Client::new(), &answer(&url, &bytes), &ctx)
-            .await
-            .unwrap();
-        assert_eq!(prepared.checked.route, Route::Swap);
+        let staged = stage_it(&offer(&url, &bytes), &ctx).await.unwrap();
+        let prepared = load(&ctx, &staged).unwrap();
+        assert_eq!(prepared.record.route, Route::Swap);
         assert_eq!(prepared.route, Route::Installer);
     }
 
@@ -179,13 +333,9 @@ mod tests {
         let w = World::new();
         let (url, _) = server(b"tampered".to_vec(), vec![Serve::Ranges]).await;
         let ctx = context(&w, installed_app(&w));
-        let err = prepare(
-            &reqwest::Client::new(),
-            &answer(&url, b"the signed package"),
-            &ctx,
-        )
-        .await
-        .unwrap_err();
+        let err = stage_it(&offer(&url, b"the signed package"), &ctx)
+            .await
+            .unwrap_err();
         assert!(
             matches!(err, PrepareError::Download(DownloadError::ChecksumMismatch)),
             "{err}"
@@ -194,34 +344,71 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_version_only_answer_downloads_nothing() {
+    async fn a_cancelled_stage_keeps_the_partial_download_and_records_nothing() {
         let w = World::new();
-        let (_url, seen) = server(Vec::new(), vec![Serve::Ranges]).await;
+        let (url, seen) = server(b"pkg".to_vec(), vec![Serve::Ranges]).await;
         let ctx = context(&w, installed_app(&w));
-        let err = prepare(&reqwest::Client::new(), br#"{"version":"0.1.21"}"#, &ctx)
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let err = stage(&offer(&url, b"pkg"), &ctx, &|_, _| {}, &cancel)
             .await
             .unwrap_err();
         assert!(
-            matches!(err, PrepareError::NoOffer(NoOffer::NoDownload)),
+            matches!(err, PrepareError::Download(DownloadError::Cancelled)),
             "{err}"
         );
         assert!(seen.lock().unwrap().is_empty());
-        assert!(!w.dir.path().join("updates").exists());
+        assert!(!w.dir.path().join("updates/0.1.21/staged.json").exists());
     }
 
     #[tokio::test]
-    async fn a_refused_package_is_reported_and_not_offered_for_install() {
+    async fn a_refused_package_is_reported_and_not_staged() {
         let mut w = World::new();
         w.codesign_team = "ZZZZZ99999".into();
         let bytes = b"pkg".to_vec();
         let (url, _) = server(bytes.clone(), vec![Serve::Ranges]).await;
         let ctx = context(&w, installed_app(&w));
-        let err = prepare(&reqwest::Client::new(), &answer(&url, &bytes), &ctx)
-            .await
-            .unwrap_err();
+        let err = stage_it(&offer(&url, &bytes), &ctx).await.unwrap_err();
         assert!(
             matches!(err, PrepareError::Refused(Refused::AppSignature(_))),
             "{err}"
         );
+        assert!(!w.dir.path().join("updates/0.1.21/staged.json").exists());
+    }
+
+    #[test]
+    fn old_updates_are_removed_but_the_current_and_the_newest_other_one() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["0.1.18", "0.1.19", "0.1.20", "0.1.21", "notes"] {
+            std::fs::create_dir_all(dir.path().join(name)).unwrap();
+        }
+        clean_old(dir.path(), &Version::parse("0.1.21").unwrap());
+        let mut left: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        assert_eq!(left, vec!["0.1.20", "0.1.21", "notes"]);
+    }
+
+    #[test]
+    fn discard_removes_only_a_staged_update_of_this_app() {
+        let w = World::new();
+        let ctx = context(&w, installed_app(&w));
+        let path = ctx.updates_dir.join("0.1.21");
+        std::fs::create_dir_all(&path).unwrap();
+        let staged = StagedUpdate {
+            version: "0.1.21".into(),
+            path: path.clone(),
+        };
+        discard(&ctx, &staged).unwrap();
+        assert!(!path.exists());
+        discard(&ctx, &staged).unwrap();
+        let outside = StagedUpdate {
+            version: "0.1.21".into(),
+            path: w.dir.path().to_path_buf(),
+        };
+        assert!(discard(&ctx, &outside).is_err());
+        assert!(w.dir.path().exists());
     }
 }

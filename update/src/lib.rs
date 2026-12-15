@@ -1,26 +1,31 @@
 //! NodeSpace Sync installs its own updates.
 //!
-//! The Worker's `GET /sync/latest-version` answers the latest version and, once the release is
-//! published with a checksum, the package's download URL (pinned to the release tag) and its
-//! SHA-256 ([`offer`]). The app then:
+//! Core's update check finds the release (the Worker's `GET /sync/latest-version`: the version,
+//! the package's download URL pinned to the release tag, and its SHA-256) and hands it over as an
+//! [`offer::Offer`]. Then:
 //!
-//! 1. downloads the package to `~/.nodespace/updates/<version>/`, resuming a partial download
-//!    ([`download`]);
-//! 2. refuses it unless its SHA-256 is the Worker's, its installer signature is the team's
-//!    Developer ID, Gatekeeper reads it as notarized, and the version inside is newer than the
-//!    running one and built on a core no older than the running one ([`verify`]);
-//! 3. unpacks it with `pkgutil --expand-full`, which runs none of the package's scripts, and
-//!    checks the unpacked app's code signature (team and bundle identifier) and its Info.plist
-//!    ([`verify`]);
-//! 4. decides how to install it: by swapping the app bundle's contents, with no administrator
-//!    password, when the installed app belongs to the person and the package changes nothing
-//!    outside the bundle; otherwise with the installer behind the macOS password prompt
-//!    ([`apply::route_for`]); [`prepare::prepare`] runs steps 1 to 4;
-//! 5. asks the daemon to finish the push in progress and stop syncing (the daemon's
-//!    `PrepareForUpdate`), quits, and leaves the install to the helper
-//!    (`nodespace-update-helper`), a separate process that outlives the app: it waits for the app
-//!    to exit, stops the daemon, swaps the bundle (keeping the old one), starts the daemon, checks
-//!    it answers, relaunches the app, and puts the old bundle back if any step fails ([`apply`]).
+//! 1. **stage** ([`prepare::stage`]): download the package to `~/.nodespace/updates/<version>/`,
+//!    resuming a partial download, reporting progress, stopping on cancel with the partial file
+//!    kept ([`download`]); refuse it unless its SHA-256 is the Worker's and `pkgutil` reports it
+//!    signed by the team's Developer ID Installer certificate and notarized; unpack it with
+//!    `pkgutil --expand-full`, which runs none of its scripts; refuse the unpacked app unless it
+//!    satisfies the team's code requirement, Gatekeeper accepts it as notarized, and its
+//!    Info.plist is the Sync app at the offered version, newer than the running one, on a core no
+//!    older ([`verify`]); and record the result in `staged.json`. Older update directories go,
+//!    all but the newest other one.
+//! 2. **apply** (the app is about to quit): [`prepare::load`] reads the record back and checks
+//!    the package's SHA-256 and the unpacked app's signature and version again; the route is the
+//!    bundle swap, with no administrator password, when the installed app belongs to the person
+//!    and the package changes nothing the swap cannot reproduce, otherwise the installer behind
+//!    the macOS password prompt ([`apply::route_for`]). The app starts the helper
+//!    (`nodespace-update-helper`) with the [`helper_args::HelperArgs`] and quits. The helper waits
+//!    for the app to exit and installs ([`apply`]); how it ends depends on why the app quit
+//!    ([`apply::After`]). A quit because the Mac logs out or shuts down starts no helper: the
+//!    staged update stays and is installed later.
+//! 3. **recover** (the app's next start): [`apply::recover`] finishes or undoes a swap whose
+//!    helper died in the middle.
+//!
+//! The app never stops or restarts the daemon; only the helper does, after the app has exited.
 //!
 //! Every outside program (pkgutil, spctl, codesign, plutil, launchctl, open, osascript) is named
 //! by [`tools::Tools`], so the tests drive the whole flow against fake programs and fake bundles.

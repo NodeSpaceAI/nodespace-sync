@@ -209,15 +209,22 @@ service CloudSyncService {
   rpc GetChatSync (GetChatSyncRequest) returns (ChatSyncInfo);
   rpc SetChatSync (SetChatSyncRequest) returns (ChatSyncInfo);
 
-  // The app is about to install an update, which stops this daemon. Sync stops starting
-  // anything new: the live session ends (its push consumer finishes the change it is
-  // sending, and records the deletes it had not sent yet in the sync state), and no session
-  // starts again in this process. The call waits for the session to end, up to timeout_secs
-  // (0 means 60; at most 300), then saves every loaded sync state. A change made locally and
-  // not sent yet stays in the database and the sync state, and is sent by the next start's
-  // connect sweep. drained is false when the session had not ended within the limit; the
-  // update may go on (what was not sent is sent next start) or stop and restart this daemon.
+  // The app is about to install an update; the updater stops this daemon once the app has
+  // quit. Sync pauses: the live session ends (its push consumer finishes the change it is
+  // sending, and records the deletes it had not sent yet in the sync state), no session starts
+  // while paused, and the status says so. The call waits for the session to end, up to
+  // timeout_secs (0 means 60; at most 300), then saves every loaded sync state. A change made
+  // locally and not sent yet stays in the database and the sync state, and is sent by the next
+  // session's connect sweep. drained is false when the session had not ended within the limit.
+  // The pause always ends: by the daemon being stopped for the update, by ReleaseUpdateHold, or
+  // by itself after hold_secs (0 means 600; at most 1800), when the database that was syncing
+  // starts its session again. Like every call that changes something, any client of this
+  // daemon's owner-only socket may make it.
   rpc PrepareForUpdate (PrepareForUpdateRequest) returns (PrepareForUpdateResponse);
+  // End the pause PrepareForUpdate began (the update is not happening now): the status is put
+  // back and the database that was syncing starts its session again. released is false when no
+  // pause was in force.
+  rpc ReleaseUpdateHold (ReleaseUpdateHoldRequest) returns (ReleaseUpdateHoldResponse);
 }
 
 // --- Messages -----------------------------------------------------
@@ -783,6 +790,7 @@ message ListPeopleResponse {
 
 message PrepareForUpdateRequest {
   uint32 timeout_secs = 1;
+  uint32 hold_secs = 2;
 }
 message PrepareForUpdateResponse {
   // The live session (and every task it started) had ended within the limit.
@@ -790,4 +798,8 @@ message PrepareForUpdateResponse {
   // Every loaded sync state was written to its file.
   bool saved = 2;
   uint64 waited_ms = 3;
+}
+message ReleaseUpdateHoldRequest {}
+message ReleaseUpdateHoldResponse {
+  bool released = 1;
 }

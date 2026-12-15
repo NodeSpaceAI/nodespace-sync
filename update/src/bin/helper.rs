@@ -25,10 +25,12 @@ fn main() -> ExitCode {
         label: args.label.clone(),
         plist: args.plist.clone(),
         socket: args.socket.clone(),
+        team: args.team.clone(),
+        requester_uid: uid,
     };
     eprintln!(
-        "nodespace-update-helper: installing {} by {:?}",
-        args.version, args.route
+        "nodespace-update-helper: installing {} by {:?}, then {:?}",
+        args.version, args.route, args.after
     );
     let outcome = apply(&args.plan(), &system);
     eprintln!("nodespace-update-helper: {outcome:?}");

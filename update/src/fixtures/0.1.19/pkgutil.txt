@@ -1,0 +1,23 @@
+Package "NodeSpace-Sync.pkg":
+   Status: signed by a developer certificate issued by Apple for distribution
+   Notarization: trusted by the Apple notary service
+   Signed with a trusted timestamp on: 2026-12-13 23:46:14 +0000
+   Certificate Chain:
+    1. Developer ID Installer: Michael Libio (F4M5J7YNLS)
+       Expires: 2031-06-25 12:51:43 +0000
+       SHA256 Fingerprint:
+           12 1E 01 16 EA 5D C3 B6 88 38 74 05 60 4D 09 42 52 F9 F5 7B D1 D8 
+           F8 DF F1 AC 81 E6 6E 44 20 A8
+       ------------------------------------------------------------------------
+    2. Developer ID Certification Authority
+       Expires: 2031-09-17 00:00:00 +0000
+       SHA256 Fingerprint:
+           F1 6C D3 C5 4C 7F 83 CE A4 BF 1A 3E 6A 08 19 C8 AA A8 E4 A1 52 8F 
+           D1 44 71 5F 35 06 43 D2 DF 3A
+       ------------------------------------------------------------------------
+    3. Apple Root CA
+       Expires: 2035-02-09 21:40:36 +0000
+       SHA256 Fingerprint:
+           B0 B1 73 0E CB C7 FF 45 05 14 2C 49 F1 29 5E 6E DA 6B CA ED 7E 2C 
+           68 C5 BE 91 B5 A1 10 01 F0 24
+
