@@ -288,7 +288,9 @@ ns_link_bundle_tools() {
         [ -x "$app/Contents/MacOS/$name" ] || { echo "error: $app has no executable Contents/MacOS/$name" >&2; return 1; }
     done
     [ -f "$app/Contents/Resources/resources/skill/SKILL.md" ] || { echo "error: $app has no Contents/Resources/resources/skill/SKILL.md (the CLI's skill commands need it)" >&2; return 1; }
-    for name in nodespaced nodespace nodespace-skill-installer; do
+    # The daemon is not linked: /usr/local/bin/nodespaced is the root-owned launcher
+    # (pkg-resources/nodespaced-launcher), which runs it only for the bundle's owner.
+    for name in nodespace nodespace-skill-installer; do
         ln -sfn "$rel/Contents/MacOS/$name" "$bindir/$name" || return 1
     done
     ln -sfn "$rel/Contents/Resources/resources/skill" "$bindir/skill" || return 1

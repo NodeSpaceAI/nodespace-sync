@@ -15,9 +15,13 @@ interface Opts {
   bootstrapFails?: number;     // how many bootstrap calls fail before one succeeds (99 = always)
   loadedAfterFailure?: boolean; // `launchctl print` reports the service as loaded
   userPlistProgram?: string;
-  daemonLink?: 'bundle' | 'file' | 'elsewhere'; // what /usr/local/bin/nodespaced is
+  daemon?: 'launcher' | 'symlink' | 'missing'; // what /usr/local/bin/nodespaced is
   noUser?: boolean;            // no console user to register for (a headless install)
+  rootUid?: string;            // the owner that counts as root (default: the test's own uid, which owns every fixture file)
 }
+
+const LAUNCHER = join(RES, 'nodespaced-launcher');
+const MY_UID = String(process.getuid!());
 
 function setup(o: Opts = {}) {
   const volume = tmp('vol-');
@@ -35,9 +39,9 @@ function setup(o: Opts = {}) {
   plainFile(join(app, 'Contents/Resources/resources/skill/SKILL.md'), '# skill\n');
   symlinkSync('MacOS/nodespace-sync-app', join(app, 'Contents/link-inside')); // a symlink inside the bundle
   mkdirSync(join(volume, 'usr/local/bin'), { recursive: true });
-  const link = o.daemonLink ?? 'bundle';
-  if (link === 'file') fakeMachO(join(volume, 'usr/local/bin/nodespaced'));
-  else symlinkSync(link === 'bundle' ? '../../../Applications/NodeSpace.app/Contents/MacOS/nodespaced' : '/opt/elsewhere/nodespaced', join(volume, 'usr/local/bin/nodespaced'));
+  const daemon = o.daemon ?? 'launcher';
+  if (daemon === 'launcher') plainFile(join(volume, 'usr/local/bin/nodespaced'), read(LAUNCHER), 0o755);
+  else if (daemon === 'symlink') symlinkSync('../../../Applications/NodeSpace.app/Contents/MacOS/nodespaced', join(volume, 'usr/local/bin/nodespaced'));
   symlinkSync('../../../Applications/NodeSpace.app/Contents/MacOS/nodespace', join(volume, 'usr/local/bin/nodespace'));
   if (o.userPlistProgram) {
     plainFile(
@@ -61,11 +65,13 @@ case "$1" in
   *) exit 0;;
 esac`,
     id: o.noUser ? 'echo 0' : 'echo 501',
-    stat: o.noUser ? 'echo root' : 'echo someuser',
-    chown: `for a in "$@"; do echo "chown $a" >> "${chowns}"; done`,
+    stat: `case "$*" in *%u*) exec /usr/bin/stat "$@";; *) ${o.noUser ? 'echo root' : 'echo someuser'};; esac`,
+    // A test may write <volume>/race.sh: what an attacker does between find's listing and the chown.
+    chown: `[ -f "${volume}/race.sh" ] && . "${volume}/race.sh"
+for a in "$@"; do echo "chown $a" >> "${chowns}"; done`,
   });
   const run = () =>
-    runFile(POST, { NS_TEST_BIN: bin, NS_TEST_USER: o.noUser ? 'root' : 'someuser', USER: o.noUser ? 'root' : 'someuser', NS_TEST_USER_HOME: home, NS_TEST_SLEEP: '0' }, ['/tmp/pkg', '/', volume]);
+    runFile(POST, { NS_TEST_BIN: bin, NS_TEST_USER: o.noUser ? 'root' : 'someuser', USER: o.noUser ? 'root' : 'someuser', NS_TEST_USER_HOME: home, NS_TEST_SLEEP: '0', NS_TEST_ROOT_UID: o.rootUid ?? MY_UID }, ['/tmp/pkg', '/', volume]);
   return {
     run, volume, home, app,
     calls: () => read(log).split('\n').filter(Boolean),
@@ -96,7 +102,7 @@ describe.skipIf(!onMac)('postinstall', () => {
     ]);
   });
 
-  test('fixes the mode of the bundle\'s daemon, which /usr/local/bin/nodespaced links to', () => {
+  test('fixes the mode of the bundle\'s daemon, which /usr/local/bin/nodespaced runs', () => {
     const t = setup();
     t.run();
     expect(Bun.spawnSync(['/usr/bin/stat', '-f', '%Lp', join(t.app, 'Contents/MacOS/nodespaced')]).stdout.toString().trim()).toBe('755');
@@ -109,23 +115,23 @@ describe.skipIf(!onMac)('postinstall', () => {
     expect(t.ran()).toBe('');
   });
 
-  test('Q1: the daemon symlink into the bundle passes without a warning', () => {
+  test('Q1: the root-owned launcher passes without a warning', () => {
     const t = setup();
     const r = t.run();
     expect(r.err).not.toContain('NodeSpace Sync:');
   });
 
-  test('Q1: a /usr/local/bin/nodespaced that is not the symlink into the bundle is a warning, not a failed install', () => {
-    for (const daemonLink of ['file', 'elsewhere'] as const) {
-      const t = setup({ daemonLink });
+  test('Q1: a /usr/local/bin/nodespaced that is not the root-owned launcher is a warning, not a failed install', () => {
+    for (const daemon of ['symlink', 'missing'] as const) {
+      const t = setup({ daemon });
       const r = t.run();
       expect(r.status).toBe(0);
-      expect(r.err).toContain('/usr/local/bin/nodespaced is not the symlink to /Applications/NodeSpace.app/Contents/MacOS/nodespaced');
+      expect(r.err).toContain('/usr/local/bin/nodespaced is not the root-owned launcher');
       expect(t.ran()).toBe('');
     }
   });
 
-  test('Q1: a bundle with no daemon behind the symlink is a warning', () => {
+  test('Q1: a bundle with no daemon for the launcher to run is a warning', () => {
     const t = setup();
     rmSync(join(t.app, 'Contents/MacOS/nodespaced'));
     const r = t.run();
@@ -176,6 +182,48 @@ describe.skipIf(!onMac)('postinstall', () => {
     t.run();
     expect(t.chowned()).toEqual([]);
     expect(lstatSync(t.app).isSymbolicLink()).toBe(true);
+  });
+
+  test('Q1a: a bundle that is not entirely root\'s is left exactly as it is: no handover, no chmod', () => {
+    const t = setup({ rootUid: '0' }); // every fixture entry is the test user's, as in a bundle a user already owns
+    const r = t.run();
+    expect(r.status).toBe(0);
+    expect(t.chowned()).toEqual([]);
+    expect(Bun.spawnSync(['/usr/bin/stat', '-f', '%Lp', join(t.app, 'Contents/MacOS/nodespaced')]).stdout.toString().trim()).toBe('644');
+    expect(r.err).toContain('it was left as it is');
+    // The launcher is the test user's too, not root's.
+    expect(r.err).toContain('/usr/local/bin/nodespaced is not the root-owned launcher');
+    expect(t.calls()).toContain('launchctl bootstrap gui/501 /Library/LaunchAgents/app.nodespace.daemon.plist');
+  });
+
+  test('Q1a: one entry others can write is enough to leave the bundle alone, so a swap planted there never runs', () => {
+    // A directory the user could write, and a chown that would swap a listed path for a link to a
+    // root file outside the bundle between find's listing and the chown (the race). The check
+    // before any chown sees the writable directory, so the chown never runs.
+    for (const mode of [0o775, 0o757]) {
+      const outside = join(tmp('outside-'), 'sudoers');
+      const t = setup();
+      plainFile(outside, 'root only', 0o600);
+      const plant = join(t.app, 'Contents/Resources/x');
+      plainFile(join(t.volume, 'race.sh'), `rm -rf "${plant}/sub"; ln -s "${join(outside, '..')}" "${plant}/sub"\n`);
+      plainFile(join(plant, 'sub/sudoers'), 'x');
+      chmodSync(plant, mode);
+      const r = t.run();
+      expect(t.chowned()).toEqual([]);
+      expect(lstatSync(join(plant, 'sub')).isSymbolicLink()).toBe(false);
+      expect(r.err).toContain(plant);
+      chmodSync(plant, 0o755);
+    }
+  });
+
+  test('Q1a: the executables are made executable without following a link out of the bundle', () => {
+    const t = setup();
+    const outside = join(tmp('outside-'), 'SystemKey');
+    plainFile(outside, 'secret', 0o600);
+    symlinkSync(outside, join(t.app, 'Contents/MacOS/planted'));
+    expect(t.run().status).toBe(0);
+    expect(Bun.spawnSync(['/usr/bin/stat', '-f', '%Lp', outside]).stdout.toString().trim()).toBe('600');
+    expect(Bun.spawnSync(['/usr/bin/stat', '-f', '%Lp', join(t.app, 'Contents/MacOS/nodespaced')]).stdout.toString().trim()).toBe('755');
   });
 
   test('Q1a: with no console user the bundle stays as it is and nothing is registered', () => {

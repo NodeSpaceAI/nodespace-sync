@@ -1,6 +1,8 @@
 //! "Uninstall NodeSpace Sync..." (ADR-084 section 6.1): signs out through the daemon, then runs
-//! the uninstall script bundled in `Contents/Resources` with administrator rights (the system
-//! password prompt), and reports how it ended.
+//! the uninstall script the package installs at [`SCRIPT_PATH`] with administrator rights (the
+//! system password prompt), and reports how it ended. The script is outside the app bundle: the
+//! installer gives the bundle to the person who installed it, and a script they can change is
+//! never run as root ([`check_trusted`]).
 //!
 //! The destructive part is behind [`AdminRunner`], so the tests drive the whole flow with a
 //! runner that records its call and never executes the script. [`OsascriptRunner`] is the one
@@ -11,13 +13,12 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use serde::Serialize;
-use tauri::{AppHandle, Manager, Runtime};
+use tauri::{AppHandle, Runtime};
 
 use crate::commands;
 
-/// The script's file name inside the bundle's `Contents/Resources` (copied there by
-/// `scripts/build-sync-pkg.sh`).
-pub const SCRIPT_NAME: &str = "uninstall-sync.sh";
+/// Where the package installs the uninstall script, root-owned (`scripts/build-sync-pkg.sh`).
+pub const SCRIPT_PATH: &str = "/Library/Application Support/NodeSpace/uninstall-sync.sh";
 
 /// The script's exit status for "there was nothing of Sync to remove" (`NOTHING_TO_REMOVE_EXIT`
 /// in `scripts/uninstall-sync.sh`; a test pins the two together). `0` is a completed removal and
@@ -81,36 +82,31 @@ pub fn osascript_args(script: &Path) -> Vec<String> {
     ]
 }
 
-/// Whether `script` may be run as root: it and every directory up to and including its `.app`
-/// bundle must be owned by root and writable by neither group nor others, so nobody else can
-/// swap it between the password prompt and the run. A script outside an `.app` is refused.
+/// Whether `script` may be run as root: it must be an absolute path, and it and every directory
+/// above it up to `/` must be owned by root, writable by neither group nor others, and not a
+/// symbolic link, so nobody but root can swap it between the password prompt and the run. A
+/// script inside the app bundle (which belongs to the person) is therefore refused.
 pub fn check_trusted(script: &Path) -> Result<(), String> {
     use std::os::unix::fs::MetadataExt;
+    if !script.is_absolute() {
+        return Err(format!(
+            "{} is not an absolute path, so it was not run as administrator.",
+            script.display()
+        ));
+    }
     let mut current = Some(script);
-    let mut found_bundle = false;
     while let Some(path) = current {
-        let meta = std::fs::metadata(path)
+        let meta = std::fs::symlink_metadata(path)
             .map_err(|e| format!("could not inspect {}: {e}", path.display()))?;
-        if meta.uid() != 0 || meta.mode() & 0o022 != 0 {
+        if meta.file_type().is_symlink() || meta.uid() != 0 || meta.mode() & 0o022 != 0 {
             return Err(format!(
-                "{} is not owned by root or can be changed by others, so it was not run as administrator.",
+                "{} is not owned by root, is a link, or can be changed by others, so it was not run as administrator.",
                 path.display()
             ));
         }
-        if path.extension().is_some_and(|e| e == "app") {
-            found_bundle = true;
-            break;
-        }
         current = path.parent();
     }
-    if found_bundle {
-        Ok(())
-    } else {
-        Err(format!(
-            "{} is not inside an installed NodeSpace app, so it was not run as administrator.",
-            script.display()
-        ))
-    }
+    Ok(())
 }
 
 /// The exit status `osascript` reports for a failed `do shell script`: the number in
@@ -206,14 +202,6 @@ impl AdminRunner for BlockingRunner {
     }
 }
 
-/// Where the bundled script is: next to the app's other resources.
-fn script_path<R: Runtime>(app: &AppHandle<R>) -> Result<PathBuf, String> {
-    app.path()
-        .resource_dir()
-        .map(|dir| dir.join(SCRIPT_NAME))
-        .map_err(|e| format!("could not locate the app's resources: {e}"))
-}
-
 /// How long the frontend has to show the result before the app quits.
 const QUIT_DELAY: std::time::Duration = std::time::Duration::from_secs(4);
 
@@ -222,7 +210,7 @@ const QUIT_DELAY: std::time::Duration = std::time::Duration::from_secs(4);
 /// a report; the frontend asks for confirmation before calling it.
 #[tauri::command]
 pub async fn uninstall_sync<R: Runtime>(app: AppHandle<R>) -> Result<UninstallReport, String> {
-    let script = script_path(&app)?;
+    let script = PathBuf::from(SCRIPT_PATH);
     let sign_out_app = app.clone();
     // The runner blocks while the password prompt is open: keep it off the async workers.
     let report = perform(

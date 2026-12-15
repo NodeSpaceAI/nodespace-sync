@@ -45,7 +45,7 @@ interface Opts {
   noSystemPlist?: boolean;
   keychain?: 'stuck' | 'dumpfails'; // delete fails and the item stays / the listing fails
   noUserPieces?: boolean; // no per-user daemon binary or registration
-  links?: boolean;        // the current layout: nodespaced and nodespace are symlinks into the bundle
+  links?: boolean;        // the current layout: nodespaced is the launcher, nodespace a symlink into the bundle
 }
 
 function setup(o: Opts = {}) {
@@ -59,13 +59,15 @@ function setup(o: Opts = {}) {
   const appKind = o.app ?? 'sync';
   if (appKind !== 'none') {
     writeInfoPlist(app, { product: appKind });
-    plainFile(join(app, 'Contents/Resources/uninstall-sync.sh'), '#!/bin/bash\n', 0o755);
     fakeMachO(join(app, 'Contents/MacOS/nodespace')); // the bundled CLI that earlier app versions copied into ~/.nodespace/bin
   }
   mkdirSync(join(root, 'usr/local/bin'), { recursive: true });
+  // The uninstaller where the package installs it, outside the bundle.
+  plainFile(join(root, 'Library/Application Support/NodeSpace/uninstall-sync.sh'), '#!/bin/bash\n', 0o755);
   if (o.links) {
     fakeMachO(join(app, 'Contents/MacOS/nodespaced'));
-    for (const n of ['nodespaced', 'nodespace']) symlinkSync(`../../../Applications/NodeSpace.app/Contents/MacOS/${n}`, join(root, 'usr/local/bin', n));
+    plainFile(join(root, 'usr/local/bin/nodespaced'), read(join(SCRIPTS, 'pkg-resources/nodespaced-launcher')), 0o755);
+    symlinkSync('../../../Applications/NodeSpace.app/Contents/MacOS/nodespace', join(root, 'usr/local/bin/nodespace'));
   } else {
     // An earlier layout: plain copies (or core's own CLI) in /usr/local/bin.
     if (!o.noSystemDaemon) fakeMachO(join(root, 'usr/local/bin/nodespaced'));
@@ -154,7 +156,7 @@ describe.skipIf(!onMac)('uninstall-sync.sh', () => {
     expect(existsSync(join(t.root, 'usr/local/bin/nodespace'))).toBe(true);
   });
 
-  test('the current layout: removes the daemon and CLI symlinks into the bundle, gone and not left dangling', () => {
+  test('the current layout: removes the daemon launcher and the CLI symlinks into the bundle, gone and not left dangling', () => {
     const t = setup({ root: true, links: true });
     const r = t.run();
     expect(r.status).toBe(0);
@@ -164,7 +166,7 @@ describe.skipIf(!onMac)('uninstall-sync.sh', () => {
     expect(read(join(t.me, '.nodespace/database/nodespace.db'))).toBe('precious');
   });
 
-  test('the current layout without administrator rights names the daemon link it left', () => {
+  test('the current layout without administrator rights names the daemon launcher it left', () => {
     const t = setup({ links: true });
     const r = t.run();
     expect(r.status).toBe(1);
@@ -288,10 +290,10 @@ describe.skipIf(!onMac)('uninstall-sync.sh', () => {
     expect(r.out).toContain('https://github.com/NodeSpaceAI/nodespace-core/releases/latest');
   });
 
-  test('run from inside the app it removes, it finishes (it runs from a copy)', () => {
-    const t = setup({ root: true });
-    const inApp = join(t.app, 'Contents/Resources/uninstall-sync.sh');
-    plainFile(inApp, read(SCRIPT), 0o755);
+  test('run from where the package installs it, it removes itself and its directory and finishes', () => {
+    const t = setup({ root: true, links: true });
+    const self = join(t.root, 'Library/Application Support/NodeSpace/uninstall-sync.sh');
+    plainFile(self, read(SCRIPT), 0o755);
     const bin = shims({
       id: `case "$*" in "-u") echo 0;; "-un") echo me;; *) echo 501;; esac`,
       stat: 'echo me',
@@ -300,11 +302,24 @@ describe.skipIf(!onMac)('uninstall-sync.sh', () => {
       security: 'case "$1" in dump-keychain) exit 0;; *) exit 44;; esac',
       pkgutil: 'exit 1',
     });
-    const r = runFile(inApp, { NS_TEST_ROOT: t.root, NS_TEST_BIN: bin, NS_TEST_USERS: t.me, HOME: t.me });
+    const r = runFile(self, { NS_TEST_ROOT: t.root, NS_TEST_BIN: bin, NS_TEST_USERS: t.me, HOME: t.me });
     expect(r.status).toBe(0);
     expect(r.out).toContain('Removed /Applications/NodeSpace.app');
+    expect(r.out).toContain('Removed /Library/Application Support/NodeSpace/uninstall-sync.sh');
     expect(existsSync(t.app)).toBe(false);
+    expect(existsSync(join(t.root, 'Library/Application Support/NodeSpace'))).toBe(false);
     expect(r.out).toContain('Your databases');
+  });
+
+  test('without administrator rights it leaves itself in place', () => {
+    const t = setup({ links: true });
+    t.run();
+    expect(existsSync(join(t.root, 'Library/Application Support/NodeSpace/uninstall-sync.sh'))).toBe(true);
+  });
+
+  test('never tells anyone to run a copy inside the bundle as root', () => {
+    expect(read(SCRIPT)).not.toContain('sudo /Applications/');
+    expect(read(SCRIPT)).toContain('sudo "/Library/Application Support/NodeSpace/uninstall-sync.sh"');
   });
 
   // --- failures and leftovers must never read as a removal (exit 1, the step named) ---

@@ -6,18 +6,27 @@
 #
 #   /Applications/NodeSpace.app                          the Sync app (NodeSpaceProduct = sync);
 #                                                        postinstall gives it to the installing user
-#   /usr/local/bin/nodespaced, nodespace,                relative symlinks into the bundle
+#   /usr/local/bin/nodespaced                            the root-owned launcher
+#                                                        (pkg-resources/nodespaced-launcher): runs
+#                                                        the bundle's daemon only for the bundle's
+#                                                        owner, or for anyone when it is root's
+#   /usr/local/bin/nodespace,                            relative symlinks into the bundle
 #     nodespace-skill-installer, skill                   (Contents/MacOS and
 #                                                        Contents/Resources/resources/skill): the
-#                                                        daemon, the CLI, and what `nodespace skill
-#                                                        ...` looks for beside the CLI
+#                                                        CLI, and what `nodespace skill ...` looks
+#                                                        for beside it
+#   /Library/Application Support/NodeSpace/              the uninstaller, root-owned, outside the
+#     uninstall-sync.sh                                  bundle so the app can run it as
+#                                                        administrator (it refuses a script the
+#                                                        person can change)
 #   /Library/LaunchAgents/app.nodespace.daemon.plist     the shared label, nodespaced --tray,
 #                                                        KeepAlive { SuccessfulExit = false }, and the
 #                                                        three NODESPACED_SYNC_* variables
 #
 # Everything that runs is inside the bundle, and the bundle belongs to the person who installed it,
 # so the app can replace it with a newer verified bundle without administrator rights; only the
-# LaunchAgent and the symlinks live outside it, and they do not change between releases.
+# LaunchAgent, the launcher, the symlinks and the uninstaller live outside it, and they do not
+# change between releases.
 #
 # The release workflow publishes the finished .pkg as NodeSpace-Sync.pkg (with its SHA-256) to the
 # public releases repository and then sets SYNC_LATEST_VERSION and SYNC_LATEST_SHA256 on the Workers
@@ -136,17 +145,23 @@ STAGED_PRODUCT="$("$BUNDLE_DAEMON" --edition 2>/dev/null || true)"
 # ── Assemble the payload ────────────────────────────────────────────────────────────────────
 step "Assembling the payload"
 rm -rf "$BUILD_DIR"
-mkdir -p "$PAYLOAD_ROOT/usr/local/bin" "$PAYLOAD_ROOT/Applications" "$PAYLOAD_ROOT/Library/LaunchAgents" "$STAGED_SCRIPTS" "$OUTPUT_DIR"
+UNINSTALLER_DIR="$PAYLOAD_ROOT/Library/Application Support/NodeSpace"
+mkdir -p "$PAYLOAD_ROOT/usr/local/bin" "$PAYLOAD_ROOT/Applications" "$PAYLOAD_ROOT/Library/LaunchAgents" "$UNINSTALLER_DIR" "$STAGED_SCRIPTS" "$OUTPUT_DIR"
 # ditto keeps symlinks and modes; the app is copied so signing never touches the build output.
 ditto --norsrc --noextattr --noqtn "$TAURI_APP_PATH" "$PAYLOAD_ROOT/Applications/NodeSpace.app"
 # The app's executables must be executable on the target (a CI artifact round trip can drop the bit).
 chmod 755 "$PAYLOAD_ROOT/Applications/NodeSpace.app/Contents/MacOS/"*
-# /usr/local/bin holds only symlinks into the bundle (see ns_link_bundle_tools): the daemon the
-# LaunchAgent runs, the CLI, and the skill installer and skill the CLI looks for beside itself.
+# /usr/local/bin: the daemon's launcher, which the LaunchAgent runs (the same file in every
+# release), and symlinks into the bundle for the CLI and the skill installer and skill the CLI
+# looks for beside itself (see ns_link_bundle_tools).
+cp -X "$PKG_RESOURCES/nodespaced-launcher" "$PAYLOAD_ROOT/usr/local/bin/nodespaced"
+chmod 755 "$PAYLOAD_ROOT/usr/local/bin/nodespaced"
 ns_link_bundle_tools "$PAYLOAD_ROOT/Applications/NodeSpace.app" "$PAYLOAD_ROOT/usr/local/bin" "../../../Applications/NodeSpace.app" || exit 1
-# The uninstaller ships inside the bundle, before signing, so the seal covers it (ADR-084 section 6.1).
-cp -X "$SCRIPTS_DIR/uninstall-sync.sh" "$PAYLOAD_ROOT/Applications/NodeSpace.app/Contents/Resources/uninstall-sync.sh"
-chmod 755 "$PAYLOAD_ROOT/Applications/NodeSpace.app/Contents/Resources/uninstall-sync.sh"
+# The uninstaller ships outside the bundle, root-owned like the rest of the payload: the app runs
+# it as administrator only when root owns it and every directory above it (ADR-084 section 6.1),
+# and the bundle belongs to the person.
+cp -X "$SCRIPTS_DIR/uninstall-sync.sh" "$UNINSTALLER_DIR/uninstall-sync.sh"
+chmod 755 "$UNINSTALLER_DIR/uninstall-sync.sh"
 
 step "Rendering the LaunchAgent plist from the release configuration"
 ns_render_daemon_plist "$PKG_RESOURCES/app.nodespace.daemon.plist" \

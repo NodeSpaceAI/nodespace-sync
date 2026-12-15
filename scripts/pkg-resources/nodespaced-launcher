@@ -1,0 +1,63 @@
+#!/bin/bash -p
+# /usr/local/bin/nodespaced: the root-owned launcher of the Sync daemon.
+#
+# The machine-wide LaunchAgent runs this file at the login of EVERY user on the Mac. The daemon
+# itself is in /Applications/NodeSpace.app, which the installer gives to the person who installed
+# it, so they (and the app's updater) can replace it without an administrator password. This
+# launcher runs that daemon only for its owner, or for anyone when the bundle is root's: the
+# bundle, its Contents and Contents/MacOS directories and the daemon must each be a real directory
+# or file (no symbolic link), owned by root or by the user running this, and writable by neither
+# group nor others. Otherwise it starts nothing, says why, and exits 0 (the LaunchAgent restarts
+# only after a nonzero exit, so it does not try again until the next login). Another user's
+# daemon is never run as you.
+#
+# A user who owns the bundle can change it after the check; they can only attack themselves.
+# Nobody else can: every path checked is root's or the running user's and cannot be changed by
+# others. The environment is the running user's own (launchd's per-user domain): `bash -p` reads
+# no BASH_ENV or ENV file and imports no functions, PATH is fixed below, and every program is
+# named by its absolute path.
+#
+# It runs the daemon under the name /usr/local/bin/nodespaced (argv[0]), the command line core's
+# app looks for. This file is the same in every release, so an update that swaps the bundle
+# never needs to change it.
+PATH="/usr/bin:/bin"
+export PATH
+IFS=$' \t\n'
+
+APP="/Applications/NodeSpace.app"
+DAEMON="${APP}/Contents/MacOS/nodespaced"
+ROOT_UID=0
+ME="$(/usr/bin/id -u)" || exit 1
+
+refuse() {
+    printf 'NodeSpace Sync: %s\n' "$1" >&2
+    /usr/bin/logger -t nodespaced "$1" 2>/dev/null
+    exit 0
+}
+
+check() {
+    local path="$1" kind="$2" info owner mode
+    [[ ! -L "${path}" ]] || refuse "${path} is a symbolic link; the daemon was not started."
+    if [[ "${kind}" == dir ]]; then
+        [[ -d "${path}" ]] || refuse "${path} is missing; the daemon was not started."
+    else
+        [[ -f "${path}" && -x "${path}" ]] || refuse "${path} is missing; the daemon was not started."
+    fi
+    info="$(/usr/bin/stat -f '%u %Lp' "${path}")" || refuse "could not inspect ${path}; the daemon was not started."
+    owner="${info%% *}"
+    mode="${info##* }"
+    [[ "${owner}" =~ ^[0-9]+$ && "${mode}" =~ ^[0-7]+$ ]] || refuse "could not read the owner of ${path}; the daemon was not started."
+    if [[ "${owner}" != "${ROOT_UID}" && "${owner}" != "${ME}" ]]; then
+        refuse "NodeSpace Sync belongs to another user on this Mac (${path}); the daemon was not started for you."
+    fi
+    if (( 8#${mode} & 8#022 )); then
+        refuse "${path} can be changed by other users; the daemon was not started."
+    fi
+}
+
+check "${APP}" dir
+check "${APP}/Contents" dir
+check "${APP}/Contents/MacOS" dir
+check "${DAEMON}" file
+
+exec -a /usr/local/bin/nodespaced "${DAEMON}" "$@"
