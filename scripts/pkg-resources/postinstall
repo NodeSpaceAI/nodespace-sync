@@ -2,14 +2,22 @@
 # postinstall — runs as root after the Sync .pkg payload is extracted (ADR-084 section 3.2).
 #
 # Payload layout (relative to the install location /):
-#   usr/local/bin/nodespace          (core's CLI, from the core release the package is built on)
-#   usr/local/bin/nodespaced         (the Sync daemon; the ONE daemon name, replaces core's)
-#   Applications/NodeSpace.app       (the Sync app, same bundle identifier as core's)
+#   Applications/NodeSpace.app       (the Sync app, same bundle identifier as core's; the daemon,
+#                                     the CLI and the skill installer are in Contents/MacOS)
+#   usr/local/bin/nodespaced, nodespace, nodespace-skill-installer, skill
+#                                    (relative symlinks into the bundle; nodespaced is the ONE
+#                                     daemon name and replaces core's)
 #   Library/LaunchAgents/app.nodespace.daemon.plist
 #
 # Steps:
 #   Q1  check /Applications/NodeSpace.app declares NodeSpaceProduct = sync; report and stop
-#       before Q2 otherwise (running the installer again retries)
+#       before Q2 otherwise (running the installer again retries). The check reads the bundle's
+#       Info.plist and the daemon symlink; it executes nothing from the bundle, which (after the
+#       ownership step) the installing user can write to, so running it as root would run that
+#       user's code as root
+#   Q1a give /Applications/NodeSpace.app to the installing user, so the app can later replace
+#       it with a newer verified bundle without administrator rights (with no console user it
+#       stays root's, and an update then asks for an administrator password)
 #   Q2  boot out the shared label for the installing user (ignored if nothing was loaded)
 #   Q3  delete the installing user's per-user app.nodespace.daemon.plist, whatever it runs: the
 #       machine-wide registration serves the label, and two plists under one label leave launchd
@@ -18,12 +26,13 @@
 #       "already loaded" as success; a failure is a warning (the app registers the service on
 #       first launch)
 #   Q5  leave ~/.nodespace data and the login keychain untouched
-# plus file permissions and a warning if the installed daemon reports a product other than
-# `sync` (it is the payload's own binary, installed a moment ago). No log directory is made
+# plus file permissions and a warning if /usr/local/bin/nodespaced is not the symlink to the
+# bundle's daemon. No log directory is made
 # here: the machine-wide plist has no log path (launchd does not expand ~), and the daemon
 # opens ~/.nodespace/logs/nodespaced.log itself for whichever user it runs as.
 #
-# Test seam: NS_TEST_BIN, NS_TEST_USER and NS_TEST_USER_HOME, which tests set; the installer
+# Test seam: NS_TEST_BIN (launchctl, plutil, id, stat, dscl, chown), NS_TEST_USER and
+# NS_TEST_USER_HOME, which tests set; the installer
 # sets none of them. $3 is the target volume, as for preinstall.
 
 set -euo pipefail
@@ -48,6 +57,7 @@ PLUTIL="$(tool plutil /usr/bin/plutil)"
 ID="$(tool id /usr/bin/id)"
 STAT="$(tool stat /usr/bin/stat)"
 DSCL="$(tool dscl /usr/bin/dscl)"
+CHOWN="$(tool chown /usr/sbin/chown)"
 
 VOLUME="${3:-/}"
 VOL="${VOLUME%/}"
@@ -62,13 +72,14 @@ if [[ "${PRODUCT}" != "${EXPECTED_PRODUCT}" ]]; then
     exit 1
 fi
 
-# The payload replaced core's daemon at this path. Warn (do not abort the install) if what is
-# now there does not report the Sync product.
-if [[ -x "${VOL}${SYNC_DAEMON}" ]]; then
-    INSTALLED_PRODUCT="$("${VOL}${SYNC_DAEMON}" --edition 2>/dev/null || echo "unknown")"
-    if [[ "${INSTALLED_PRODUCT}" != "${EXPECTED_PRODUCT}" ]]; then
-        echo "NodeSpace Sync: ${SYNC_DAEMON} reports product '${INSTALLED_PRODUCT}', expected '${EXPECTED_PRODUCT}'." >&2
-    fi
+# The payload replaced core's daemon at this path with a symlink to the bundle's daemon. Warn (do
+# not abort the install) if it is anything else. The link is read, never followed into a run.
+BUNDLE_DAEMON_LINK="../../../Applications/NodeSpace.app/Contents/MacOS/nodespaced"
+DAEMON_LINK="$(readlink "${VOL}${SYNC_DAEMON}" 2>/dev/null || true)"
+if [[ "${DAEMON_LINK}" != "${BUNDLE_DAEMON_LINK}" ]]; then
+    echo "NodeSpace Sync: ${SYNC_DAEMON} is not the symlink to ${BUNDLE_DAEMON_LINK#../../..} (it is '${DAEMON_LINK:-not a symlink}')." >&2
+elif [[ ! -f "${APP}/Contents/MacOS/nodespaced" ]]; then
+    echo "NodeSpace Sync: the app has no Contents/MacOS/nodespaced for ${SYNC_DAEMON} to run." >&2
 fi
 
 # ---------------------------------------------------------------------------
@@ -86,20 +97,39 @@ if [[ -n "${INSTALLING_USER}" && "${INSTALLING_USER}" != "root" ]]; then
 fi
 
 # ---------------------------------------------------------------------------
-# Permissions: binaries must be executable by all users; the bundle's own executables
-# (the app and the sidecars beside it) get the same defense against a lost executable bit
-# between the build and this machine.
+# Permissions: the bundle's executables (the app and the daemon, CLI and skill installer beside
+# it, which /usr/local/bin links to) must be executable by all users, a defense against an
+# executable bit lost between the build and this machine. /usr/local/bin holds only symlinks:
+# nothing there is chmod'ed or chown'ed, which would act on the bundle's files through the link.
 # ---------------------------------------------------------------------------
-for bin in "${VOL}${INSTALL_PREFIX}/nodespace" "${VOL}${SYNC_DAEMON}"; do
-    chmod 755 "${bin}" || true
-    chown root:wheel "${bin}" 2>/dev/null || true
-done
 if [[ -d "${APP}/Contents/MacOS" ]]; then
     shopt -s nullglob
     APP_MACOS_BINS=("${APP}/Contents/MacOS/"*)
     shopt -u nullglob
     if [[ ${#APP_MACOS_BINS[@]} -gt 0 ]]; then
         chmod 755 "${APP_MACOS_BINS[@]}" || echo "Warning: failed to chmod ${APP}/Contents/MacOS/* — continuing install" >&2
+    fi
+fi
+
+# ---------------------------------------------------------------------------
+# Q1a: the app belongs to the installing user, who can then replace it with a newer verified
+# bundle (the app's own updater) with no administrator password. Every entry is handed over with
+# chown -h (a symlink itself, never what it points to), contents before their directory (-depth),
+# so a directory becomes the user's only once everything in it has been handed over. A regular
+# file with more than one hard link is left as it is: the Installer writes single-link files, and a
+# second link could name a file outside the bundle.
+# ---------------------------------------------------------------------------
+if [[ -n "${USER_UID}" && -d "${APP}" && ! -L "${APP}" ]]; then
+    USER_GID="$("${ID}" -g "${INSTALLING_USER}" 2>/dev/null || true)"
+    if [[ -n "${USER_GID}" ]]; then
+        if ! find -P "${APP}" -xdev -depth \( -type d -o -type l -o \( -type f -links 1 \) \) \
+            -exec "${CHOWN}" -h "${USER_UID}:${USER_GID}" {} + ; then
+            echo "Warning: could not give ${APP} to ${INSTALLING_USER}; updates will ask for an administrator password." >&2
+        fi
+        MULTI_LINKED="$(find -P "${APP}" -xdev -type f -links +1 -print 2>/dev/null || true)"
+        if [[ -n "${MULTI_LINKED}" ]]; then
+            echo "Warning: left with their owner (more than one hard link): ${MULTI_LINKED}" >&2
+        fi
     fi
 fi
 

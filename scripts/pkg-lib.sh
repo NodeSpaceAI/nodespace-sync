@@ -270,20 +270,27 @@ ns_assert_arm64_only() {
     [ "$bad" = 0 ]
 }
 
-# The skill installer and its resources, as core's CLI looks for them: `nodespace skill ...`
-# resolves the running executable's directory and wants `nodespace-skill-installer` and a
-# `skill/` directory (with SKILL.md) in it. Both already ship inside the app bundle (the
-# installer in Contents/MacOS, the resources in Contents/Resources/resources/skill), where the
-# bundle must stay as signed. So /usr/local/bin gets two relative symlinks into the bundle
-# instead of copies: nothing is added to the sealed app and the CLI always sees the installed
-# app's own installer and skill.
-#   ns_link_skill_tools <app bundle> <bin dir in the payload> <the app, relative to the bin dir>
+# What /usr/local/bin holds: relative symlinks into the app bundle, never copies, so the bundle is
+# the one place the installed code lives and replacing the bundle replaces all of it (an update
+# swaps the bundle; nothing outside it needs administrator rights). The links are:
+#   nodespaced                 Contents/MacOS/nodespaced, what the LaunchAgent runs
+#   nodespace                  Contents/MacOS/nodespace, the CLI
+#   nodespace-skill-installer  Contents/MacOS/nodespace-skill-installer
+#   skill                      Contents/Resources/resources/skill
+# `nodespace skill ...` resolves the running executable's directory and wants
+# `nodespace-skill-installer` and a `skill/` directory (with SKILL.md) in it; the links give it the
+# installed app's own installer and skill, and nothing is added to the sealed app.
+#   ns_link_bundle_tools <app bundle> <bin dir in the payload> <the app, relative to the bin dir>
 # (the last is ../../../Applications/NodeSpace.app for /usr/local/bin and /Applications).
-ns_link_skill_tools() {
-    local app="$1" bindir="$2" rel="$3"
-    [ -x "$app/Contents/MacOS/nodespace-skill-installer" ] || { echo "error: $app has no executable Contents/MacOS/nodespace-skill-installer (the CLI's skill commands need it)" >&2; return 1; }
+ns_link_bundle_tools() {
+    local app="$1" bindir="$2" rel="$3" name
+    for name in nodespaced nodespace nodespace-skill-installer; do
+        [ -x "$app/Contents/MacOS/$name" ] || { echo "error: $app has no executable Contents/MacOS/$name" >&2; return 1; }
+    done
     [ -f "$app/Contents/Resources/resources/skill/SKILL.md" ] || { echo "error: $app has no Contents/Resources/resources/skill/SKILL.md (the CLI's skill commands need it)" >&2; return 1; }
-    ln -sfn "$rel/Contents/MacOS/nodespace-skill-installer" "$bindir/nodespace-skill-installer" || return 1
+    for name in nodespaced nodespace nodespace-skill-installer; do
+        ln -sfn "$rel/Contents/MacOS/$name" "$bindir/$name" || return 1
+    done
     ln -sfn "$rel/Contents/Resources/resources/skill" "$bindir/skill" || return 1
 }
 

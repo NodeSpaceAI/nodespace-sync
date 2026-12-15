@@ -48,9 +48,11 @@ describe.skipIf(!can)('--dry-run', () => {
   });
 
   test('lists every executable it would sign, the Contents/MacOS sidecars included', () => {
-    for (const p of ['/Contents/MacOS/nodespaced', '/Contents/MacOS/nodespace', '/Contents/MacOS/nodespace-sync-app', '/usr/local/bin/nodespaced', '/usr/local/bin/nodespace']) {
+    for (const p of ['/Contents/MacOS/nodespaced', '/Contents/MacOS/nodespace', '/Contents/MacOS/nodespace-sync-app']) {
       expect(d.r.out).toContain(p);
     }
+    // /usr/local/bin holds only symlinks: there is nothing of its own to sign.
+    expect(d.r.out).not.toContain('/usr/local/bin/');
   });
 
   test('the package is not signed, and only the dry run produces that', () => {
@@ -76,11 +78,14 @@ describe.skipIf(!can)('--dry-run', () => {
     expect(plutil(join(p, 'Applications/NodeSpace.app/Contents/Info.plist'), 'NodeSpaceProduct')).toBe('sync');
   });
 
-  test('the CLI finds the skill installer and the skill beside it in /usr/local/bin, through symlinks into the bundle', () => {
+  test('/usr/local/bin holds the daemon, the CLI and the skill tools as symlinks into the bundle, and nothing else', () => {
     const p = join(component, 'Payload');
     const binDir = join(p, 'usr/local/bin');
     const app = join(p, 'Applications/NodeSpace.app');
+    expect(readdirSync(binDir).sort()).toEqual(['nodespace', 'nodespace-skill-installer', 'nodespaced', 'skill']);
     for (const [name, target] of [
+      ['nodespaced', 'Contents/MacOS/nodespaced'],
+      ['nodespace', 'Contents/MacOS/nodespace'],
       ['nodespace-skill-installer', 'Contents/MacOS/nodespace-skill-installer'],
       ['skill', 'Contents/Resources/resources/skill'],
     ]) {
@@ -168,17 +173,14 @@ describe.skipIf(!can)('failures before anything is built', () => {
     expect(noResources.pkgs).toEqual([]);
   });
 
-  test('a stale core daemon (one that does not report sync) fails the build', () => {
+  test('a stale core daemon in the bundle (one that does not report sync) fails the build', () => {
     const root = tmp('bld-');
     const app = makeSyncApp(root, bin!);
-    const fake = join(root, 'core-daemon.sh');
-    plainFile(fake, '#!/bin/bash\n[ "$1" = --edition ] && echo community\n', 0o755);
-    // A Mach-O with a script body is enough for the magic check; give it the arm64 binary's
-    // behaviour for `community` by pointing the daemon override at a real binary that says so.
+    // A real arm64 binary that reports `community`, in the bundle's daemon slot.
     const cc = join(root, 'c.c');
     plainFile(cc, '#include <stdio.h>\nint main(){puts("community");return 0;}\n');
-    Bun.spawnSync(['cc', '-arch', 'arm64', '-o', join(root, 'core-daemon'), cc]);
-    const r = runFile(BUILD, { SYNC_APP: app, SYNC_DAEMON_BIN: join(root, 'core-daemon'), PKG_BUILD_DIR: join(root, 'b'), PKG_OUTPUT_DIR: join(root, 'o'), ...CONFIG }, ['--dry-run']);
+    Bun.spawnSync(['cc', '-arch', 'arm64', '-o', join(app, 'Contents/MacOS/nodespaced'), cc]);
+    const r = runFile(BUILD, { SYNC_APP: app, PKG_BUILD_DIR: join(root, 'b'), PKG_OUTPUT_DIR: join(root, 'o'), ...CONFIG }, ['--dry-run']);
     expect(r.status).toBe(1);
     expect(r.err).toContain("reports product 'community', expected 'sync'");
   });
@@ -248,8 +250,7 @@ exec /usr/bin/productbuild "\${args[@]}"`;
     for (const p of ['Contents/MacOS/nodespaced', 'Contents/MacOS/nodespace', 'Contents/MacOS/nodespace-sync-app']) {
       expect(signs.some((s) => s.endsWith(`/Applications/NodeSpace.app/${p}`))).toBe(true);
     }
-    expect(signs.some((s) => s.endsWith('/usr/local/bin/nodespaced'))).toBe(true);
-    expect(signs.some((s) => s.endsWith('/usr/local/bin/nodespace'))).toBe(true);
+    expect(signs.some((s) => s.includes('/usr/local/bin/'))).toBe(false);
     expect(signs.some((s) => s.endsWith('/Applications/NodeSpace.app'))).toBe(true);
     expect(calls.every((c) => !c.startsWith('--force') || (c.includes('--options runtime') && c.includes('--timestamp')))).toBe(true);
     expect(b.r.out).toContain('Asserting nothing executable in the payload is unsigned');
