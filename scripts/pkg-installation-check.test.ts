@@ -1,13 +1,23 @@
 // The Distribution installation check (scripts/pkg-resources/distribution.xml.in): the same
 // decisions as preinstall (P1 to P4), made earlier in the Installer window. The JavaScript is cut
 // out of the template between its BEGIN/END markers, the build's placeholder filled, and run
-// against a mock of the Installer's `system` and `my` objects.
-import { describe, expect, test } from 'bun:test';
+// against a mock of the Installer's `system` and `my` objects. The mock keeps the Installer's
+// rule for system.run: without allow-external-scripts in the template's options it logs an
+// authoring error and returns null. On a Mac the rendered template is also built into a product
+// archive and its check run by macOS's own Installer engine (`installer -volinfo`, which
+// evaluates the check and installs nothing).
+import { afterAll, describe, expect, test } from 'bun:test';
+import { writeFileSync } from 'fs';
 import { join } from 'path';
-import { RES, read } from './pkg-test-helpers';
+import { LIB, RES, bash, cleanupAll, onMac, read, tmp } from './pkg-test-helpers';
+
+afterAll(cleanupAll);
 
 const TEMPLATE = read(join(RES, 'distribution.xml.in'));
 const SCRIPT = TEMPLATE.match(/BEGIN installation-check[^\n]*\n\s*<script><!\[CDATA\[([\s\S]*?)\]\]><\/script>\s*<!-- END installation-check/)![1];
+const OPTIONS = TEMPLATE.match(/<options [^>]*>/)![0];
+const RUN_ALLOWED = /\ballow-external-scripts="(yes|true)"/.test(OPTIONS);
+const AUTHORING_ERROR = "Package Authoring Error: system.run()/runOnce() require <options allow-external-scripts='yes'/>";
 
 interface World {
   running?: boolean;
@@ -33,6 +43,10 @@ function check(w: World = {}) {
   const system = {
     log: (m: string) => logs.push(m),
     run: (path: string, ...args: string[]) => {
+      if (!RUN_ALLOWED) {
+        logs.push(AUTHORING_ERROR);
+        return null;
+      }
       if (w.throws) throw new Error('boom');
       if (path === '/usr/bin/pgrep') return w.running ? 0 : 1;
       const cmd = args.join(' ');
@@ -53,6 +67,11 @@ function check(w: World = {}) {
 }
 
 describe('the installation check', () => {
+  test('the package lets the check run its system tools, so P1 to P3 decide in the Installer window', () => {
+    expect(OPTIONS).toContain('allow-external-scripts="yes"');
+    expect(check().logs).not.toContain(AUTHORING_ERROR);
+  });
+
   test('passes on a Mac without NodeSpace, and over core at or below the base', () => {
     expect(check().ok).toBe(true);
     expect(check({ app: { CFBundleShortVersionString: '0.3.4' } }).ok).toBe(true);
@@ -134,5 +153,53 @@ describe('the installation check', () => {
     expect(calls.length).toBeGreaterThan(0);
     for (const c of calls) expect(['/usr/bin/pgrep', '/bin/sh']).toContain(c);
     expect(SCRIPT).not.toMatch(/\/usr\/local\/bin|NodeSpace\.app\/Contents\/MacOS\/nodespaced/);
+  });
+});
+
+// macOS's Installer engine runs the rendered check. Only the decisions that do not depend on this
+// Mac are asserted: system.run is allowed (no authoring error), and the check returns a decision
+// that is either a pass or one of the refusals. The base core version is set far ahead so P4
+// cannot refuse.
+describe.skipIf(!onMac)('the installation check in the macOS Installer engine', () => {
+  const dir = tmp('dist-');
+  const xml = join(dir, 'distribution.xml');
+  const rendered = bash(
+    `source "${LIB}" && ns_render_template "${join(RES, 'distribution.xml.in')}" "${xml}" PKG_VERSION=0.0.0 NODESPACE_CORE_VERSION=999.0.0`,
+  );
+  const probe = read(xml)
+    .replace('script="nodespaceSyncInstallationCheck()"', 'script="nodespaceSyncTestProbe()"')
+    .replace(
+      'function nodespaceSyncInstallationCheck() {',
+      "function nodespaceSyncTestProbe() { var r = nodespaceSyncInstallationCheck(); system.log('NSTEST decision=' + r + ' message=' + my.result.message + ' END'); return r; }\nfunction nodespaceSyncInstallationCheck() {",
+    );
+  writeFileSync(xml, probe);
+  const component = Bun.spawnSync(
+    ['/usr/bin/pkgbuild', '--nopayload', '--identifier', 'com.nodespace.sync.pkg', '--version', '0.0.0', join(dir, 'NodeSpace-Sync-component.pkg')],
+    { stdout: 'ignore', stderr: 'pipe' },
+  );
+  const product = Bun.spawnSync(['/usr/bin/productbuild', '--distribution', xml, '--package-path', dir, join(dir, 'probe.pkg')], { stdout: 'ignore', stderr: 'pipe' });
+  const run = Bun.spawnSync(['/usr/sbin/installer', '-volinfo', '-dumplog', '-pkg', join(dir, 'probe.pkg')]);
+  const log = run.stdout.toString() + run.stderr.toString();
+
+  test('the template renders, is well-formed, and builds into a product archive', () => {
+    expect(rendered.status).toBe(0);
+    expect(Bun.spawnSync(['/usr/bin/xmllint', '--noout', xml]).exitCode).toBe(0);
+    expect(component.exitCode).toBe(0);
+    expect(product.exitCode).toBe(0);
+  });
+
+  test('the Installer runs the check with system.run allowed and gets a decision', () => {
+    expect(log).not.toContain('Package Authoring Error');
+    const decision = log.match(/NSTEST decision=(\w+) message=([\s\S]*?) END/);
+    expect(decision).not.toBeNull();
+    if (decision![1] === 'false') {
+      expect([
+        'Quit NodeSpace, then run the installer again.',
+        'Run `brew services stop nodespace-cli`, then run this installer again.',
+        'NodeSpace was installed with Homebrew. Run `brew uninstall --cask nodespace` (without `--zap`), then run this installer again. Your databases stay on this Mac.',
+      ]).toContain(decision![2]);
+    } else {
+      expect(decision![1]).toBe('true');
+    }
   });
 });
