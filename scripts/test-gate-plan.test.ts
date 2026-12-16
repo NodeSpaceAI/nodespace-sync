@@ -4,7 +4,7 @@ import { join, normalize } from "path";
 import { describe, expect, test } from "bun:test";
 import { spawnSync } from "child_process";
 import { $ } from "bun";
-import { IMPORT_CHECK_ARGS, APP_PACKAGE, gateEnv, APP_PREREQUISITES, missingPrerequisites, planGate } from "./test-gate-plan";
+import { IMPORT_CHECK_ARGS, APP_PACKAGE, RELEASE_BUILT_PACKAGES, standaloneCheckArgs, gateEnv, APP_PREREQUISITES, missingPrerequisites, planGate } from "./test-gate-plan";
 
 describe("planGate", () => {
   test("runs the whole workspace when nothing is missing", () => {
@@ -134,10 +134,30 @@ describe("the gate's child environment", () => {
   test("test-gate.ts starts every child with it", () => {
     const gate = readFileSync(join(import.meta.dir, "test-gate.ts"), "utf8");
     const spawns = gate.match(/\$`[^`]*`/g) ?? [];
-    expect(spawns.length).toBe(3);
+    expect(spawns.length).toBe(4);
     for (const spawn of spawns) {
       expect(gate).toContain(`${spawn}.env(env)`);
     }
     expect(gate).toContain("gateEnv(process.env)");
+  });
+});
+
+describe("the standalone checks", () => {
+  test("one `cargo check -p <package>` per package, never several in one call", () => {
+    expect(standaloneCheckArgs()).toEqual(RELEASE_BUILT_PACKAGES.map((p) => ["check", "-p", p]));
+    for (const args of standaloneCheckArgs()) expect(args).not.toContain("--all-targets");
+  });
+
+  test("cover every package the build script builds with `cargo build -p`", () => {
+    const build = readFileSync(join(import.meta.dir, "build-sync-app.sh"), "utf8");
+    const built = [...build.matchAll(/cargo build \$CARGO_PROFILE_FLAG -p (\S+)/g)].map((m) => m[1]);
+    expect(built.length).toBeGreaterThan(0);
+    expect([...RELEASE_BUILT_PACKAGES].sort()).toEqual([...built].sort());
+  });
+
+  test("test-gate.ts runs them before the workspace tests", () => {
+    const gate = readFileSync(join(import.meta.dir, "test-gate.ts"), "utf8");
+    expect(gate.indexOf("standaloneCheckArgs()")).toBeGreaterThan(-1);
+    expect(gate.indexOf("standaloneCheckArgs()")).toBeLessThan(gate.indexOf("plan.args"));
   });
 });

@@ -28,7 +28,7 @@
 
 import { $ } from "bun";
 import { fileURLToPath } from "url";
-import { IMPORT_CHECK_ARGS, gateEnv, missingPrerequisites, planGate } from "./test-gate-plan";
+import { IMPORT_CHECK_ARGS, gateEnv, missingPrerequisites, planGate, standaloneCheckArgs } from "./test-gate-plan";
 import { acquireGateLock, DISABLE_ENV_VAR, formatBusyRefusal, isPidAlive, MACHINE_LOCK_PATH, MACHINE_SLOT_WHAT, registerLockRelease } from "./gate-lock";
 
 /**
@@ -77,6 +77,11 @@ const env = gateEnv(process.env);
 const plan = planGate(missingPrerequisites(fileURLToPath(new URL("..", import.meta.url))));
 if (plan.notice) console.warn(`\n⚠ ${plan.notice}`);
 await run(`bun ${IMPORT_CHECK_ARGS.join(" ")}`, () => $`bun ${IMPORT_CHECK_ARGS}`.env(env));
+// Each package the release builds on its own is checked on its own: the workspace runs below
+// unify cargo features and would hide a feature a crate uses but does not declare.
+for (const args of standaloneCheckArgs()) {
+  await run(`cargo ${args.join(" ")}`, () => $`cargo ${args}`.env(env));
+}
 await run(`cargo ${plan.args.join(" ")}`, () => $`cargo ${plan.args}`.env(env));
 await run(`cargo ${plan.clippyArgs.join(" ")}`, () => $`cargo ${plan.clippyArgs}`.env(env));
 if (plan.notice) console.warn(`\n⚠ ${plan.notice}`);
