@@ -2,7 +2,7 @@
 name = "nodespace-sync-app"
 # The Sync release version: scripts/gen-sync-tauri-conf.ts writes it into the generated
 # tauri.conf.json, so this is the one place it is set.
-version = "0.1.19"
+version = "0.1.20"
 edition = "2021"
 description = "NodeSpace Sync desktop app: core's app library plus the Sync plugin and daemon profile"
 publish = false
@@ -15,12 +15,12 @@ path = "src/main.rs"
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 # The bundle-staging helpers build.rs runs before tauri_build::build().
-nodespace-app-build = { git = "https://github.com/NodeSpaceAI/nodespace-core.git", rev = "977e5464b10359c6f7b2a722286bfed20153e207" }
+nodespace-app-build = { git = "https://github.com/NodeSpaceAI/nodespace-core.git", rev = "44e53bd32efa7b72af1801fc5a9d2c004c5f5c19" }
 
 [dependencies]
 # Core's desktop-app library: `run`, `AppExtensions`, the window capability. One core
 # revision for every core dependency in this repo (scripts/bump-core-rev.ts moves them together).
-nodespace-app-lib = { git = "https://github.com/NodeSpaceAI/nodespace-core.git", rev = "977e5464b10359c6f7b2a722286bfed20153e207" }
+nodespace-app-lib = { git = "https://github.com/NodeSpaceAI/nodespace-core.git", rev = "44e53bd32efa7b72af1801fc5a9d2c004c5f5c19" }
 tauri = { version = "2", features = [] }
 # Direct dependencies only for their permission files: core's window capability (added by
 # nodespace-app-lib's `run`) grants opener:default and dialog:default, and tauri_build
@@ -38,7 +38,7 @@ tokio = { version = "1", features = ["rt", "time"] }
 # Sync's own update install (src/update_installer.rs), behind core's UpdateInstaller trait.
 nodespace-sync-update = { path = "../update" }
 # The daemon socket's path for the helper's health check: core's own table, so the two agree.
-nodespace-proto = { git = "https://github.com/NodeSpaceAI/nodespace-core.git", rev = "977e5464b10359c6f7b2a722286bfed20153e207" }
+nodespace-proto = { git = "https://github.com/NodeSpaceAI/nodespace-core.git", rev = "44e53bd32efa7b72af1801fc5a9d2c004c5f5c19" }
 async-trait = "0.1"
 anyhow = "1"
 tokio-util = "0.7"
