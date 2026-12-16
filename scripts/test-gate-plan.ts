@@ -34,6 +34,23 @@ export const APP_PREREQUISITES = [
 /** Arguments after `bun` for the Sync frontend import-boundary check, the first step of the gate. */
 export const IMPORT_CHECK_ARGS = ["scripts/check-sync-frontend-imports.ts"];
 
+/**
+ * The packages scripts/build-sync-app.sh builds one at a time (`cargo build -p <name>`), so each is
+ * compiled with only its own manifest's features. `cargo test --workspace` and clippy compile the
+ * whole workspace at once, where cargo unifies features across crates: a feature one crate forgot
+ * to ask for (a tokio `macros` the update crate used without declaring) is switched on by another
+ * and the gap stays hidden until the release builds the crate alone. Checked separately, never
+ * with several `-p` in one call (that unifies them again), and without `--all-targets` so
+ * dev-dependency features do not leak in. Keep in step with the `cargo build ... -p` lines of the
+ * build script (scripts/test-gate-plan.test.ts compares them).
+ */
+export const RELEASE_BUILT_PACKAGES = ["nodespaced-sync", "nodespace-sync-update"];
+
+/** Arguments after `cargo` for each standalone check, one per release-built package. */
+export function standaloneCheckArgs(): string[][] {
+  return RELEASE_BUILT_PACKAGES.map((p) => ["check", "-p", p]);
+}
+
 export interface GatePlan {
   /** Arguments after `cargo` for the tests. */
   args: string[];
