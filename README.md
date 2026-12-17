@@ -47,24 +47,34 @@ skill installer come from the release named by `CORE_RELEASE` while the pin is n
 The release workflow (`.github/workflows/release.yml`, manual dispatch; its header lists the variables
 and secrets) builds, signs and notarizes the installer, publishes it to the public releases repository
 and tags the built commit. Check the release on the rig before dispatching it: publishing is the
-decision to offer it, and nothing asks again. The workflow's last job puts the release in the app's update
-banner and on the download page with no manual step and no approval. It first checks the public release:
-published, the repository's latest, not a test build, and its package hashes to the build's SHA-256. It then
-sets `SYNC_LATEST_VERSION` and `SYNC_LATEST_SHA256` on the dev Worker first, then on the production Worker
-(`sync.nodespace.ai`), adding the two variables when a Worker has none yet.
+decision to offer it, and nothing asks again. The workflow's last job (`update-workers`, "Offer the release in the update banner") puts the release in
+the app's update banner and on the download page with no manual step and no approval. It has three steps:
+check the published release (published, the repository's latest, not a test build, and its package hashes
+to the build's SHA-256), then set `SYNC_LATEST_VERSION` and `SYNC_LATEST_SHA256` on the dev Worker, then on
+the production Worker (`sync.nodespace.ai`), adding the two variables when a Worker has none yet. The
+Cloudflare tokens are repository secrets; the logs show them as `***`.
 
 Only those two Worker variables change: the code is not uploaded and every other binding is inherited.
 A change is refused unless one version serves all of a Worker's traffic and it is the latest. Afterwards
 the bindings are read again and must have the same names and types; one new version must serve,
 `/healthz` must answer, and `/sync/latest-version` and the page must show the new version. Any failure
 after the change prints the version that served before and the `wrangler rollback` command for it. A
-Worker already on the release, or on a newer one, is left alone, so the job can be re-run on its own. A
-test build (`skip_notarization`) never changes a Worker. The same script runs by hand, as a dry run unless
-`--execute` is given:
+Worker already on the release, or on a newer one, is left alone, so the job can be re-run on its own.
+
+A run with `skip_notarization` is a test build: the job is skipped and both Workers stay as they are.
+If the job fails, the published release stays; fix the cause and re-run the job alone.
+
+The same script is the fallback when the job cannot run (for example the tokens are unavailable). Run it
+by hand in this order. `verify-release` first (read-only, no token); then `set`, which is a dry run that
+prints what the Worker answers now and what would change, and applies the change only with `--execute`.
+Do the dev Worker before the production one:
 
 ```bash
+bun scripts/set-worker-latest-version.ts verify-release --repo <owner/name> --version <x.y.z> \
+  --sha256 <the release's NodeSpace-Sync.pkg.sha256>
 CLOUDFLARE_API_TOKEN=... bun scripts/set-worker-latest-version.ts set --account-id <id> --script cloud-worker \
   --origin https://sync.nodespace.ai --version <x.y.z> --sha256 <the release's NodeSpace-Sync.pkg.sha256>
+# add --execute to apply
 ```
 
 ## Browser simulation of the Sync UI
