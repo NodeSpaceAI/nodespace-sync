@@ -59,6 +59,10 @@ pub enum Refused {
     NotNewer { found: String, running: String },
     #[error("the package is built on core {found}, older than the running core {running}")]
     OlderCore { found: String, running: String },
+    #[error("the package is version {found}, not newer than the installed app's {installed}")]
+    NotNewerThanInstalled { found: String, installed: String },
+    #[error("the staged update is not safely inside the updates folder: {0}")]
+    StagedPath(String),
 }
 
 /// A team identifier: ten upper-case letters or digits.
@@ -260,6 +264,99 @@ pub fn bundle_facts(tools: &Tools, app: &Path) -> Result<BundleFacts, Refused> {
         product: key("NodeSpaceProduct"),
         core_version: key("NodeSpaceCoreVersion"),
     })
+}
+
+/// The offered release is newer than the app installed on this Mac, whatever version the running
+/// process is: a daemon or app left running from before a swap reports an older version than
+/// the bundle on disk, and judging by it alone would offer the installed release again (a loop)
+/// or an older one (a downgrade). `installed` is the version the installed bundle's Info.plist
+/// declares; a bundle that cannot be read or has no release version is not a reason to refuse
+/// (installing over it repairs it).
+pub fn check_newer_than_installed(
+    offered: &Version,
+    installed: Option<&str>,
+) -> Result<(), Refused> {
+    match installed.and_then(Version::parse) {
+        Some(on_disk) if offered <= &on_disk => Err(Refused::NotNewerThanInstalled {
+            found: offered.to_string(),
+            installed: on_disk.to_string(),
+        }),
+        _ => Ok(()),
+    }
+}
+
+/// The staged update is this person's own and nothing in it leads elsewhere: the update's folder
+/// is a real folder (not a link) owned by the user running this, the package is a regular file
+/// with one name, owned by that user, opened without following a link and judged from the open
+/// file, and the package and the unpacked app both resolve to places inside the update's
+/// folder (a link in the middle of the path would not).
+pub fn check_staged_paths(stage: &Path, pkg: &Path, new_app: &Path) -> Result<(), Refused> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let bad = |why: &str| Refused::StagedPath(why.to_string());
+    // SAFETY: geteuid has no preconditions.
+    let me = unsafe { libc::geteuid() };
+    let folder = std::fs::symlink_metadata(stage).map_err(|_| bad("the folder is missing"))?;
+    // `symlink_metadata` describes a link as a link, so a link is not a folder here.
+    if !folder.is_dir() || folder.uid() != me {
+        return Err(bad(
+            "the update's folder is not the person's own real folder",
+        ));
+    }
+    let real_stage = stage
+        .canonicalize()
+        .map_err(|_| bad("the folder cannot be resolved"))?;
+    let inside = |path: &Path| {
+        path.canonicalize()
+            .is_ok_and(|real| real != real_stage && real.starts_with(&real_stage))
+    };
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(pkg)
+        .map_err(|_| bad("the package cannot be opened as a plain file"))?;
+    let opened = file
+        .metadata()
+        .map_err(|_| bad("the package cannot be read"))?;
+    if !opened.is_file() || opened.uid() != me || opened.nlink() != 1 {
+        return Err(bad("the package is not the person's own plain file"));
+    }
+    if !inside(pkg) {
+        return Err(bad("the package is outside the update's folder"));
+    }
+    let app = std::fs::symlink_metadata(new_app).map_err(|_| bad("the unpacked app is missing"))?;
+    if !app.is_dir() || !inside(new_app) {
+        return Err(bad(
+            "the unpacked app is not a real folder inside the update's folder",
+        ));
+    }
+    Ok(())
+}
+
+/// The update's folder is a direct child of the person's updates folder (`home`'s
+/// `.nodespace/updates`), judged by where each really is, so a link anywhere in either path
+/// cannot move it.
+pub fn check_stage_location(stage: &Path, home: &Path) -> Result<(), Refused> {
+    let bad = |why: &str| Refused::StagedPath(why.to_string());
+    let updates = home
+        .join(".nodespace/updates")
+        .canonicalize()
+        .map_err(|_| bad("the person's updates folder cannot be resolved"))?;
+    let parent = stage
+        .canonicalize()
+        .ok()
+        .and_then(|real| real.parent().map(Path::to_path_buf));
+    if parent.as_deref() == Some(updates.as_path()) {
+        Ok(())
+    } else {
+        Err(bad(
+            "the update's folder is not in the person's updates folder",
+        ))
+    }
+}
+
+/// The version the installed `app`'s Info.plist declares, when it can be read.
+pub fn installed_version(tools: &Tools, app: &Path) -> Option<String> {
+    bundle_facts(tools, app).ok().map(|f| f.version)
 }
 
 /// The unpacked app is the Sync app at the offered version, newer than the running one, on a
@@ -1158,5 +1255,155 @@ pub(crate) mod tests {
             ..w.tools()
         };
         assert!(check_package_signature(&tools, Path::new("/x.pkg"), TEAM).is_err());
+    }
+
+    #[test]
+    fn a_release_not_newer_than_the_installed_bundle_is_refused_whatever_runs() {
+        let v = |s: &str| Version::parse(s).unwrap();
+        // The same release as the bundle on disk (a stale process still reports an older one).
+        assert!(matches!(
+            check_newer_than_installed(&v("0.1.21"), Some("0.1.21")),
+            Err(Refused::NotNewerThanInstalled { .. })
+        ));
+        // A downgrade.
+        assert!(matches!(
+            check_newer_than_installed(&v("0.1.20"), Some("0.1.22")),
+            Err(Refused::NotNewerThanInstalled { .. })
+        ));
+        assert!(matches!(
+            check_newer_than_installed(&v("0.1"), Some("0.1.0")),
+            Err(Refused::NotNewerThanInstalled { .. })
+        ));
+        assert_eq!(
+            check_newer_than_installed(&v("0.1.22"), Some("0.1.21")),
+            Ok(())
+        );
+        // A bundle that cannot be read, or declares no release version, is installed over.
+        for unreadable in [None, Some(""), Some("banana"), Some("0.1.21-rc1")] {
+            assert_eq!(check_newer_than_installed(&v("0.1.21"), unreadable), Ok(()));
+        }
+    }
+
+    /// A staged update as the app lays it out: `<home>/.nodespace/updates/0.1.21/...`.
+    struct Staged {
+        _dir: tempfile::TempDir,
+        home: PathBuf,
+        stage: PathBuf,
+        pkg: PathBuf,
+        app: PathBuf,
+    }
+
+    fn staged() -> Staged {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().canonicalize().unwrap().join("home");
+        let stage = home.join(".nodespace/updates/0.1.21");
+        let app = stage.join("expanded/c.pkg/Payload/Applications/NodeSpace.app");
+        std::fs::create_dir_all(app.join("Contents")).unwrap();
+        let pkg = stage.join("NodeSpace-Sync.pkg");
+        std::fs::write(&pkg, "pkg").unwrap();
+        Staged {
+            _dir: dir,
+            home,
+            stage,
+            pkg,
+            app,
+        }
+    }
+
+    #[test]
+    fn a_staged_update_inside_the_persons_updates_folder_passes() {
+        let s = staged();
+        assert_eq!(check_staged_paths(&s.stage, &s.pkg, &s.app), Ok(()));
+        assert_eq!(check_stage_location(&s.stage, &s.home), Ok(()));
+    }
+
+    #[test]
+    fn a_link_anywhere_in_a_staged_update_is_refused() {
+        let outside = tempfile::tempdir().unwrap();
+        let refused = |s: &Staged| {
+            assert!(
+                matches!(
+                    check_staged_paths(&s.stage, &s.pkg, &s.app),
+                    Err(Refused::StagedPath(_))
+                ),
+                "{:?}",
+                check_staged_paths(&s.stage, &s.pkg, &s.app)
+            )
+        };
+        // The package is a link to a file elsewhere.
+        let s = staged();
+        let real = outside.path().join("real.pkg");
+        std::fs::write(&real, "pkg").unwrap();
+        std::fs::remove_file(&s.pkg).unwrap();
+        symlink(&real, &s.pkg).unwrap();
+        refused(&s);
+        // The unpacked app is a link to a bundle elsewhere.
+        let s = staged();
+        let real_app = outside.path().join("NodeSpace.app");
+        std::fs::create_dir_all(real_app.join("Contents")).unwrap();
+        std::fs::remove_dir_all(&s.app).unwrap();
+        symlink(&real_app, &s.app).unwrap();
+        refused(&s);
+        // A folder in the middle of the app's path is a link that leaves the update's folder.
+        let s = staged();
+        let moved = outside.path().join("Payload");
+        std::fs::rename(s.stage.join("expanded/c.pkg/Payload"), &moved).unwrap();
+        symlink(&moved, s.stage.join("expanded/c.pkg/Payload")).unwrap();
+        refused(&s);
+        // The "unpacked app" is a plain file.
+        let s = staged();
+        std::fs::remove_dir_all(&s.app).unwrap();
+        std::fs::write(&s.app, "not a bundle").unwrap();
+        refused(&s);
+        // The update's own folder is a link to a folder elsewhere.
+        let s = staged();
+        let elsewhere = outside.path().join("0.1.21");
+        std::fs::rename(&s.stage, &elsewhere).unwrap();
+        symlink(&elsewhere, &s.stage).unwrap();
+        assert!(matches!(
+            check_staged_paths(&s.stage, &s.pkg, &s.app),
+            Err(Refused::StagedPath(_))
+        ));
+        assert!(matches!(
+            check_stage_location(&s.stage, &s.home),
+            Err(Refused::StagedPath(_))
+        ));
+        // The package is reached through a link to a folder elsewhere (its own name is plain).
+        let s = staged();
+        let dir = outside.path().join("pkgdir");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("NodeSpace-Sync.pkg"), "pkg").unwrap();
+        symlink(&dir, s.stage.join("pkgdir")).unwrap();
+        assert!(matches!(
+            check_staged_paths(&s.stage, &s.stage.join("pkgdir/NodeSpace-Sync.pkg"), &s.app),
+            Err(Refused::StagedPath(_))
+        ));
+        // A package with a second name (a hard link to a file the person does not control).
+        let s = staged();
+        std::fs::hard_link(&s.pkg, outside.path().join("other.pkg")).unwrap();
+        refused(&s);
+    }
+
+    #[test]
+    fn an_update_folder_outside_the_updates_folder_is_refused() {
+        let s = staged();
+        let other = s.home.join("Downloads/0.1.21");
+        std::fs::create_dir_all(&other).unwrap();
+        assert!(matches!(
+            check_stage_location(&other, &s.home),
+            Err(Refused::StagedPath(_))
+        ));
+        // Deeper than a direct child of the updates folder.
+        let deeper = s.stage.join("expanded");
+        assert!(matches!(
+            check_stage_location(&deeper, &s.home),
+            Err(Refused::StagedPath(_))
+        ));
+        // Another person's home.
+        let elsewhere = tempfile::tempdir().unwrap();
+        assert!(matches!(
+            check_stage_location(&s.stage, elsewhere.path()),
+            Err(Refused::StagedPath(_))
+        ));
     }
 }

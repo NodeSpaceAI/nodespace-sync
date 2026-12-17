@@ -12,7 +12,10 @@ use crate::download::{download, sha256_of, DownloadError, Progress};
 use crate::helper_args::HelperArgs;
 use crate::offer::Offer;
 use crate::tools::Tools;
-use crate::verify::{check_update, recheck_app, Policy, Refused, Route};
+use crate::verify::{
+    check_newer_than_installed, check_staged_paths, check_update, installed_version, recheck_app,
+    Policy, Refused, Route,
+};
 use crate::version::Version;
 
 /// What the running app knows about where it is and what it trusts.
@@ -139,6 +142,11 @@ pub async fn stage(
     let version = offer.version.to_string();
     let stage = ctx.updates_dir.join(&version);
     clean_old(&ctx.updates_dir, &offer.version);
+    // The release must be newer than the app on disk, not only than the running process.
+    check_newer_than_installed(
+        &offer.version,
+        installed_version(&ctx.tools, &ctx.app).as_deref(),
+    )?;
     let pkg = download(offer, &stage, ctx.allow_loopback_http, progress, cancel).await?;
     if cancel.is_cancelled() {
         return Err(PrepareError::Cancelled);
@@ -198,6 +206,8 @@ pub fn load(ctx: &Context, staged: &StagedUpdate) -> Result<Prepared, PrepareErr
         Ok(sha) if sha == record.sha256 => {}
         _ => return Err(bad("the package changed after it was checked")),
     }
+    check_staged_paths(&staged.path, &record.pkg, &record.new_app)?;
+    check_newer_than_installed(&version, installed_version(&ctx.tools, &ctx.app).as_deref())?;
     recheck_app(&ctx.tools, &record.new_app, &ctx.policy.team_id, &version)?;
     let route = route_for(record.route, &ctx.app, &record.new_app, &staged.path);
     if route == Route::Installer {
@@ -366,7 +376,14 @@ mod tests {
         let bytes = b"pkg".to_vec();
         let (url, _) = server(bytes.clone(), vec![Serve::Ranges]).await;
         // A root-owned bundle (the layout before the installer handed the app over).
-        let ctx = context(&w, PathBuf::from("/System/Applications/Calculator.app"));
+        let mut ctx = context(&w, PathBuf::from("/System/Applications/Calculator.app"));
+        // The system's own plist says a macOS version; this app is "the previous release".
+        let bin = w.dir.path().join("bin");
+        ctx.tools.plutil = crate::verify::tests::script(
+            &bin,
+            "plutil-installed",
+            "case \"$5\" in /System/*) echo '{\"CFBundleShortVersionString\":\"0.1.20\"}';; *) exec /usr/bin/plutil \"$@\";; esac",
+        );
         let staged = stage_it(&offer(&url, &bytes), &ctx).await.unwrap();
         let prepared = load(&ctx, &staged).unwrap();
         assert_eq!(prepared.record.route, Route::Swap);
@@ -495,5 +512,67 @@ mod tests {
         std::fs::write(crate::apply::journal_path(&path), "{}").unwrap();
         assert!(discard(&ctx, &staged).is_err());
         assert!(path.exists());
+    }
+
+    #[tokio::test]
+    async fn an_installed_bundle_that_is_already_the_offered_release_is_not_installed_again() {
+        // The app on disk is 0.1.21 but the process still running reports 0.1.20 (policy): a
+        // check against the running version alone would stage and swap the same release again.
+        let w = World::new();
+        let bytes = b"pkg".to_vec();
+        let (url, _) = server(bytes.clone(), vec![Serve::Ranges]).await;
+        let app = installed_app(&w);
+        crate::verify::tests::info_plist(&app, "0.1.21", "0.3.20", "sync", crate::BUNDLE_ID);
+        let ctx = context(&w, app.clone());
+        let err = stage_it(&offer(&url, &bytes), &ctx).await.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                PrepareError::Refused(Refused::NotNewerThanInstalled { .. })
+            ),
+            "{err}"
+        );
+        // Nothing was downloaded for it.
+        assert!(!w
+            .dir
+            .path()
+            .join("updates/0.1.21/NodeSpace-Sync.pkg")
+            .exists());
+        // Staged while the bundle was older, then the bundle became that release (a swap by
+        // another helper): loading it for the helper refuses it, and so does a newer bundle.
+        crate::verify::tests::info_plist(&app, "0.1.20", "0.3.20", "sync", crate::BUNDLE_ID);
+        let staged = stage_it(&offer(&url, &bytes), &ctx).await.unwrap();
+        assert!(load(&ctx, &staged).is_ok());
+        for now in ["0.1.21", "0.1.22"] {
+            crate::verify::tests::info_plist(&app, now, "0.3.20", "sync", crate::BUNDLE_ID);
+            let err = load(&ctx, &staged).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    PrepareError::Refused(Refused::NotNewerThanInstalled { .. })
+                ),
+                "{now}: {err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_staged_package_replaced_by_a_link_is_not_loaded() {
+        let w = World::new();
+        let bytes = b"the signed package".to_vec();
+        let (url, _) = server(bytes.clone(), vec![Serve::Ranges]).await;
+        let ctx = context(&w, installed_app(&w));
+        let staged = stage_it(&offer(&url, &bytes), &ctx).await.unwrap();
+        // Same bytes, so the checksum still matches; only the link gives it away.
+        let elsewhere = w.dir.path().join("elsewhere.pkg");
+        std::fs::write(&elsewhere, &bytes).unwrap();
+        let pkg = staged.path.join(crate::PACKAGE_FILE);
+        std::fs::remove_file(&pkg).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &pkg).unwrap();
+        let err = load(&ctx, &staged).unwrap_err();
+        assert!(
+            matches!(err, PrepareError::Refused(Refused::StagedPath(_))),
+            "{err}"
+        );
     }
 }

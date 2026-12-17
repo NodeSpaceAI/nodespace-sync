@@ -8,6 +8,7 @@ use nodespace_sync_update::apply::{apply, Outcome};
 use nodespace_sync_update::helper_args::HelperArgs;
 use nodespace_sync_update::system::MacSystem;
 use nodespace_sync_update::tools::Tools;
+use nodespace_sync_update::verify::check_stage_location;
 
 fn main() -> ExitCode {
     let args = match HelperArgs::parse(std::env::args_os().skip(1)) {
@@ -17,6 +18,15 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    // The package and the app to install are taken only from the person's own updates folder.
+    let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) else {
+        eprintln!("nodespace-update-helper: HOME is not set");
+        return ExitCode::from(2);
+    };
+    if let Err(e) = check_stage_location(&args.stage, &home) {
+        eprintln!("nodespace-update-helper: {e}");
+        return ExitCode::from(2);
+    }
     // SAFETY: getuid has no preconditions.
     let uid = unsafe { libc::getuid() };
     let system = MacSystem {

@@ -88,6 +88,20 @@ ns_check_identities() {
     [ "$bad" = 0 ]
 }
 
+# Refuses an app bundle whose compiled-in update team is not the team the package is signed by.
+# The app checks an update's signature against the team it was built with (build-sync-app.sh
+# stamps it into the bundle as NodeSpaceReleaseTeam); the root step the package installs trusts
+# the team of the signing identity. If they differ, no update would ever install on a person's
+# Mac, so the build fails here instead. `$2` is empty only for a dry run with no team (nothing
+# to compare).
+ns_check_release_team() {
+    local app="$1" team="$2" v
+    [ -n "$team" ] || return 0
+    v="$(ns_plist_value "$app" NodeSpaceReleaseTeam)"
+    [ -n "$v" ] || { echo "error: $app declares no NodeSpaceReleaseTeam; it was built without NODESPACE_RELEASE_TEAM_ID (scripts/build-sync-app.sh)" >&2; return 1; }
+    [ "$v" = "$team" ] || { echo "error: $app updates only from team '$v', but the package is signed by team '$team'; rebuild the app with NODESPACE_RELEASE_TEAM_ID=$team" >&2; return 1; }
+}
+
 # ── Templates ──────────────────────────────────────────────────────────────────────────────
 # Escapes a value for XML text.
 ns_xml_escape() {

@@ -77,6 +77,7 @@ export interface AppOptions {
   product?: string | null;       // NodeSpaceProduct; null leaves the key out
   coreVersion?: string | null;   // NodeSpaceCoreVersion
   version?: string;              // CFBundleShortVersionString
+  releaseTeam?: string | null;   // NodeSpaceReleaseTeam, the team the updater was built for (default ABCDE12345); null leaves the key out
   identifier?: string;
   model?: boolean | 'placeholder';    // ship the embedding model, a sparse file over the size floor (default true)
   skill?: boolean | 'installer-only'; // ship the skill installer sidecar and its resources (default true)
@@ -91,7 +92,7 @@ export function writeInfoPlist(app: string, o: AppOptions = {}): void {
     join(app, 'Contents', 'Info.plist'),
     `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict>${key('CFBundleIdentifier', o.identifier ?? 'com.nodespace.desktop')}${key('CFBundleShortVersionString', o.version ?? SYNC_VERSION)}${key('NodeSpaceProduct', o.product === undefined ? 'sync' : o.product)}${key('NodeSpaceCoreVersion', o.coreVersion === undefined ? '0.3.4' : o.coreVersion)}</dict></plist>
+<plist version="1.0"><dict>${key('CFBundleIdentifier', o.identifier ?? 'com.nodespace.desktop')}${key('CFBundleShortVersionString', o.version ?? SYNC_VERSION)}${key('NodeSpaceProduct', o.product === undefined ? 'sync' : o.product)}${key('NodeSpaceCoreVersion', o.coreVersion === undefined ? '0.3.4' : o.coreVersion)}${key('NodeSpaceReleaseTeam', o.releaseTeam === undefined ? 'ABCDE12345' : o.releaseTeam)}</dict></plist>
 `,
   );
 }
