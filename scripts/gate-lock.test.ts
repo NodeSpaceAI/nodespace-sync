@@ -211,7 +211,7 @@ describe("waiting output", () => {
   });
 
   test.each([
-    ["a merge gate", "merge gate #12", "merge gate #12, pid 4242 (other-account) in other-worktree on branch issue-7-x, holding 4m12s"],
+    ["a merge gate", "merge gate main", "merge gate main, pid 4242 (other-account) in other-worktree on branch issue-7-x, holding 4m12s"],
     ["test:changed", "test:changed", "test:changed, pid 4242 (other-account) in other-worktree on branch issue-7-x, holding 4m12s"],
     ["an eval", "eval decisions", "eval decisions, pid 4242 (other-account) in other-worktree on branch issue-7-x, holding 4m12s"],
   ])("every line names the kind, branch and time held of %s", (_label, kind, expected) => {

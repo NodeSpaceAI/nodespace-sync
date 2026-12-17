@@ -1,5 +1,5 @@
 <!--
-  The collaboration dialog for one collection (sync#535), an `app-shell-modal` chrome contribution
+  The collaboration dialog for one collection, an `app-shell-modal` chrome contribution
   opened by the lock on a tree row (collab-store.ts holds which collection). It shows who has which
   level on the collection (Admin, Editor or Viewer, on the `admin`, `modify` and `readOnly` tiers of
   the member_of edge), lets an admin change a level or remove a person, adds a person who is already

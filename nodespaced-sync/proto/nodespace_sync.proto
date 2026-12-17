@@ -5,7 +5,7 @@ syntax = "proto3";
 // frontend discovers NodeSpace Sync by probing for one of these RPCs at startup
 // (absence => community tier).
 //
-// See nodespace-sync #40 and #41 for the design.
+// See the design documents for the rationale.
 
 package nodespace.sync.v1;
 
@@ -67,7 +67,7 @@ service CloudSyncService {
   // No-op if the orchestrator is already in SYNCING.
   rpc TriggerSync (TriggerSyncRequest) returns (TriggerSyncResponse);
 
-  // Explicit sign-out (#199 S6). Drops the in-memory token, wipes the
+  // Explicit sign-out (S6). Drops the in-memory token, wipes the
   // persisted refresh token from the OS keychain (so a daemon restart
   // does NOT auto-resume), and tears down the live sync connection —
   // the orchestrator loop then reports AUTH_REQUIRED. Idempotent.
@@ -96,7 +96,7 @@ service CloudSyncService {
   // `tenant_schema` unbinds (the database goes local-only).
   rpc BindTenant (BindTenantRequest) returns (BindTenantResponse);
 
-  // --- Team membership (M5, #147). Thin adapters over the cloud
+  // --- Team membership (M5). Thin adapters over the cloud
   // membership RPCs; the daemon forwards the signed-in user's JWT, so
   // the same admin / last-admin / open-vs-restricted gates apply
   // server-side. No UI wired yet — these exist for tests + a future UI.
@@ -105,7 +105,7 @@ service CloudSyncService {
   rpc LeaveCollection (LeaveCollectionRequest) returns (MembershipAck);
   rpc ListMembers (ListMembersRequest) returns (ListMembersResponse);
 
-  // Collection admin (sync#535 plumbing). OpenCollectionToEveryone removes every
+  // Collection admin (plumbing). OpenCollectionToEveryone removes every
   // member grant of a collection at once (the cloud's open_collection_to_everyone:
   // a collection admin, a stakeholder of an open one, or the workspace owner as
   // the backstop of a collection with no active admin; never a private one).
@@ -116,7 +116,7 @@ service CloudSyncService {
   rpc OpenCollectionToEveryone (OpenCollectionToEveryoneRequest) returns (MembershipAck);
   rpc GetCollectionAdminState (GetCollectionAdminStateRequest) returns (CollectionAdminState);
 
-  // Caller identity (#238/#239). Returns THIS device's bound PersonNode id (+
+  // Caller identity. Returns THIS device's bound PersonNode id (+
   // the signed-in email) so the UI can tell which roster row is "me" and gate
   // admin controls on the caller's own per-collection role. A dedicated one-shot
   // query rather than threading person_id through the SyncStatusEvent stream:
@@ -289,7 +289,7 @@ message SyncStatusEvent {
   string detail = 2;
   // Email of the signed-in user, decoded from the session JWT. Empty when
   // signed out / not yet authenticated. Lets the UI show a "signed in as
-  // <email>" affordance on the silent-resume path (#199 S6), where the
+  // <email>" affordance on the silent-resume path (S6), where the
   // frontend never sees an OAuth response and so otherwise has no identity.
   string user_email = 3;
   // Set only with AWAITING_FIRST_SYNC_CONFIRMATION.
@@ -547,7 +547,7 @@ message BindTenantResponse {
   string person_node_id = 6;
 }
 
-// --- Team membership (M5, #147) ----------------------------------
+// --- Team membership (M5) ----------------------------------
 // permission is "admin" | "modify" | "readOnly". collection_id / person_id are
 // node ids (TEXT). The daemon forwards the caller's JWT to the cloud RPCs.
 
@@ -659,14 +659,14 @@ message GetCachedPeopleResponse {
   repeated TenantMember roster = 6;
 }
 
-// --- Caller identity (S1/S2, #238/#239) --------------------------
+// --- Caller identity (S1/S2) --------------------------
 message GetIdentityRequest {}
 message GetIdentityResponse {
   string person_node_id = 1;  // empty until the identity bind lands
   string email = 2;           // signed-in email; empty when signed out
 }
 
-// --- Discovery-driven sign-in (#409) ------------------------------
+// --- Discovery-driven sign-in ------------------------------
 message ListWorkspacesRequest {}
 message WorkspaceInfo {
   // The workspace's schema name (the `tenant` column of my_tenant_memberships()).
@@ -698,7 +698,7 @@ message ListWorkspacesResponse {
   WorkspaceInfo auto_selected = 3;
 }
 
-// --- Tenant-wide user management (#284) ---------------------------
+// --- Tenant-wide user management ---------------------------
 message ListTenantMembersRequest {}
 message TenantMember {
   string person_id = 1;  // person node id (the has_role edge subject)

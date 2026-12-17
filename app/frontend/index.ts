@@ -51,7 +51,7 @@ const syncExtension: NodespaceExtension = {
   // collection whose only parent it is shows at the top level, instead of one level down behind a
   // row that holds everything.
   collectionTreeRoots: () => [LEGACY_DEFAULT_COLLECTION_ID],
-  // The lock on a collection's row opens its roster (sync#535). Whether it shows is the database's
+  // The lock on a collection's row opens its roster. Whether it shows is the database's
   // answer for that collection (collab-store.ts); a `when()` that throws hides the lock on that row.
   treeItemActions: [
     {

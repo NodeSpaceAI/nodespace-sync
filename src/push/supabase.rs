@@ -417,7 +417,7 @@ async fn record_pushed(
         // compares both sides against from here on.
         if let Some(fingerprint) = crate::merge::fingerprint_of_row(row) {
             st.record_synced_content(node_id, fingerprint.clone(), cloud_version as u64);
-            // Keep the pushed text on this device (#793): a delete by a device that never
+            // Keep the pushed text on this device: a delete by a device that never
             // saw it must not take it silently.
             if was_synced && text_changed {
                 if let Some(content) = row.get("content").and_then(Value::as_str) {
@@ -6860,7 +6860,7 @@ mod tests {
         assert!(seen.lock().unwrap().is_empty());
     }
 
-    // ── Collection removals (#737) ────────────────────────────────────────────────
+    // ── Collection removals ────────────────────────────────────────────────
 
     fn typed_fetch(node_type: &'static str) -> impl Fn(String) -> GateFut + Send + Sync + 'static {
         typed_fetch_in(node_type, None)
@@ -7803,7 +7803,7 @@ mod tests {
     /// local `order` never leaves the device) and is create-only, so a membership
     /// the cloud already holds is not rewritten (a rewrite fires the cloud's
     /// `touch_node_on_relationship_change` and moves the member node's
-    /// `modified_at` and `sync_seq`, #764).
+    /// `modified_at` and `sync_seq`).
     #[tokio::test]
     async fn content_member_of_event_pushes_no_properties_create_only() {
         use crate::push::test_server;
@@ -9002,7 +9002,7 @@ mod tests {
         );
     }
 
-    /// #462 regression: a resolved structural win (the local parent differs from
+    /// Regression: a resolved structural win (the local parent differs from
     /// the cloud's, so `repush_parent_move` is warranted) must NOT touch the
     /// cloud's `has_child` edge when the local parent lookup itself FAILED.
     /// `LocalParent::Unknown` models exactly that — the orchestrator's
@@ -9336,7 +9336,7 @@ mod tests {
         );
     }
 
-    // ── #482: repush_parent_move's convergence signal ───────────────────────
+    // ── repush_parent_move's convergence signal ───────────────────────
 
     /// Build a bare writer against a scripted server, for exercising
     /// `repush_parent_move` directly without a whole consumer/event round-trip.
@@ -9381,7 +9381,7 @@ mod tests {
         assert_eq!(outcome, ParentMoveOutcome::Converged);
     }
 
-    /// The literal #482 repro: the new-parent edge insert lands, but the
+    /// The literal repro: the new-parent edge insert lands, but the
     /// stale-edge delete fails with a genuine transient error (a 5xx, not a
     /// raced-row decline). The child may now have two live `has_child` edges
     /// in the cloud, so the caller must be told this pass did NOT converge —
@@ -9516,7 +9516,7 @@ mod tests {
     }
 
     /// The new-parent insert being RLS-rejected is a pre-existing, unrelated
-    /// decline (not #482's concern): the old edge is left exactly as it was,
+    /// decline (not this test's concern): the old edge is left exactly as it was,
     /// so there is no second edge to duplicate it. Unchanged by this fix —
     /// still `Converged`, and the old edge must never even be touched.
     #[tokio::test]
@@ -9559,7 +9559,7 @@ mod tests {
         );
     }
 
-    /// #482 regression at the live-push call site: a `PushMerged` structural
+    /// Regression at the live-push call site: a `PushMerged` structural
     /// win whose edge insert lands but whose stale-edge delete errors must NOT
     /// mark the node synced. Marking it anyway would drop it from
     /// `find_unsynced_nodes` and leave a possible duplicate `has_child` edge
@@ -9584,7 +9584,7 @@ mod tests {
                 (201, String::new()) // new-parent edge insert lands
             } else if path.starts_with("/rest/v1/relationships?") {
                 // The stale-edge delete: a genuine transient failure, not a
-                // raced-row decline — the exact #482 shape.
+                // raced-row decline — the exact same shape.
                 (500, r#"{"message":"internal error"}"#.to_string())
             } else {
                 (500, format!("unexpected request: {path}"))
@@ -11052,7 +11052,7 @@ mod tests {
 
     /// The text of an EDIT pushed to a note the cloud already held is kept on this
     /// device (the latest per note); the first push of a note and a push that left the
-    /// note empty keep nothing (#793).
+    /// note empty keep nothing.
     #[tokio::test]
     async fn record_pushed_keeps_the_text_of_an_edit_not_of_a_creation() {
         use crate::state::SyncStateManager;
@@ -12144,7 +12144,7 @@ mod tests {
         }
     }
 
-    // ── A delete over an edit this device never saw (#793) ────────────────────
+    // ── A delete over an edit this device never saw ────────────────────
 
     /// What the tombstone PATCH returns: the cloud row after the soft delete.
     fn tombstoned_row(version: i64, content: &str) -> &'static str {
@@ -12448,7 +12448,7 @@ mod tests {
         );
     }
 
-    // ── A change the live push could not send tells the sweep to retry (#741) ─────
+    // ── A change the live push could not send tells the sweep to retry ─────
 
     /// A delete the cloud did not take is parked in the outbox; nothing else would drain it
     /// without a create, so the failure asks the sweep for a retry pass.

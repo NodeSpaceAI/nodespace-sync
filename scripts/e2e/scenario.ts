@@ -315,7 +315,7 @@ await step("10k", "a move made on one device while both are offline survives a t
   return out.join(" || ");
 });
 
-// #769: the mover (O) reconnects first, the edit was made 3 s before the move. The pull of the moved row used to replace M's edited
+// The mover (O) reconnects first, the edit was made 3 s before the move. The pull of the moved row used to replace M's edited
 // text with the synced one (the cloud row's time is the later), losing the edit in about half of the runs; looped to catch that.
 await step("10k2", "the edit is not lost to the move when the mover reconnects first and the edit was made 3 s before the move (looped E2E_LOOP_769 times, default 3): the edited text and the new parent survive on the cloud and on both devices, nothing is journaled", "sync", async () => {
   if (!mHasNode) throw new Blocked("no shared state (step 10)", "sync");
@@ -383,7 +383,7 @@ await step("10l2", "a reorder is not a move: M moves a note, O moves it later, M
 
 // One device alone: M, cut off from the cloud, moves a note to a new parent and then re-orders it among that parent's children (a second write
 // to the same edge, so the note's local version is two ahead of the cloud's). When M reconnects, the cloud must end with only the new parent edge
-// promptly: the old one used to stay for minutes (#775).
+// promptly: the old one used to stay for minutes.
 await step("10l3", "an offline move followed by a re-order of the same note: when the device reconnects, the cloud holds only the new parent edge within a minute, and the other device shows the note under the new parent", "sync", async () => {
   if (!mHasNode) throw new Blocked("no shared state (step 10)", "sync");
   const mk = async (c: string, parentId?: string) => (await dO.client.call("node", "CreateNode", { nodeType: "text", content: c, ...(parentId ? { parentId } : {}) })).nodeId as string;
@@ -423,7 +423,7 @@ await step("10d", "typed nodes (a task) push from O, pull to M, and M can edit t
 });
 
 // A document brought in with `nodespace import` while connected: core emits one NodeCreated per node and no RelationshipCreated for the
-// parent/child links, so the links reach the cloud and the other device only through the push's parent link heal (#733).
+// parent/child links, so the links reach the cloud and the other device only through the push's parent link heal.
 await step("10j", "a markdown document imported on O while connected arrives as a tree: the cloud has the has_child rows and M sees the same children under the same heading, not flat parentless notes", "sync", async () => {
   if (!mHasNode) throw new Blocked("M never pulled the shared node (step 10)", "sync");
   const file = `${E2E}/import-733-${Date.now()}.md`;
@@ -442,7 +442,7 @@ await step("10j", "a markdown document imported on O while connected arrives as 
   return `${onO.length} children on O, ${onM.length} on M under ${root.slice(0, 8)}; the cloud has the links and no imported note is parentless`;
 });
 
-// A bulk import whose notes Realtime never delivers to M while the parent links arrive live (#782): M's catch-up buffers the links (their notes are
+// A bulk import whose notes Realtime never delivers to M while the parent links arrive live: M's catch-up buffers the links (their notes are
 // missing), and the notes lie below M's live node cursor once a later live note has moved it, so the cursor replay cannot fetch them. The links must not
 // wait for a restart: the same catch-up fetches the notes they name and M ends with the children O has, in the order O has them.
 await step("10r", "a bulk import whose notes Realtime drops on M while the parent links arrive: M ends with the same children in the same order without a restart", "sync", async () => {
@@ -1001,9 +1001,9 @@ async function conflict(loser: Daemon, loserDev: string, winner: Daemon, how: "o
 await step("11a", "two people, offline: M edits while cut off, O edits meanwhile, M reconnects => newer edit wins, M's older edit journaled + notice", "sync", () => conflict(dM, "m", dO, "offline"));
 await step("11b", "two people, stale push: O's older write is held, M's newer edit lands first (version OCC) => M wins, O's older edit journaled + notice", "sync", () => conflict(dO, "o", dM, "held"));
 
-// #766: a note deleted on another device is a Saved copy only on the device that edited it since its last sync.
+// A note deleted on another device is a Saved copy only on the device that edited it since its last sync.
 const savedWith = async (d: Daemon, text: string) => (((await d.client.call("sync", "ListSavedCopies", { limit: 500 }))?.copies ?? []) as any[]).filter((c) => String(c.text ?? "").includes(text));
-await step("11a2", "a note deleted on the other device is dropped without a Saved copy when this device never edited it since the last sync, and kept as a delete_wins Saved copy when this device edited it offline (#766)", "sync", async () => {
+await step("11a2", "a note deleted on the other device is dropped without a Saved copy when this device never edited it since the last sync, and kept as a delete_wins Saved copy when this device edited it offline", "sync", async () => {
   if (!mHasNode) throw new Blocked("no shared state (step 10)", "sync");
   const plain = await shared("plain delete 766");
   await dO.client.call("node", "DeleteNode", { nodeId: plain });
@@ -1024,8 +1024,8 @@ await step("11a2", "a note deleted on the other device is dropped without a Save
   return `the unedited deleted note left no Saved copy on M; M's offline edit of the other deleted note is its one delete_wins Saved copy`;
 });
 
-// A delete by a device that never saw this device's pushed edit (simulated in the cloud: the delete is the row update or removal the other device would have made). The tombstone keeps the pushed text in the cloud row and says nothing about what the deleter saw, so it leaves no Saved copy; a hard DELETE removes the cloud's only copy, so the pushed text is kept as a delete_wins Saved copy (#793).
-await step("11a3", "an edit this device pushed that the deleting device never saw: a tombstone keeps the pushed text as one pushed_edit_lost Saved copy and a hard DELETE keeps it as one delete_wins Saved copy (#793, #818)", "sync", async () => {
+// A delete by a device that never saw this device's pushed edit (simulated in the cloud: the delete is the row update or removal the other device would have made). The tombstone keeps the pushed text in the cloud row and says nothing about what the deleter saw, so it leaves no Saved copy; a hard DELETE removes the cloud's only copy, so the pushed text is kept as a delete_wins Saved copy.
+await step("11a3", "an edit this device pushed that the deleting device never saw: a tombstone keeps the pushed text as one pushed_edit_lost Saved copy and a hard DELETE keeps it as one delete_wins Saved copy", "sync", async () => {
   if (!mHasNode) throw new Blocked("no shared state (step 10)", "sync");
   const soft = await shared("soft delete 793");
   await dO.client.call("node", "UpdateNode", { nodeId: soft, content: "O pushed edit soft 793" });
@@ -1048,10 +1048,10 @@ await step("11a3", "an edit this device pushed that the deleting device never sa
   return `tombstone over the pushed edit: O's one pushed_edit_lost Saved copy; hard DELETE: O's one Saved copy (cause ${kept[0].cause})`;
 });
 
-// Collection removals replicate (#737): a membership is a cloud edge with no tombstone, so the delete itself is the event.
+// Collection removals replicate: a membership is a cloud edge with no tombstone, so the delete itself is the event.
 const memberRows = async (coll: string, note: string) => Number((await q(`select count(*)::int n from ${SCHEMA}.relationships where in_node = $1 and out_node = $2 and relationship_type = 'member_of'`, [coll, note]))[0].n);
 const collectionsOf = async (d: Daemon, note: string) => ((await d.client.call("node", "GetNodeCollections", { nodeId: note })).collectionIds ?? []) as string[];
-await step("11c0", "collection admin through the daemon (sync#535): the creator probes an open collection, adds M (restricts it, becomes admin), M is refused the open, the admin opens it to everyone, and no grant comes back", "cloud+sync", async () => {
+await step("11c0", "collection admin through the daemon: the creator probes an open collection, adds M (restricts it, becomes admin), M is refused the open, the admin opens it to everyone, and no grant comes back", "cloud+sync", async () => {
   if (!mHasNode) throw new Blocked("M never pulled the shared node (step 10)", "sync");
   const mPerson = await personOf(M.id);
   if (!mPerson) throw new Blocked("M has no bound person in the cloud", "sync");
@@ -1126,7 +1126,7 @@ await step("11d", "removals made while a side is away converge: M, cut off, remo
   return "both offline removals converged; the cloud and both devices agree the collection is empty";
 });
 
-// #741: a change made while the cloud refuses requests must be sent again once it answers, with no further create, edit
+// A change made while the cloud refuses requests must be sent again once it answers, with no further create, edit
 // or restart to nudge it. M edits existing notes and creates new ones during the outage; nothing is touched after it ends.
 async function outage(label: string, down: () => Promise<void>, up: () => Promise<void>) {
   if (!mHasNode) throw new Blocked("no shared state (step 10)", "sync");
@@ -1151,10 +1151,10 @@ async function outage(label: string, down: () => Promise<void>, up: () => Promis
   if (JSON.stringify(v0) !== JSON.stringify(v1)) throw new Error(`cloud versions kept moving after the outage: ${v0} -> ${v1}`);
   return `${edits.length} edits and ${created.length} creates made during the outage all reached the cloud on their own, once each; versions steady after (${v1})`;
 }
-await step("11e", "the cloud answers 503 to M's writes while M edits and creates, then recovers: nothing else happens => every change is sent again by itself (#741)", "sync",
+await step("11e", "the cloud answers 503 to M's writes while M edits and creates, then recovers: nothing else happens => every change is sent again by itself", "sync",
   () => outage("503 outage", () => partition("m", true).then(() => {}), () => partition("m", false).then(() => {})));
 const postgrestPid = () => Number(readFileSync(`${env("E2E")}/pids/postgrest`, "utf8").trim());
-await step("11f", "the database service behind the cloud is killed while M edits and creates (refused connections / 5xx), then restarted => every change is sent again by itself (#741)", "sync", async () => {
+await step("11f", "the database service behind the cloud is killed while M edits and creates (refused connections / 5xx), then restarted => every change is sent again by itself", "sync", async () => {
   const conf = `${env("E2E")}/postgrest.conf`;
   return outage("killed backend",
     async () => { process.kill(postgrestPid()); await sleep(1000); },
@@ -1193,11 +1193,11 @@ async function movesWhileEdgesRefused(label: string, restartM: boolean) {
 await step("11g", "the cloud refuses M's relationship writes while M moves a synced note under another parent and another to the top level, then recovers: nothing else happens => both moves reach the cloud and the other device", "sync", () => movesWhileEdgesRefused("751", false));
 await step("11h", "the same, with M restarted while the cloud recovers: the owed moves survive the restart and are sent when M signs in again", "sync", () => movesWhileEdgesRefused("751 restart", true));
 
-// #793, soft tombstone: M is cut off while O edits a shared note and the edit reaches the cloud, so M never sees it. M deletes the
+// Soft tombstone: M is cut off while O edits a shared note and the edit reaches the cloud, so M never sees it. M deletes the
 // note meanwhile. A tombstone keeps O's text only inside the cloud row, so the device that makes the delete (M) learns from the row
 // the delete returns that it removed text it never held, and saves it as a delete_wins Saved copy. O, which holds the note as synced,
-// drops the note and keeps its own pushed text as a pushed_edit_lost Saved copy (#818, 11a3).
-await step("11a4", "M deletes a note whose cloud copy holds an edit O pushed and M never saw: M keeps that text as its one delete_wins Saved copy (#793)", "sync", async () => {
+// drops the note and keeps its own pushed text as a pushed_edit_lost Saved copy (see step 11a3).
+await step("11a4", "M deletes a note whose cloud copy holds an edit O pushed and M never saw: M keeps that text as its one delete_wins Saved copy", "sync", async () => {
   if (!mHasNode) throw new Blocked("no shared state (step 10)", "sync");
   const note = await shared("unseen edit 793");
   await sleep(3000);
@@ -1217,7 +1217,7 @@ await step("11a4", "M deletes a note whose cloud copy holds an edit O pushed and
   return "M's delete saved O's unseen edit as M's one delete_wins Saved copy; O dropped the note and kept its own pushed edit as one pushed_edit_lost Saved copy";
 });
 
-// #791: M deletes a synced note while the cloud refuses M's node writes, so the delete is owed to the cloud. O then moves the
+// M deletes a synced note while the cloud refuses M's node writes, so the delete is owed to the cloud. O then moves the
 // note under another parent: the link reaches M ahead of a note M no longer holds and is buffered. When M signs in again its
 // replay fetches the note by id; the cloud still holds it live, but M's delete wins, so the note stays deleted on M.
 const deleteOwedBeatsFetch = async (live = false) => {
@@ -1259,13 +1259,13 @@ const deleteOwedBeatsFetch = async (live = false) => {
   if ((await content(dM, note)) !== undefined) throw new Error("the note came back on M after its delete landed");
   return "the note M deleted while the cloud refused its writes stayed deleted on M through the replay's fetch by id, and the delete reached the cloud afterwards";
 };
-await step("11j", "M deletes a note while the cloud refuses M's node writes and O moves it (a link to it is buffered on M): the replay's fetch by id does not bring it back; the delete reaches the cloud afterwards (#791)", "sync", () => deleteOwedBeatsFetch());
-await step("11k", "the same with M online: O's move reaches M over Realtime while M's delete is still owed; the note stays deleted on M and the delete reaches the cloud afterwards (#791)", "sync", () => deleteOwedBeatsFetch(true));
+await step("11j", "M deletes a note while the cloud refuses M's node writes and O moves it (a link to it is buffered on M): the replay's fetch by id does not bring it back; the delete reaches the cloud afterwards", "sync", () => deleteOwedBeatsFetch());
+await step("11k", "the same with M online: O's move reaches M over Realtime while M's delete is still owed; the note stays deleted on M and the delete reaches the cloud afterwards", "sync", () => deleteOwedBeatsFetch(true));
 
-// #803: M deletes a synced note while the cloud is unreachable for M's node writes, so the delete is owed. While it is owed every
+// M deletes a synced note while the cloud is unreachable for M's node writes, so the delete is owed. While it is owed every
 // pull of that row is skipped. When the cloud then answers the delete with zero rows (the database refused it) the delete leaves
 // the outbox for good, and the cloud's live row must come back on M: nothing else would fetch it until a peer edited it.
-await step("11l", "M's owed delete is later refused by the database (zero rows, the cloud row stays live): the note comes back on M by itself (#803)", "sync", async () => {
+await step("11l", "M's owed delete is later refused by the database (zero rows, the cloud row stays live): the note comes back on M by itself", "sync", async () => {
   if (!mHasNode) throw new Blocked("no shared state (step 10)", "sync");
   const note = (await dO.client.call("node", "CreateNode", { nodeType: "text", content: "803 note refused delete" })).nodeId as string;
   await until("node on M", async () => (await content(dM, note)) !== undefined, 120000, 1000);
@@ -1287,7 +1287,7 @@ await step("11l", "M's owed delete is later refused by the database (zero rows, 
   return "the delete the database refused left the cloud row live and the note came back on M without any edit by a peer";
 });
 
-await step("11m", "an owed delete is dropped when the note is created again under the same id (#812): M creates a note, deletes it while the cloud refuses its writes, creates it again with the same id, and when the cloud answers again the delete is not sent and the note survives in the cloud and on O", "sync", async () => {
+await step("11m", "an owed delete is dropped when the note is created again under the same id: M creates a note, deletes it while the cloud refuses its writes, creates it again with the same id, and when the cloud answers again the delete is not sent and the note survives in the cloud and on O", "sync", async () => {
   if (!mHasNode) throw new Blocked("no shared state (step 10)", "sync");
   const id = crypto.randomUUID();
   await dM.client.call("node", "CreateNode", { id, nodeType: "text", content: "812 original" });
@@ -1864,7 +1864,7 @@ await step("20b", "second workspace: a note made while B is active reaches B onl
 });
 
 // A bind_identity that gets no answer (a 503) says nothing about O's access: the database that already carries the workspace stays bound,
-// so the next sign-in goes to it and no duplicate database appears. (#650 / #722)
+// so the next sign-in goes to it and no duplicate database appears.
 await step("20d", "bind_identity fails with a 503 on a second-workspace sign-in to A while B is the active database: A's local database keeps its binding (same database id, still listed for A) and the retry binds that same database (no duplicate database) and syncs", "sync", async () => {
   if (!dbA || !dbB) throw new Blocked("the two workspace databases are unknown (steps 20/20b)", "sync");
   // The sign-in starts on B's database and finds A's other database by its workspace (the Existing target): a failed bind there must not unbind it.
@@ -1900,7 +1900,7 @@ await step("20d", "bind_identity fails with a 503 on a second-workspace sign-in 
 });
 
 await step("20c", "second workspace: sign-out is device-local (scope=local logout at the auth server, never global) and ends the session of both workspaces", "sync", async () => {
-  // A SignOut within milliseconds of ActivateDatabase can lose its AUTH_REQUIRED status to the cancelled session's own late SYNCING (#726): settle first.
+  // A SignOut within milliseconds of ActivateDatabase can lose its AUTH_REQUIRED status to the cancelled session's own late SYNCING: settle first.
   await sleep(5000);
   dO.markNow();
   await dO.client.call("sync", "SignOut");

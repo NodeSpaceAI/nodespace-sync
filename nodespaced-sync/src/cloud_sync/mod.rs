@@ -2398,7 +2398,7 @@ pub(crate) mod tests {
     /// repo's own CLAUDE.md lesson on process-global test state).
     static HOME_ENV_LOCK: Mutex<()> = Mutex::const_new(());
 
-    /// sync#461 regression: `sync_state_path` must be a pure function of its
+    /// Regression: `sync_state_path` must be a pure function of its
     /// `state_root` argument, never of `$HOME`. Before the fix it ignored any
     /// caller-supplied root entirely and re-derived the path from `$HOME` itself,
     /// so every caller landed in the developer's real `~/.nodespace` regardless of
@@ -2469,7 +2469,7 @@ pub(crate) mod tests {
         );
     }
 
-    /// sync#461 regression, I/O level: `load_sync_state_for_db` — the function
+    /// Regression, I/O level: `load_sync_state_for_db` — the function
     /// `CloudSyncSvc::activate` calls on every switch — must succeed and write
     /// entirely under the injected `state_root` even when `$HOME` points somewhere
     /// that does not exist and cannot be created. Before the fix this function

@@ -563,7 +563,7 @@ mod tests {
         assert!(!guard.is_cloud_echo("node-1", 5));
     }
 
-    /// #1024: an edit at or below the version our delete took is late; a higher one,
+    /// An edit at or below the version our delete took is late; a higher one,
     /// another id, an unknown delete version, and a re-created note are not.
     #[test]
     fn a_late_edit_of_our_own_delete_is_recognised_by_version() {

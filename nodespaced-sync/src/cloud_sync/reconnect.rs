@@ -2554,7 +2554,7 @@ pub async fn reconcile_membership(
 }
 
 /// Narrow `top_level` to the roots the cloud-reported restriction lets the missing-edge
-/// rule drop (#1025). A root the person has no membership edge on is dropped for that
+/// rule drop. A root the person has no membership edge on is dropped for that
 /// alone only when the cloud answers that it is restricted: an OPEN collection has no
 /// person edges at all (opening it deletes them, and removing a member of an open one
 /// drops that edge) yet the person still has access.
@@ -3213,7 +3213,7 @@ async fn drop_lost_member_roots(
 /// local to drop" case), `false` if any delete errored — the caller keeps a
 /// partially-dropped collection in the known set so it is retried next reconnect.
 ///
-/// Each delete runs under [`SyncSubtreeAccessGate::bypass_for_reconcile_wipe`] (sync#426):
+/// Each delete runs under [`SyncSubtreeAccessGate::bypass_for_reconcile_wipe`]:
 /// this function only ever runs on a collection membership diff has already classified as
 /// lost, so the Sync subtree access gate would otherwise deny every one of these deletes —
 /// the tenant answers exactly the refusal that access loss predicts — and this cleanup
@@ -4244,7 +4244,7 @@ mod tests {
         );
     }
 
-    /// sync#426: the gate that correctly denies a synced peer's own delete of a subtree it
+    /// The gate that correctly denies a synced peer's own delete of a subtree it
     /// cannot fully read must NOT also block the sync service's own reconcile-driven wipe of
     /// a collection membership diff has already classified as lost — that wipe is exactly
     /// what should happen once access is revoked. This wires up the REAL
@@ -4341,9 +4341,9 @@ mod tests {
         );
     }
 
-    /// The other half of the sync#426 fix: the SAME gate, asked about a node through an
+    /// The other half of the reconcile-wipe fix: the SAME gate, asked about a node through an
     /// ordinary (non-reconcile) delete, is still denied. Proves the bypass is scoped to
-    /// `drop_collection_subtree` and that sync#413's original protection is intact for every
+    /// `drop_collection_subtree` and that the original protection is intact for every
     /// other caller — including a user's own UI delete of a subtree they cannot fully read.
     #[tokio::test]
     async fn direct_delete_outside_reconcile_is_still_denied_by_the_same_gate() {
@@ -8363,7 +8363,7 @@ mod tests {
         assert_eq!(st.lock().await.known_collections(), colls(&[1, 2]));
     }
 
-    // ── #1025: the removal rule applies only to a collection the cloud says is restricted ──
+    // ── The removal rule applies only to a collection the cloud says is restricted ──
 
     /// The person's own edge on a top-level collection is gone but the collection is
     /// open to everyone (opening it deletes every person edge): the person still has

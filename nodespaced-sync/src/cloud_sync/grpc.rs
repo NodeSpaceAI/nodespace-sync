@@ -202,7 +202,7 @@ fn workspace_to_info(m: &TenantMembership) -> WorkspaceInfo {
     }
 }
 
-/// Map a `list_tenant_members` PostgREST row into a `TenantMember` (#284). Field
+/// Map a `list_tenant_members` PostgREST row into a `TenantMember`. Field
 /// names mirror the per-collection roster (`person_node_id`) plus the tenant
 /// role/status; absent fields default to "" via `str_field`.
 fn tenant_member_from_row(m: &serde_json::Value) -> TenantMember {
@@ -708,7 +708,7 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
         &self,
         _req: Request<ListTenantMembersRequest>,
     ) -> Result<Response<ListTenantMembersResponse>, Status> {
-        // Tenant-wide roster (#284): all users of the active tenant with their
+        // Tenant-wide roster: all users of the active tenant with their
         // tenant role + status. A thin pass-through over the cloud
         // `list_tenant_members` RPC — the cloud gates who may read it.
         let schema = self.active_schema().await;
@@ -3697,7 +3697,7 @@ mod tests {
         assert_eq!(st.pending_deletes(), ["owed"], "owed work was dropped");
     }
 
-    /// Implementation-notes regression (sync#464): sign-out must clear the
+    /// Implementation-notes regression: sign-out must clear the
     /// active-session slot itself, not just the credentials it names. Before this
     /// fix, `do_sign_out` wiped every persisted keychain item but left
     /// `CloudSyncSvc::active` pointing at whatever database was switched to, cancel
@@ -4197,7 +4197,7 @@ mod tests {
         assert_eq!(removed.tenant_schema, "tenant_t2");
     }
 
-    /// #284: the tenant roster maps each PostgREST row into a TenantMember,
+    /// The tenant roster maps each PostgREST row into a TenantMember,
     /// tolerating an absent email (a member who never surfaced one).
     #[test]
     fn tenant_member_from_row_maps_roster() {
@@ -6872,7 +6872,7 @@ mod tests {
         assert_eq!(boot.reason, PbReason::Unspecified as i32);
     }
 
-    /// #726: a sign-out right after a database switch ends in AUTH_REQUIRED even while the
+    /// A sign-out right after a database switch ends in AUTH_REQUIRED even while the
     /// switched-to session is still in its first catch-up and keeps publishing `SYNCING`.
     /// The session writes as fast as it can until it is cancelled, then once more (the
     /// write that was already in flight when the cancel landed); the last status is still
@@ -6986,16 +6986,16 @@ mod tests {
                 expires_at: Utc::now() + ChronoDuration::hours(1),
             })
             .await;
-        let _ = svc.user_email_tx.send("mayank@nodespace.dev".into());
+        let _ = svc.user_email_tx.send("user@example.com".into());
         assert_eq!(
             *svc.user_email_tx.borrow(),
-            "mayank@nodespace.dev",
+            "user@example.com",
             "precondition: identity surfaced"
         );
         svc.sync_state
             .lock()
             .await
-            .set_bound_person_id("person-mayank", "uid-mayank");
+            .set_bound_person_id("person-user", "uid-user");
         let boot = svc.secrets.store_for(&svc.config.schema);
         crate::auth::session::save(&*boot, &svc.config.user_id, "rt").unwrap();
         assert!(
@@ -7486,7 +7486,7 @@ mod tests {
         svc.deactivate_locked().await;
     }
 
-    /// sync#464 acceptance criterion: `bind_tenant` calls `activate` internally
+    /// Acceptance criterion: `bind_tenant` calls `activate` internally
     /// (activate-on-bind) — since both now acquire `CloudSyncSvc::transition_lock`
     /// on entry, a naive "hold the lock, then call activate" shape would deadlock
     /// a bind against itself. `bind_tenant` is deliberately written to NOT
@@ -7601,7 +7601,7 @@ mod tests {
         (factory, reached_rx, release_tx)
     }
 
-    /// The core sync#464 regression: `SignOut` and `ActivateDatabase` must never
+    /// The core regression: `SignOut` and `ActivateDatabase` must never
     /// interleave, so a switch racing a sign-out can never resume the just-signed-
     /// out account. Forces the exact window the issue describes — sign-out has
     /// cleared the token store and is mid-way through wiping persisted tenant
@@ -14300,7 +14300,7 @@ mod tests {
         assert_eq!(err.code(), tonic::Code::PermissionDenied);
     }
 
-    // --- Collection admin (sync#535 plumbing): OpenCollectionToEveryone and
+    // --- Collection admin (plumbing): OpenCollectionToEveryone and
     // GetCollectionAdminState, against the mock PostgREST. ---
 
     /// A signed-in service whose cloud is a mock serving `routes`.
@@ -14930,7 +14930,7 @@ mod tests {
         assert_eq!(one.total, 2);
     }
 
-    /// #735: a superseded-edit copy whose text the note still holds says nothing the note
+    /// A superseded-edit copy whose text the note still holds says nothing the note
     /// does not, so the list leaves it out (records written before the cause was fixed
     /// stay on disk). A copy of text the note no longer has, a copy of a note that is gone
     /// and every other cause stay.
@@ -15175,7 +15175,7 @@ mod tests {
         );
     }
 
-    /// #750: the hide filter runs before the list caps, so copies of text the note still
+    /// The hide filter runs before the list caps, so copies of text the note still
     /// has cannot fill the window (the newest records here are more than the cap, all of
     /// them hidden) and the total subtracts every hidden copy, not only those in the window.
     #[tokio::test]

@@ -142,7 +142,7 @@ async function text(l: Locator, expected: string | RegExp) {
 const btn = (scope: Page | Locator, name: string | RegExp) => scope.getByRole('button', { name, exact: typeof name === 'string' });
 
 /**
- * A consent dialog opens with neither choice pre-focused (issue 623): the focused element is the
+ * A consent dialog opens with neither choice pre-focused: the focused element is the
  * dialog itself, and the secondary button does not look like the primary one.
  */
 async function expectConsentFocus(page: Page, dialog: Locator, secondary: string, primary: string) {
@@ -521,7 +521,7 @@ describe('people', () => {
     await text(row(ADMIN), 'Admin');
     await visible(btn(row(ADMIN), 'Make member'));
     await visible(btn(row(MEMBER), 'Make admin'));
-    // Layout (issue 622): the role and status columns start at the same x on every row, whether or
+    // Layout: the role and status columns start at the same x on every row, whether or
     // not the row has a second line of controls, and the controls end at the same right edge.
     const columns = await section.locator('[data-testid=people-row]').evaluateAll((rows: HTMLElement[]) =>
       rows.map((r) => {
@@ -853,7 +853,7 @@ describe('workspace states', () => {
     await finish(s);
   });
 
-  test('removed: the notice asks the same confirmation as the card before it unbinds (issue 623)', async () => {
+  test('removed: the notice asks the same confirmation as the card before it unbinds', async () => {
     const s = await open();
     await connectAs(s, OWNER, 'owner');
     await status(s.page, { state_name: 'EVICTED', detail: REMOVED_MESSAGE, reason_name: 'REMOVED' });
@@ -878,7 +878,7 @@ describe('workspace states', () => {
     await finish(s);
   });
 
-  test('removed or suspended: the card drops the role and does not repeat the notice message (issue 623)', async () => {
+  test('removed or suspended: the card drops the role and does not repeat the notice message', async () => {
     const s = await open();
     await connectAs(s, OWNER, 'owner');
     await text(s.page.getByTestId('account-role'), 'Owner');

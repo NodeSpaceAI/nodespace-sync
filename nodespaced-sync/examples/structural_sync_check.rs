@@ -1,10 +1,10 @@
-//! Structural-sync diagnostic harness (epic #162, ticket S1 / #163).
+//! Structural-sync diagnostic harness (structural-sync epic, ticket S1).
 //!
 //! The propagation smoke proves node *content* round-trips A→B. This harness
 //! proves the **graph structure** round-trips too: parent/child linkage, sibling
 //! **ordering**, reparent (indent), reorder, outdent / move-to-root, and mentions.
 //! It is the repro for the user's "press Tab to make a node a child doesn't sync"
-//! report and the regression gate for the full-graph sync epic (#162).
+//! report and the regression gate for the full-graph sync epic.
 //!
 //! Shape mirrors `propagation_smoke` — two `nodespaced` daemons already
 //! running with `--auto-signin` against a shared cloud collection (driven by

@@ -1,4 +1,4 @@
-// The shared state of the collaboration interface (sync#535): what the database said each collection
+// The shared state of the collaboration interface: what the database said each collection
 // allows the caller (read by the tree-row lock button and its `when()`), and which collection's
 // roster is open (read by the roster dialog). Reactive through `svelte/reactivity`, so a host
 // `when()` that reads it re-runs when an answer arrives. Nothing here runs at import time.

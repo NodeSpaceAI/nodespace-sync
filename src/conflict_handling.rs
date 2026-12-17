@@ -412,7 +412,7 @@ impl ConflictHandling {
             // deliberately NOT released here either: that attempt may have deleted
             // descendants whose journal records are now the only copy, and a gone root
             // does not say they are safe to rotate out. Those pins stay bounded: the
-            // protected-id cap in the journal evicts the oldest group (#831). The edit is still journaled unless the journal already holds
+            // protected-id cap in the journal evicts the oldest group. The edit is still journaled unless the journal already holds
             // this very text for this node, because when a person deleted the node the
             // record is the only copy. Nothing is dropped from here, so a node created
             // again after this check is never touched.

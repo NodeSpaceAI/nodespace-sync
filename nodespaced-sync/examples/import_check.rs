@@ -1,4 +1,4 @@
-//! #207 smoke test: call the daemon's ImportService (previously Unimplemented in
+//! Smoke test: call the daemon's ImportService (previously Unimplemented in
 //! the Sync daemon) and import a SUBSET of a docs directory, streaming progress.
 //!
 //! Usage: import_check <grpc_addr> <docs_dir> [percent]
@@ -101,7 +101,7 @@ async fn main() -> Result<()> {
     let mut stream = client
         .import_markdown_files(req)
         .await
-        .context("ImportMarkdownFiles RPC failed (Unimplemented ⇒ #207 not fixed)")?
+        .context("ImportMarkdownFiles RPC failed (Unimplemented ⇒ import not implemented)")?
         .into_inner();
 
     let mut last_step = 0;

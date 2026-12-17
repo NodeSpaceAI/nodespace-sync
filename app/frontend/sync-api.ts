@@ -57,7 +57,7 @@ export const confirmIntent = (intentId: string) => invoke<IntentEntry>(`${PLUGIN
 export const discardIntent = (intentId: string) => invoke<IntentEntry>(`${PLUGIN}|discard_intent`, { intentId });
 /** The last good people list and roster with the time each was read. */
 export const getCachedPeople = () => invoke<CachedPeople>(`${PLUGIN}|get_cached_people`);
-// The collection admin commands (sync#535). The database decides who may do what; a refused call
+// The collection admin commands. The database decides who may do what; a refused call
 // rejects with `{ message, marker?, hint? }`: its own text, `marker: 'access_refused'` for a refusal of the
 // caller's standing, and the database's stable `hint` for the refusal when it sent one. One the daemon does not know
 // rejects with an "update" message.

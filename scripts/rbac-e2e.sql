@@ -4,7 +4,7 @@
 -- an admin restricts a collection, grants an existing workspace member readOnly
 -- directly (reads, can't write) → promoted to modify (can write) → kicked (loses
 -- access + write) → and the last admin can't be removed. Mirrors the
--- real demo@nodespace.dev (admin) + user@nodespace.dev (member) demo, but with
+-- real demo (an admin account + a member account), but with
 -- synthetic uids so it's safe to run against a live tenant repeatedly.
 --
 -- Run after the tenant schema (M1/M2/M4) is deployed; replace <SCHEMA>:

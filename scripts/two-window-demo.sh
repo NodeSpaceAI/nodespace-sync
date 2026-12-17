@@ -8,14 +8,24 @@
 # Prereqs:
 #   - sync:  cargo build -p nodespaced-sync --bin nodespaced   (target/debug/nodespaced)
 #   - core:  cd core/packages/desktop-app && bunx tauri build      (the NodeSpace.app bundle)
-#   - /Users/mayanktomar/nodespace/.env with SUPABASE_ACCESS_TOKEN
+#   - $NODESPACE_WORKSPACE_DIR/.env (default: the parent directory of this repo) with SUPABASE_ACCESS_TOKEN
 #
 #   bash scripts/two-window-demo.sh
 set -uo pipefail
 
-SYNC=/Users/mayanktomar/nodespace/sync
-CORE=/Users/mayanktomar/nodespace/core
-. "$(dirname "${BASH_SOURCE[0]}")/lib/dev-ref.sh"; ns_dev_ref || exit 1   # REF/URL from NS_SUPABASE_REF (non-production only)
+# Resolve this script's real location (following symlinks; no `readlink -f`, which macOS bash 3.2 lacks).
+_src="${BASH_SOURCE[0]}"
+while [ -h "$_src" ]; do
+  _dir="$(cd -P "$(dirname "$_src")" && pwd)"
+  _src="$(readlink "$_src")"
+  case "$_src" in /*) ;; *) _src="$_dir/$_src" ;; esac
+done
+REPO_ROOT="$(cd -P "$(dirname "$_src")/.." && pwd)"
+SYNC="$REPO_ROOT"
+# Directory holding the .env with SUPABASE_ACCESS_TOKEN (default: the parent of this repo)
+WORKSPACE_DIR="${NODESPACE_WORKSPACE_DIR:-$(dirname "$REPO_ROOT")}"
+CORE="${NODESPACE_CORE_DIR:-$WORKSPACE_DIR/core}"
+. "$REPO_ROOT/scripts/lib/dev-ref.sh"; ns_dev_ref || exit 1   # REF/URL from NS_SUPABASE_REF (non-production only)
 # the retired default id: no collection row exists any more; as a binding it means "unfiled", so new nodes are pushed with no collection
 SCHEMA=tenant_demo; COLL=c0000000-0000-0000-0000-000000000001
 DAEMON="$SYNC/target/debug/nodespaced"
@@ -27,7 +37,7 @@ SOCK_A=/tmp/ns-demo-a.sock; SOCK_B=/tmp/ns-demo-b.sock
 [ -x "$DAEMON" ] || { echo "missing daemon: $DAEMON (cargo build -p nodespaced-sync)"; exit 1; }
 [ -x "$APP_BIN" ] || { echo "missing app: $APP_BIN (cd $CORE/packages/desktop-app && bunx tauri build)"; exit 1; }
 
-cd /Users/mayanktomar/nodespace; set -a; . ./.env; set +a
+cd "$WORKSPACE_DIR" || exit 1; set -a; . ./.env; set +a
 
 # --- mint an owner JWT headlessly (admin generate_link -> verify) ---
 KEYS=$(curl -s "https://api.supabase.com/v1/projects/$REF/api-keys?reveal=true" -H "Authorization: Bearer $SUPABASE_ACCESS_TOKEN")

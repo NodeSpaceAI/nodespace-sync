@@ -1081,7 +1081,7 @@ async fn run(
     // dropped from the registry — which is what keeps sign-out able to destroy that
     // tenant's keychain item once nothing else names it.
     // A database that ran the version with the Sync subtypes is moved to core's person and
-    // collection before anything reads it, signed in or not (sync#992): a signed-out
+    // collection before anything reads it, signed in or not: a signed-out
     // device must not keep nodes of a type the app no longer shows.
     if let Err(e) = sync_types::prepare_database(&node_service, &sync_state).await {
         // Loud, and repeated by the session, which reports it on the sync status: a database
@@ -1639,7 +1639,7 @@ mod tests {
         assert!(!schema_bound_elsewhere(&manager, b.id.as_str(), "tenant_free").await);
     }
 
-    /// sync#370 (rebind after local-DB deletion): removing a database must clear its
+    /// Rebind after local-DB deletion: removing a database must clear its
     /// registry binding, so the one-tenant-per-database guard never trips on a ghost
     /// — re-joining the same tenant from a fresh database is unblocked. This is the
     /// local half; the cloud re-bind itself is the ordinary fresh-device flow.

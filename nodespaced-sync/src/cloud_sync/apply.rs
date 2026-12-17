@@ -454,11 +454,11 @@ impl Tombstone {
 /// Is this device's pushed edit (see [`PushedEdit`]) to be saved as a copy because a
 /// remote delete is about to take its note away?
 ///
-/// THE RULE (#793). The device that pushed an edit cannot see whether the device that
+/// THE RULE. The device that pushed an edit cannot see whether the device that
 /// deleted the note had received it: a tombstone is written without bumping the row's
 /// version and carries nothing of what the deleter had seen, so no comparison of
 /// versions can prove an edit unseen (the deleting device itself can, from the row its
-/// delete returns: #811). What this device can say is that the delete removed exactly
+/// delete returns). What this device can say is that the delete removed exactly
 /// the text it pushed, and that nothing newer reached it:
 ///
 /// * the record exists (this device pushed an edit to a note it had synced, and no
@@ -1452,7 +1452,7 @@ async fn journal_subtree_until_stable(
 ) -> Option<(Journaled, Created)> {
     // A descendant held exactly as synced is not journaled when a tombstone deletes it,
     // unless this device pushed an edit to it that the delete may have taken unseen
-    // (#793, see `pushed_edit_to_save`): such a node is not "settled", and the record
+    // (see `pushed_edit_to_save`): such a node is not "settled", and the record
     // closure below swaps the copy of its local text for the copy of the pushed text
     // (they are the same text for a node this pass holds as synced; the map holds only
     // the running pass's copies).
@@ -1699,7 +1699,7 @@ async fn drop_local_subtree_journaled(
     let root_held_as_synced = root_base.as_ref().is_some_and(|b| b.is_held_by(existing));
     // A tombstone over a note this device holds exactly as synced saves nothing of the
     // note's own text, but this device may have pushed that text as an edit the deleter
-    // never saw (#793): save the pushed text then.
+    // never saw: save the pushed text then.
     let root_pushed_unsaved = skip_unedited
         && root_held_as_synced
         && !save_pushed_edit_of_root(order_cache, existing, tombstone, winning_modified_at).await;
@@ -1921,7 +1921,7 @@ impl ApplySupabase for DaemonApply {
             let change_id = change.id().to_string();
             // Capture the pulled node's identity before `change` is moved — a
             // successful upsert must be recorded synced so the push sweep doesn't
-            // re-upload it (#332 non-convergence). `None` for edges/deletes.
+            // re-upload it (non-convergence). `None` for edges/deletes.
             let synced_node = change.synced_node();
             // The content the cloud's row holds, kept as the base of the field-wise
             // merge once the row has landed (or was recognised as our own echo).
@@ -7283,7 +7283,7 @@ pub async fn apply_node_upserts_batched(
     // (see `PageApplyOutcome::gate_declined`).
     let mut gate_declined: HashSet<String> = HashSet::new();
 
-    // This device's pushed edits to the notes the page's tombstones delete (#793): a note
+    // This device's pushed edits to the notes the page's tombstones delete: a note
     // held exactly as synced has no edit of the person's to record, but the delete may
     // be taking text this device pushed.
     let tombstoned: Vec<String> = page
@@ -8649,7 +8649,7 @@ mod tests {
         assert!(!saved.iter().any(|n| n.content == PEER_TEXT), "{saved:?}");
     }
 
-    /// #735: a pull that lands a row one version above the cloud's (a version tie the
+    /// A pull that lands a row one version above the cloud's (a version tie the
     /// cloud won) leaves the untouched local copy at the number the cloud's NEXT edit
     /// arrives at. That edit looks like a concurrent one on a version tie, but the
     /// local text is the cloud's own previous text, not something the person typed:
@@ -10856,7 +10856,7 @@ mod tests {
         );
     }
 
-    /// #769: the person edited the text here (offline), another device only moved the
+    /// The person edited the text here (offline), another device only moved the
     /// note, so the cloud row still holds the synced text with a later time. The edit
     /// must stay (and nothing is journaled): the cloud row has no content to give.
     /// Covers the version tie (newer cloud time) and a cloud row a version ahead.
@@ -16901,7 +16901,7 @@ mod tests {
         .await;
     }
 
-    /// #766: another device deleting a note this device holds exactly as last synced
+    /// Another device deleting a note this device holds exactly as last synced
     /// takes no edit of the person's away, so nothing is journaled (a tombstone over
     /// the whole subtree, per-row and batched).
     #[tokio::test]
@@ -16916,7 +16916,7 @@ mod tests {
         }
     }
 
-    /// #766 / guide 3c: the person edited the note after its last sync (offline) and
+    /// The person edited the note after its last sync (offline) and
     /// the other device deleted it: the edit is the loser and is kept as a copy.
     #[tokio::test]
     async fn tombstone_over_a_synced_then_edited_node_journals_the_edit() {
@@ -16944,7 +16944,7 @@ mod tests {
         }
     }
 
-    /// #766: in a subtree only the descendant edited since its sync is journaled; a
+    /// In a subtree only the descendant edited since its sync is journaled; a
     /// never-synced descendant is too (nothing proves the cloud holds it).
     #[tokio::test]
     async fn tombstone_journals_only_the_descendants_edited_or_never_synced() {
@@ -17103,7 +17103,7 @@ mod tests {
         }
     }
 
-    // ---- the pushing device's copy of an edit a remote delete takes (#793) ----
+    // ---- the pushing device's copy of an edit a remote delete takes ----
 
     /// Record, for each of `ids`, that this device pushed the text it holds now as an
     /// edit at cloud version `version`.
@@ -17380,7 +17380,7 @@ mod tests {
     }
 
     /// The same tombstone without a pushed edit (a note this device only synced) saves
-    /// nothing: the #766 quiet stays.
+    /// nothing: the quiet stays.
     #[tokio::test]
     async fn tombstone_over_notes_this_device_never_pushed_an_edit_to_saves_nothing() {
         for batched in [false, true] {

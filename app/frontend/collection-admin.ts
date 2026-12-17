@@ -1,4 +1,4 @@
-// The types of the collection admin commands (sync#535). The plugin passes the database's
+// The types of the collection admin commands. The plugin passes the database's
 // answers through and decides nothing: the database refuses what the caller may not do, and a
 // refused call rejects with its own text. See `collections.rs` in app/plugin.
 
@@ -27,7 +27,7 @@ export type CollectionAdminState = {
   caller_is_backstop: boolean;
 };
 
-// ─── The logic of the collaboration interface (sync#535), free of Svelte and Tauri ────────────────
+// ─── The logic of the collaboration interface, free of Svelte and Tauri ────────────────
 //
 // The database enforces every rule; this only hides the controls the caller may not use (from
 // `collection_admin_state`) and words the refusals that still arrive. There is no restriction

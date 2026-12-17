@@ -149,7 +149,7 @@ const BULK_CATCH_UP_RETRY_CAP: Duration = Duration::from_secs(5 * 60);
 ///
 /// A status that a cancelled session writes late would overwrite the one that ended it:
 /// `SYNCING "catching up with cloud"` landing after a sign-out's `AUTH_REQUIRED` left a
-/// signed-out device showing a syncing workspace (#726), and the same late write after a
+/// signed-out device showing a syncing workspace, and the same late write after a
 /// database switch would clobber the new session's pill. The check runs under the watch
 /// channel's own lock, and whoever cancels a session sends its own final status after
 /// cancelling, so a late write either lands before that status (and is replaced) or sees the
@@ -754,7 +754,7 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
         // --- Step 1.9 — a database from the subtype version, then the workspace's type
         //     family ---
         // A device that ran the version with the `sync-person` and `sync-collection`
-        // subtypes is moved to core's types before any push of the session (sync#992).
+        // subtypes is moved to core's types before any push of the session.
         // Nothing is retyped otherwise: a person and a collection keep their core types.
         if let Err(e) =
             crate::sync_types::prepare_database(&sync_service_local, &handles.sync_state).await
@@ -2075,7 +2075,7 @@ const PARENT_EDGE_HEAL_RETRY_DELAY: Duration = if cfg!(test) {
 ///
 /// 1. a **connect-time heal** pass (catches imports done while the socket was down);
 /// 2. a **debounced pass after each settled burst** of local node-create events
-///    (catches an in-session import — Michael's case).
+///    (catches an in-session import — the case that motivated this).
 struct PushSweepContext {
     writer: PostgrestWriter,
     node_service: Arc<NodeService>,
@@ -3612,7 +3612,7 @@ impl PushSweepContext {
                         // version is the LOCAL snapshot that was pushed.
                         let local_v = local_versions.get(&id).copied().unwrap_or(0);
                         // The cloud held this note and now holds this device's text: an
-                        // edit pushed here, kept on this device (#793).
+                        // edit pushed here, kept on this device.
                         if let Some(node) = by_id.get(&id) {
                             let fingerprint = nodespace_sync::merge::fingerprint_of_node(node);
                             let mut st = self.sync_state.lock().await;
@@ -11860,7 +11860,7 @@ mod tests {
     }
 
     /// An offline edit the sweep pushes to a note the cloud already held is kept on this
-    /// device as the latest pushed text (#793), so a delete by a device that never saw it
+    /// device as the latest pushed text, so a delete by a device that never saw it
     /// cannot take it silently.
     #[tokio::test]
     async fn the_sweep_keeps_the_text_of_an_edit_it_pushed() {
@@ -12016,7 +12016,7 @@ mod tests {
         })
     }
 
-    /// #734: a row this device only ever pulled sits a step above the version it was
+    /// A row this device only ever pulled sits a step above the version it was
     /// recorded synced at (a landed pull leaves the local counter ahead of the
     /// cloud's), so a restart reads it as unsynced. The cloud already holds exactly its
     /// text: the sweep must not write it again (a write bumps the cloud row's sequence
@@ -12532,7 +12532,7 @@ mod tests {
         }
     }
 
-    /// #735: a row this device never recorded a sync mark for (`base == 0`) and that
+    /// A row this device never recorded a sync mark for (`base == 0`) and that
     /// the cloud already holds with the same text is not a lost edit: nothing is set
     /// aside in the journal.
     #[tokio::test]
@@ -12571,7 +12571,7 @@ mod tests {
         );
     }
 
-    /// #734 (edges): the edge sweep rewrote every child edge of every parent it visited,
+    /// Edges: the edge sweep rewrote every child edge of every parent it visited,
     /// bumping each cloud row's sequence number for peers to apply again. An edge the
     /// cloud already holds (same parent, same sibling order) is left alone; one whose
     /// order differs, or that is missing, is still written.
@@ -14076,7 +14076,7 @@ mod tests {
         );
     }
 
-    /// #482 regression: same uncontested-offline-move shape as the test above,
+    /// Regression: same uncontested-offline-move shape as the test above,
     /// but the stale-edge DELETE fails with a genuine transient error (a 5xx,
     /// not a raced-row decline and not an RLS rejection) after the new-parent
     /// edge insert already landed. The child may now carry TWO live `has_child`
@@ -14160,7 +14160,7 @@ mod tests {
             // The stale-edge delete: a genuine transient failure (5xx) — not a
             // raced-row decline (which would be a 200 with 0 rows) and not an
             // RLS rejection. This is the exact "insert lands, delete errors"
-            // shape #482 is about.
+            // shape the regression above is about.
             "DELETE" if path.starts_with("/rest/v1/relationships") => {
                 (500, r#"{"message":"internal error"}"#.to_string())
             }
@@ -14238,10 +14238,10 @@ mod tests {
         );
     }
 
-    /// #493: closes the gap #492 left — none of its four new tests ran more
+    /// Closes a gap the earlier repush tests left — none of its four new tests ran more
     /// than one pass, so none actually proved the "a later pass retries the
     /// delete" framing its own comments and log lines used. An independent
-    /// review of #492 found that framing imprecise for `repush_parent_move`
+    /// review found that framing imprecise for `repush_parent_move`
     /// itself: `PostgrestWriter::probe_node`'s `created_at DESC LIMIT 1`
     /// ordering means that once the new edge has landed, ANY later probe
     /// reports it as *the* parent, so a second pass's `repush_parent_move`
@@ -14249,7 +14249,7 @@ mod tests {
     /// ZERO network calls — it never re-attempts the failed delete. What
     /// actually retires the duplicate is the separate, pre-existing
     /// `push_children_edges_limited` backstop (`crate::migration::push`, from
-    /// #481/#484), which probes ALL of the child's live cloud parent edges —
+    /// the earlier edge-backstop work), which probes ALL of the child's live cloud parent edges —
     /// not just the newest one `probe_node` embeds — and retires whichever it
     /// has evidence for. This test proves that mechanism directly, on a
     /// genuine second pass, using real evidence — not `repush_parent_move`
@@ -18235,7 +18235,7 @@ mod tests {
         let _ = sweep.await;
     }
 
-    // ── Pushes that fail are offered again (#741) ──────────────────────────────────
+    // ── Pushes that fail are offered again ──────────────────────────────────
 
     const ACCESS_REFUSED_BODY: &str =
         r#"{"code":"42501","message":"not authorized to insert a node","hint":"access_refused"}"#;
@@ -19693,7 +19693,7 @@ mod tests {
         ));
     }
 
-    /// sync#463 regression: sign-out must not just stop OBSERVING `svc.run()` — it
+    /// Regression: sign-out must not just stop OBSERVING `svc.run()` — it
     /// must cancel it and wait for its own graceful shutdown to finish. `run` here
     /// stands in for a real `SupabaseSyncService::run()`: it blocks until it sees
     /// `svc_cancel` fire, then does its own teardown work (recorded in
@@ -19745,7 +19745,7 @@ mod tests {
             torn_down.load(Ordering::SeqCst),
             "run_until_signed_out must await run() to its own real completion — a \
              dropped future never reaches its post-cancellation teardown, which is \
-             exactly the leak sync#463 reports"
+             exactly the leak described above"
         );
     }
 
@@ -20131,7 +20131,7 @@ mod tests {
             }
         }
     }
-    // ── Parent link heal (#733) ───────────────────────────────────────────────────
+    // ── Parent link heal ───────────────────────────────────────────────────
 
     /// A document imported the way `nodespace import` writes it: one bulk insert of a
     /// root and two children. Returns `(root, [child, child])`, every one marked synced
@@ -20558,7 +20558,7 @@ mod tests {
         assert!(reads.load(std::sync::atomic::Ordering::SeqCst) >= 2);
     }
 
-    // ── Collection removals while a side was away (#737) ──────────────────────────
+    // ── Collection removals while a side was away ──────────────────────────
 
     const COLL: &str = "00000000-0000-4000-8000-0000000000c1";
     const MEMBER: &str = "00000000-0000-4000-8000-0000000000d1";

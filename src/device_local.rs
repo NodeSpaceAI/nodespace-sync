@@ -27,7 +27,7 @@ pub fn is_settings_node(id: &str) -> bool {
 pub const EXTENSION_SCHEMA_IDS: [&str; 1] = ["sync-database-settings"];
 
 /// The schemas an earlier Sync registered for the person and the collection, before
-/// their state moved to state fields on core's types (sync#992). A device that ran
+/// their state moved to state fields on core's types. A device that ran
 /// that version holds them until the daemon removes them at its first start, so they
 /// stay on the device until then.
 pub const LEGACY_EXTENSION_SCHEMA_IDS: [&str; 2] = ["sync-person", "sync-collection"];
