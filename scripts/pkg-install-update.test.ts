@@ -153,6 +153,9 @@ describe.skipIf(!onMac)('install-update', () => {
       [distribution('0.1.20', 'com.nodespace.sync.pkg', '    <pkg-ref id="com.example.other.pkg" version="9.9"/>\n'), RECEIPT, "not NodeSpace Sync's"],
       [distribution('0.1.20', 'com.nodespace.sync.pkg', '    <pkg-ref id="com.nodespace.sync.pkg" version="9.9"/>\n'), RECEIPT, 'version could not be read'],
       [distribution('0.1.20-beta'), RECEIPT, 'version could not be read'],
+      // A reference the checks cannot read is refused, not skipped.
+      [distribution('0.1.20', 'com.nodespace.sync.pkg', '    <pkg-ref id="com.nodespace.sync.pkg" id="com.example.other.pkg"/>\n'), RECEIPT, 'package reference that could not be read'],
+      [distribution('0.1.20', 'com.nodespace.sync.pkg', '    <pkg-ref\n        id="com.example.other.pkg"/>\n'), RECEIPT, 'package reference that could not be read'],
       [distribution('0.1.20').replace(' version="0.1.20"', ''), RECEIPT, 'version could not be read'],
       [null, RECEIPT, 'distribution'],
       [distribution('0.1.20'), null, 'no installed NodeSpace Sync'],

@@ -141,6 +141,8 @@ echo "    supabase: $NS_SUPABASE_URL"
 step "Checking the app bundle"
 ns_check_app_bundle "$TAURI_APP_PATH" "$PKG_VERSION" || exit 1
 ns_check_bundled_model "$TAURI_APP_PATH" || exit 1
+# The team the app checks updates against must be the team that signs this package.
+ns_check_release_team "$TAURI_APP_PATH" "$UPDATE_TEAM_ID" || exit 1
 CORE_VERSION="$(ns_plist_value "$TAURI_APP_PATH" NodeSpaceCoreVersion)"
 BUNDLE_DAEMON="$TAURI_APP_PATH/Contents/MacOS/$DAEMON_BIN_NAME"
 BUNDLE_CLI="$TAURI_APP_PATH/Contents/MacOS/nodespace"

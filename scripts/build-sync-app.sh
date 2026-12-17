@@ -100,6 +100,11 @@ step "the .app bundle ($PROFILE)"
 (cd "$REPO/app" && "$CORE/node_modules/.bin/tauri" build $TAURI_PROFILE_FLAG --bundles app)
 
 APP="$REPO/target/$PROFILE/bundle/macos/NodeSpace.app"
+# A release bundle records the team its updater was built for, so the package build can refuse a
+# bundle whose team is not the one that signs the package (ns_check_release_team).
+if [ "$PROFILE" = release ]; then
+  /usr/bin/plutil -replace NodeSpaceReleaseTeam -string "$NODESPACE_RELEASE_TEAM_ID" "$APP/Contents/Info.plist"
+fi
 echo
 echo "built in $((SECONDS - START))s (last step $((SECONDS - LAST))s)"
 echo "bundle: $APP"

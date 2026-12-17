@@ -33,7 +33,8 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::verify::Route;
+use crate::verify::{check_newer_than_installed, check_staged_paths, Route};
+use crate::version::Version;
 
 /// What the helper reports, written to the result file the app reads at its next start.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -216,11 +217,26 @@ pub fn apply(plan: &Plan, sys: &dyn System) -> Outcome {
             };
         }
     }
+    if let Err(why) = check_plan(plan, sys) {
+        return nothing_installed(plan, sys, why);
+    }
     let route = route_for(plan.route, &plan.app, &plan.new_app, &plan.stage);
     match route {
         Route::Installer => install_with_installer(plan, sys),
         Route::Swap => swap(plan, sys),
     }
+}
+
+/// What the helper checks for itself once the app has quit, whatever the app checked when it
+/// staged the update (the installed app may have changed since, and the helper's command line is
+/// only as good as the process that wrote it): the release is newer than the app installed on
+/// disk, and the package and the unpacked app are the person's own, inside the update's folder.
+fn check_plan(plan: &Plan, sys: &dyn System) -> Result<(), String> {
+    let offered = Version::parse(&plan.version)
+        .ok_or_else(|| format!("'{}' is not a release version", plan.version))?;
+    check_newer_than_installed(&offered, sys.bundle_version(&plan.app).as_deref())
+        .map_err(|e| e.to_string())?;
+    check_staged_paths(&plan.stage, &plan.pkg, &plan.new_app).map_err(|e| e.to_string())
 }
 
 /// Nothing was installed: bring back what ran (unless the daemon is meant to stay stopped).
@@ -535,6 +551,8 @@ mod tests {
         /// Health checks that fail, from the first.
         unhealthy: RefCell<u32>,
         installer_fails: bool,
+        /// A successful installer leaves the app at the version it was given.
+        installer_installs: bool,
         /// The bundle check fails for every app.
         bundle_bad: bool,
         /// The daemon file in the bundle at each start (what launchd would run).
@@ -602,6 +620,9 @@ mod tests {
             if self.installer_fails {
                 Err("declined".into())
             } else {
+                if self.installer_installs {
+                    std::fs::write(self.app.join("Contents/version"), version).unwrap();
+                }
                 Ok(())
             }
         }
@@ -836,9 +857,10 @@ mod tests {
     #[test]
     fn the_installer_route_installs_the_checked_package_then_checks_the_result() {
         let s = setup(Route::Installer, After::Restart);
-        // The fake installer "installs" by doing nothing; make the app the new version.
-        std::fs::write(s.plan.app.join("Contents/version"), "0.1.21").unwrap();
-        let sys = fake(&s);
+        let sys = Fake {
+            installer_installs: true,
+            ..fake(&s)
+        };
         assert_eq!(apply(&s.plan, &sys), installed(Route::Installer));
         assert_eq!(
             *sys.calls.borrow(),
@@ -867,8 +889,10 @@ mod tests {
     #[test]
     fn the_installer_route_leaves_a_stopped_daemon_stopped() {
         let s = setup(Route::Installer, After::DaemonStopped);
-        std::fs::write(s.plan.app.join("Contents/version"), "0.1.21").unwrap();
-        let sys = fake(&s);
+        let sys = Fake {
+            installer_installs: true,
+            ..fake(&s)
+        };
         assert_eq!(apply(&s.plan, &sys), installed(Route::Installer));
         let calls = sys.calls.borrow();
         assert_eq!(calls.last().map(String::as_str), Some("stop"));
@@ -1224,5 +1248,66 @@ mod tests {
             r#"{"outcome":"installed","version":"0.1.21","route":"swap"}"#
         );
         assert_eq!(serde_json::from_str::<Outcome>(&text).unwrap(), o);
+    }
+
+    #[test]
+    fn an_update_that_is_not_newer_than_the_installed_bundle_installs_nothing() {
+        for (installed_now, route) in [
+            ("0.1.21", Route::Swap),
+            ("0.1.22", Route::Swap),
+            ("0.1.21", Route::Installer),
+        ] {
+            let s = setup(route, After::Restart);
+            std::fs::write(s.plan.app.join("Contents/version"), installed_now).unwrap();
+            let sys = fake(&s);
+            let outcome = apply(&s.plan, &sys);
+            assert!(
+                matches!(&outcome, Outcome::NotInstalled { reason } if reason.contains("not newer")),
+                "{outcome:?}"
+            );
+            // Nothing was stopped or swapped; what ran is brought back.
+            assert_eq!(
+                *sys.calls.borrow(),
+                vec!["wait 4242", "kickstart", "launch NodeSpace.app"]
+            );
+            assert_eq!(daemon_of(&s.plan.app), "old daemon");
+            assert_eq!(daemon_of(&s.plan.new_app), "new daemon");
+        }
+    }
+
+    #[test]
+    fn a_package_or_app_that_is_a_link_is_not_installed() {
+        for which in ["pkg", "new_app"] {
+            let mut s = setup(Route::Installer, After::Quit);
+            let elsewhere = s._dir.path().join("elsewhere");
+            if which == "pkg" {
+                std::fs::write(&elsewhere, "pkg").unwrap();
+                std::fs::remove_file(&s.plan.pkg).unwrap();
+                std::os::unix::fs::symlink(&elsewhere, &s.plan.pkg).unwrap();
+            } else {
+                bundle(&elsewhere, "new daemon", "0.1.21");
+                let moved = s.plan.new_app.clone();
+                std::fs::remove_dir_all(&moved).unwrap();
+                std::os::unix::fs::symlink(&elsewhere, &moved).unwrap();
+                s.plan.new_app = moved;
+            }
+            let sys = Fake {
+                installer_installs: true,
+                ..fake(&s)
+            };
+            let outcome = apply(&s.plan, &sys);
+            assert!(
+                matches!(&outcome, Outcome::NotInstalled { reason } if reason.contains("updates folder")),
+                "{which}: {outcome:?}"
+            );
+            assert!(
+                !sys.calls
+                    .borrow()
+                    .iter()
+                    .any(|c| c.starts_with("installer")),
+                "{which}: the installer ran"
+            );
+            assert_eq!(daemon_of(&s.plan.app), "old daemon");
+        }
     }
 }

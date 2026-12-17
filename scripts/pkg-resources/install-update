@@ -63,6 +63,48 @@ newer() {
 # One version, of at most four numbers (two versions read from the package are two lines: refused).
 version_ok() { [[ "$1" =~ ^[0-9]{1,9}(\.[0-9]{1,9}){0,3}$ ]]; }
 
+# --- pkg-ref parser: begin (scripts/pkg-ref-parser.test.ts runs this block on its own) ---
+# Reads one opening tag of the Distribution's package references, `<pkg-ref id="..." version="...">`
+# (or the self-closing form), and prints `<id><TAB><version>` (the version empty when there is
+# none). A tag that is anything else fails and prints nothing: the name `pkg-ref` must be followed
+# by white space, every attribute is `name="value"` (no `<`, `>`, `&` or quote in a value), `id`
+# is given once and is not empty, `version` is given at most once, and nothing but the closing
+# `>` (or `/>`) follows the last attribute.
+pkg_ref_parse() {
+    local rest id='' version='' have_id=0 have_version=0 name value
+    local head='^<pkg-ref([[:space:]].*)$'
+    local attr='^[[:space:]]+([A-Za-z][A-Za-z0-9_-]*)="([^"<>&]*)"(.*)$'
+    local tail='^[[:space:]]*/?>$'
+    [[ "$1" =~ $head ]] || return 1
+    rest=${BASH_REMATCH[1]}
+    until [[ "$rest" =~ $tail ]]; do
+        [[ "$rest" =~ $attr ]] || return 1
+        name=${BASH_REMATCH[1]} value=${BASH_REMATCH[2]} rest=${BASH_REMATCH[3]}
+        case "$name" in
+            id) [ "$have_id" = 0 ] || return 1; have_id=1; id=$value;;
+            version) [ "$have_version" = 0 ] || return 1; have_version=1; version=$value;;
+        esac
+    done
+    [ -n "$id" ] || return 1
+    printf '%s\t%s\n' "$id" "$version"
+}
+# Every package reference of the Distribution file $1, one `<id><TAB><version>` line each. Fails
+# when any is malformed, or when a `<pkg-ref` is not a whole tag on one line (it would otherwise
+# go unread), so nothing the checks below rely on is skipped.
+pkg_ref_scan() {
+    local total tags tag parsed n=0
+    total=$(/usr/bin/grep -o '<pkg-ref' "$1" | /usr/bin/wc -l)
+    tags=$(/usr/bin/grep -o '<pkg-ref[^>]*>' "$1")
+    while IFS= read -r tag; do
+        [ -n "$tag" ] || continue
+        parsed=$(pkg_ref_parse "$tag") || return 1
+        printf '%s\n' "$parsed"
+        n=$((n + 1))
+    done <<<"$tags"
+    [ "$n" -eq "$((total))" ] && [ "$n" -gt 0 ]
+}
+# --- pkg-ref parser: end ---
+
 [ "$#" -eq 3 ] || fail "expected a package, its SHA-256 and a team" 64
 src=$1 sha=$2 team=$3
 case "$src" in /*) ;; *) fail "the package is not named by an absolute path" 64;; esac
@@ -107,9 +149,9 @@ printf '%s\n' "$sig" | /usr/bin/grep -Eq "^ *1\. Developer ID Installer: .* \($T
 /bin/mkdir "$work/dist" && (cd "$work/dist" && "$XAR" -xf "$pkg" Distribution) || fail "the package's distribution could not be read" 68
 dist="$work/dist/Distribution"
 [ -f "$dist" ] && [ ! -L "$dist" ] || fail "the package has no distribution" 68
-refs=$(/usr/bin/grep -o '<pkg-ref [^>]*>' "$dist" | /usr/bin/grep -o ' id="[^"]*"' | /usr/bin/sort -u)
-[ "$refs" = " id=\"$PRODUCT\"" ] || fail "the package is not NodeSpace Sync's" 68
-offered=$(/usr/bin/grep -o '<pkg-ref [^>]* version="[^"]*"' "$dist" | /usr/bin/sed -n 's/.* version="\([^"]*\)"$/\1/p')
+refs=$(pkg_ref_scan "$dist") || fail "the package's distribution has a package reference that could not be read" 68
+[ "$(printf '%s\n' "$refs" | /usr/bin/cut -f1 | /usr/bin/sort -u)" = "$PRODUCT" ] || fail "the package is not NodeSpace Sync's" 68
+offered=$(printf '%s\n' "$refs" | /usr/bin/awk -F'\t' '$2 != "" { print $2 }')
 version_ok "$offered" || fail "the package's version could not be read" 68
 installed=$("$PKGUTIL" --pkg-info "$PRODUCT" 2>/dev/null | /usr/bin/sed -n 's/^version: //p')
 version_ok "$installed" || fail "no installed NodeSpace Sync to update; install it from the download page" 68

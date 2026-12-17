@@ -78,6 +78,13 @@ fn world() -> World {
     );
     let tools = Tools {
         codesign: script(d, "codesign", "exit 0"),
+        // The system's own apps declare a macOS version; the one a test uses as "the installed
+        // app that root owns" declares the previous release.
+        plutil: script(
+            d,
+            "plutil",
+            "case \"$5\" in /System/*) echo '{\"CFBundleShortVersionString\":\"0.1.20\"}';; *) exec /usr/bin/plutil \"$@\";; esac",
+        ),
         ..Tools::system()
     };
     let ctx = Context {

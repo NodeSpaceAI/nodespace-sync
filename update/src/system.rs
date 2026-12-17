@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use crate::apply::System;
 use crate::tools::{run, Tools};
-use crate::verify::{bundle_facts, recheck_app};
+use crate::verify::recheck_app;
 use crate::version::Version;
 
 /// How often a wait looks again.
@@ -249,7 +249,7 @@ impl System for MacSystem {
     }
 
     fn bundle_version(&self, app: &Path) -> Option<String> {
-        bundle_facts(&self.tools, app).ok().map(|f| f.version)
+        crate::verify::installed_version(&self.tools, app)
     }
 }
 

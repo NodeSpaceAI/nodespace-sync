@@ -351,8 +351,44 @@ exec /usr/bin/productbuild "\${args[@]}"`;
     expect(step).not.toContain('__NODESPACE_TEAM_ID__');
   });
 
+  test('a bundle whose updater was built for another team than the package is signed by fails the build', () => {
+    // The signing identity and APPLE_TEAM_ID agree (ABCDE12345); the bundle's updater does not.
+    for (const releaseTeam of ['ZZZZZ99999', null]) {
+      const log = join(tmp(), 'codesign.log');
+      plainFile(log, '');
+      const shim = shims({ codesign: CODESIGN, productbuild: PRODUCTBUILD });
+      const b = build([], {
+        PATH: `${shim}:/usr/bin:/bin:/usr/sbin:/sbin`,
+        SHIM_LOG: log,
+        APPLE_SIGNING_IDENTITY: 'Developer ID Application: Test (ABCDE12345)',
+        APPLE_INSTALLER_IDENTITY: 'Developer ID Installer: Test (ABCDE12345)',
+        APPLE_TEAM_ID: 'ABCDE12345',
+        APPLE_ID: 'a@b.c',
+        APPLE_PASSWORD: 'x',
+        SKIP_NOTARIZATION: '1',
+      }, { releaseTeam });
+      expect(b.r.status).not.toBe(0);
+      expect(b.r.err).toContain(releaseTeam ? `updates only from team '${releaseTeam}', but the package is signed by team 'ABCDE12345'` : 'declares no NodeSpaceReleaseTeam');
+      expect(b.pkgs).toEqual([]);
+      // Before anything is signed.
+      expect(read(log)).toBe('');
+    }
+    // A dry run with a team compares it as well.
+    const d = build(['--dry-run'], { APPLE_TEAM_ID: 'ZYXWV54321' }, { releaseTeam: 'ABCDE12345' });
+    expect(d.r.status).not.toBe(0);
+    expect(d.r.err).toContain("updates only from team 'ABCDE12345'");
+  });
+
+  test('the app build records its updater team in the bundle, from the team it compiled in, for release only', () => {
+    const script = read(join(SCRIPTS, 'build-sync-app.sh'));
+    const stamp = /if \[ "\$PROFILE" = release \]; then\n\s*\/usr\/bin\/plutil -replace NodeSpaceReleaseTeam -string "\$NODESPACE_RELEASE_TEAM_ID" "\$APP\/Contents\/Info.plist"\nfi/;
+    expect(script).toMatch(stamp);
+    // After the bundle is built, so tauri's own plist does not replace it.
+    expect(script.indexOf('NodeSpaceReleaseTeam')).toBeGreaterThan(script.indexOf('tauri" build'));
+  });
+
   test('a dry run builds in APPLE_TEAM_ID when given one, and refuses one that is not a team', () => {
-    const ok = build(['--dry-run'], { APPLE_TEAM_ID: 'ZYXWV54321' });
+    const ok = build(['--dry-run'], { APPLE_TEAM_ID: 'ZYXWV54321' }, { releaseTeam: 'ZYXWV54321' });
     expect(ok.r.status).toBe(0);
     const x = join(tmp('exp-'), 'x');
     Bun.spawnSync(['/usr/sbin/pkgutil', '--expand-full', ok.pkg, x]);
