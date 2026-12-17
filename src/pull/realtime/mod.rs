@@ -2882,7 +2882,7 @@ mod tests {
     /// run with credentials in the environment:
     ///
     /// ```bash
-    /// SUPABASE_URL=https://vorydxpabgkmikbhwdse.supabase.co \
+    /// SUPABASE_URL=https://<project-ref>.supabase.co \
     /// SUPABASE_ANON_KEY=… SUPABASE_TEST_JWT=… SUPABASE_TEST_SCHEMA=tenant_demo \
     /// cargo test -p nodespace-sync realtime::tests::live_join_smoke -- --ignored --nocapture
     /// ```

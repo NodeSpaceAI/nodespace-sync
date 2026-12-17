@@ -1,4 +1,4 @@
-//! Focused repro of the UI "Enter then Tab to make a child" case (epic #162).
+//! Focused repro of the UI "Enter then Tab to make a child" case.
 //!
 //! Mimics exactly what the desktop app does when you type a node, press Enter to
 //! make a sibling, then Tab to indent it under the first node — INCLUDING that the

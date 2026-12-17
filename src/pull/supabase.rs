@@ -1124,7 +1124,7 @@ mod tests {
     #[test]
     fn synced_node_reports_live_upserts_only() {
         // A live node upsert carries (id, cloud_version) to record synced so the
-        // push sweep won't re-upload a just-pulled node (#332 convergence).
+        // push sweep won't re-upload a just-pulled node (convergence).
         let live = map_change(&node_change(
             "INSERT",
             json!({ "id": "n1", "node_type": "text", "content": "", "properties": {}, "version": 7, "sync_seq": 3 }),
@@ -1726,7 +1726,7 @@ mod tests {
         assert_eq!(*applied.lock().unwrap(), vec!["Y".to_string()]);
     }
 
-    /// #1024: a late edit event (version at or below the cloud version this device's own
+    /// A late edit event (version at or below the cloud version this device's own
     /// delete took) for a note this device just deleted must not re-create it. A
     /// genuinely newer version (a re-created note) still applies.
     #[tokio::test]

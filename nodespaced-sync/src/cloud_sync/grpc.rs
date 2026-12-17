@@ -202,7 +202,7 @@ fn workspace_to_info(m: &TenantMembership) -> WorkspaceInfo {
     }
 }
 
-/// Map a `list_tenant_members` PostgREST row into a `TenantMember` (#284). Field
+/// Map a `list_tenant_members` PostgREST row into a `TenantMember`. Field
 /// names mirror the per-collection roster (`person_node_id`) plus the tenant
 /// role/status; absent fields default to "" via `str_field`.
 fn tenant_member_from_row(m: &serde_json::Value) -> TenantMember {
@@ -708,7 +708,7 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
         &self,
         _req: Request<ListTenantMembersRequest>,
     ) -> Result<Response<ListTenantMembersResponse>, Status> {
-        // Tenant-wide roster (#284): all users of the active tenant with their
+        // Tenant-wide roster: all users of the active tenant with their
         // tenant role + status. A thin pass-through over the cloud
         // `list_tenant_members` RPC — the cloud gates who may read it.
         let schema = self.active_schema().await;
@@ -4197,7 +4197,7 @@ mod tests {
         assert_eq!(removed.tenant_schema, "tenant_t2");
     }
 
-    /// #284: the tenant roster maps each PostgREST row into a TenantMember,
+    /// The tenant roster maps each PostgREST row into a TenantMember,
     /// tolerating an absent email (a member who never surfaced one).
     #[test]
     fn tenant_member_from_row_maps_roster() {
@@ -6872,7 +6872,7 @@ mod tests {
         assert_eq!(boot.reason, PbReason::Unspecified as i32);
     }
 
-    /// #726: a sign-out right after a database switch ends in AUTH_REQUIRED even while the
+    /// A sign-out right after a database switch ends in AUTH_REQUIRED even while the
     /// switched-to session is still in its first catch-up and keeps publishing `SYNCING`.
     /// The session writes as fast as it can until it is cancelled, then once more (the
     /// write that was already in flight when the cancel landed); the last status is still
@@ -14930,7 +14930,7 @@ mod tests {
         assert_eq!(one.total, 2);
     }
 
-    /// #735: a superseded-edit copy whose text the note still holds says nothing the note
+    /// A superseded-edit copy whose text the note still holds says nothing the note
     /// does not, so the list leaves it out (records written before the cause was fixed
     /// stay on disk). A copy of text the note no longer has, a copy of a note that is gone
     /// and every other cause stay.
@@ -15175,7 +15175,7 @@ mod tests {
         );
     }
 
-    /// #750: the hide filter runs before the list caps, so copies of text the note still
+    /// The hide filter runs before the list caps, so copies of text the note still
     /// has cannot fill the window (the newest records here are more than the cap, all of
     /// them hidden) and the total subtracts every hidden copy, not only those in the window.
     #[tokio::test]

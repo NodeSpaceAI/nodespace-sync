@@ -13,7 +13,7 @@
 //! identity reset re-subscribed under the refreshed JWT.
 //!
 //! ```bash
-//! SUPABASE_URL=https://vorydxpabgkmikbhwdse.supabase.co SUPABASE_ANON_KEY=… \
+//! SUPABASE_URL=https://<project-ref>.supabase.co SUPABASE_ANON_KEY=… \
 //! SUPABASE_SCHEMA=tenant_demo \
 //! SUPABASE_OWNER_EMAIL=t4-owner@example.com SUPABASE_OWNER_PASSWORD=… \
 //! RUST_LOG=info cargo run -p nodespace-sync --example t9_identity_reset

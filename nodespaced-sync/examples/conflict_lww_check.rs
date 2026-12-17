@@ -1,4 +1,4 @@
-//! Live two-daemon concurrent-edit LWW round-trip (#189).
+//! Live two-daemon concurrent-edit LWW round-trip.
 //!
 //! Driven by `scripts/conflict-lww-check.sh`, which mints an owner JWT headlessly,
 //! launches the two daemons, and then runs this example against their sockets.
@@ -12,7 +12,7 @@
 //! Both daemons are online here, and the two edits are *sequenced* (a short gap),
 //! so the second writer is deterministically newer and must win on both sides.
 //! (The offline pull-before-push variant — B edits while disconnected, A edits to
-//! cloud, B reconnects — is the deeper test tracked in #189; it needs daemon
+//! cloud, B reconnects — is a deeper test, not covered here; it needs daemon
 //! restart orchestration around this example.)
 //!
 //!   NS_SOCK_A=/tmp/ns-demo-a.sock NS_SOCK_B=/tmp/ns-demo-b.sock \

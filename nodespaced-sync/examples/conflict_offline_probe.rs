@@ -1,4 +1,4 @@
-//! gRPC probe used by `scripts/conflict-offline-check.sh` (#189) to drive one
+//! gRPC probe used by `scripts/conflict-offline-check.sh` to drive one
 //! daemon while the orchestration script handles daemon lifecycle (kill/restart)
 //! and the offline edit (direct sqlite write while the daemon is down).
 //!

@@ -1,5 +1,5 @@
 <!--
-  The lock on a collection's row in the sidebar tree (sync#535): a tree-item action that opens the
+  The lock on a collection's row in the sidebar tree: a tree-item action that opens the
   roster dialog. The host mounts it for each collection whose `when()` holds and reveals it while the
   row is hovered or holds focus; it stays in the tab order while hidden, so tabbing onto it reveals it.
 

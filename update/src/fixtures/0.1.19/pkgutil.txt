@@ -3,7 +3,7 @@ Package "NodeSpace-Sync.pkg":
    Notarization: trusted by the Apple notary service
    Signed with a trusted timestamp on: 2026-12-13 23:46:14 +0000
    Certificate Chain:
-    1. Developer ID Installer: Michael Libio (F4M5J7YNLS)
+    1. Developer ID Installer: Example Signer (F4M5J7YNLS)
        Expires: 2031-06-25 12:51:43 +0000
        SHA256 Fingerprint:
            12 1E 01 16 EA 5D C3 B6 88 38 74 05 60 4D 09 42 52 F9 F5 7B D1 D8 

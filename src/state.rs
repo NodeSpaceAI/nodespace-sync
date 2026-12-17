@@ -3706,7 +3706,7 @@ impl SyncStateManager {
         self.settle_pushed_edit_against_landing(node_id, &fingerprint, cloud_version);
     }
 
-    // ── Pushed edits (the pushing device's own copy, #793) ────────────────────
+    // ── Pushed edits (the pushing device's own copy) ────────────────────
 
     /// Keep `content` as the latest text this device pushed for `node_id`, replacing
     /// any earlier one. Call it where a push of an EDIT to a note the cloud already
@@ -7602,7 +7602,7 @@ mod tests {
         );
     }
 
-    // ── pushed edits (#793) ───────────────────────────────────────────────────
+    // ── pushed edits ───────────────────────────────────────────────────
 
     fn ids(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| s.to_string()).collect()

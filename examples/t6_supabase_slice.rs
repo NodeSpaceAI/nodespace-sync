@@ -10,7 +10,7 @@
 //! the seeded `tenant_demo` credentials:
 //!
 //! ```bash
-//! SUPABASE_URL=https://vorydxpabgkmikbhwdse.supabase.co \
+//! SUPABASE_URL=https://<project-ref>.supabase.co \
 //! SUPABASE_ANON_KEY=… SUPABASE_SCHEMA=tenant_demo \
 //! SUPABASE_OWNER_EMAIL=t4-owner@example.com SUPABASE_OWNER_PASSWORD=… \
 //! RUST_LOG=info cargo run -p nodespace-sync --example t6_supabase_slice
@@ -206,7 +206,7 @@ async fn spawn_device(
                 "properties": node.properties,
                 "version": node.version,
                 // Carry the writer's edit time so a content UPDATE advances cloud
-                // modified_at — the true-LWW (#114) tie-break input.
+                // modified_at — the true-LWW tie-break input.
                 "modified_at": node.modified_at.to_rfc3339(),
             });
             let expected = if node.version <= 1 {

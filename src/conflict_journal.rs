@@ -82,7 +82,7 @@ pub enum ConflictCause {
     /// notice; the record itself is an [`UnsyncedNoteAtRemoval`].
     UnsyncedAtRemoval,
     /// This device pushed an edit to a note, and another device's delete removed the
-    /// note without having seen it (#793). The record holds the text this device
+    /// note without having seen it. The record holds the text this device
     /// pushed. Unlike [`ConflictCause::DeleteWins`], nothing was lost from the local
     /// row (it was held exactly as synced): the cloud is where the edit went missing.
     PushedEditLost,
@@ -2512,7 +2512,7 @@ mod tests {
         assert_eq!(list.copies[0].node_id, format!("n{}", n - 1));
     }
 
-    /// #750: a caller that filters records itself reads them all (no limit, no byte
+    /// A caller that filters records itself reads them all (no limit, no byte
     /// budget) and windows what is left, so what it dropped does not use up the caps.
     #[test]
     fn filtering_before_the_window_keeps_dropped_records_from_using_the_caps() {
@@ -2579,7 +2579,7 @@ mod tests {
         assert_eq!(list_saved_copies(dir.path(), "alice", 0).copies.len(), 1);
     }
 
-    // ── the person deleting Saved copies (#793) ──────────────────────────────
+    // ── the person deleting Saved copies ──────────────────────────────
 
     /// A copy of a pushed edit lists with its own cause and a stable id.
     #[test]

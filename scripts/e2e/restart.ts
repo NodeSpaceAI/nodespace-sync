@@ -1,4 +1,4 @@
-// restart.ts: an idle restart is cheap and idempotent (issues #734 and #735).
+// restart.ts: an idle restart is cheap and idempotent.
 //   bun restart.ts <sync-repo-dir> <nodespaced-binary>
 // O and M share a workspace of N parents with children; both are fully synced and idle. M is stopped and
 // started again (same home) and signs in again, with no edit anywhere. Asserts: the cloud's node and
@@ -71,7 +71,7 @@ try {
   check(journal(dM).length === jM, `M's conflict journal gains nothing (${jM} -> ${journal(dM).length})`);
   check(journal(dO).length === jO, `O's conflict journal gains nothing (${jO} -> ${journal(dO).length})`);
   // Rows a pull landed one version above the cloud's meet the cloud's next edit on a version tie; that edit
-  // replaces the cloud's own previous text, which is not an edit of M's: nothing is set aside (#735).
+  // replaces the cloud's own previous text, which is not an edit of M's: nothing is set aside.
   for (const id of kids) await dO.client.call("node", "UpdateNode", { nodeId: id, content: `second edit of ${id}` });
   await sleep(15000); await quiet("after O's second round of edits");
   check(journal(dM).length === jM, `M's conflict journal stays empty after O edits the same notes again (${journal(dM).length})`);

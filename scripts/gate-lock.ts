@@ -149,7 +149,7 @@ export interface LockHolder {
   /** Working directory of the holder, so the waiting line can name the worktree. */
   cwd: string;
   /**
-   * What the run is ("merge gate #12", "test:changed", "eval agent"), so a
+   * What the run is ("merge gate main", "test:changed", "eval agent"), so a
    * waiter can tell how long to expect to wait. Absent in a lock written by a
    * run that did not say.
    */

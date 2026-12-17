@@ -4042,7 +4042,7 @@ mod tests {
             "the delete must not overwrite what the version namespace records"
         );
         // The version the delete took is kept, so an edit in flight at or below it is
-        // recognised (#1024) and a later write is not.
+        // recognised and a later write is not.
         assert!(echo.is_late_edit_of_own_delete("n1", 5));
         assert!(echo.is_late_edit_of_own_delete("n1", 2));
         assert!(!echo.is_late_edit_of_own_delete("n1", 6));
@@ -4945,7 +4945,7 @@ mod tests {
         );
     }
 
-    /// Re-asserting a membership the cloud already holds must not write it (#764): the
+    /// Re-asserting a membership the cloud already holds must not write it: the
     /// re-send after a `23505` on the atomic insert, and `ensure_member_of` itself, are
     /// create-only. An upsert here is an UPDATE of the edge row, which fires the cloud's
     /// `touch_node_on_relationship_change` and moves the member node's `modified_at` and

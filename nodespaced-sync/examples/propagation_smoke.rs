@@ -122,7 +122,7 @@ async fn main() -> Result<()> {
     }
     println!("✓ propagated to B: id={node_id}");
 
-    // 4. Date-page child (the real two-window case, #119). A child typed on
+    // 4. Date-page child (the real two-window case). A child typed on
     //    today's date page has a SYMBOLIC parent id (`YYYY-MM-DD`) that can't sit
     //    in the cloud's UUID columns. The symbolic bridge maps it to a
     //    deterministic UUID on push and restores it on pull, so the child must
@@ -390,7 +390,7 @@ async fn main() -> Result<()> {
     }
 
     println!(
-        "\nALL OK — propagation (#119) + ordering (#77) + trailing-words + create-race all work."
+        "\nALL OK — propagation + ordering + trailing-words + create-race all work."
     );
     Ok(())
 }

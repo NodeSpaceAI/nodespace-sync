@@ -2554,7 +2554,7 @@ pub async fn reconcile_membership(
 }
 
 /// Narrow `top_level` to the roots the cloud-reported restriction lets the missing-edge
-/// rule drop (#1025). A root the person has no membership edge on is dropped for that
+/// rule drop. A root the person has no membership edge on is dropped for that
 /// alone only when the cloud answers that it is restricted: an OPEN collection has no
 /// person edges at all (opening it deletes them, and removing a member of an open one
 /// drops that edge) yet the person still has access.
@@ -8363,7 +8363,7 @@ mod tests {
         assert_eq!(st.lock().await.known_collections(), colls(&[1, 2]));
     }
 
-    // ── #1025: the removal rule applies only to a collection the cloud says is restricted ──
+    // ── The removal rule applies only to a collection the cloud says is restricted ──
 
     /// The person's own edge on a top-level collection is gone but the collection is
     /// open to everyone (opening it deletes every person edge): the person still has

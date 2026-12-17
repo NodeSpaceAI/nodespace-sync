@@ -1,6 +1,6 @@
 //! Create a TOP-LEVEL text node on demo daemon A (UDS) — its own embeddable
 //! root, unlike a node under a date page (date containers aren't embedded). Used
-//! by the #180 embedding round-trip check: A generates a vector → push sweep →
+//! by the embedding round-trip check: A generates a vector → push sweep →
 //! cloud → B's pull sweep. `DRIVE_SOCK=b` targets daemon B instead.
 
 use anyhow::{Context, Result};

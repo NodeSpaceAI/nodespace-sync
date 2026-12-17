@@ -713,9 +713,9 @@ mod tests {
 
     #[test]
     fn private_collection_row_is_a_collection_with_creators_person() {
-        let row = private_collection_row("person-a", "Michael");
+        let row = private_collection_row("person-a", "Alice");
         assert_eq!(row["node_type"], "collection");
-        assert_eq!(row["content"], "Michael's Private Collection");
+        assert_eq!(row["content"], "Alice's Private Collection");
         assert_eq!(
             row["properties"],
             json!({ "collection": { "owner_person_id": "person-a" } }),
@@ -885,7 +885,7 @@ mod tests {
         let (base, _seen, requests) = test_server::spawn_recording(script).await;
         let writer = writer_for(base.clone()).await;
         let reader = PreferenceClient::new(&base, "anon", "tenant_test").unwrap();
-        let id = ensure_private_collection(&writer, &reader, "jwt", "uid-a", "person-a", "Michael")
+        let id = ensure_private_collection(&writer, &reader, "jwt", "uid-a", "person-a", "Alice")
             .await
             .unwrap();
         assert_eq!(id, private_collection_id("person-a"));

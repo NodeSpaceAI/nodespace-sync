@@ -46,7 +46,7 @@ case "${1:-}" in
     cd "$HERE" && exec bun scenario.ts "$@"
     ;;
   restart)
-    # an idle restart pushes nothing and journals nothing (#734, #735); needs a freshly provisioned rig like `scenario`
+    # an idle restart pushes nothing and journals nothing; needs a freshly provisioned rig like `scenario`
     shift; export SUPA_URL ANON_KEY WORKER_ORIGIN PGPORT JWT_SECRET
     cd "$HERE" && exec bun restart.ts "$@"
     ;;

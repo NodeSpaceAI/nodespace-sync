@@ -13,7 +13,14 @@
 #   bash scripts/two-window-demo.sh
 set -uo pipefail
 
-REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# Resolve this script's real location (following symlinks; no `readlink -f`, which macOS bash 3.2 lacks).
+_src="${BASH_SOURCE[0]}"
+while [ -h "$_src" ]; do
+  _dir="$(cd -P "$(dirname "$_src")" && pwd)"
+  _src="$(readlink "$_src")"
+  case "$_src" in /*) ;; *) _src="$_dir/$_src" ;; esac
+done
+REPO_ROOT="$(cd -P "$(dirname "$_src")/.." && pwd)"
 SYNC="$REPO_ROOT"
 # Directory holding the .env with SUPABASE_ACCESS_TOKEN (default: the parent of this repo)
 WORKSPACE_DIR="${NODESPACE_WORKSPACE_DIR:-$(dirname "$REPO_ROOT")}"
