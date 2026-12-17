@@ -25,7 +25,7 @@ SYNC="$REPO_ROOT"
 # Directory holding the .env with SUPABASE_ACCESS_TOKEN (default: the parent of this repo)
 WORKSPACE_DIR="${NODESPACE_WORKSPACE_DIR:-$(dirname "$REPO_ROOT")}"
 CORE="${NODESPACE_CORE_DIR:-$WORKSPACE_DIR/core}"
-. "$(dirname "${BASH_SOURCE[0]}")/lib/dev-ref.sh"; ns_dev_ref || exit 1   # REF/URL from NS_SUPABASE_REF (non-production only)
+. "$REPO_ROOT/scripts/lib/dev-ref.sh"; ns_dev_ref || exit 1   # REF/URL from NS_SUPABASE_REF (non-production only)
 # the retired default id: no collection row exists any more; as a binding it means "unfiled", so new nodes are pushed with no collection
 SCHEMA=tenant_demo; COLL=c0000000-0000-0000-0000-000000000001
 DAEMON="$SYNC/target/debug/nodespaced"

@@ -389,9 +389,7 @@ async fn main() -> Result<()> {
         anyhow::bail!("create-race BUG: B never got the freshly-created line. got={rgot:?}");
     }
 
-    println!(
-        "\nALL OK — propagation + ordering + trailing-words + create-race all work."
-    );
+    println!("\nALL OK — propagation + ordering + trailing-words + create-race all work.");
     Ok(())
 }
 
