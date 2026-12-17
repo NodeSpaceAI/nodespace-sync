@@ -69,6 +69,31 @@ use super::{OrchestratorHandles, SyncConfig, SYNC_TABLES};
 /// gives a cancellation checkpoint between pages on a large sweep.
 const PUSH_PAGE_SIZE: usize = 500;
 
+/// How many held-back ids one log line names; the count says the rest.
+const HELD_BACK_LOGGED_IDS: usize = 20;
+
+/// The held-back items last reported: the sweep names them when the count changes, not on
+/// every pass.
+static HELD_BACK_REPORTED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// What to say about the built-in items the sweep keeps on the device: `None` while the
+/// count is what `reported` already holds, else the count and the first ids in id order.
+/// They never reach the cloud, so a person asking why a note is not in the workspace is
+/// told here rather than left to find the gate.
+fn held_back_report(
+    held: &HashSet<String>,
+    reported: &std::sync::atomic::AtomicUsize,
+) -> Option<(usize, Vec<String>)> {
+    use std::sync::atomic::Ordering;
+    if reported.swap(held.len(), Ordering::Relaxed) == held.len() || held.is_empty() {
+        return None;
+    }
+    let mut ids: Vec<String> = held.iter().cloned().collect();
+    ids.sort();
+    ids.truncate(HELD_BACK_LOGGED_IDS);
+    Some((held.len(), ids))
+}
+
 /// Failed attempts after which a parent's edge push stops being retried by the sweep. A
 /// later sweep that finds the parent changed, or a change to its edges, queues it again.
 const EDGE_RETRY_MAX_ATTEMPTS: u32 = 10;
@@ -3140,6 +3165,18 @@ impl PushSweepContext {
         let built_in =
             super::bind::built_in_node_ids(self.writer.built_in_gate(), &self.node_service, &all)
                 .await?;
+        let held: HashSet<String> = built_in
+            .iter()
+            .filter(|id| super::bind::is_pushable(id, seed.as_deref()))
+            .cloned()
+            .collect();
+        if let Some((count, ids)) = held_back_report(&held, &HELD_BACK_REPORTED) {
+            info!(
+                count,
+                ?ids,
+                "unsynced push sweep: built-in items stay on this device and are never sent to the workspace (first ids listed)"
+            );
+        }
         let mut local_versions: HashMap<String, u64> = HashMap::new();
         let mut by_id: HashMap<String, nodespace_core::Node> = HashMap::new();
         let gate = &self.chat_gate;
@@ -6794,6 +6831,28 @@ mod tests {
     use nodespace_sync::migration::push::push_children_edges_limited;
     use nodespace_sync::state::SyncStateManager;
     use std::time::Instant;
+
+    #[test]
+    fn held_back_items_are_named_once_per_change_of_count() {
+        let reported = std::sync::atomic::AtomicUsize::new(0);
+        let held: HashSet<String> = (0..30).map(|i| format!("b{i:02}")).collect();
+        let (count, ids) = held_back_report(&held, &reported).expect("first sight is named");
+        assert_eq!(count, 30);
+        assert_eq!(ids.len(), HELD_BACK_LOGGED_IDS);
+        assert_eq!(ids[0], "b00");
+        assert!(
+            held_back_report(&held, &reported).is_none(),
+            "same count is quiet"
+        );
+        let mut more = held.clone();
+        more.insert("c".into());
+        assert_eq!(held_back_report(&more, &reported).unwrap().0, 31);
+        assert!(held_back_report(&HashSet::new(), &reported).is_none());
+        assert!(
+            held_back_report(&held, &reported).is_some(),
+            "named again after it emptied"
+        );
+    }
     use tokio::sync::Semaphore;
 
     fn ts(s: &str) -> DateTime<Utc> {
