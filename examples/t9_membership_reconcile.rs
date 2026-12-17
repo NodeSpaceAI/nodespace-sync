@@ -6,14 +6,14 @@
 //! live membership against the last-known set and replay the gained collections.
 //!
 //! This proves the lib-level pieces end-to-end against a real project:
-//!   1. `my_collection_ids()` RPC (nodespace-cloud#19) returns the caller's set.
+//!   1. `my_collection_ids()` RPC returns the caller's set.
 //!   2. A fresh device with `known = []` computes the whole set as *gained* and a
 //!      replay catches up a node it never saw live.
 //!   3. A phantom collection in `known` (not in current) is computed as *lost*
 //!      (the daemon drops that collection's local subtree — see `cloud_sync.rs`).
 //!
 //! Requires the `my_collection_ids` RPC deployed to the tenant (re-provision after
-//! nodespace-cloud#20 merges).
+//! that RPC is released).
 //!
 //! ```bash
 //! SUPABASE_URL=https://vorydxpabgkmikbhwdse.supabase.co SUPABASE_ANON_KEY=… \

@@ -1051,7 +1051,7 @@ await step("11a3", "an edit this device pushed that the deleting device never sa
 // Collection removals replicate (#737): a membership is a cloud edge with no tombstone, so the delete itself is the event.
 const memberRows = async (coll: string, note: string) => Number((await q(`select count(*)::int n from ${SCHEMA}.relationships where in_node = $1 and out_node = $2 and relationship_type = 'member_of'`, [coll, note]))[0].n);
 const collectionsOf = async (d: Daemon, note: string) => ((await d.client.call("node", "GetNodeCollections", { nodeId: note })).collectionIds ?? []) as string[];
-await step("11c0", "collection admin through the daemon (sync#535): the creator probes an open collection, adds M (restricts it, becomes admin), M is refused the open, the admin opens it to everyone, and no grant comes back", "cloud+sync", async () => {
+await step("11c0", "collection admin through the daemon: the creator probes an open collection, adds M (restricts it, becomes admin), M is refused the open, the admin opens it to everyone, and no grant comes back", "cloud+sync", async () => {
   if (!mHasNode) throw new Blocked("M never pulled the shared node (step 10)", "sync");
   const mPerson = await personOf(M.id);
   if (!mPerson) throw new Blocked("M has no bound person in the cloud", "sync");

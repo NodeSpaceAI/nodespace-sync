@@ -105,7 +105,7 @@ service CloudSyncService {
   rpc LeaveCollection (LeaveCollectionRequest) returns (MembershipAck);
   rpc ListMembers (ListMembersRequest) returns (ListMembersResponse);
 
-  // Collection admin (sync#535 plumbing). OpenCollectionToEveryone removes every
+  // Collection admin (plumbing). OpenCollectionToEveryone removes every
   // member grant of a collection at once (the cloud's open_collection_to_everyone:
   // a collection admin, a stakeholder of an open one, or the workspace owner as
   // the backstop of a collection with no active admin; never a private one).

@@ -164,10 +164,10 @@ mod tests {
     #[test]
     fn a_set_host_is_the_host_the_check_asks() {
         assert_eq!(
-            urls_for_host(Some("cloud-worker-dev.mayank-tomar.workers.dev")),
+            urls_for_host(Some("cloud-worker-dev.someone.workers.dev")),
             (
-                "https://cloud-worker-dev.mayank-tomar.workers.dev/sync/latest-version".to_string(),
-                "https://cloud-worker-dev.mayank-tomar.workers.dev/".to_string()
+                "https://cloud-worker-dev.someone.workers.dev/sync/latest-version".to_string(),
+                "https://cloud-worker-dev.someone.workers.dev/".to_string()
             )
         );
         assert_eq!(

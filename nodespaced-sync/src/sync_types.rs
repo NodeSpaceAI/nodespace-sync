@@ -1,4 +1,4 @@
-//! Where Sync keeps its per-node state (ADR-105, sync#992), and the Sync field on
+//! Where Sync keeps its per-node state (ADR-105), and the Sync field on
 //! `member_of` edges (ADR-083 §2).
 //!
 //! A collection is a `collection`, before and after a database is bound; binding retypes
@@ -571,7 +571,7 @@ mod tests {
     }
 
     /// The daemon's extensions pass core's startup check and register the settings
-    /// subtype only: the person and collection subtypes are gone (sync#992).
+    /// subtype only: the person and collection subtypes are gone.
     #[test]
     fn extensions_check_passes_and_registers_no_person_or_collection_subtype() {
         let extensions = daemon_extensions();

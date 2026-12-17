@@ -1,4 +1,4 @@
-//! The collection admin commands (sync#535): thin wrappers over the daemon's `ListMembers`,
+//! The collection admin commands: thin wrappers over the daemon's `ListMembers`,
 //! `SetMember`, `RemoveMember`, `OpenCollectionToEveryone` and `GetCollectionAdminState`.
 //!
 //! Like the People commands the plugin decides nothing: the daemon forwards the caller's own

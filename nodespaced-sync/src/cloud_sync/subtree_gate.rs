@@ -27,7 +27,7 @@
 //! to be the RPC's own refusal, because access loss is why the wipe is running at all. Denying
 //! on it doesn't protect anything: it just leaves the revoked subtree on disk forever, since
 //! every retry re-derives the same certain refusal, and the user cannot manually clear it either
-//! because the identical gate denies their UI delete too (sync#426). `bypass_for_reconcile_wipe`
+//! because the identical gate denies their UI delete too. `bypass_for_reconcile_wipe`
 //! scopes an exemption, via a task-local, to exactly that one call site — every other caller
 //! (including a user-initiated delete of the same node, run outside the scope) is still gated
 //! normally.
@@ -205,7 +205,7 @@ impl SyncSubtreeAccessGate {
     /// concurrent user-initiated delete running on any other task is unaffected, and the same
     /// delete run again outside this scope is gated normally. This is the sole sanctioned
     /// bypass of the subtree access gate — reserved for `reconnect::drop_collection_subtree`'s
-    /// membership-reconcile lost-collection wipe (sync#426). Do not reach for it elsewhere: the
+    /// membership-reconcile lost-collection wipe. Do not reach for it elsewhere: the
     /// gate is meant to keep protecting every other caller unchanged.
     pub async fn bypass_for_reconcile_wipe<F, Fut, T>(f: F) -> T
     where
@@ -411,7 +411,7 @@ fn parse_scalar_count(body: &str) -> Option<u64> {
 }
 
 /// Test doubles for [`SyncSubtreeAccessGate`], shared with `reconnect`'s integration tests for
-/// the sync#426 membership-reconcile-wipe bypass (`bypass_for_reconcile_wipe`) — a real gate
+/// the membership-reconcile-wipe bypass (`bypass_for_reconcile_wipe`) — a real gate
 /// pointed at a mock PostgREST is the only way those tests exercise the actual code path
 /// `NodeService::delete_node` calls in production, rather than a hand-rolled trait double.
 #[cfg(test)]
@@ -690,7 +690,7 @@ mod tests {
         );
     }
 
-    /// sync#426: the reconcile-wipe bypass returns `Allowed` without ever asking the tenant —
+    /// The reconcile-wipe bypass returns `Allowed` without ever asking the tenant —
     /// even when the tenant is armed with the RPC's own genuine refusal. This is the fix: the
     /// wipe's caller already holds an access-loss signal the RPC could only confirm, so asking
     /// it would just reproduce the same refusal on every reconnect, forever.
@@ -715,7 +715,7 @@ mod tests {
 
     /// The bypass is scoped to its own call: the identical gate, asked again immediately
     /// outside the scope, still denies. Guards against the exemption leaking into ordinary,
-    /// non-reconcile-driven deletes — sync#413's original protection must stay intact for
+    /// non-reconcile-driven deletes — the original protection must stay intact for
     /// every other caller.
     #[tokio::test]
     async fn reconcile_wipe_bypass_does_not_leak_outside_its_scope() {
@@ -736,7 +736,7 @@ mod tests {
 
         // Outside the scope, the SAME gate instance reaches the tenant (the one-shot mock's
         // only connection, proving the bypassed call above made none) and is denied exactly
-        // as sync#413 intended.
+        // as originally intended.
         let unscoped_ids = ids(&["root", "kid-1", "kid-2"]);
         let unscoped = gate.check_subtree_access(&unscoped_ids).await;
         assert_eq!(

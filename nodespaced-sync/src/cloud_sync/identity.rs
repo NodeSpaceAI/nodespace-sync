@@ -67,10 +67,10 @@ mod tests {
     fn jwt_email_decodes_email_claim() {
         use base64::Engine as _;
         let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .encode(br#"{"sub":"u1","email":"mayank@nodespace.dev","role":"authenticated"}"#);
+            .encode(br#"{"sub":"u1","email":"user@example.com","role":"authenticated"}"#);
         assert_eq!(
             jwt_email(&format!("hdr.{payload}.sig")).as_deref(),
-            Some("mayank@nodespace.dev")
+            Some("user@example.com")
         );
         // No `email` claim → None (UI shows nothing rather than an empty affordance).
         let no_email = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(br#"{"sub":"u1"}"#);

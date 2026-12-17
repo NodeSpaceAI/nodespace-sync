@@ -1,5 +1,4 @@
-//! T6 — Supabase validation slice (the **M1 gate**, epic
-//! NodeSpaceAI/nodespace-sync#88, ADR-036).
+//! T6 — Supabase validation slice (the **M1 gate**, ADR-036).
 //!
 //! Proves the *composition* the three experiments only proved in isolation:
 //! two local "devices" (separate embedded SurrealDB stores) sync as the **same

@@ -3697,7 +3697,7 @@ mod tests {
         assert_eq!(st.pending_deletes(), ["owed"], "owed work was dropped");
     }
 
-    /// Implementation-notes regression (sync#464): sign-out must clear the
+    /// Implementation-notes regression: sign-out must clear the
     /// active-session slot itself, not just the credentials it names. Before this
     /// fix, `do_sign_out` wiped every persisted keychain item but left
     /// `CloudSyncSvc::active` pointing at whatever database was switched to, cancel
@@ -6986,16 +6986,16 @@ mod tests {
                 expires_at: Utc::now() + ChronoDuration::hours(1),
             })
             .await;
-        let _ = svc.user_email_tx.send("mayank@nodespace.dev".into());
+        let _ = svc.user_email_tx.send("user@example.com".into());
         assert_eq!(
             *svc.user_email_tx.borrow(),
-            "mayank@nodespace.dev",
+            "user@example.com",
             "precondition: identity surfaced"
         );
         svc.sync_state
             .lock()
             .await
-            .set_bound_person_id("person-mayank", "uid-mayank");
+            .set_bound_person_id("person-user", "uid-user");
         let boot = svc.secrets.store_for(&svc.config.schema);
         crate::auth::session::save(&*boot, &svc.config.user_id, "rt").unwrap();
         assert!(
@@ -7486,7 +7486,7 @@ mod tests {
         svc.deactivate_locked().await;
     }
 
-    /// sync#464 acceptance criterion: `bind_tenant` calls `activate` internally
+    /// Acceptance criterion: `bind_tenant` calls `activate` internally
     /// (activate-on-bind) — since both now acquire `CloudSyncSvc::transition_lock`
     /// on entry, a naive "hold the lock, then call activate" shape would deadlock
     /// a bind against itself. `bind_tenant` is deliberately written to NOT
@@ -7601,7 +7601,7 @@ mod tests {
         (factory, reached_rx, release_tx)
     }
 
-    /// The core sync#464 regression: `SignOut` and `ActivateDatabase` must never
+    /// The core regression: `SignOut` and `ActivateDatabase` must never
     /// interleave, so a switch racing a sign-out can never resume the just-signed-
     /// out account. Forces the exact window the issue describes — sign-out has
     /// cleared the token store and is mid-way through wiping persisted tenant
@@ -14300,7 +14300,7 @@ mod tests {
         assert_eq!(err.code(), tonic::Code::PermissionDenied);
     }
 
-    // --- Collection admin (sync#535 plumbing): OpenCollectionToEveryone and
+    // --- Collection admin (plumbing): OpenCollectionToEveryone and
     // GetCollectionAdminState, against the mock PostgREST. ---
 
     /// A signed-in service whose cloud is a mock serving `routes`.

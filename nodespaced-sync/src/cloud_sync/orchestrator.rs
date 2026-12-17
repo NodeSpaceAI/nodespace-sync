@@ -754,7 +754,7 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
         // --- Step 1.9 — a database from the subtype version, then the workspace's type
         //     family ---
         // A device that ran the version with the `sync-person` and `sync-collection`
-        // subtypes is moved to core's types before any push of the session (sync#992).
+        // subtypes is moved to core's types before any push of the session.
         // Nothing is retyped otherwise: a person and a collection keep their core types.
         if let Err(e) =
             crate::sync_types::prepare_database(&sync_service_local, &handles.sync_state).await
@@ -19693,7 +19693,7 @@ mod tests {
         ));
     }
 
-    /// sync#463 regression: sign-out must not just stop OBSERVING `svc.run()` — it
+    /// Regression: sign-out must not just stop OBSERVING `svc.run()` — it
     /// must cancel it and wait for its own graceful shutdown to finish. `run` here
     /// stands in for a real `SupabaseSyncService::run()`: it blocks until it sees
     /// `svc_cancel` fire, then does its own teardown work (recorded in
@@ -19745,7 +19745,7 @@ mod tests {
             torn_down.load(Ordering::SeqCst),
             "run_until_signed_out must await run() to its own real completion — a \
              dropped future never reaches its post-cancellation teardown, which is \
-             exactly the leak sync#463 reports"
+             exactly the leak described above"
         );
     }
 

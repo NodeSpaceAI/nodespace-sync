@@ -557,7 +557,7 @@ pub fn row_for_tenant<'a>(
         .find(|m| m.tenant == tenant_or_schema || m.schema.as_deref() == Some(tenant_or_schema))
 }
 
-/// The sign-in tenant-selection outcome (sync#409), derived from the caller's
+/// The sign-in tenant-selection outcome, derived from the caller's
 /// **active** memberships. Drives discovery-driven sign-in: the UI renders no
 /// workspace, auto-selects the single tenant, or shows a picker.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -571,7 +571,7 @@ pub enum TenantSelection {
     Picker(Vec<TenantMembership>),
 }
 
-/// Choose the sign-in tenant from the caller's memberships (sync#409). Only
+/// Choose the sign-in tenant from the caller's memberships. Only
 /// `active` tenants are selectable — `suspended`/`removed` (terminal) are excluded: `0 → NoWorkspace`, `1 →
 /// AutoSelect`, `N → Picker`.
 pub fn select_tenant(memberships: &[TenantMembership]) -> TenantSelection {

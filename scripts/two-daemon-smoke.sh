@@ -11,14 +11,17 @@
 #   bash scripts/two-daemon-smoke.sh
 set -uo pipefail
 
-SYNC=/Users/mayanktomar/nodespace/sync
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+SYNC="$REPO_ROOT"
+# Directory holding the .env with SUPABASE_ACCESS_TOKEN (default: the parent of this repo)
+WORKSPACE_DIR="${NODESPACE_WORKSPACE_DIR:-$(dirname "$REPO_ROOT")}"
 . "$(dirname "${BASH_SOURCE[0]}")/lib/dev-ref.sh"; ns_dev_ref || exit 1   # REF/URL from NS_SUPABASE_REF (non-production only)
 # the retired default id: no collection row exists any more; as a binding it means "unfiled", so new nodes are pushed with no collection
 SCHEMA=tenant_demo; COLL=c0000000-0000-0000-0000-000000000001
 BIN="$SYNC/target/debug/nodespaced"
 SMOKE="$SYNC/target/debug/examples/propagation_smoke"
 
-cd /Users/mayanktomar/nodespace; set -a; . ./.env; set +a
+cd "$WORKSPACE_DIR" || exit 1; set -a; . ./.env; set +a
 
 # --- mint an owner JWT headlessly ---
 KEYS=$(curl -s "https://api.supabase.com/v1/projects/$REF/api-keys?reveal=true" -H "Authorization: Bearer $SUPABASE_ACCESS_TOKEN")
