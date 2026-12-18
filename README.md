@@ -36,7 +36,7 @@ export NODESPACE_FORCE_CPU=1   # daemon tests load the embedding model on the CP
 cargo test --workspace
 cargo clippy --workspace -- -D warnings
 cargo fmt -- --check
-bun test       # the TypeScript tooling tests under scripts/
+bun test scripts/   # the TypeScript tooling tests; they need no .core/ checkout
 ```
 
 `NODESPACE_FORCE_CPU=1` keeps the embedding model off the GPU; the pre-push gate sets it for every command
@@ -65,8 +65,7 @@ change, read [`CONTRIBUTING.md`](CONTRIBUTING.md).
 ## The desktop app
 
 `app/` is the NodeSpace Sync desktop app, assembled from core's extension points
-("Core exposes generic extension points for the Sync app" and the "Extension points" guide, both in the
-NodeSpace workspace). The Rust app crate
+(the design is described in maintainer-internal documents that are not part of this repository). The Rust app crate
 (`app/`) and the Sync Tauri plugin (`app/plugin/`, crate `tauri-plugin-nodespace-sync`) depend on
 core's `nodespace-app-lib` and `nodespace-app-build` at the pinned core revision. Core's frontend is
 built from a pinned core checkout at `.core/` with the Sync frontend (`app/frontend/`) injected through
@@ -215,11 +214,6 @@ do not copy its defaults into a script that injects the token.
 
 ## Documentation
 
-This repo carries this `README.md`, `SECURITY.md`, `CONTRIBUTING.md` and `CLAUDE.md`. All architecture, decisions, and
-runbooks live in the NodeSpace workspace; find a document by title with `nodespace node query --title-contains "<title>"` (`nodespace search` is semantic and needs an embedding model):
-
-- Agent guide: [`CLAUDE.md`](CLAUDE.md)
-- Cloud-sync design: "Cloud sync"
-- Auth / identity model: "Sync identity model"
-- Demo runbooks (two-device, two-window, membership UI): "Testing Sync on Two Devices and in Two Windows"
-</content>
+This repository carries this `README.md`, `SECURITY.md`, `CONTRIBUTING.md` and `CLAUDE.md` (the guide for
+agents and maintainers working in the code: [`CLAUDE.md`](CLAUDE.md)). The architecture, decisions and
+runbooks are maintainer-internal design documents; they are not part of this repository.

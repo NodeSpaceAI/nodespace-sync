@@ -11,20 +11,21 @@ questions and bug reports are welcome now.
 
 ## Checks a change must pass
 
-Install the pre-push gate once per clone with `bun install`, then run the same checks the gate and
-the project guide require, with the embedding model kept on the CPU:
+Install the pre-push gate once per clone with `bun install`. Before you push, run the checks below,
+with the embedding model kept on the CPU. The first three are what the project guide requires; the gate
+runs the frontend import check, the standalone per-package builds, `cargo test --workspace` and
+`cargo clippy --workspace` (warnings denied) on every push. Do not bypass it.
 
 ```bash
 export NODESPACE_FORCE_CPU=1
 cargo fmt -- --check
 cargo clippy --workspace -- -D warnings
 cargo test --workspace
-bun test
 ```
 
-The gate runs the frontend import check, the standalone per-package builds, `cargo test --workspace`
-and `cargo clippy --workspace` (warnings denied) on every push. Do not bypass it. The app crate needs
-core's built frontend in `.core/`; see the README for how to set that up.
+Optional, when you change the tooling scripts: `bun test scripts/` (it needs no `.core/` checkout; a bare
+`bun test` also runs the app frontend tests, which need one). The app crate needs core's built frontend
+in `.core/`; see the README for how to set that up.
 
 ## Rules for the text of a change
 
