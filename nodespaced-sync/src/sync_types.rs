@@ -104,13 +104,17 @@ fn first_erased_person_failure(database: &str) -> bool {
         .insert(database.to_string())
 }
 
+/// [`first_erased_person_failure`] for the database `ns` holds, keyed by where it is stored.
+fn first_erased_person_failure_of(ns: &Arc<NodeService>) -> bool {
+    first_erased_person_failure(&ns.store().path().display().to_string())
+}
+
 /// [`ensure_erased_person_schema`] for a caller that must not fail for it (a bind, a session
 /// start): a failure is logged, once for each database, and the placeholder row is then set
 /// aside as refused when it is pulled.
 pub(crate) async fn ensure_erased_person_schema_or_warn(ns: &Arc<NodeService>) {
     if let Err(e) = ensure_erased_person_schema(ns).await {
-        let first = first_erased_person_failure(&format!("{:?}", ns.store().path()));
-        if first {
+        if first_erased_person_failure_of(ns) {
             warn!(error = %e, "the erased-person type could not be declared; a placeholder row is set aside until it can");
         }
     }
@@ -1682,10 +1686,59 @@ mod tests {
             .await
             .unwrap());
         assert!(ensure_erased_person_schema(&ns2).await.is_err());
+        // The user's schema is still the user's: not replaced, not renamed.
+        assert_eq!(
+            ns2.get_node(local).await.unwrap().unwrap().content,
+            "deleted person"
+        );
         assert!(!ns
             .type_is_a(local, nodespace_core::models::CoreNodeType::Person)
             .await
             .unwrap());
+    }
+
+    /// A schema named as Sync names it is still not Sync's when it has a field of its own, or
+    /// does not extend person: each is left alone and refused.
+    #[tokio::test]
+    async fn a_schema_of_the_placeholder_name_with_another_shape_is_left_alone() {
+        let local = nodespace_sync::erased_person::LOCAL_TYPE;
+        for (shape, extends_person) in [
+            (
+                json!({ "extends": "person", "fields": [{ "name": "nick", "type": "text" }] }),
+                true,
+            ),
+            (json!({ "fields": [] }), false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let ns = node_service(dir.path()).await;
+            let mut params = shape;
+            params["name"] = json!("deleted_person");
+            nodespace_core::schema::handle_create_schema(&ns, params)
+                .await
+                .unwrap();
+            assert_eq!(
+                ns.type_is_a(local, nodespace_core::models::CoreNodeType::Person)
+                    .await
+                    .unwrap(),
+                extends_person
+            );
+            assert!(ensure_erased_person_schema(&ns).await.is_err());
+        }
+    }
+
+    /// The warning is kept for each database by where it is stored: two databases each warn
+    /// once, and one database twice warns once.
+    #[tokio::test]
+    async fn the_failure_warning_is_keyed_by_the_database_that_failed() {
+        let (one, two) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (first, second) = (
+            node_service(one.path()).await,
+            node_service(two.path()).await,
+        );
+        assert!(first_erased_person_failure_of(&first));
+        assert!(!first_erased_person_failure_of(&first));
+        assert!(first_erased_person_failure_of(&second));
+        assert!(!first_erased_person_failure_of(&second));
     }
 
     /// A failure to declare the type is told once for each database, not once for the process.
