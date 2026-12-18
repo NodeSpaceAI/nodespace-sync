@@ -21,7 +21,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, RwLock, Weak};
 
-use nodespace_core::extensions::WriteAuthor;
+use nodespace_core::extensions::{CurrentPerson, WriteAuthor};
 use nodespace_core::NodeService;
 
 /// The bound person of each database whose sync state is loaded. Weak: a state that is
@@ -47,19 +47,32 @@ pub fn as_the_daemon(ns: &NodeService) -> Arc<NodeService> {
     Arc::new(nodespace_sync::echo::unauthored_service(ns))
 }
 
+/// The person signed in to the database at `database`, or none: the answer to both
+/// questions core asks (who wrote this, and who "me" is).
+fn signed_in_person(database: &Path) -> Option<String> {
+    let bound = BOUND_PEOPLE
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(database)?
+        .upgrade()?;
+    let person = bound.read().unwrap_or_else(|e| e.into_inner());
+    person.clone()
+}
+
 /// The author core asks about for each write: the person signed in to the database's
-/// workspace, or none.
+/// workspace, or none. It is also who core resolves the current person ("me",
+/// `current_person`) to; with nobody signed in core falls back to the local person.
 pub struct SignedInPerson;
 
 impl WriteAuthor for SignedInPerson {
     fn author(&self, database: &Path) -> Option<String> {
-        let bound = BOUND_PEOPLE
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(database)?
-            .upgrade()?;
-        let person = bound.read().unwrap_or_else(|e| e.into_inner());
-        person.clone()
+        signed_in_person(database)
+    }
+}
+
+impl CurrentPerson for SignedInPerson {
+    fn current_person(&self, database: &Path) -> Option<String> {
+        signed_in_person(database)
     }
 }
 
@@ -191,6 +204,79 @@ mod tests {
         state.lock().await.clear_bound_person_id();
         let after = ns.create_comment(&target, "after", None).await.unwrap();
         assert!(related(&ns, &after, "created_by").await.is_empty());
+    }
+
+    /// On a Sync device "me" is the signed-in person: the core resolves the current person
+    /// to them, and to the local person while nobody is signed in.
+    #[tokio::test]
+    async fn the_current_person_is_the_signed_in_person() {
+        crate::cloud_sync::tests::libsql_first();
+        let dir = tempfile::tempdir().unwrap();
+        let manager = crate::sync_settings::tests::manager_in(
+            dir.path(),
+            crate::sync_settings::daemon_extensions(),
+        )
+        .await;
+        let path = crate::sync_settings::tests::database_requiring(dir.path(), "mine", &[]).await;
+        let id = manager.register(path).await.unwrap().id;
+        let ns = manager
+            .get_or_open(&id)
+            .await
+            .unwrap()
+            .node_service_grpc
+            .node_service();
+        let db_file = manager
+            .list()
+            .await
+            .databases
+            .into_iter()
+            .find(|l| l.entry.id == id)
+            .unwrap()
+            .entry
+            .path;
+        let state = crate::cloud_sync::load_sync_state_for_db(
+            &dir.path().join("state"),
+            "alice",
+            id.as_str(),
+            &db_file,
+        )
+        .await
+        .unwrap();
+
+        let local = ns.get_local_person().await.unwrap().unwrap().id;
+        let signed_in = person(&ns, "Signed In").await;
+
+        // Nobody signed in: the local person.
+        assert_eq!(ns.current_person().await.unwrap().unwrap().id, local);
+
+        state.lock().await.set_bound_person_id(&signed_in, "uid-me");
+        assert_eq!(ns.current_person().await.unwrap().unwrap().id, signed_in);
+
+        state.lock().await.clear_bound_person_id();
+        assert_eq!(ns.current_person().await.unwrap().unwrap().id, local);
+    }
+
+    /// The hook answers with the bound person of the database asked about, and none for a
+    /// database no state follows.
+    #[test]
+    fn the_current_person_hook_follows_the_bound_person() {
+        crate::cloud_sync::tests::libsql_first();
+        let dir = tempfile::tempdir().unwrap();
+        let db_file = dir.path().join("followed.sqlite");
+        let mut state =
+            nodespace_sync::state::SyncStateManager::load(dir.path().join("s.json")).unwrap();
+        assert_eq!(SignedInPerson.current_person(&db_file), None);
+        follow(&db_file, &state.bound_person_handle());
+        assert_eq!(SignedInPerson.current_person(&db_file), None);
+        state.set_bound_person_id("person-me", "uid-me");
+        assert_eq!(
+            SignedInPerson.current_person(&db_file).as_deref(),
+            Some("person-me")
+        );
+        assert_eq!(
+            SignedInPerson.current_person(&dir.path().join("other.sqlite")),
+            None
+        );
     }
 
     /// A state that was dropped (its database left the registry) names nobody.
