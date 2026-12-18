@@ -296,4 +296,90 @@ mod tests {
         drop(state);
         assert_eq!(SignedInPerson.author(&db_file), None);
     }
+
+    // ---- authors of plain notes and tasks (separate block) ----
+
+    /// A plain text note and a task, created and then edited here, record the signed-in
+    /// person as creator and modifier; written while signed out they record nobody.
+    #[tokio::test]
+    async fn a_plain_note_and_a_task_made_and_edited_here_record_the_signed_in_person() {
+        crate::cloud_sync::tests::libsql_first();
+        let dir = tempfile::tempdir().unwrap();
+        let manager = crate::sync_settings::tests::manager_in(
+            dir.path(),
+            crate::sync_settings::daemon_extensions(),
+        )
+        .await;
+        let path = crate::sync_settings::tests::database_requiring(dir.path(), "mine", &[]).await;
+        let id = manager.register(path).await.unwrap().id;
+        let ns = manager
+            .get_or_open(&id)
+            .await
+            .unwrap()
+            .node_service_grpc
+            .node_service();
+        let db_file = manager
+            .list()
+            .await
+            .databases
+            .into_iter()
+            .find(|l| l.entry.id == id)
+            .unwrap()
+            .entry
+            .path;
+        let state = crate::cloud_sync::load_sync_state_for_db(
+            &dir.path().join("state"),
+            "alice",
+            id.as_str(),
+            &db_file,
+        )
+        .await
+        .unwrap();
+        let me = person(&ns, "Me").await;
+        let peer = person(&ns, "Peer").await;
+
+        let new_task = |content: &str| {
+            Node::new(
+                "task".into(),
+                content.into(),
+                json!({ "task": { "status": "open" } }),
+            )
+        };
+        let edit = |ns: Arc<NodeService>, id: String, content: &'static str| async move {
+            let version = ns.get_node(&id).await.unwrap().unwrap().version;
+            ns.update_node(&id, version, NodeUpdate::new().with_content(content.into()))
+                .await
+                .unwrap();
+        };
+
+        // Signed out: created and edited, nobody is named.
+        let note_out = ns
+            .create_node(Node::new("text".into(), "out".into(), json!({})))
+            .await
+            .unwrap();
+        let task_out = ns.create_node(new_task("out task")).await.unwrap();
+        for id in [&note_out, &task_out] {
+            edit(ns.clone(), id.clone(), "edited out").await;
+            assert!(related(&ns, id, "created_by").await.is_empty());
+            assert!(related(&ns, id, "modified_by").await.is_empty());
+        }
+
+        // Signed in: both are by me, then an edit by someone else changes only the modifier.
+        state.lock().await.set_bound_person_id(&me, "uid-me");
+        let note = ns
+            .create_node(Node::new("text".into(), "a note".into(), json!({})))
+            .await
+            .unwrap();
+        let task = ns.create_node(new_task("a task")).await.unwrap();
+        for id in [&note, &task] {
+            assert_eq!(related(&ns, id, "created_by").await, vec![me.clone()]);
+            assert_eq!(related(&ns, id, "modified_by").await, vec![me.clone()]);
+        }
+        state.lock().await.set_bound_person_id(&peer, "uid-peer");
+        for id in [&note, &task] {
+            edit(ns.clone(), id.clone(), "edited by the peer").await;
+            assert_eq!(related(&ns, id, "created_by").await, vec![me.clone()]);
+            assert_eq!(related(&ns, id, "modified_by").await, vec![peer.clone()]);
+        }
+    }
 }
