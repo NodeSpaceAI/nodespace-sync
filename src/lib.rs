@@ -23,6 +23,7 @@ pub mod conflict_journal;
 pub mod declarations;
 pub mod device_local;
 pub mod echo;
+pub mod erased_person;
 pub mod error;
 pub mod local_only;
 pub mod membership_answer;

@@ -254,6 +254,7 @@ async fn write_fields_once(
         // leaves the singleton as it was, so the database stays unbound.
         crate::sync_types::declare_state_fields(ns).await?;
         ensure_schema(ns).await?;
+        crate::sync_types::ensure_erased_person_schema_or_warn(ns).await;
         properties.insert(
             "required_extensions".to_string(),
             Value::Array(required_extensions_with_sync(&node)),
