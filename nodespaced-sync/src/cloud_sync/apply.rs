@@ -3152,6 +3152,8 @@ pub async fn apply_change(
             if node.is_deleted {
                 // The workspace deleted the row: a parked copy of it must never be applied.
                 unpark_applied(order_cache, [(node.id.as_str(), i64::MAX)]).await;
+                // A comment deleted here no longer waits for its author.
+                forget_pending_origin(&node.id);
                 // A read error is not "absent": the tombstone is reported failed, so the
                 // cursor stays below it and the replay applies it again.
                 let existing = ns.get_node(&node.id).await.map_err(|e| {
@@ -3270,6 +3272,11 @@ pub async fn apply_change(
                         return Err(());
                     }
                 };
+            // A comment that lands new has no earlier life here: what waited for the author
+            // of a comment of the same id that was deleted since is stale.
+            if new_thread {
+                forget_pending_origin(&core.id);
+            }
             let mut local_retained = false;
             let mut origin = None;
             let origin_authors = authors.clone();
@@ -25805,5 +25812,45 @@ mod tests {
             ),
         };
         assert!(is_extension_local(&schema));
+    }
+
+    /// A waiting author link does not outlive its comment: deleted by the workspace, or deleted
+    /// here and landed again under the same id.
+    #[tokio::test]
+    async fn a_waiting_author_link_does_not_survive_a_delete_and_a_new_comment_of_that_id() {
+        let waiting = |ns: Arc<NodeService>, pe, oc| async move {
+            for change in [
+                thread_row(COMMENT, "comment", "Looks right", 1),
+                comment_on(PAGE, serde_json::json!({})),
+                thread_row_by(COMMENT, "comment", "Pulled", 2, Some(AUTHOR), Some(LATE)),
+            ] {
+                apply_change(&ns, &pe, &oc, change).await.unwrap();
+            }
+            assert_eq!(pending_origin_ids(), vec![COMMENT.to_string()]);
+        };
+        // Deleted by the workspace.
+        let (ns, pe, _state, oc, _dir) = comment_env().await;
+        waiting(ns.clone(), pe.clone(), oc.clone()).await;
+        let mut tombstone = thread_row(COMMENT, "comment", "", 3);
+        if let RemoteApply::NodeUpsert { node } = &mut tombstone {
+            node.is_deleted = true;
+        }
+        apply_change(&ns, &pe, &oc, tombstone).await.unwrap();
+        assert!(ns.get_node(COMMENT).await.unwrap().is_none());
+        assert!(pending_origin_ids().is_empty(), "dropped with its comment");
+
+        // Deleted here, then a new comment of the same id lands.
+        let (ns, pe, _state, oc, _dir) = comment_env().await;
+        waiting(ns.clone(), pe.clone(), oc.clone()).await;
+        let held = ns.get_node(COMMENT).await.unwrap().unwrap();
+        ns.delete_node(COMMENT, held.version).await.unwrap();
+        for change in [
+            thread_row_by(COMMENT, "comment", "Again", 1, Some(AUTHOR), Some(EDITOR)),
+            comment_on(PAGE, serde_json::json!({})),
+        ] {
+            apply_change(&ns, &pe, &oc, change).await.unwrap();
+        }
+        assert!(ns.get_node(COMMENT).await.unwrap().is_some());
+        assert!(pending_origin_ids().is_empty(), "the old wait is gone");
     }
 }
