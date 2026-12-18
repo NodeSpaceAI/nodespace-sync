@@ -25288,4 +25288,41 @@ mod tests {
         assert_eq!(related(&ns, COMMENT, "created_by").await, vec![AUTHOR]);
         assert_eq!(related(&ns, COMMENT, "modified_by").await, vec![AUTHOR]);
     }
+
+    /// A late older row of a comment, naming an author who has not arrived, is skipped by the
+    /// guard that keeps the newer modifier: it is not held for that author, so the author link
+    /// never lands over the newer one when the person does arrive.
+    #[tokio::test]
+    async fn a_late_older_row_naming_an_absent_author_is_not_held_for_them() {
+        let (ns, pe, state, oc, _dir) = comment_env().await;
+        for change in [
+            thread_row(COMMENT, "comment", "Original", 1),
+            comment_on(PAGE, serde_json::json!({})),
+            thread_row_by(
+                COMMENT,
+                "comment",
+                "Newer edit",
+                3,
+                Some(AUTHOR),
+                Some(AUTHOR),
+            ),
+            thread_row_by(
+                COMMENT,
+                "comment",
+                "Older edit",
+                2,
+                Some(AUTHOR),
+                Some(LATE),
+            ),
+        ] {
+            apply_marked(&ns, &pe, &oc, &state, change).await;
+        }
+        assert!(state.lock().await.parked_row(COMMENT).is_none());
+        apply_change(&ns, &pe, &oc, late_person_row())
+            .await
+            .unwrap();
+        retry_rows_held_for_person(&ns, &pe, &oc, LATE).await;
+        assert_eq!(comments_on_page(&ns).await[0].1, "Newer edit");
+        assert_eq!(related(&ns, COMMENT, "modified_by").await, vec![AUTHOR]);
+    }
 }
