@@ -990,22 +990,12 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
                             parked_pill_tick(&pill_state, &pill_tx, &retry_cancel, &mut overlay).await;
                         }
                         ev = events.recv() => {
-                            if let Some(person) = person_created(&ev) {
-                                // Comments and replies held for this author apply now.
-                                super::apply::retry_rows_held_for_person(&a_ns, &a_pe, &a_oc, person).await;
-                                parked_pill_tick(&pill_state, &pill_tx, &retry_cancel, &mut overlay).await;
-                            } else if should_retry_parked(&ev) {
-                                let _ = super::apply::refresh_local_only_chains(&a_ns).await;
-                                // A lagged channel retries only what is known to be declared;
-                                // a schema event retries everything.
-                                if ev.is_ok() {
-                                    super::apply::retry_parked_rows(&a_ns, &a_pe, &a_oc).await;
-                                } else {
-                                    super::apply::retry_parked_rows_declared_only(&a_ns, &a_pe, &a_oc).await;
+                            match handle_node_event(&ev, &a_ns, &a_pe, &a_oc).await {
+                                NodeEventOutcome::Retried => {
+                                    parked_pill_tick(&pill_state, &pill_tx, &retry_cancel, &mut overlay).await;
                                 }
-                                parked_pill_tick(&pill_state, &pill_tx, &retry_cancel, &mut overlay).await;
-                            } else if ev.is_err() && !matches!(ev, Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) {
-                                return;
+                                NodeEventOutcome::Ignored => {}
+                                NodeEventOutcome::Closed => return,
                             }
                         }
                     }
@@ -1926,6 +1916,51 @@ fn publish_if_unchanged(
         *now = event;
         true
     })
+}
+
+/// What the retry task did with a node event.
+#[derive(Debug, PartialEq, Eq)]
+enum NodeEventOutcome {
+    /// Held rows were tried again.
+    Retried,
+    /// Nothing waits for this event.
+    Ignored,
+    /// The channel is closed: the task ends.
+    Closed,
+}
+
+/// What the retry task does for one event of the domain-event channel: a created person
+/// records the author links and applies the comments that wait for them; a schema change
+/// retries every parked row; a lagged channel (an event may have been missed, a person's
+/// among them) retries what waits for any author and what is known to be declared.
+async fn handle_node_event(
+    ev: &Result<EventEnvelope, tokio::sync::broadcast::error::RecvError>,
+    ns: &Arc<NodeService>,
+    pending_edges: &Arc<Mutex<super::apply::PendingEdges>>,
+    order_cache: &super::apply::OrderCache,
+) -> NodeEventOutcome {
+    if let Some(person) = person_created(ev) {
+        super::apply::retry_rows_held_for_person(ns, pending_edges, order_cache, person).await;
+        return NodeEventOutcome::Retried;
+    }
+    if should_retry_parked(ev) {
+        let _ = super::apply::refresh_local_only_chains(ns).await;
+        // A lagged channel retries only what is known to be declared; a schema event retries
+        // everything.
+        if ev.is_ok() {
+            super::apply::retry_parked_rows(ns, pending_edges, order_cache).await;
+        } else {
+            super::apply::retry_pending_origins(ns, None).await;
+            super::apply::retry_parked_rows_declared_only(ns, pending_edges, order_cache).await;
+        }
+        return NodeEventOutcome::Retried;
+    }
+    match ev {
+        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) | Ok(_) => {
+            NodeEventOutcome::Ignored
+        }
+        Err(_) => NodeEventOutcome::Closed,
+    }
 }
 
 /// The id of the person a node event says was created: the comments and replies held for that
@@ -6908,6 +6943,101 @@ mod tests {
         announce_session_expired(&email_tx, &status_tx, &cancelled);
         assert_eq!(email_rx.borrow().as_str(), "me@example.com");
         assert_eq!(status_rx.borrow().reason, PbReason::Unspecified as i32);
+    }
+
+    /// The retry task's handler records the author links and applies the comments that wait
+    /// for a person when the event says that person was created, and for no other event.
+    #[tokio::test]
+    async fn a_created_person_event_records_the_author_links_that_wait_for_them() {
+        use crate::cloud_sync::apply::{retry_pending_origins, EdgeCache, PendingEdges};
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Arc::new(
+            nodespace_core::SqliteStore::new(dir.path().join("db"))
+                .await
+                .unwrap(),
+        );
+        let ns = Arc::new(nodespace_sync::echo::replicated_apply_service(
+            &nodespace_core::NodeService::new(&mut store).await.unwrap(),
+        ));
+        let pe = Arc::new(Mutex::new(PendingEdges::default()));
+        let oc: crate::cloud_sync::apply::OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
+        let (page, comment, early, late) = (
+            "00000000-0000-4000-8000-0000000000a1",
+            "00000000-0000-4000-8000-0000000000a2",
+            "00000000-0000-4000-8000-0000000000a3",
+            "00000000-0000-4000-8000-0000000000a4",
+        );
+        for (id, ty) in [(page, "text"), (early, "person")] {
+            ns.create_node(nodespace_core::Node::new_with_id(
+                id.into(),
+                ty.into(),
+                String::new(),
+                serde_json::json!({}),
+            ))
+            .await
+            .unwrap();
+        }
+        let comment_id = ns.create_comment(page, "Made here", None).await.unwrap();
+        let _ = comment;
+        crate::cloud_sync::apply::wait_for_author_for_test(&ns, &comment_id, early, late).await;
+        let envelope = |event: DomainEvent| EventEnvelope {
+            event,
+            metadata: nodespace_core::EventMetadata {
+                source_client_id: None,
+                playbook_context: None,
+            },
+        };
+        let created = |ty: &str| {
+            Ok(envelope(DomainEvent::NodeCreated {
+                node_id: late.into(),
+                node_type: ty.into(),
+            }))
+        };
+        // The person is not here yet: nothing is recorded, whatever the event.
+        assert_eq!(
+            handle_node_event(&created("person"), &ns, &pe, &oc).await,
+            NodeEventOutcome::Retried
+        );
+        assert_eq!(retry_pending_origins(&ns, Some("nobody")).await, 0);
+        ns.create_node(nodespace_core::Node::new_with_id(
+            late.into(),
+            "person".into(),
+            String::new(),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(
+            handle_node_event(&created("text"), &ns, &pe, &oc).await,
+            NodeEventOutcome::Ignored
+        );
+        assert!(ns
+            .get_related_nodes(&comment_id, "modified_by", "out")
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            handle_node_event(&created("person"), &ns, &pe, &oc).await,
+            NodeEventOutcome::Retried
+        );
+        let modified: Vec<String> = ns
+            .get_related_nodes(&comment_id, "modified_by", "out")
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|n| n.id)
+            .collect();
+        assert_eq!(modified, vec![late.to_string()]);
+        assert_eq!(
+            handle_node_event(
+                &Err(tokio::sync::broadcast::error::RecvError::Closed),
+                &ns,
+                &pe,
+                &oc
+            )
+            .await,
+            NodeEventOutcome::Closed
+        );
     }
 
     /// A person being created is what comments held for an author wait for; no other node is.
