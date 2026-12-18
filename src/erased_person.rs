@@ -167,7 +167,9 @@ mod tests {
             "0123456789ab",
             "deleted_\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}",
         ] {
-            assert!(localize(&row(content, None)).is_err(), "{content:?}");
+            // The token property matches the content, so only the content's own check refuses it.
+            let token = json!(content.trim_start_matches("deleted_"));
+            assert!(localize(&row(content, Some(token))).is_err(), "{content:?}");
         }
         assert!(localize(&row("deleted_0123456789ab", Some(json!("ba9876543210")))).is_err());
         // A token that is missing, or not a string, is refused too.
