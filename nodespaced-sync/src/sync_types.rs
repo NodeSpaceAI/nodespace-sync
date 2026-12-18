@@ -67,9 +67,10 @@ fn permission_declaration() -> EdgeFieldDeclaration {
     EdgeFieldDeclaration::new("member_of", SYNC_EXTENSION_ID, vec![permission])
 }
 
-/// Does this database hold the erased-person schema: `None` when no node has its id, `Some(true)`
-/// when the node is a schema extending `person`, and `Some(false)` when something else holds the
-/// id (a schema of another shape, say), which is then left alone.
+/// Does this database hold the erased-person schema Sync makes: `None` when no node has its id,
+/// `Some(true)` when the node is exactly that schema (named as Sync names it, extending `person`,
+/// with no field of its own), and `Some(false)` when something else holds the id (a schema a user
+/// made, say), which is then left alone.
 async fn holds_erased_person_schema(
     ns: &Arc<NodeService>,
 ) -> Result<Option<bool>, NodeServiceError> {
@@ -79,19 +80,41 @@ async fn holds_erased_person_schema(
     };
     Ok(Some(
         node.node_type == "schema"
+            && node.content == nodespace_sync::erased_person::CLOUD_TYPE
+            && node
+                .properties
+                .get("fields")
+                .and_then(|f| f.as_array())
+                .is_none_or(|f| f.is_empty())
             && ns
                 .type_is_a(LOCAL_TYPE, nodespace_core::models::CoreNodeType::Person)
                 .await?,
     ))
 }
 
+/// Is this the first failure to declare the erased-person type that `database` has had in this
+/// process: each database is told of it once.
+fn first_erased_person_failure(database: &str) -> bool {
+    static WARNED: std::sync::Mutex<Option<std::collections::HashSet<String>>> =
+        std::sync::Mutex::new(None);
+    WARNED
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get_or_insert_with(Default::default)
+        .insert(database.to_string())
+}
+
+/// [`first_erased_person_failure`] for the database `ns` holds, keyed by where it is stored.
+fn first_erased_person_failure_of(ns: &Arc<NodeService>) -> bool {
+    first_erased_person_failure(&ns.store().path().display().to_string())
+}
+
 /// [`ensure_erased_person_schema`] for a caller that must not fail for it (a bind, a session
-/// start): a failure is logged, once for a different node holding the id, and the placeholder
-/// row is then set aside as refused when it is pulled.
+/// start): a failure is logged, once for each database, and the placeholder row is then set
+/// aside as refused when it is pulled.
 pub(crate) async fn ensure_erased_person_schema_or_warn(ns: &Arc<NodeService>) {
-    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if let Err(e) = ensure_erased_person_schema(ns).await {
-        if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        if first_erased_person_failure_of(ns) {
             warn!(error = %e, "the erased-person type could not be declared; a placeholder row is set aside until it can");
         }
     }
@@ -1649,10 +1672,82 @@ mod tests {
             .unwrap());
         assert!(ensure_erased_person_schema(&ns).await.is_err());
         ensure_erased_person_schema_or_warn(&ns).await;
+        // A schema a user made, that extends person under the same id, is left alone too.
+        let other = tempfile::tempdir().unwrap();
+        let ns2 = node_service(other.path()).await;
+        nodespace_core::schema::handle_create_schema(
+            &ns2,
+            json!({ "name": "deleted person", "extends": "person", "fields": [] }),
+        )
+        .await
+        .unwrap();
+        assert!(ns2
+            .type_is_a(local, nodespace_core::models::CoreNodeType::Person)
+            .await
+            .unwrap());
+        assert!(ensure_erased_person_schema(&ns2).await.is_err());
+        // The user's schema is still the user's: not replaced, not renamed.
+        assert_eq!(
+            ns2.get_node(local).await.unwrap().unwrap().content,
+            "deleted person"
+        );
         assert!(!ns
             .type_is_a(local, nodespace_core::models::CoreNodeType::Person)
             .await
             .unwrap());
+    }
+
+    /// A schema named as Sync names it is still not Sync's when it has a field of its own, or
+    /// does not extend person: each is left alone and refused.
+    #[tokio::test]
+    async fn a_schema_of_the_placeholder_name_with_another_shape_is_left_alone() {
+        let local = nodespace_sync::erased_person::LOCAL_TYPE;
+        for (shape, extends_person) in [
+            (
+                json!({ "extends": "person", "fields": [{ "name": "nick", "type": "text" }] }),
+                true,
+            ),
+            (json!({ "fields": [] }), false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let ns = node_service(dir.path()).await;
+            let mut params = shape;
+            params["name"] = json!("deleted_person");
+            nodespace_core::schema::handle_create_schema(&ns, params)
+                .await
+                .unwrap();
+            assert_eq!(
+                ns.type_is_a(local, nodespace_core::models::CoreNodeType::Person)
+                    .await
+                    .unwrap(),
+                extends_person
+            );
+            assert!(ensure_erased_person_schema(&ns).await.is_err());
+        }
+    }
+
+    /// The warning is kept for each database by where it is stored: two databases each warn
+    /// once, and one database twice warns once.
+    #[tokio::test]
+    async fn the_failure_warning_is_keyed_by_the_database_that_failed() {
+        let (one, two) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (first, second) = (
+            node_service(one.path()).await,
+            node_service(two.path()).await,
+        );
+        assert!(first_erased_person_failure_of(&first));
+        assert!(!first_erased_person_failure_of(&first));
+        assert!(first_erased_person_failure_of(&second));
+        assert!(!first_erased_person_failure_of(&second));
+    }
+
+    /// A failure to declare the type is told once for each database, not once for the process.
+    #[test]
+    fn a_failure_declaring_the_erased_person_type_is_told_once_for_each_database() {
+        assert!(first_erased_person_failure("database-one"));
+        assert!(!first_erased_person_failure("database-one"));
+        assert!(first_erased_person_failure("database-two"));
+        assert!(!first_erased_person_failure("database-two"));
     }
 
     /// The legacy schemas stay device-local scaffolding until the move removes them: the
