@@ -713,6 +713,10 @@ pub struct SyncStateManager {
     /// which core asks inside a write transaction and which therefore reads it without
     /// taking the state's lock.
     bound_person: Arc<std::sync::RwLock<Option<String>>>,
+    /// Mirror of [`SyncStateManager::local_person_id`] (the binding's person, which a
+    /// sign-out keeps), shared the same way for the daemon's answer to "who is the current
+    /// person".
+    local_person: Arc<std::sync::RwLock<Option<String>>>,
     /// Mirror of `state.workspace_role`, read the same way by the daemon's comment rule.
     workspace_role: Arc<std::sync::RwLock<Option<WorkspaceRole>>>,
 }
@@ -825,6 +829,12 @@ impl SyncStateManager {
         };
         let unconfirmed: HashSet<String> = state.unconfirmed_roots.iter().cloned().collect();
         let bound_person = Arc::new(std::sync::RwLock::new(state.bound_person_id.clone()));
+        let local_person = Arc::new(std::sync::RwLock::new(
+            state
+                .local_person_id
+                .clone()
+                .or_else(|| state.bound_person_id.clone()),
+        ));
         let workspace_role = Arc::new(std::sync::RwLock::new(state.workspace_role.clone()));
         let mut mgr = Self {
             file_path,
@@ -878,6 +888,7 @@ impl SyncStateManager {
                 setting
             },
             bound_person,
+            local_person,
             workspace_role,
         };
         mgr.load_parked()?;
@@ -2009,6 +2020,7 @@ impl SyncStateManager {
             self.state.local_person_id = Some(person_node_id.to_string());
             self.state.local_uid = Some(uid.to_string());
         }
+        self.mirror_local_person();
         // Keep the ORIGINAL instant across a sign-out and sign-in: nodes made in
         // between are still this workspace's never-synced nodes.
         if self.state.bound_at.is_none() {
@@ -2024,6 +2036,7 @@ impl SyncStateManager {
     pub fn clear_bound_person_id(&mut self) {
         self.state.bound_person_id = None;
         self.mirror_bound_person();
+        self.mirror_local_person();
         self.set_workspace_role(None);
         self.chat_setting.set_own_collection(None);
     }
@@ -2057,6 +2070,18 @@ impl SyncStateManager {
     /// cannot take the state's lock: it follows every sign-in and sign-out.
     pub fn bound_person_handle(&self) -> Arc<std::sync::RwLock<Option<String>>> {
         self.bound_person.clone()
+    }
+
+    /// A shared view of the binding's person ([`Self::local_person_id`]), for a reader that
+    /// cannot take the state's lock. Unlike [`Self::bound_person_handle`] it survives a
+    /// sign-out: it follows a bind and an unbind only.
+    pub fn local_person_handle(&self) -> Arc<std::sync::RwLock<Option<String>>> {
+        self.local_person.clone()
+    }
+
+    fn mirror_local_person(&self) {
+        *self.local_person.write().unwrap_or_else(|e| e.into_inner()) =
+            self.local_person_id().map(str::to_string);
     }
 
     fn mirror_bound_person(&self) {
@@ -2884,6 +2909,7 @@ impl SyncStateManager {
     pub fn clear_workspace_binding(&mut self) {
         self.clear_bound_person_id();
         self.state.local_person_id = None;
+        self.mirror_local_person();
         self.state.local_uid = None;
         self.state.bound_at = None;
         self.state.workspace_terminal = None;
@@ -7480,6 +7506,34 @@ mod tests {
         assert_eq!(mgr.bound_at(), None);
         assert_eq!(mgr.bound_person_id(), None);
         assert_eq!(mgr.workspace_terminal(), None);
+    }
+
+    /// The shared view of the binding's person follows a bind and an unbind and survives a
+    /// sign-out, which clears the signed-in view; a state file that never named a binding
+    /// loads with nobody.
+    #[test]
+    fn the_binding_person_handle_survives_a_sign_out_and_ends_with_an_unbind() {
+        let dir = tempdir().unwrap();
+        let mut mgr = SyncStateManager::load(dir.path().join("s.json")).unwrap();
+        let signed_in = mgr.bound_person_handle();
+        let kept = mgr.local_person_handle();
+        let read = |h: &Arc<std::sync::RwLock<Option<String>>>| h.read().unwrap().clone();
+        assert_eq!(read(&kept), None);
+
+        mgr.set_bound_person_id("p", "u");
+        assert_eq!(read(&signed_in).as_deref(), Some("p"));
+        assert_eq!(read(&kept).as_deref(), Some("p"));
+
+        mgr.clear_bound_person_id();
+        assert_eq!(read(&signed_in), None);
+        assert_eq!(read(&kept).as_deref(), Some("p"));
+
+        mgr.set_bound_person_id("q", "u2");
+        mgr.clear_bound_person_id();
+        assert_eq!(read(&kept).as_deref(), Some("q"));
+
+        mgr.clear_workspace_binding();
+        assert_eq!(read(&kept), None);
     }
 
     /// A sign-out ends the session's person, not the binding: the account the

@@ -1341,8 +1341,8 @@ pub async fn load_sync_state_for_db(
     }
     let loaded = SyncStateManager::load(path).context("load sync state")?;
     // The writes made to the database from now on are by the person this state names as
-    // signed in.
-    crate::write_author::follow(db_file, &loaded.bound_person_handle());
+    // signed in, and the current person is that person or the one the database is bound to.
+    crate::write_author::follow(db_file, &loaded);
     // The comments that person may change are decided for the same person.
     crate::comment_editors::follow(db_file, &loaded);
     let sync_state = Arc::new(Mutex::new(loaded));
@@ -1597,7 +1597,9 @@ impl CloudSyncSvc {
     /// state file, so no database names a person as signed in, or as the author of its
     /// writes, until a sign-in binds one or a session starts on it with the account it is
     /// bound for ([`Self::restore_signed_in_person`]). The binding itself
-    /// (`local_person_id`, the account) stays.
+    /// (`local_person_id`, the account) stays, and so does the current person: with nobody
+    /// signed in, "me" is still the person the database is bound to
+    /// (`crate::write_author::SignedInPerson`).
     ///
     /// Best effort. A state that cannot be loaded or saved is logged and skipped: a loaded
     /// state is still cleared in memory, so it names nobody in this run, but after a
