@@ -1131,7 +1131,7 @@ mod tests {
         {
             let mut st = state.lock().await;
             st.set_bound_person_id(&signed_in.id, "uid-me");
-            crate::write_author::follow(ns.store().path(), &st.bound_person_handle());
+            crate::write_author::follow(ns.store().path(), &st);
         }
         let modifier = |id: String| {
             let ns = ns.clone();
