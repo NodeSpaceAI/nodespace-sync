@@ -1,23 +1,66 @@
-# nodespace-sync
+# NodeSpace Sync
 
-The **private cloud-sync layer** for NodeSpace Sync. A Rust crate that runs inside the
-`nodespaced` daemon and bridges the local NodeSpace database with **Supabase** (Postgres +
-Realtime + PostgREST): OAuth PKCE auth, a local→cloud push path (PostgREST), a cloud→local
-pull path (Supabase Realtime), echo prevention, OCC + LWW conflict resolution, and membership
-reconcile with local wipe on access loss.
+NodeSpace Sync is the add-on for [NodeSpace](https://github.com/NodeSpaceAI/nodespace-core) that keeps a
+workspace in step across a person's devices and with their team. NodeSpace itself is local-first: your
+notes live in a database on your own machine. Sync runs inside the `nodespaced` daemon and copies changes
+between that local database and a **Supabase** project (Postgres, Realtime and PostgREST), with a cloud
+**Worker** (Cloudflare) handling sign-in and the workspace's membership. It covers browser sign-in
+(OAuth PKCE), pushing local edits to the cloud, pulling cloud edits into the local database, stopping
+changes from echoing back, resolving conflicting edits (optimistic concurrency, later write wins), and
+removing the local copy when a person loses access to a workspace.
 
-Part of an open-core model: `nodespace-core` (public, FSL) provides the full local-first
-desktop app; this repo adds the proprietary sync layer and ships the `nodespaced` daemon (crate `nodespaced-sync`)
-binary. It depends on `nodespace-core` via a pinned git rev; the public repo has zero
-references to this one.
+This repository holds that sync layer, the Sync desktop app and the installer tooling. It builds on
+`nodespace-core` through a pinned git revision.
 
-## Quick start
+## Who it is for
+
+People who use NodeSpace on more than one device, or share a workspace with a team. To join a workspace you
+are added by its owner or an admin, by email address; you then sign in through your browser.
+
+## Get the app
+
+Download the installer from **[sync.nodespace.ai](https://sync.nodespace.ai)**. Releases are published in
+[NodeSpaceAI/nodespace-sync-releases](https://github.com/NodeSpaceAI/nodespace-sync-releases). The
+installer is a macOS package for **Apple Silicon Macs only** (there is no Intel build), signed and
+notarized by Apple; the download page shows its SHA-256 so you can compare it
+(`shasum -a 256 NodeSpace-Sync.pkg`).
+
+## Build and test
+
+You need a Rust toolchain and [Bun](https://bun.sh).
 
 ```bash
 bun install    # wires the pre-push test gate into this clone (once per clone)
 cargo build -p nodespaced-sync --bin nodespaced
-cargo test
+export NODESPACE_FORCE_CPU=1   # daemon tests load the embedding model on the CPU only
+cargo test --workspace
+cargo clippy --workspace -- -D warnings
+cargo fmt -- --check
+bun test       # the TypeScript tooling tests under scripts/
 ```
+
+`NODESPACE_FORCE_CPU=1` keeps the embedding model off the GPU; the pre-push gate sets it for every command
+it runs. The app crate (`app/`) needs core's built frontend in `.core/` to compile (see the next section);
+without it the gate leaves that crate out and says so. The pre-push gate (`.githooks/pre-push`, installed by
+`bun install`) runs the frontend import check, the standalone per-package builds, `cargo test --workspace`
+and `cargo clippy --workspace` with warnings denied.
+
+## Repository layout
+
+- `src/` - the sync library crate (`nodespace-sync`): auth, push, pull, conflict handling, membership.
+- `nodespaced-sync/` - the `nodespaced` daemon binary (crate `nodespaced-sync`).
+- `app/` - the Sync desktop app; `app/plugin/` is its Tauri plugin and `app/frontend/` its Svelte interface.
+- `update/` - the update helper crate.
+- `scripts/` - build, installer, release, test-gate and end-to-end rig scripts, with their tests.
+- `tests/`, `examples/` - integration tests and runnable examples.
+- `canary/` - configuration for the nightly check against the next core revision.
+- `reference/` - a verbatim copy of core's former sync code, kept for comparison; it is not built.
+
+## Reporting a problem
+
+Open an issue in the [GitHub Issues](https://github.com/NodeSpaceAI/nodespace-sync/issues) of this
+repository. To report a security vulnerability, follow [`SECURITY.md`](SECURITY.md) instead. To propose a
+change, read [`CONTRIBUTING.md`](CONTRIBUTING.md).
 
 ## The desktop app
 
@@ -172,7 +215,7 @@ do not copy its defaults into a script that injects the token.
 
 ## Documentation
 
-This repo carries only this `README.md` and `CLAUDE.md`. All architecture, decisions, and
+This repo carries this `README.md`, `SECURITY.md`, `CONTRIBUTING.md` and `CLAUDE.md`. All architecture, decisions, and
 runbooks live in the NodeSpace workspace; find a document by title with `nodespace node query --title-contains "<title>"` (`nodespace search` is semantic and needs an embedding model):
 
 - Agent guide: [`CLAUDE.md`](CLAUDE.md)
