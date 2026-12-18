@@ -3280,7 +3280,13 @@ pub async fn apply_change(
                     // A comment or reply already here takes the authors and times the workspace
                     // holds for it: an edit's modifier, and the author of one this device
                     // wrote and receives back. Not when this device kept its own edit: its
-                    // time and modifier stay (the conflict check reads that time).
+                    // time and modifier stay (the conflict check reads that time). Nor
+                    // when the row is older than the cloud version this device last synced:
+                    // the content guard keeps the newer text, so the newer modifier stays
+                    // with it, whatever order the two rows arrive in.
+                    let not_older = base
+                        .as_ref()
+                        .is_none_or(|b| core.version.max(0) as u64 >= b.cloud_version);
                     if let (
                         Ok(
                             UpsertApplied::Written(_)
@@ -3290,7 +3296,9 @@ pub async fn apply_change(
                         Some(authors),
                     ) = (&upsert, authors)
                     {
-                        record_thread_origin(ns, &core, authors).await;
+                        if matches!(upsert, Ok(UpsertApplied::Written(_))) || not_older {
+                            record_thread_origin(ns, &core, authors).await;
+                        }
                     }
                     upsert
                 }
@@ -24659,5 +24667,160 @@ mod tests {
         local.id = nodespace_sync::device_local::SETTINGS_NODE_ID.to_string();
         let cloud = serde_json::json!({ "database-settings": {} });
         assert!(keys_dropped_by_cloud_row(&local, &local.node_type, &cloud, true).is_empty());
+    }
+
+    // ---- the latest modifier of a comment on two devices (separate block) ----
+
+    /// Two people edit the same comment; the workspace holds both edits. Whatever order the
+    /// rows reach this device in, it ends with the later edit's text and one modifier, the
+    /// later editor, with exactly one `modified_by` link; the creator is unchanged.
+    #[tokio::test]
+    async fn two_edits_of_a_comment_by_different_people_converge_on_the_latest_modifier_in_any_order(
+    ) {
+        const THIRD: &str = "00000000-0000-4000-8000-000000c0c0f1";
+        for older_first in [true, false] {
+            let (ns, pe, state, oc, _dir) = comment_env().await;
+            ns.create_node(Node::new_with_id(
+                THIRD.into(),
+                "person".into(),
+                String::new(),
+                serde_json::json!({}),
+            ))
+            .await
+            .unwrap();
+            for change in [
+                thread_row(COMMENT, "comment", "Original", 1),
+                comment_on(PAGE, serde_json::json!({})),
+            ] {
+                apply_marked(&ns, &pe, &oc, &state, change).await;
+            }
+            let rows = [
+                thread_row_by(
+                    COMMENT,
+                    "comment",
+                    "Edited by the editor",
+                    2,
+                    Some(AUTHOR),
+                    Some(EDITOR),
+                ),
+                thread_row_by(
+                    COMMENT,
+                    "comment",
+                    "Edited by the third",
+                    3,
+                    Some(AUTHOR),
+                    Some(THIRD),
+                ),
+            ];
+            let order: Vec<usize> = if older_first { vec![0, 1] } else { vec![1, 0] };
+            for i in order {
+                apply_marked(&ns, &pe, &oc, &state, rows[i].clone()).await;
+            }
+            assert_eq!(
+                comments_on_page(&ns).await[0].1,
+                "Edited by the third",
+                "older_first={older_first}"
+            );
+            assert_eq!(
+                related(&ns, COMMENT, "modified_by").await,
+                vec![THIRD.to_string()],
+                "older_first={older_first}"
+            );
+            assert_eq!(
+                related(&ns, COMMENT, "created_by").await,
+                vec![AUTHOR.to_string()],
+                "older_first={older_first}"
+            );
+        }
+    }
+
+    /// Apply `change` as the pull does: the row, then the sync mark it is given (the mark is
+    /// the cloud version this device last synced of the comment).
+    async fn apply_marked(
+        ns: &Arc<NodeService>,
+        pe: &Arc<Mutex<PendingEdges>>,
+        oc: &OrderCache,
+        state: &Arc<Mutex<SyncStateManager>>,
+        change: RemoteApply,
+    ) {
+        let synced = change.synced_node();
+        let content = change.synced_content();
+        let applied = apply_change(ns, pe, oc, change).await.unwrap();
+        if let Some((id, cloud_v)) = synced {
+            let mut st = state.lock().await;
+            mark_pulled_row(&mut st, &id, cloud_v, content, &applied);
+        }
+    }
+
+    /// The older edit arrives first and the newer one after it: the comment ends with the
+    /// newer text and the newer editor as its one modifier.
+    #[tokio::test]
+    async fn an_older_edit_of_a_comment_then_a_newer_one_leaves_the_newer_modifier() {
+        const THIRD: &str = "00000000-0000-4000-8000-000000c0c0f2";
+        let (ns, pe, state, oc, _dir) = comment_env().await;
+        ns.create_node(Node::new_with_id(
+            THIRD.into(),
+            "person".into(),
+            String::new(),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+        for change in [
+            thread_row(COMMENT, "comment", "Original", 1),
+            comment_on(PAGE, serde_json::json!({})),
+            thread_row_by(
+                COMMENT,
+                "comment",
+                "Older edit",
+                2,
+                Some(AUTHOR),
+                Some(EDITOR),
+            ),
+            thread_row_by(
+                COMMENT,
+                "comment",
+                "Newer edit",
+                3,
+                Some(AUTHOR),
+                Some(THIRD),
+            ),
+        ] {
+            apply_marked(&ns, &pe, &oc, &state, change).await;
+        }
+        assert_eq!(comments_on_page(&ns).await[0].1, "Newer edit");
+        assert_eq!(related(&ns, COMMENT, "modified_by").await, vec![THIRD]);
+    }
+
+    /// A late older row of a comment changes neither its modifier nor its creator, even
+    /// when that row names another creator.
+    #[tokio::test]
+    async fn a_late_older_row_of_a_comment_does_not_change_its_creator() {
+        let (ns, pe, state, oc, _dir) = comment_env().await;
+        for change in [
+            thread_row(COMMENT, "comment", "Original", 1),
+            comment_on(PAGE, serde_json::json!({})),
+            thread_row_by(
+                COMMENT,
+                "comment",
+                "Newer edit",
+                3,
+                Some(AUTHOR),
+                Some(AUTHOR),
+            ),
+            thread_row_by(
+                COMMENT,
+                "comment",
+                "Older edit",
+                2,
+                Some(EDITOR),
+                Some(EDITOR),
+            ),
+        ] {
+            apply_marked(&ns, &pe, &oc, &state, change).await;
+        }
+        assert_eq!(comments_on_page(&ns).await[0].1, "Newer edit");
+        assert_eq!(related(&ns, COMMENT, "created_by").await, vec![AUTHOR]);
+        assert_eq!(related(&ns, COMMENT, "modified_by").await, vec![AUTHOR]);
     }
 }
