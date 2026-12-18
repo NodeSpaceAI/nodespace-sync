@@ -2813,7 +2813,7 @@ pub async fn retry_parked_rows(
     pending_edges: &Arc<Mutex<PendingEdges>>,
     order_cache: &OrderCache,
 ) -> usize {
-    let applied = retry_parked(ns, pending_edges, order_cache, true).await;
+    let applied = retry_parked(ns, pending_edges, order_cache, true, None).await;
     // A declaration that arrives with the schema node is also what a refused edge waits for.
     applied + retry_refused_typed_edges(ns, order_cache).await
 }
@@ -2827,7 +2827,7 @@ pub async fn retry_parked_rows_declared_only(
     pending_edges: &Arc<Mutex<PendingEdges>>,
     order_cache: &OrderCache,
 ) -> usize {
-    let applied = retry_parked(ns, pending_edges, order_cache, false).await;
+    let applied = retry_parked(ns, pending_edges, order_cache, false, None).await;
     applied + retry_refused_typed_edges(ns, order_cache).await
 }
 
@@ -2839,6 +2839,7 @@ async fn retry_parked(
     pending_edges: &Arc<Mutex<PendingEdges>>,
     order_cache: &OrderCache,
     full: bool,
+    waiting_for_person: Option<&str>,
 ) -> usize {
     let Some(state) = order_cache.lock().await.durable_handle() else {
         return 0;
@@ -2858,6 +2859,10 @@ async fn retry_parked(
         let Some(peek) = state.lock().await.parked_row(&id) else {
             continue;
         };
+        // A retry for a person who has just arrived tries only the rows that name them.
+        if waiting_for_person.is_some_and(|person| !is_held_for(&peek, person)) {
+            continue;
+        }
         // `expected_to_land`: the named field is declared, so the apply is expected to go through;
         // an entry whose field cannot be named is only tried, and may be refused again.
         let expected_to_land = match field_declared(ns, &peek.node_type, &peek.field).await {
@@ -3241,6 +3246,8 @@ pub async fn apply_change(
                     }
                 };
             let mut local_retained = false;
+            let mut origin = None;
+            let origin_authors = authors.clone();
             let base = synced_bases_of(order_cache, std::slice::from_ref(&core.id))
                 .await
                 .remove(&core.id);
@@ -3257,6 +3264,14 @@ pub async fn apply_change(
                 {
                     ThreadLanding::Landed(landed) => Ok(UpsertApplied::Written(landed)),
                     ThreadLanding::Failed(e) => Err(e),
+                    ThreadLanding::HoldForPerson => {
+                        if hold_for_person(ns, order_cache, &node).await {
+                            debug!(node_id = %core.id, "apply: a comment or reply is held until its author arrives");
+                            return Ok(Applied::parked_row());
+                        }
+                        error!(node_id = %core.id, "apply: a comment or reply waiting for its author could not be set aside");
+                        return Err(());
+                    }
                     ThreadLanding::Hold => {
                         if park_refused_row(
                             ns,
@@ -3297,7 +3312,7 @@ pub async fn apply_change(
                     ) = (&upsert, authors)
                     {
                         if matches!(upsert, Ok(UpsertApplied::Written(_))) || not_older {
-                            record_thread_origin(ns, &core, authors).await;
+                            origin = Some(record_thread_origin(ns, &core, authors).await);
                         }
                     }
                     upsert
@@ -3380,6 +3395,18 @@ pub async fn apply_change(
             // The row applied (or the local row kept its own): an entry parked for this node
             // at this version or an older one is released, with its push hold.
             unpark_applied(order_cache, [(core.id.as_str(), core.version)]).await;
+            // A comment or reply applied without an author who has not arrived: the comment stays
+            // as it is, and the author links are recorded when the person arrives (see
+            // `PendingOrigin`; nothing is held back from the push).
+            match origin {
+                Some(OriginRecorded::AuthorMissing) => {
+                    if let Some(authors) = origin_authors {
+                        remember_pending_origin(ns, &core, authors).await;
+                    }
+                }
+                Some(OriginRecorded::Recorded) => forget_pending_origin(&core.id),
+                _ => {}
+            }
             // Re-derive this node's outgoing mentions from its content (S5).
             // Mentions are a pure function of content (`nodespace://<id>`) and
             // are never replicated as edges — the receiver reproduces them locally,
@@ -4960,13 +4987,294 @@ async fn record_thread_origin(
     ns: &Arc<NodeService>,
     node: &nodespace_core::Node,
     authors: nodespace_core::services::ReplicatedAuthors,
-) {
-    if let Err(e) = ns
+) -> OriginRecorded {
+    match ns
         .record_replicated_origin(&node.id, authors, node.created_at, node.modified_at)
         .await
     {
-        warn!(node_id = %node.id, error = %e, "apply: the authors of a comment or reply could not be recorded");
+        Ok(()) => OriginRecorded::Recorded,
+        // The comment is here (the caller wrote or read it), so what is not is an author.
+        Err(e) if is_node_not_found_error(&e) => {
+            debug!(node_id = %node.id, error = %e, "apply: an author of a comment or reply is not on this device yet");
+            // The times are the workspace's all the same, with the authors the comment has:
+            // the author who arrives later changes only who the links name.
+            if let Some(held) = current_authors(ns, &node.id).await {
+                let _ = ns
+                    .record_replicated_origin(&node.id, held, node.created_at, node.modified_at)
+                    .await;
+            }
+            OriginRecorded::AuthorMissing
+        }
+        Err(e) => {
+            warn!(node_id = %node.id, error = %e, "apply: the authors of a comment or reply could not be recorded");
+            OriginRecorded::Failed
+        }
     }
+}
+
+/// The people a comment or reply on this device is linked to as its creator and its last
+/// modifier, when it has both.
+async fn current_authors(
+    ns: &Arc<NodeService>,
+    id: &str,
+) -> Option<nodespace_core::services::ReplicatedAuthors> {
+    let first = |kind: &'static str| async move {
+        ns.get_related_nodes(id, kind, "out")
+            .await
+            .ok()?
+            .into_iter()
+            .next()
+            .map(|n| n.id)
+    };
+    Some(nodespace_core::services::ReplicatedAuthors {
+        created_by: first("created_by").await?,
+        modified_by: first("modified_by").await?,
+    })
+}
+
+/// What recording the authors of a comment or reply already on this device did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OriginRecorded {
+    Recorded,
+    /// An author person is not on this device yet: the row is held until it arrives.
+    AuthorMissing,
+    /// Refused for another reason (an author that is not a person): the same on every try.
+    Failed,
+}
+
+// A comment or reply row whose author person has not arrived yet waits for them:
+// - one not on this device is held through the same set-aside list as a row held for its link
+//   (so its limits, its silence in the status text and its release when a newer row or a delete
+//   arrives all apply), with a reason that names the person. The list's row limit is shared with
+//   the rows held for a link; past it the row oldest in the workspace is dropped, to be applied
+//   by a full catch-up. It is tried again at a session start and when that person is created.
+// - one already on this device keeps the edit that was applied, and only its author links wait,
+//   in a small in-memory list ([`PendingOrigin`]) that holds nothing back from the push: a set
+//   aside row is held back from every push, which a comment already here must never be.
+
+/// What an applied comment or reply still needs once its author person is on this device.
+struct PendingOrigin {
+    id: String,
+    authors: nodespace_core::services::ReplicatedAuthors,
+    created_at: chrono::DateTime<chrono::Utc>,
+    modified_at: chrono::DateTime<chrono::Utc>,
+    /// The comment's local version when the wait began: a different one at retry means it was
+    /// edited here (or a newer row was written) since, and what waits is stale: writing it would
+    /// put the old time and modifier over that edit.
+    local_version: i64,
+}
+
+/// How many comments' author links wait at once. Past it the oldest is dropped. The list is
+/// kept in memory only, so a restart drops it too: the links wait for the next time the row is
+/// pulled, and a person who never arrives costs nothing but an entry.
+const MAX_PENDING_ORIGINS: usize = 1000;
+
+/// Run `f` on the pending author links. (Per test thread under test, so tests that share ids do
+/// not see each other's.)
+fn with_pending_origins<R>(
+    f: impl FnOnce(&mut std::collections::VecDeque<PendingOrigin>) -> R,
+) -> R {
+    #[cfg(not(test))]
+    {
+        static PENDING: std::sync::Mutex<Option<std::collections::VecDeque<PendingOrigin>>> =
+            std::sync::Mutex::new(None);
+        let mut guard = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+        f(guard.get_or_insert_with(Default::default))
+    }
+    #[cfg(test)]
+    {
+        thread_local! {
+            static PENDING: std::cell::RefCell<std::collections::VecDeque<PendingOrigin>> =
+                Default::default();
+        }
+        PENDING.with(|pending| f(&mut pending.borrow_mut()))
+    }
+}
+
+/// Wait for the author person of the comment `node`, replacing what it waited for before.
+async fn remember_pending_origin(
+    ns: &Arc<NodeService>,
+    node: &nodespace_core::Node,
+    authors: nodespace_core::services::ReplicatedAuthors,
+) {
+    let Ok(Some(held)) = ns.get_node(&node.id).await else {
+        return;
+    };
+    let local_version = held.version;
+    with_pending_origins(|list| {
+        list.retain(|p| p.id != node.id);
+        list.push_back(PendingOrigin {
+            id: node.id.clone(),
+            authors,
+            created_at: node.created_at,
+            modified_at: node.modified_at,
+            local_version,
+        });
+        while list.len() > MAX_PENDING_ORIGINS {
+            list.pop_front();
+        }
+    });
+}
+
+/// Make the comment `id`, on this device, wait for its authors: the helper for tests of code
+/// that drives the retry by event.
+#[cfg(test)]
+pub(crate) async fn wait_for_author_for_test(
+    ns: &Arc<NodeService>,
+    id: &str,
+    created_by: &str,
+    modified_by: &str,
+) {
+    let node = ns.get_node(id).await.unwrap().unwrap();
+    remember_pending_origin(
+        ns,
+        &node,
+        nodespace_core::services::ReplicatedAuthors {
+            created_by: created_by.into(),
+            modified_by: modified_by.into(),
+        },
+    )
+    .await;
+}
+
+/// The comment `id` no longer waits (its authors were recorded).
+fn forget_pending_origin(id: &str) {
+    with_pending_origins(|list| list.retain(|p| p.id != id));
+}
+
+/// Record the author links that wait for `person` (all of them when `None`), now that the
+/// person may be here: no version, no event, and no hold on the push. Returns how many were
+/// recorded. An entry whose comment is gone, or whose links core refuses, is dropped; one whose
+/// other author is still missing waits on.
+pub async fn retry_pending_origins(ns: &Arc<NodeService>, person: Option<&str>) -> usize {
+    let due: Vec<(
+        String,
+        nodespace_core::services::ReplicatedAuthors,
+        _,
+        _,
+        i64,
+    )> = with_pending_origins(|list| {
+        list.iter()
+            .filter(|p| {
+                person.is_none_or(|who| p.authors.created_by == who || p.authors.modified_by == who)
+            })
+            .map(|p| {
+                (
+                    p.id.clone(),
+                    p.authors.clone(),
+                    p.created_at,
+                    p.modified_at,
+                    p.local_version,
+                )
+            })
+            .collect()
+    });
+    let mut recorded = 0;
+    for (id, authors, created_at, modified_at, local_version) in due {
+        match ns.get_node(&id).await {
+            Ok(Some(held)) if held.version == local_version => {}
+            // Gone, or changed here or by a newer row since: what waits is stale.
+            Ok(_) => {
+                forget_pending_origin(&id);
+                continue;
+            }
+            Err(_) => continue,
+        }
+        match ns
+            .record_replicated_origin(&id, authors, created_at, modified_at)
+            .await
+        {
+            Ok(()) => {
+                recorded += 1;
+                forget_pending_origin(&id);
+                info!(node_id = %id, "a comment or reply recorded the author who arrived after it");
+            }
+            Err(e) if is_node_not_found_error(&e) => {}
+            Err(e) => {
+                warn!(node_id = %id, error = %e, "the authors of a comment or reply could not be recorded");
+                forget_pending_origin(&id);
+            }
+        }
+    }
+    recorded
+}
+
+/// The reason a comment or reply row is held with while an author person has not arrived.
+fn held_for_person_reason() -> String {
+    format!(
+        "{}the person who wrote it, who is not on this device yet",
+        nodespace_sync::state::HELD_FOR_LINK_PREFIX
+    )
+}
+
+/// Is a parked entry a comment or reply held for an author person?
+fn is_held_for_person(reason: &str) -> bool {
+    reason == held_for_person_reason()
+}
+
+/// Is any of `authors` a person this device does not hold? A read that fails says nothing:
+/// the write that follows reports the failure itself.
+async fn author_not_here(
+    ns: &Arc<NodeService>,
+    authors: &nodespace_core::services::ReplicatedAuthors,
+) -> bool {
+    for person in [&authors.created_by, &authors.modified_by] {
+        if matches!(ns.get_node(person).await, Ok(None)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Hold the comment or reply `node`, which is not on this device, until its author person
+/// arrives, or it would be lost.
+async fn hold_for_person(
+    ns: &Arc<NodeService>,
+    order_cache: &OrderCache,
+    node: &nodespace_sync::pull::supabase::SupabaseNode,
+) -> bool {
+    let held = park_refused_row(
+        ns,
+        order_cache,
+        node,
+        held_for_person_reason(),
+        String::new(),
+    )
+    .await;
+    if !held {
+        warn!(node_id = %node.id, "apply: a comment or reply waiting for its author could not be held");
+    }
+    held
+}
+
+/// Record what waits for the person `person_id`, who has just been created here: the author
+/// links of comments already here, and the comments and replies held (with the links that wait
+/// for them). Only what names this person is tried.
+pub async fn retry_rows_held_for_person(
+    ns: &Arc<NodeService>,
+    pending_edges: &Arc<Mutex<PendingEdges>>,
+    order_cache: &OrderCache,
+    person_id: &str,
+) -> usize {
+    let recorded = retry_pending_origins(ns, Some(person_id)).await;
+    let applied =
+        recorded + retry_parked(ns, pending_edges, order_cache, true, Some(person_id)).await;
+    applied + retry_refused_typed_edges(ns, order_cache).await
+}
+
+/// Is the parked entry a comment or reply held for the person `person`?
+fn is_held_for(entry: &nodespace_sync::state::ParkedRow, person: &str) -> bool {
+    is_held_for_person(&entry.reason)
+        && ["created_by_person", "modified_by_person"]
+            .iter()
+            .any(|key| entry.row.get(key).and_then(|v| v.as_str()) == Some(person))
+}
+
+/// Why the row of `id` is set aside, if it is.
+async fn state_reason_of(order_cache: &OrderCache, id: &str) -> Option<String> {
+    let state = order_cache.lock().await.durable_handle()?;
+    let reason = state.lock().await.parked_row(id)?.reason;
+    Some(reason)
 }
 
 /// The link of `comment_id` waiting in the buffer that places it: `(kind, target,
@@ -5052,6 +5360,8 @@ enum ThreadLanding {
     Landed(i64),
     /// Its link has not arrived (or names a node not here): hold the row.
     Hold,
+    /// An author person is not on this device yet: hold the row for them.
+    HoldForPerson,
     /// The store answered with this error.
     Failed(NodeServiceError),
 }
@@ -5070,6 +5380,9 @@ async fn land_new_thread_row(
     else {
         return ThreadLanding::Hold;
     };
+    if author_not_here(ns, &authors).await {
+        return ThreadLanding::HoldForPerson;
+    }
     let properties = nodespace_sync::typed_edges::wire_properties(&properties);
     match create_thread_row(ns, node.clone(), kind, &target, properties, authors).await {
         // The link, still in the buffer, is recorded as held when the landing drains it
@@ -5168,6 +5481,18 @@ async fn apply_thread_link(
             let Some(authors) = thread_authors(&row) else {
                 return TypedApply::Waiting;
             };
+            // An author who has not arrived: the row waits for them, not for a link, and the
+            // link stays where it is until it is tried again.
+            if author_not_here(ns, &authors).await {
+                if !is_held_for_person(
+                    &state_reason_of(order_cache, comment_id)
+                        .await
+                        .unwrap_or_default(),
+                ) {
+                    hold_for_person(ns, order_cache, &row).await;
+                }
+                return TypedApply::Waiting;
+            }
             match create_thread_row(
                 ns,
                 row.to_core_node(),
@@ -14002,6 +14327,248 @@ mod tests {
         assert_eq!(related(&ns, REPLY, "created_by").await, vec![AUTHOR]);
         let st = state.lock().await;
         assert!(st.parked_row(COMMENT).is_none() && st.parked_row(REPLY).is_none());
+    }
+
+    /// A person who has not arrived on the device in the tests below.
+    const LATE: &str = "00000000-0000-4000-8000-000000c0c00b";
+    /// Another who has not.
+    const LATE_TOO: &str = "00000000-0000-4000-8000-000000c0c00d";
+
+    /// The comments whose author links wait for a person.
+    fn pending_origin_ids() -> Vec<String> {
+        with_pending_origins(|list| list.iter().map(|p| p.id.clone()).collect())
+    }
+
+    /// A pulled person row, for `id`.
+    fn late_person_row_of(id: &str) -> RemoteApply {
+        person_upsert(id, "Late", "", 1)
+    }
+
+    fn late_person_row() -> RemoteApply {
+        late_person_row_of(LATE)
+    }
+
+    /// An edit of a comment names an author the device does not hold yet: the edit applies,
+    /// the author link is recorded when the person arrives, and neither the version nor the
+    /// modified time of the comment moves for it.
+    #[tokio::test]
+    async fn an_author_who_arrives_after_an_edit_is_recorded_without_changing_the_comment() {
+        let (ns, pe, state, oc, _dir) = comment_env().await;
+        for change in [
+            thread_row(COMMENT, "comment", "Looks right", 1),
+            comment_on(PAGE, serde_json::json!({})),
+        ] {
+            apply_change(&ns, &pe, &oc, change).await.unwrap();
+        }
+        let edit = || {
+            thread_row_by(
+                COMMENT,
+                "comment",
+                "Looks right to me",
+                2,
+                Some(AUTHOR),
+                Some(LATE),
+            )
+        };
+        apply_change(&ns, &pe, &oc, edit()).await.unwrap();
+        assert_eq!(comments_on_page(&ns).await[0].1, "Looks right to me");
+        assert_eq!(related(&ns, COMMENT, "modified_by").await, vec![AUTHOR]);
+        assert!(
+            state.lock().await.parked_row(COMMENT).is_none(),
+            "a comment already here is never set aside: that would hold back its pushes"
+        );
+        assert!(!state.lock().await.is_unconfirmed_root(COMMENT));
+        assert_eq!(pending_origin_ids(), vec![COMMENT.to_string()]);
+        let before = ns.get_node(COMMENT).await.unwrap().unwrap();
+
+        // The person arrives, and the held row is tried for them and for nobody else.
+        apply_change(&ns, &pe, &oc, late_person_row())
+            .await
+            .unwrap();
+        assert_eq!(retry_rows_held_for_person(&ns, &pe, &oc, EDITOR).await, 0);
+        assert_eq!(related(&ns, COMMENT, "modified_by").await, vec![AUTHOR]);
+        retry_rows_held_for_person(&ns, &pe, &oc, LATE).await;
+        assert_eq!(related(&ns, COMMENT, "modified_by").await, vec![LATE]);
+        let after = ns.get_node(COMMENT).await.unwrap().unwrap();
+        assert_eq!(after.version, before.version);
+        assert_eq!(after.modified_at, before.modified_at);
+        assert_eq!(after.content, before.content);
+        assert!(pending_origin_ids().is_empty(), "recorded");
+    }
+
+    /// A comment made on this device has no author recorded; an edit of it names a person who
+    /// has not arrived. When they do, they are recorded all the same, without the edit being
+    /// taken for one made here that must be kept.
+    #[tokio::test]
+    async fn a_comment_with_no_author_yet_gets_the_one_who_arrives_later() {
+        let (ns, pe, state, oc, _dir) = comment_env().await;
+        let mine = ns.create_comment(PAGE, "Made here", None).await.unwrap();
+        assert!(related(&ns, &mine, "created_by").await.is_empty());
+        let edit = thread_row_by(&mine, "comment", "Edited", 2, Some(LATE), Some(LATE));
+        apply_change(&ns, &pe, &oc, edit).await.unwrap();
+        assert!(state.lock().await.parked_row(&mine).is_none());
+        assert_eq!(pending_origin_ids(), vec![mine.clone()]);
+        apply_change(&ns, &pe, &oc, late_person_row())
+            .await
+            .unwrap();
+        retry_rows_held_for_person(&ns, &pe, &oc, LATE).await;
+        assert_eq!(related(&ns, &mine, "created_by").await, vec![LATE]);
+        assert_eq!(related(&ns, &mine, "modified_by").await, vec![LATE]);
+        assert!(pending_origin_ids().is_empty());
+    }
+
+    /// A comment that is not on the device, whose author has not arrived, is held and lands,
+    /// at the version it was written, when the author does.
+    #[tokio::test]
+    async fn a_comment_whose_author_arrives_later_lands_then() {
+        let (ns, pe, state, oc, _dir) = comment_env().await;
+        for change in [
+            thread_row_by(
+                COMMENT,
+                "comment",
+                "From someone",
+                3,
+                Some(LATE),
+                Some(LATE),
+            ),
+            comment_on(PAGE, serde_json::json!({})),
+            thread_row_by(
+                REPLY,
+                "comment",
+                "From another",
+                4,
+                Some(LATE_TOO),
+                Some(LATE_TOO),
+            ),
+            reply_link(),
+        ] {
+            apply_change(&ns, &pe, &oc, change).await.unwrap();
+        }
+        assert!(
+            comments_on_page(&ns).await.is_empty(),
+            "held for the author"
+        );
+        let held = state.lock().await.parked_row(COMMENT).expect("held");
+        assert!(is_held_for_person(&held.reason), "{}", held.reason);
+        assert_eq!(state.lock().await.status_notice(), None);
+
+        apply_change(&ns, &pe, &oc, late_person_row())
+            .await
+            .unwrap();
+        retry_rows_held_for_person(&ns, &pe, &oc, LATE).await;
+        let comment = ns.get_node(COMMENT).await.unwrap().expect("landed");
+        assert_eq!(comment.version, 3);
+        assert_eq!(related(&ns, COMMENT, "created_by").await, vec![LATE]);
+        assert!(state.lock().await.parked_row(COMMENT).is_none());
+
+        // The reply waits for its own author, and lands when that one arrives.
+        assert!(state.lock().await.parked_row(REPLY).is_some());
+        apply_change(&ns, &pe, &oc, late_person_row_of(LATE_TOO))
+            .await
+            .unwrap();
+        retry_rows_held_for_person(&ns, &pe, &oc, LATE_TOO).await;
+        assert_eq!(related(&ns, REPLY, "created_by").await, vec![LATE_TOO]);
+        assert_eq!(comments_on_page(&ns).await[0].2, vec!["From another"]);
+    }
+
+    /// An author who never arrives, over many restarts: the comment stays readable as it was,
+    /// nothing of it is ever held back from the push, and what waits is bounded (the list of
+    /// pending author links is in memory, so a restart empties it). A comment not on the device
+    /// stays held, unchanged, however often it is tried.
+    #[tokio::test]
+    async fn an_author_who_never_arrives_holds_nothing_back_over_many_restarts() {
+        let (ns, pe, state, oc, _dir) = comment_env().await;
+        for change in [
+            thread_row(COMMENT, "comment", "Looks right", 1),
+            comment_on(PAGE, serde_json::json!({})),
+        ] {
+            apply_change(&ns, &pe, &oc, change).await.unwrap();
+        }
+        // Five peer edits that each name the absent author do not use anything up.
+        for version in 2..=6 {
+            let edit = thread_row_by(
+                COMMENT,
+                "comment",
+                &format!("Edit {version}"),
+                version,
+                Some(AUTHOR),
+                Some(LATE),
+            );
+            apply_change(&ns, &pe, &oc, edit).await.unwrap();
+        }
+        assert_eq!(pending_origin_ids(), vec![COMMENT.to_string()]);
+        // A comment that is not here yet, for an author who never comes.
+        let other = "00000000-0000-4000-8000-000000c0c00c";
+        apply_change(
+            &ns,
+            &pe,
+            &oc,
+            thread_row_by(other, "comment", "Never lands", 1, Some(LATE), Some(LATE)),
+        )
+        .await
+        .unwrap();
+        let mut link = typed_row(
+            other,
+            PAGE,
+            nodespace_core::models::COMMENT_ON,
+            serde_json::json!({}),
+        );
+        link.sync_seq = 11;
+        apply_change(&ns, &pe, &oc, RemoteApply::RelUpsert { rel: link })
+            .await
+            .unwrap();
+
+        for _ in 0..20 {
+            // A restart empties the pending list; the session start tries the parked rows.
+            with_pending_origins(|list| list.clear());
+            retry_parked_rows(&ns, &pe, &oc).await;
+            assert!(!state.lock().await.is_unconfirmed_root(COMMENT));
+            assert!(state.lock().await.parked_row(COMMENT).is_none());
+            assert!(ns.get_node(other).await.unwrap().is_none());
+            assert!(state.lock().await.parked_row(other).is_some());
+        }
+        let thread = comments_on_page(&ns).await;
+        assert_eq!(thread.len(), 1);
+        assert_eq!(thread[0].1, "Edit 6");
+        assert_eq!(related(&ns, COMMENT, "modified_by").await, vec![AUTHOR]);
+        // A local delete of the comment is not held back either.
+        let held = ns.get_node(COMMENT).await.unwrap().unwrap();
+        ns.delete_node(COMMENT, held.version).await.unwrap();
+        assert!(!state.lock().await.is_unconfirmed_root(COMMENT));
+        assert_eq!(retry_pending_origins(&ns, None).await, 0);
+    }
+
+    /// Five peer edits naming an absent author who then arrives: recorded, once.
+    #[tokio::test]
+    async fn many_edits_naming_an_absent_author_still_record_them_when_they_arrive() {
+        let (ns, pe, _state, oc, _dir) = comment_env().await;
+        for change in [
+            thread_row(COMMENT, "comment", "Looks right", 1),
+            comment_on(PAGE, serde_json::json!({})),
+        ] {
+            apply_change(&ns, &pe, &oc, change).await.unwrap();
+        }
+        for version in 2..=7 {
+            let edit = thread_row_by(
+                COMMENT,
+                "comment",
+                &format!("Edit {version}"),
+                version,
+                Some(AUTHOR),
+                Some(LATE),
+            );
+            apply_change(&ns, &pe, &oc, edit).await.unwrap();
+        }
+        // Unrelated full retries (a schema event, a session start) spend nothing.
+        for _ in 0..10 {
+            retry_parked_rows(&ns, &pe, &oc).await;
+        }
+        apply_change(&ns, &pe, &oc, late_person_row())
+            .await
+            .unwrap();
+        assert_eq!(retry_rows_held_for_person(&ns, &pe, &oc, LATE).await, 1);
+        assert_eq!(related(&ns, COMMENT, "modified_by").await, vec![LATE]);
+        assert!(pending_origin_ids().is_empty());
     }
 
     /// Every kind of edge a task can hold applies from the workspace's row, with the
@@ -24822,5 +25389,160 @@ mod tests {
         assert_eq!(comments_on_page(&ns).await[0].1, "Newer edit");
         assert_eq!(related(&ns, COMMENT, "created_by").await, vec![AUTHOR]);
         assert_eq!(related(&ns, COMMENT, "modified_by").await, vec![AUTHOR]);
+    }
+
+    /// A late older row of a comment, naming an author who has not arrived, is skipped by the
+    /// guard that keeps the newer modifier: it is not held for that author, so the author link
+    /// never lands over the newer one when the person does arrive.
+    #[tokio::test]
+    async fn a_late_older_row_naming_an_absent_author_is_not_held_for_them() {
+        let (ns, pe, state, oc, _dir) = comment_env().await;
+        for change in [
+            thread_row(COMMENT, "comment", "Original", 1),
+            comment_on(PAGE, serde_json::json!({})),
+            thread_row_by(
+                COMMENT,
+                "comment",
+                "Newer edit",
+                3,
+                Some(AUTHOR),
+                Some(AUTHOR),
+            ),
+            thread_row_by(
+                COMMENT,
+                "comment",
+                "Older edit",
+                2,
+                Some(AUTHOR),
+                Some(LATE),
+            ),
+        ] {
+            apply_marked(&ns, &pe, &oc, &state, change).await;
+        }
+        assert!(state.lock().await.parked_row(COMMENT).is_none());
+        apply_change(&ns, &pe, &oc, late_person_row())
+            .await
+            .unwrap();
+        retry_rows_held_for_person(&ns, &pe, &oc, LATE).await;
+        assert_eq!(comments_on_page(&ns).await[0].1, "Newer edit");
+        assert_eq!(related(&ns, COMMENT, "modified_by").await, vec![AUTHOR]);
+    }
+
+    /// A late older row, skipped by the guard, does not make a newer edit forget the author
+    /// link that waits for its person.
+    #[tokio::test]
+    async fn a_skipped_older_row_leaves_the_newer_edits_waiting_author_alone() {
+        let (ns, pe, state, oc, _dir) = comment_env().await;
+        for change in [
+            thread_row(COMMENT, "comment", "Original", 1),
+            comment_on(PAGE, serde_json::json!({})),
+            thread_row_by(COMMENT, "comment", "Newer", 3, Some(AUTHOR), Some(LATE)),
+            thread_row_by(COMMENT, "comment", "Older", 2, Some(AUTHOR), Some(EDITOR)),
+        ] {
+            apply_marked(&ns, &pe, &oc, &state, change).await;
+        }
+        assert_eq!(pending_origin_ids(), vec![COMMENT.to_string()]);
+        apply_change(&ns, &pe, &oc, late_person_row())
+            .await
+            .unwrap();
+        retry_rows_held_for_person(&ns, &pe, &oc, LATE).await;
+        assert_eq!(related(&ns, COMMENT, "modified_by").await, vec![LATE]);
+    }
+
+    /// A local edit made after the author link was queued keeps its own time and modifier when
+    /// the person arrives: what waited is stale and is dropped, not written over it.
+    #[tokio::test]
+    async fn an_author_arriving_after_a_local_edit_does_not_overwrite_it() {
+        let (ns, pe, _state, oc, _dir) = comment_env().await;
+        for change in [
+            thread_row(COMMENT, "comment", "Looks right", 1),
+            comment_on(PAGE, serde_json::json!({})),
+            thread_row_by(COMMENT, "comment", "Pulled", 2, Some(AUTHOR), Some(LATE)),
+        ] {
+            apply_change(&ns, &pe, &oc, change).await.unwrap();
+        }
+        assert_eq!(pending_origin_ids(), vec![COMMENT.to_string()]);
+        let held = ns.get_node(COMMENT).await.unwrap().unwrap();
+        ns.update_node(
+            COMMENT,
+            held.version,
+            NodeUpdate {
+                content: Some("Edited here".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let edited = ns.get_node(COMMENT).await.unwrap().unwrap();
+        apply_change(&ns, &pe, &oc, late_person_row())
+            .await
+            .unwrap();
+        retry_rows_held_for_person(&ns, &pe, &oc, LATE).await;
+        let after = ns.get_node(COMMENT).await.unwrap().unwrap();
+        assert_eq!(after.modified_at, edited.modified_at, "its own time stays");
+        assert_eq!(after.version, edited.version);
+        assert_eq!(related(&ns, COMMENT, "modified_by").await, vec![AUTHOR]);
+        assert!(pending_origin_ids().is_empty(), "the stale wait is dropped");
+    }
+
+    /// A newer pulled row that this device keeps its own edit over does not leave the older
+    /// wait to write the old time and modifier later.
+    #[tokio::test]
+    async fn a_newer_row_kept_local_leaves_no_wait_that_overwrites_the_edit() {
+        let (ns, pe, state, oc, _dir) = comment_env().await;
+        for change in [
+            thread_row(COMMENT, "comment", "Looks right", 1),
+            comment_on(PAGE, serde_json::json!({})),
+            thread_row_by(COMMENT, "comment", "Pulled", 2, Some(AUTHOR), Some(LATE)),
+        ] {
+            apply_marked(&ns, &pe, &oc, &state, change).await;
+        }
+        let held = ns.get_node(COMMENT).await.unwrap().unwrap();
+        ns.update_node(
+            COMMENT,
+            held.version,
+            NodeUpdate {
+                content: Some("Edited here".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let edited = ns.get_node(COMMENT).await.unwrap().unwrap();
+        // A newer row that names the same absent person arrives; the local edit is kept.
+        apply_marked(
+            &ns,
+            &pe,
+            &oc,
+            &state,
+            thread_row_by(COMMENT, "comment", "Newer", 3, Some(AUTHOR), Some(LATE)),
+        )
+        .await;
+        apply_change(&ns, &pe, &oc, late_person_row())
+            .await
+            .unwrap();
+        retry_rows_held_for_person(&ns, &pe, &oc, LATE).await;
+        let after = ns.get_node(COMMENT).await.unwrap().unwrap();
+        assert_eq!(after.content, edited.content);
+        assert_eq!(after.modified_at, edited.modified_at, "its own time stays");
+    }
+
+    /// Past the cap the pending author links drop the oldest and keep the newest.
+    #[tokio::test]
+    async fn the_pending_author_links_are_capped_and_drop_the_oldest() {
+        let (ns, _pe, _state, _oc, _dir) = comment_env().await;
+        let mut ids = Vec::new();
+        for n in 0..MAX_PENDING_ORIGINS + 5 {
+            let id = ns
+                .create_comment(PAGE, &format!("c{n}"), None)
+                .await
+                .unwrap();
+            wait_for_author_for_test(&ns, &id, AUTHOR, LATE).await;
+            ids.push(id);
+        }
+        let waiting = pending_origin_ids();
+        assert_eq!(waiting.len(), MAX_PENDING_ORIGINS);
+        assert!(!waiting.contains(&ids[0]) && !waiting.contains(&ids[4]));
+        assert!(waiting.contains(&ids[5]) && waiting.contains(ids.last().unwrap()));
     }
 }
