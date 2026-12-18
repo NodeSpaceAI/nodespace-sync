@@ -128,6 +128,7 @@ pub fn is_device_only_root(node: &Node) -> bool {
             || crate::device_local::is_extension_schema_id(&node.id)))
         || node.node_type == NATIVE_TOOL_TYPE
         || node.node_type == DELETED_PERSON_TYPE
+        || node.node_type == crate::erased_person::LOCAL_TYPE
 }
 
 /// Is `node` the root of a seeded item whose root syncs? Core stamps each seeded root

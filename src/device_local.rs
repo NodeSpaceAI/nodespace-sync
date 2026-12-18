@@ -23,8 +23,10 @@ pub fn is_settings_node(id: &str) -> bool {
 /// (ADR-082 section 5, ADR-083 section 2). Every install creates them identically,
 /// so they are scaffolding, not workspace content: like core's seeded schemas they
 /// stay on the device, with everything filed beneath them, and nothing the cloud
-/// sends may overwrite them. A schema node's id is its type name.
-pub const EXTENSION_SCHEMA_IDS: [&str; 1] = ["sync-database-settings"];
+/// sends may overwrite them. A schema node's id is its type name. The second is the type a
+/// device holds the erased-person placeholder under (see [`crate::erased_person`]).
+pub const EXTENSION_SCHEMA_IDS: [&str; 2] =
+    ["sync-database-settings", crate::erased_person::LOCAL_TYPE];
 
 /// The schemas an earlier Sync registered for the person and the collection, before
 /// their state moved to state fields on core's types. A device that ran

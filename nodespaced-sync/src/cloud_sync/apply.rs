@@ -3209,6 +3209,29 @@ pub async fn apply_change(
                 error!(node_id = %node.id, "apply: a row whose definition this device cannot take over could not be parked");
                 return Err(());
             }
+            // The workspace's erased-person placeholder is held here under a local type (core
+            // takes no type named like it); a malformed one is set aside, not applied.
+            let mut node = node;
+            if node.node_type == nodespace_sync::erased_person::CLOUD_TYPE {
+                match nodespace_sync::erased_person::localize(&node) {
+                    Ok(local) => *node = local,
+                    Err(why) => {
+                        if park_refused_row(
+                            ns,
+                            order_cache,
+                            &node,
+                            refused_reason(&why),
+                            String::new(),
+                        )
+                        .await
+                        {
+                            return Ok(Applied::parked_row());
+                        }
+                        error!(node_id = %node.id, "apply: a malformed erased-person placeholder row could not be set aside");
+                        return Err(());
+                    }
+                }
+            }
             let core = node.to_core_node();
             // A comment or a reply not on this device yet is created only with the link that
             // places it: it lands with that link, or is held until it arrives.
@@ -25544,5 +25567,140 @@ mod tests {
         assert_eq!(waiting.len(), MAX_PENDING_ORIGINS);
         assert!(!waiting.contains(&ids[0]) && !waiting.contains(&ids[4]));
         assert!(waiting.contains(&ids[5]) && waiting.contains(ids.last().unwrap()));
+    }
+
+    /// The workspace's placeholder for an erased person, as a pull carries it.
+    const PLACEHOLDER: &str = "6f1f2a0e-2d4b-4a39-9a55-0c7d1e5b8a11";
+
+    fn placeholder_row(id: &str, content: &str) -> RemoteApply {
+        RemoteApply::NodeUpsert {
+            node: Box::new(
+                serde_json::from_value(serde_json::json!({
+                    "id": id, "node_type": "deleted_person", "content": content,
+                    "properties": { "deleted_person": { "token": content.trim_start_matches("deleted_") } },
+                    "version": 1, "sync_seq": 7,
+                }))
+                .unwrap(),
+            ),
+        }
+    }
+
+    /// A pulled placeholder row is applied, held under the local type, and is a person to
+    /// core; it can be the author of a comment, through the pull and through core's own write.
+    #[tokio::test]
+    async fn an_erased_person_placeholder_row_applies_and_can_be_an_author() {
+        let (ns, pe, state, oc, _dir) = comment_env().await;
+        crate::sync_types::ensure_erased_person_schema(&ns)
+            .await
+            .unwrap();
+        let applied = apply_change(
+            &ns,
+            &pe,
+            &oc,
+            placeholder_row(PLACEHOLDER, "deleted_0123456789ab"),
+        )
+        .await
+        .unwrap();
+        assert!(
+            !applied.parked,
+            "{:?}",
+            state.lock().await.parked_row(PLACEHOLDER).map(|p| p.reason)
+        );
+        assert_eq!(state.lock().await.parked_row_count(), 0);
+        let held = ns.get_node(PLACEHOLDER).await.unwrap().expect("applied");
+        assert_eq!(held.node_type, "deleted-person");
+        assert!(ns
+            .type_is_a(
+                &held.node_type,
+                nodespace_core::models::CoreNodeType::Person
+            )
+            .await
+            .unwrap());
+
+        for change in [
+            thread_row_by(
+                COMMENT,
+                "comment",
+                "Written once",
+                1,
+                Some(PLACEHOLDER),
+                Some(AUTHOR),
+            ),
+            comment_on(PAGE, serde_json::json!({})),
+        ] {
+            apply_change(&ns, &pe, &oc, change).await.unwrap();
+        }
+        assert_eq!(related(&ns, COMMENT, "created_by").await, vec![PLACEHOLDER]);
+        ns.record_replicated_origin(
+            COMMENT,
+            nodespace_core::services::ReplicatedAuthors {
+                created_by: AUTHOR.into(),
+                modified_by: PLACEHOLDER.into(),
+            },
+            "2026-01-02T09:30:00Z".parse().unwrap(),
+            "2026-01-03T09:30:00Z".parse().unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            related(&ns, COMMENT, "modified_by").await,
+            vec![PLACEHOLDER]
+        );
+    }
+
+    /// A comment whose author is the placeholder, arriving before it, is held and lands when
+    /// the placeholder is created: the person-created retry covers it.
+    #[tokio::test]
+    async fn a_comment_by_a_placeholder_that_arrives_later_lands_then() {
+        let (ns, pe, state, oc, _dir) = comment_env().await;
+        crate::sync_types::ensure_erased_person_schema(&ns)
+            .await
+            .unwrap();
+        for change in [
+            thread_row_by(
+                COMMENT,
+                "comment",
+                "Written once",
+                1,
+                Some(PLACEHOLDER),
+                Some(PLACEHOLDER),
+            ),
+            comment_on(PAGE, serde_json::json!({})),
+        ] {
+            apply_change(&ns, &pe, &oc, change).await.unwrap();
+        }
+        assert!(state.lock().await.parked_row(COMMENT).is_some());
+        apply_change(
+            &ns,
+            &pe,
+            &oc,
+            placeholder_row(PLACEHOLDER, "deleted_0123456789ab"),
+        )
+        .await
+        .unwrap();
+        retry_parked_rows(&ns, &pe, &oc).await;
+        assert_eq!(related(&ns, COMMENT, "created_by").await, vec![PLACEHOLDER]);
+    }
+
+    /// A placeholder row with a malformed token is set aside, named, and nothing is created.
+    #[tokio::test]
+    async fn a_malformed_placeholder_row_is_set_aside_not_applied() {
+        let (ns, pe, state, oc, _dir) = comment_env().await;
+        crate::sync_types::ensure_erased_person_schema(&ns)
+            .await
+            .unwrap();
+        for (n, content) in ["deleted_xyz", "deleted_0123456789AB", ""]
+            .iter()
+            .enumerate()
+        {
+            let id = format!("6f1f2a0e-2d4b-4a39-9a55-0c7d1e5b8a2{n}");
+            let applied = apply_change(&ns, &pe, &oc, placeholder_row(&id, content))
+                .await
+                .unwrap();
+            assert!(applied.parked, "{content:?}");
+            assert!(ns.get_node(&id).await.unwrap().is_none());
+            let reason = state.lock().await.parked_row(&id).unwrap().reason;
+            assert!(reason.contains("malformed"), "{reason}");
+        }
     }
 }

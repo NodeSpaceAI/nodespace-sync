@@ -67,6 +67,34 @@ fn permission_declaration() -> EdgeFieldDeclaration {
     EdgeFieldDeclaration::new("member_of", SYNC_EXTENSION_ID, vec![permission])
 }
 
+/// Create the type the device holds the erased-person placeholder under (see
+/// `nodespace_sync::erased_person`), a kind of `person` with no field of its own, if this
+/// database has not got it: without the schema a row of the type is not a person, and cannot
+/// be the author of a comment. Run when Sync takes a database over and at each session start of
+/// a database it owns.
+pub(crate) async fn ensure_erased_person_schema(
+    ns: &Arc<NodeService>,
+) -> Result<(), NodeServiceError> {
+    use nodespace_sync::erased_person::{CLOUD_TYPE, LOCAL_TYPE};
+    if ns.get_node(LOCAL_TYPE).await?.is_some() {
+        return Ok(());
+    }
+    let _one_at_a_time = DECLARE_LOCK.lock().await;
+    if ns.get_node(LOCAL_TYPE).await?.is_some() {
+        return Ok(());
+    }
+    // Core derives the type's id from the name given, as kebab-case: `deleted_person` is
+    // `deleted-person`, which is [`LOCAL_TYPE`].
+    let params = serde_json::json!({ "name": CLOUD_TYPE, "extends": PERSON, "fields": [] });
+    match nodespace_core::schema::handle_create_schema(ns, params).await {
+        Ok(_) => Ok(()),
+        Err(_) if ns.get_node(LOCAL_TYPE).await?.is_some() => Ok(()),
+        Err(e) => Err(NodeServiceError::InitializationError(format!(
+            "create the {LOCAL_TYPE} schema: {e}"
+        ))),
+    }
+}
+
 /// `extensions` with the edge field added.
 pub fn register(extensions: DaemonExtensions) -> DaemonExtensions {
     extensions.edge_fields(permission_declaration())
@@ -270,6 +298,7 @@ pub async fn prepare_database(
         return migrate_legacy_subtypes(ns, sync_state).await;
     }
     crate::sync_settings::ensure_schema(ns).await?;
+    ensure_erased_person_schema(ns).await?;
     check_state_fields(ns).await?;
     for subtype in [LEGACY_SYNC_COLLECTION, LEGACY_SYNC_PERSON] {
         drop_subtype_state_field(ns, subtype).await?;
@@ -1504,6 +1533,35 @@ mod tests {
         assert!(st
             .get_node_state(&edited.id)
             .is_some_and(|n| n.synced_content.is_none()));
+    }
+
+    /// The placeholder type is made once, as a kind of `person`, and stays on the device: the
+    /// gate withholds the node and its schema, and no list of people Sync builds names it.
+    /// (Core's own queries for `person` include every subtype, so they include it.)
+    #[tokio::test]
+    async fn the_erased_person_type_is_a_device_only_kind_of_person() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = node_service(dir.path()).await;
+        ensure_erased_person_schema(&ns).await.unwrap();
+        ensure_erased_person_schema(&ns).await.unwrap();
+        let local = nodespace_sync::erased_person::LOCAL_TYPE;
+        let schema = ns.get_node(local).await.unwrap().unwrap();
+        assert_eq!(schema.node_type, "schema");
+        assert!(nodespace_sync::device_local::is_extension_schema_id(
+            &schema.id
+        ));
+        assert!(ns
+            .type_is_a(local, nodespace_core::models::CoreNodeType::Person)
+            .await
+            .unwrap());
+
+        let placeholder = create(&ns, local, "", json!({})).await;
+        let person = create(&ns, "person", "", json!({})).await;
+        let gate = nodespace_sync::built_in_policy::BuiltInGate::new(ns.clone());
+        assert!(gate.withholds_node(&placeholder.id).await, "never pushed");
+        assert!(gate.withholds_node(&schema.id).await, "nor its schema");
+        assert!(!gate.withholds_node(&person.id).await, "a person is pushed");
+        assert!(!nodespace_sync::node_kinds::is_person(local));
     }
 
     /// The legacy schemas stay device-local scaffolding until the move removes them: the
