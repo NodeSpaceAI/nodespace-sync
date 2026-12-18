@@ -990,7 +990,11 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
                             parked_pill_tick(&pill_state, &pill_tx, &retry_cancel, &mut overlay).await;
                         }
                         ev = events.recv() => {
-                            if should_retry_parked(&ev) {
+                            if let Some(person) = person_created(&ev) {
+                                // Comments and replies held for this author apply now.
+                                super::apply::retry_rows_held_for_person(&a_ns, &a_pe, &a_oc, person).await;
+                                parked_pill_tick(&pill_state, &pill_tx, &retry_cancel, &mut overlay).await;
+                            } else if should_retry_parked(&ev) {
                                 let _ = super::apply::refresh_local_only_chains(&a_ns).await;
                                 // A lagged channel retries only what is known to be declared;
                                 // a schema event retries everything.
@@ -1922,6 +1926,24 @@ fn publish_if_unchanged(
         *now = event;
         true
     })
+}
+
+/// The id of the person a node event says was created: the comments and replies held for that
+/// author are tried again.
+fn person_created(
+    ev: &Result<EventEnvelope, tokio::sync::broadcast::error::RecvError>,
+) -> Option<&str> {
+    match ev {
+        Ok(env) => match &env.event {
+            DomainEvent::NodeCreated { node_id, node_type }
+                if node_type == nodespace_sync::node_kinds::PERSON =>
+            {
+                Some(node_id.as_str())
+            }
+            _ => None,
+        },
+        Err(_) => None,
+    }
 }
 
 /// Does this event from the domain-event channel mean a parked row may be able to apply now: a
@@ -6886,6 +6908,27 @@ mod tests {
         announce_session_expired(&email_tx, &status_tx, &cancelled);
         assert_eq!(email_rx.borrow().as_str(), "me@example.com");
         assert_eq!(status_rx.borrow().reason, PbReason::Unspecified as i32);
+    }
+
+    /// A person being created is what comments held for an author wait for; no other node is.
+    #[test]
+    fn only_a_created_person_is_a_person_arriving() {
+        let envelope = |event: DomainEvent| EventEnvelope {
+            event,
+            metadata: nodespace_core::EventMetadata {
+                source_client_id: None,
+                playbook_context: None,
+            },
+        };
+        let created = |ty: &str| {
+            Ok(envelope(DomainEvent::NodeCreated {
+                node_id: "p1".into(),
+                node_type: ty.into(),
+            }))
+        };
+        assert_eq!(person_created(&created("person")), Some("p1"));
+        assert_eq!(person_created(&created("text")), None);
+        assert_eq!(person_created(&created("schema")), None);
     }
 
     #[tokio::test]
