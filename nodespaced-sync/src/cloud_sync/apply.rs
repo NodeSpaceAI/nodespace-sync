@@ -3212,7 +3212,9 @@ pub async fn apply_change(
             // The workspace's erased-person placeholder is held here under a local type (core
             // takes no type named like it); a malformed one is set aside, not applied.
             let mut node = node;
-            if node.node_type == nodespace_sync::erased_person::CLOUD_TYPE {
+            if node.node_type == nodespace_sync::erased_person::CLOUD_TYPE
+                || node.node_type == nodespace_sync::erased_person::LOCAL_TYPE
+            {
                 match nodespace_sync::erased_person::localize(&node) {
                     Ok(local) => *node = local,
                     Err(why) => {
@@ -7516,6 +7518,15 @@ pub async fn apply_node_upserts_batched(
             matches!(c, RemoteApply::NodeUpsert { node } if is_chat_family_type(&node.node_type))
         })
     {
+        return apply_page_per_row(ns, pending_edges, order_cache, page).await;
+    }
+    // The workspace's erased-person placeholder is mapped to the device's type by the per-row
+    // path (see `apply_change`); the batch would write its type as it is.
+    if page.iter().any(|c| {
+        matches!(c, RemoteApply::NodeUpsert { node }
+            if node.node_type == nodespace_sync::erased_person::CLOUD_TYPE
+                || node.node_type == nodespace_sync::erased_person::LOCAL_TYPE)
+    }) {
         return apply_page_per_row(ns, pending_edges, order_cache, page).await;
     }
     // A row in a retired shape is set aside by the per-row path (see `apply_change`), never
@@ -25702,5 +25713,97 @@ mod tests {
             let reason = state.lock().await.parked_row(&id).unwrap().reason;
             assert!(reason.contains("malformed"), "{reason}");
         }
+    }
+
+    /// A reconnect replay reaches the batched path: it maps the placeholder as the per-row path
+    /// does, a comment by it lands, and a second replay keeps it mapped.
+    #[tokio::test]
+    async fn a_batched_replay_maps_the_placeholder_and_a_comment_by_it_lands() {
+        let (ns, pe, state, oc, _dir) = comment_env().await;
+        crate::sync_types::ensure_erased_person_schema(&ns)
+            .await
+            .unwrap();
+        let page = vec![placeholder_row(PLACEHOLDER, "deleted_0123456789ab")];
+        for _ in 0..2 {
+            apply_node_upserts_batched(&ns, &pe, &oc, &page).await;
+            let held = ns.get_node(PLACEHOLDER).await.unwrap().expect("applied");
+            assert_eq!(held.node_type, "deleted-person");
+            assert!(held.content.is_empty());
+        }
+        for change in [
+            thread_row_by(
+                COMMENT,
+                "comment",
+                "Written once",
+                1,
+                Some(PLACEHOLDER),
+                Some(AUTHOR),
+            ),
+            comment_on(PAGE, serde_json::json!({})),
+        ] {
+            apply_change(&ns, &pe, &oc, change).await.unwrap();
+        }
+        assert_eq!(related(&ns, COMMENT, "created_by").await, vec![PLACEHOLDER]);
+        assert!(state.lock().await.parked_row(COMMENT).is_none());
+    }
+
+    /// The workspace deleting the placeholder removes it here, and the device's own type is
+    /// never one the workspace sends: a row typed so is set aside.
+    #[tokio::test]
+    async fn a_placeholder_tombstone_removes_it_and_a_row_typed_locally_is_refused() {
+        let (ns, pe, state, oc, _dir) = comment_env().await;
+        crate::sync_types::ensure_erased_person_schema(&ns)
+            .await
+            .unwrap();
+        apply_change(
+            &ns,
+            &pe,
+            &oc,
+            placeholder_row(PLACEHOLDER, "deleted_0123456789ab"),
+        )
+        .await
+        .unwrap();
+        let tombstone = RemoteApply::NodeUpsert {
+            node: Box::new(
+                serde_json::from_value(serde_json::json!({
+                    "id": PLACEHOLDER, "node_type": "deleted_person", "content": "",
+                    "properties": {}, "version": 2, "sync_seq": 9, "is_deleted": true,
+                }))
+                .unwrap(),
+            ),
+        };
+        apply_change(&ns, &pe, &oc, tombstone).await.unwrap();
+        assert!(ns.get_node(PLACEHOLDER).await.unwrap().is_none());
+
+        let other = "6f1f2a0e-2d4b-4a39-9a55-0c7d1e5b8a31";
+        let typed_locally = RemoteApply::NodeUpsert {
+            node: Box::new(
+                serde_json::from_value(serde_json::json!({
+                    "id": other, "node_type": "deleted-person", "content": "",
+                    "properties": {}, "version": 1,
+                }))
+                .unwrap(),
+            ),
+        };
+        let applied = apply_change(&ns, &pe, &oc, typed_locally).await.unwrap();
+        assert!(applied.parked);
+        assert!(ns.get_node(other).await.unwrap().is_none());
+        assert!(state.lock().await.parked_row(other).is_some());
+    }
+
+    /// A pulled schema row for the device's placeholder type is the device's own scaffolding:
+    /// a pull never applies it.
+    #[test]
+    fn a_pulled_schema_row_of_the_placeholder_type_is_skipped() {
+        let schema = RemoteApply::NodeUpsert {
+            node: Box::new(
+                serde_json::from_value(serde_json::json!({
+                    "id": "deleted-person", "node_type": "schema", "content": "deleted-person",
+                    "properties": {}, "version": 1,
+                }))
+                .unwrap(),
+            ),
+        };
+        assert!(is_extension_local(&schema));
     }
 }

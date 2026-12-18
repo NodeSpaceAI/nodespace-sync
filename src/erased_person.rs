@@ -69,9 +69,14 @@ fn is_token(token: &str) -> bool {
 /// `row` as the device holds it: for a row of the placeholder's type, the same row under
 /// [`LOCAL_TYPE`] with no properties and no content (core's person takes its name from its
 /// fields and allows no content; the placeholder has none); any other row, unchanged.
-/// A placeholder row whose token is not 12 lower-case hex digits, or whose content does not
-/// name the same token, is refused, never applied.
+/// A placeholder row whose token is not 12 lower-case hex digits, or is missing or not a string
+/// in its properties, or whose content does not name the same token, is refused, never applied;
+/// so is a row already typed [`LOCAL_TYPE`], which the workspace never holds.
 pub fn localize(row: &SupabaseNode) -> Result<SupabaseNode, Malformed> {
+    // The workspace never holds the device's type: a row typed so is not the placeholder.
+    if row.node_type == LOCAL_TYPE {
+        return Err(Malformed("the workspace has no such type".into()));
+    }
     if row.node_type != CLOUD_TYPE {
         return Ok(row.clone());
     }
@@ -84,8 +89,10 @@ pub fn localize(row: &SupabaseNode) -> Result<SupabaseNode, Malformed> {
         .get(CLOUD_TYPE)
         .and_then(|b| b.get("token"))
         .and_then(Value::as_str);
-    if held.is_some_and(|t| t != named) {
-        return Err(Malformed("its token and its content differ".into()));
+    if held != Some(named) {
+        return Err(Malformed(
+            "its token is missing, not a string, or not the one in its content".into(),
+        ));
     }
     let mut local = row.clone();
     local.node_type = LOCAL_TYPE.to_string();
@@ -129,12 +136,14 @@ mod tests {
         assert_eq!(local.id, "6f1f2a0e-2d4b-4a39-9a55-0c7d1e5b8a11");
         // Another token (another row, another id) stays another node, and the same row maps
         // to the same node every time.
-        let mut other = row("deleted_ba9876543210", None);
+        let mut other = row("deleted_ba9876543210", Some(json!("ba9876543210")));
         other.id = "0b2c6a1e-7d11-4c0a-8f3e-5d9a4e21c7b3".into();
         let other = localize(&other).unwrap();
         assert_ne!(local.id, other.id);
         assert_eq!(
-            localize(&row("deleted_0123456789ab", None)).unwrap().id,
+            localize(&row("deleted_0123456789ab", Some(json!("0123456789ab"))))
+                .unwrap()
+                .id,
             local.id
         );
     }
@@ -161,6 +170,12 @@ mod tests {
             assert!(localize(&row(content, None)).is_err(), "{content:?}");
         }
         assert!(localize(&row("deleted_0123456789ab", Some(json!("ba9876543210")))).is_err());
-        assert!(localize(&row("deleted_0123456789ab", Some(json!(7)))).is_ok());
+        // A token that is missing, or not a string, is refused too.
+        assert!(localize(&row("deleted_0123456789ab", None)).is_err());
+        assert!(localize(&row("deleted_0123456789ab", Some(json!(7)))).is_err());
+        // So is a row typed with the device's own type.
+        let mut local = row("", None);
+        local.node_type = LOCAL_TYPE.into();
+        assert!(localize(&local).is_err());
     }
 }
