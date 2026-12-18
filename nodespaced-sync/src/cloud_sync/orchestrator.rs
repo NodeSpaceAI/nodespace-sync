@@ -7040,6 +7040,54 @@ mod tests {
         );
     }
 
+    /// A lagged channel may have dropped the event of a person's creation: the links that wait
+    /// for authors are tried again, and the person is found.
+    #[tokio::test]
+    async fn a_lagged_channel_retries_the_author_links_that_wait() {
+        use crate::cloud_sync::apply::{EdgeCache, PendingEdges};
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Arc::new(
+            nodespace_core::SqliteStore::new(dir.path().join("db"))
+                .await
+                .unwrap(),
+        );
+        let ns = Arc::new(nodespace_sync::echo::replicated_apply_service(
+            &nodespace_core::NodeService::new(&mut store).await.unwrap(),
+        ));
+        let pe = Arc::new(Mutex::new(PendingEdges::default()));
+        let oc: crate::cloud_sync::apply::OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
+        let (page, a, b) = (
+            "00000000-0000-4000-8000-0000000000b1",
+            "00000000-0000-4000-8000-0000000000b2",
+            "00000000-0000-4000-8000-0000000000b3",
+        );
+        for (id, ty) in [(page, "text"), (a, "person"), (b, "person")] {
+            ns.create_node(nodespace_core::Node::new_with_id(
+                id.into(),
+                ty.into(),
+                String::new(),
+                serde_json::json!({}),
+            ))
+            .await
+            .unwrap();
+        }
+        let comment = ns.create_comment(page, "Made here", None).await.unwrap();
+        crate::cloud_sync::apply::wait_for_author_for_test(&ns, &comment, a, b).await;
+        let lagged = Err(tokio::sync::broadcast::error::RecvError::Lagged(3));
+        assert_eq!(
+            handle_node_event(&lagged, &ns, &pe, &oc).await,
+            NodeEventOutcome::Retried
+        );
+        let modified: Vec<String> = ns
+            .get_related_nodes(&comment, "modified_by", "out")
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|n| n.id)
+            .collect();
+        assert_eq!(modified, vec![b.to_string()]);
+    }
+
     /// A person being created is what comments held for an author wait for; no other node is.
     #[test]
     fn only_a_created_person_is_a_person_arriving() {

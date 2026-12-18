@@ -3401,7 +3401,7 @@ pub async fn apply_change(
             match origin {
                 Some(OriginRecorded::AuthorMissing) => {
                     if let Some(authors) = origin_authors {
-                        remember_pending_origin(&core, authors);
+                        remember_pending_origin(ns, &core, authors).await;
                     }
                 }
                 Some(OriginRecorded::Recorded) => forget_pending_origin(&core.id),
@@ -5058,6 +5058,10 @@ struct PendingOrigin {
     authors: nodespace_core::services::ReplicatedAuthors,
     created_at: chrono::DateTime<chrono::Utc>,
     modified_at: chrono::DateTime<chrono::Utc>,
+    /// The comment's local version when the wait began: a different one at retry means it was
+    /// edited here (or a newer row was written) since, and what waits is stale: writing it would
+    /// put the old time and modifier over that edit.
+    local_version: i64,
 }
 
 /// How many comments' author links wait at once. Past it the oldest is dropped. The list is
@@ -5088,10 +5092,15 @@ fn with_pending_origins<R>(
 }
 
 /// Wait for the author person of the comment `node`, replacing what it waited for before.
-fn remember_pending_origin(
+async fn remember_pending_origin(
+    ns: &Arc<NodeService>,
     node: &nodespace_core::Node,
     authors: nodespace_core::services::ReplicatedAuthors,
 ) {
+    let Ok(Some(held)) = ns.get_node(&node.id).await else {
+        return;
+    };
+    let local_version = held.version;
     with_pending_origins(|list| {
         list.retain(|p| p.id != node.id);
         list.push_back(PendingOrigin {
@@ -5099,6 +5108,7 @@ fn remember_pending_origin(
             authors,
             created_at: node.created_at,
             modified_at: node.modified_at,
+            local_version,
         });
         while list.len() > MAX_PENDING_ORIGINS {
             list.pop_front();
@@ -5117,12 +5127,14 @@ pub(crate) async fn wait_for_author_for_test(
 ) {
     let node = ns.get_node(id).await.unwrap().unwrap();
     remember_pending_origin(
+        ns,
         &node,
         nodespace_core::services::ReplicatedAuthors {
             created_by: created_by.into(),
             modified_by: modified_by.into(),
         },
-    );
+    )
+    .await;
 }
 
 /// The comment `id` no longer waits (its authors were recorded).
@@ -5135,22 +5147,38 @@ fn forget_pending_origin(id: &str) {
 /// recorded. An entry whose comment is gone, or whose links core refuses, is dropped; one whose
 /// other author is still missing waits on.
 pub async fn retry_pending_origins(ns: &Arc<NodeService>, person: Option<&str>) -> usize {
-    let due: Vec<(String, nodespace_core::services::ReplicatedAuthors, _, _)> =
-        with_pending_origins(|list| {
-            list.iter()
-                .filter(|p| {
-                    person.is_none_or(|who| {
-                        p.authors.created_by == who || p.authors.modified_by == who
-                    })
-                })
-                .map(|p| (p.id.clone(), p.authors.clone(), p.created_at, p.modified_at))
-                .collect()
-        });
+    let due: Vec<(
+        String,
+        nodespace_core::services::ReplicatedAuthors,
+        _,
+        _,
+        i64,
+    )> = with_pending_origins(|list| {
+        list.iter()
+            .filter(|p| {
+                person.is_none_or(|who| p.authors.created_by == who || p.authors.modified_by == who)
+            })
+            .map(|p| {
+                (
+                    p.id.clone(),
+                    p.authors.clone(),
+                    p.created_at,
+                    p.modified_at,
+                    p.local_version,
+                )
+            })
+            .collect()
+    });
     let mut recorded = 0;
-    for (id, authors, created_at, modified_at) in due {
-        if !matches!(ns.get_node(&id).await, Ok(Some(_))) {
-            forget_pending_origin(&id);
-            continue;
+    for (id, authors, created_at, modified_at, local_version) in due {
+        match ns.get_node(&id).await {
+            Ok(Some(held)) if held.version == local_version => {}
+            // Gone, or changed here or by a newer row since: what waits is stale.
+            Ok(_) => {
+                forget_pending_origin(&id);
+                continue;
+            }
+            Err(_) => continue,
         }
         match ns
             .record_replicated_origin(&id, authors, created_at, modified_at)
@@ -25419,5 +25447,102 @@ mod tests {
             .unwrap();
         retry_rows_held_for_person(&ns, &pe, &oc, LATE).await;
         assert_eq!(related(&ns, COMMENT, "modified_by").await, vec![LATE]);
+    }
+
+    /// A local edit made after the author link was queued keeps its own time and modifier when
+    /// the person arrives: what waited is stale and is dropped, not written over it.
+    #[tokio::test]
+    async fn an_author_arriving_after_a_local_edit_does_not_overwrite_it() {
+        let (ns, pe, _state, oc, _dir) = comment_env().await;
+        for change in [
+            thread_row(COMMENT, "comment", "Looks right", 1),
+            comment_on(PAGE, serde_json::json!({})),
+            thread_row_by(COMMENT, "comment", "Pulled", 2, Some(AUTHOR), Some(LATE)),
+        ] {
+            apply_change(&ns, &pe, &oc, change).await.unwrap();
+        }
+        assert_eq!(pending_origin_ids(), vec![COMMENT.to_string()]);
+        let held = ns.get_node(COMMENT).await.unwrap().unwrap();
+        ns.update_node(
+            COMMENT,
+            held.version,
+            NodeUpdate {
+                content: Some("Edited here".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let edited = ns.get_node(COMMENT).await.unwrap().unwrap();
+        apply_change(&ns, &pe, &oc, late_person_row())
+            .await
+            .unwrap();
+        retry_rows_held_for_person(&ns, &pe, &oc, LATE).await;
+        let after = ns.get_node(COMMENT).await.unwrap().unwrap();
+        assert_eq!(after.modified_at, edited.modified_at, "its own time stays");
+        assert_eq!(after.version, edited.version);
+        assert_eq!(related(&ns, COMMENT, "modified_by").await, vec![AUTHOR]);
+        assert!(pending_origin_ids().is_empty(), "the stale wait is dropped");
+    }
+
+    /// A newer pulled row that this device keeps its own edit over does not leave the older
+    /// wait to write the old time and modifier later.
+    #[tokio::test]
+    async fn a_newer_row_kept_local_leaves_no_wait_that_overwrites_the_edit() {
+        let (ns, pe, state, oc, _dir) = comment_env().await;
+        for change in [
+            thread_row(COMMENT, "comment", "Looks right", 1),
+            comment_on(PAGE, serde_json::json!({})),
+            thread_row_by(COMMENT, "comment", "Pulled", 2, Some(AUTHOR), Some(LATE)),
+        ] {
+            apply_marked(&ns, &pe, &oc, &state, change).await;
+        }
+        let held = ns.get_node(COMMENT).await.unwrap().unwrap();
+        ns.update_node(
+            COMMENT,
+            held.version,
+            NodeUpdate {
+                content: Some("Edited here".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let edited = ns.get_node(COMMENT).await.unwrap().unwrap();
+        // A newer row that names the same absent person arrives; the local edit is kept.
+        apply_marked(
+            &ns,
+            &pe,
+            &oc,
+            &state,
+            thread_row_by(COMMENT, "comment", "Newer", 3, Some(AUTHOR), Some(LATE)),
+        )
+        .await;
+        apply_change(&ns, &pe, &oc, late_person_row())
+            .await
+            .unwrap();
+        retry_rows_held_for_person(&ns, &pe, &oc, LATE).await;
+        let after = ns.get_node(COMMENT).await.unwrap().unwrap();
+        assert_eq!(after.content, edited.content);
+        assert_eq!(after.modified_at, edited.modified_at, "its own time stays");
+    }
+
+    /// Past the cap the pending author links drop the oldest and keep the newest.
+    #[tokio::test]
+    async fn the_pending_author_links_are_capped_and_drop_the_oldest() {
+        let (ns, _pe, _state, _oc, _dir) = comment_env().await;
+        let mut ids = Vec::new();
+        for n in 0..MAX_PENDING_ORIGINS + 5 {
+            let id = ns
+                .create_comment(PAGE, &format!("c{n}"), None)
+                .await
+                .unwrap();
+            wait_for_author_for_test(&ns, &id, AUTHOR, LATE).await;
+            ids.push(id);
+        }
+        let waiting = pending_origin_ids();
+        assert_eq!(waiting.len(), MAX_PENDING_ORIGINS);
+        assert!(!waiting.contains(&ids[0]) && !waiting.contains(&ids[4]));
+        assert!(waiting.contains(&ids[5]) && waiting.contains(ids.last().unwrap()));
     }
 }
