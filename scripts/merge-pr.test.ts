@@ -9,6 +9,7 @@ import { dirname, join } from "node:path";
 import { isVersionConflict, reasonOf, type Run, withCommit } from "./merge-issue";
 
 const REPO = "NodeSpaceAI/nodespace-sync";
+const DB = "NodeSpace";
 const URL_OF = (n: number) => `https://github.com/${REPO}/pull/${n}`;
 const HEAD = "a".repeat(40);
 const MAIN = "b".repeat(40);
@@ -37,6 +38,8 @@ interface World {
   /** Runs before the first write to an issue: simulates someone else editing it. */
   beforeFirstWrite: ((issue: Issue) => void) | null;
   calls: string[][];
+  /** The `--database` of every nodespace call (null when the call named none). */
+  databases: (string | null)[];
   gateRuns: string[];
   logs: string[];
   lockHeld: boolean;
@@ -59,6 +62,7 @@ function world(over: Partial<World> = {}): World {
     issues: new Map([[ISSUE, { version: 4, properties: { status: "in_review", pull_request: { title: "t", url: URL_OF(7) }, commits: [{ title: "earlier", url: "https://example.test/c/1" }] } }]]),
     beforeFirstWrite: null,
     calls: [],
+    databases: [],
     gateRuns: [],
     logs: [],
     lockHeld: true,
@@ -73,7 +77,11 @@ const fail = (stderr: string) => ({ ok: false, stdout: "", stderr });
 function deps(w: World): Deps {
   let lastFetch = "";
   const answers = new Map<string, number>();
-  const exec: Run = async (command) => {
+  const exec: Run = async (raw) => {
+    // The nodespace commands arrive with the global --database pair; record it and match on the verb.
+    const named = raw[0] === "nodespace" && raw[1] === "--database";
+    if (raw[0] === "nodespace") w.databases.push(named ? raw[2] : null);
+    const command = named ? ["nodespace", ...raw.slice(3)] : raw;
     w.calls.push(command);
     const [bin, ...rest] = command;
     const line = rest.join(" ");
@@ -163,8 +171,8 @@ const writes = (w: World) => w.calls.filter((c) => c[0] === "nodespace" && (c[2]
 
 describe("parseArgs", () => {
   test("takes a PR number and --dry-run", () => {
-    expect(parseArgs(["12"])).toEqual({ pr: 12, dryRun: false });
-    expect(parseArgs(["12", "--dry-run"])).toEqual({ pr: 12, dryRun: true });
+    expect(parseArgs(["12"])).toEqual({ pr: 12, dryRun: false, database: null });
+    expect(parseArgs(["12", "--dry-run"])).toEqual({ pr: 12, dryRun: true, database: null });
   });
   test("refuses anything else", () => {
     expect(() => parseArgs([])).toThrow("usage");
@@ -173,41 +181,88 @@ describe("parseArgs", () => {
   });
 });
 
+describe("the workspace database", () => {
+  test("every nodespace call (query, read, status, update, comment) names it, and the run prints it", async () => {
+    const w = world();
+    expect(await mergePr({ pr: 7, dryRun: false, database: DB }, deps(w))).toBe(0);
+    const ns = w.calls.filter((c) => c[0] === "nodespace");
+    expect(ns.length).toBeGreaterThan(3);
+    expect(w.databases).toHaveLength(ns.length);
+    expect(w.databases.every((d) => d === DB)).toBe(true);
+    expect(ns.some((c) => c[1] === "query")).toBe(true);
+    expect(ns.some((c) => c[2] === "set-status")).toBe(true);
+    expect(ns.some((c) => c[2] === "update")).toBe(true);
+    expect(out(w)).toContain("Workspace database: NodeSpace");
+  });
+
+  test("a refusal's status write and comment name it too", async () => {
+    const w = world({ gate: { ok: false, tail: "boom" } });
+    expect(await mergePr({ pr: 7, dryRun: false, database: DB }, deps(w))).toBe(1);
+    expect(w.calls.some((c) => c[1] === "comment")).toBe(true);
+    expect(w.databases.length).toBeGreaterThan(2);
+    expect(w.databases.every((d) => d === DB)).toBe(true);
+  });
+
+  test("without a database the run refuses before the gate, the merge and any call", async () => {
+    const w = world();
+    expect(await mergePr({ pr: 7, dryRun: false, database: null }, deps(w))).toBe(2);
+    expect(w.gateRuns).toHaveLength(0);
+    expect(w.calls).toHaveLength(0);
+    expect(merged(w)).toBe(false);
+    expect(out(w)).toContain("--database NodeSpace");
+    expect(out(w)).toContain("NODESPACE_DATABASE");
+  });
+
+  test("a dry run needs none and calls no workspace", async () => {
+    const w = world();
+    expect(await mergePr({ pr: 7, dryRun: true, database: null }, deps(w))).toBe(0);
+    expect(w.databases).toHaveLength(0);
+  });
+
+  test("the flag wins over NODESPACE_DATABASE, which is used without a flag; blank is none", () => {
+    expect(parseArgs(["7", "--database", "A"], { NODESPACE_DATABASE: "B" }).database).toBe("A");
+    expect(parseArgs(["7"], { NODESPACE_DATABASE: "B" }).database).toBe("B");
+    expect(parseArgs(["7"], {}).database).toBeNull();
+    expect(parseArgs(["7"], { NODESPACE_DATABASE: " " }).database).toBeNull();
+    expect(() => parseArgs(["7", "--database"])).toThrow("usage");
+  });
+});
+
 describe("refusals before the gate", () => {
   test("a closed pull request is refused, no gate, no merge", async () => {
     const w = world({ pr: { ...world().pr, state: "CLOSED" } });
-    expect(await mergePr({ pr: 7, dryRun: false }, deps(w))).toBe(1);
+    expect(await mergePr({ pr: 7, dryRun: false, database: DB }, deps(w))).toBe(1);
     expect(out(w)).toContain("closed, not open");
     expect(w.gateRuns).toEqual([]);
     expect(merged(w)).toBe(false);
   });
   test("a draft is refused", async () => {
     const w = world({ pr: { ...world().pr, isDraft: true } });
-    expect(await mergePr({ pr: 7, dryRun: false }, deps(w))).toBe(1);
+    expect(await mergePr({ pr: 7, dryRun: false, database: DB }, deps(w))).toBe(1);
     expect(out(w)).toContain("draft");
     expect(w.gateRuns).toEqual([]);
   });
   test("a branch that is not pushed is refused", async () => {
     const w = world({ remote: { "refs/heads/merge-command": [], "refs/heads/main": [MAIN] } });
-    expect(await mergePr({ pr: 7, dryRun: false }, deps(w))).toBe(1);
+    expect(await mergePr({ pr: 7, dryRun: false, database: DB }, deps(w))).toBe(1);
     expect(out(w)).toContain("not pushed");
     expect(w.gateRuns).toEqual([]);
   });
   test("a pull request from a fork is refused before anything is fetched", async () => {
     const w = world({ pr: { ...world().pr, isCrossRepository: true } });
-    expect(await mergePr({ pr: 7, dryRun: false }, deps(w))).toBe(1);
+    expect(await mergePr({ pr: 7, dryRun: false, database: DB }, deps(w))).toBe(1);
     expect(out(w)).toContain("fork");
     expect(w.calls.some((c) => c[0] === "git")).toBe(false);
     expect(w.gateRuns).toEqual([]);
   });
   test("a pull request that does not target main is refused", async () => {
     const w = world({ pr: { ...world().pr, baseRefName: "release" } });
-    expect(await mergePr({ pr: 7, dryRun: false }, deps(w))).toBe(1);
+    expect(await mergePr({ pr: 7, dryRun: false, database: DB }, deps(w))).toBe(1);
     expect(out(w)).toContain("not main");
   });
   test("a refusal before the gate leaves the issue as it was", async () => {
     const w = world({ pr: { ...world().pr, isDraft: true } });
-    await mergePr({ pr: 7, dryRun: false }, deps(w));
+    await mergePr({ pr: 7, dryRun: false, database: DB }, deps(w));
     expect(writes(w)).toEqual([]);
     expect(status(w)).toBe("in_review");
   });
@@ -216,7 +271,7 @@ describe("refusals before the gate", () => {
 describe("the gate", () => {
   test("a failing gate merges nothing, prints its tail, and sends the issue back with the reason as a comment", async () => {
     const w = world({ gate: { ok: false, tail: "test result: FAILED. 1 failed" } });
-    expect(await mergePr({ pr: 7, dryRun: false }, deps(w))).toBe(1);
+    expect(await mergePr({ pr: 7, dryRun: false, database: DB }, deps(w))).toBe(1);
     expect(merged(w)).toBe(false);
     expect(out(w)).toContain("test result: FAILED. 1 failed");
     expect(status(w)).toBe("changes_requested");
@@ -226,7 +281,7 @@ describe("the gate", () => {
   });
   test("a conflict with main refuses it, names the files, and does not run the gate", async () => {
     const w = world({ conflictPaths: ["src/lib.rs"] });
-    expect(await mergePr({ pr: 7, dryRun: false }, deps(w))).toBe(1);
+    expect(await mergePr({ pr: 7, dryRun: false, database: DB }, deps(w))).toBe(1);
     expect(out(w)).toContain("src/lib.rs");
     expect(w.gateRuns).toEqual([]);
     expect(merged(w)).toBe(false);
@@ -234,18 +289,18 @@ describe("the gate", () => {
   });
   test("a pull request that adds nothing beyond main is refused", async () => {
     const w = world({ noChanges: true });
-    expect(await mergePr({ pr: 7, dryRun: false }, deps(w))).toBe(1);
+    expect(await mergePr({ pr: 7, dryRun: false, database: DB }, deps(w))).toBe(1);
     expect(out(w)).toContain("no changes beyond main");
     expect(w.gateRuns).toEqual([]);
   });
   test("the gate runs in the persistent gate checkout under the repository root, never the root itself", async () => {
     const w = world();
-    await mergePr({ pr: 7, dryRun: false }, deps(w));
+    await mergePr({ pr: 7, dryRun: false, database: DB }, deps(w));
     expect(w.gateRuns).toEqual(["/repo/.worktrees/_gate"]);
   });
   test("a busy gate checkout refuses without touching the issue's status", async () => {
     const w = world({ lockHeld: false });
-    expect(await mergePr({ pr: 7, dryRun: false }, deps(w))).toBe(1);
+    expect(await mergePr({ pr: 7, dryRun: false, database: DB }, deps(w))).toBe(1);
     expect(out(w)).toContain("stayed busy");
     expect(w.gateRuns).toEqual([]);
     expect(status(w)).toBe("ready_to_merge");
@@ -254,13 +309,13 @@ describe("the gate", () => {
   test("an issue in a status the merge does not manage is not moved or commented when the gate fails", async () => {
     const w = world({ gate: { ok: false, tail: "boom" } });
     w.issues.get(ISSUE)!.properties.status = "open";
-    expect(await mergePr({ pr: 7, dryRun: false }, deps(w))).toBe(1);
+    expect(await mergePr({ pr: 7, dryRun: false, database: DB }, deps(w))).toBe(1);
     expect(status(w)).toBe("open");
     expect(comments(w)).toEqual([]);
   });
   test("the gate checkout lock is released when the gate fails", async () => {
     const w = world({ gate: { ok: false, tail: "x" } });
-    await mergePr({ pr: 7, dryRun: false }, deps(w));
+    await mergePr({ pr: 7, dryRun: false, database: DB }, deps(w));
     expect(w.calls.some((c) => c[0] === "lock-release")).toBe(true);
   });
 });
@@ -268,7 +323,7 @@ describe("the gate", () => {
 describe("landing", () => {
   test("a passing gate merges with a squash pinned to the tested head", async () => {
     const w = world();
-    expect(await mergePr({ pr: 7, dryRun: false }, deps(w))).toBe(0);
+    expect(await mergePr({ pr: 7, dryRun: false, database: DB }, deps(w))).toBe(0);
     const merge = w.calls.find((c) => c[0] === "gh" && c[2] === "merge")!;
     expect(merge).toContain("--squash");
     expect(merge).toContain("--delete-branch");
@@ -276,33 +331,33 @@ describe("landing", () => {
   });
   test("the branch moving while the gate ran refuses the merge", async () => {
     const w = world({ remote: { "refs/heads/merge-command": [HEAD, "d".repeat(40)], "refs/heads/main": [MAIN] } });
-    expect(await mergePr({ pr: 7, dryRun: false }, deps(w))).toBe(1);
+    expect(await mergePr({ pr: 7, dryRun: false, database: DB }, deps(w))).toBe(1);
     expect(out(w)).toContain("pushed to while the gate ran");
     expect(merged(w)).toBe(false);
   });
   test("a branch that moved between the first read and the fetch is not gated", async () => {
     const w = world({ fetchedHead: "e".repeat(40) });
-    expect(await mergePr({ pr: 7, dryRun: false }, deps(w))).toBe(1);
+    expect(await mergePr({ pr: 7, dryRun: false, database: DB }, deps(w))).toBe(1);
     expect(out(w)).toContain("moved while it was being fetched");
     expect(w.gateRuns).toEqual([]);
   });
   test("main moving while the gate ran refuses the merge", async () => {
     const w = world({ remote: { "refs/heads/merge-command": [HEAD], "refs/heads/main": ["f".repeat(40)] } });
-    expect(await mergePr({ pr: 7, dryRun: false }, deps(w))).toBe(1);
+    expect(await mergePr({ pr: 7, dryRun: false, database: DB }, deps(w))).toBe(1);
     expect(out(w)).toContain("main moved");
     expect(merged(w)).toBe(false);
     expect(status(w)).toBe("ready_to_merge");
   });
   test("GitHub refusing the merge sends the issue back with its reason", async () => {
     const w = world({ mergeOk: false, afterFailure: { state: "OPEN", isDraft: false, mergeable: "CONFLICTING" } });
-    expect(await mergePr({ pr: 7, dryRun: false }, deps(w))).toBe(1);
+    expect(await mergePr({ pr: 7, dryRun: false, database: DB }, deps(w))).toBe(1);
     expect(status(w)).toBe("changes_requested");
     expect(comments(w)[0].join(" ")).toContain("Head branch was modified");
     expect(comments(w)[0].join(" ")).toContain("conflicts with main");
   });
   test("a merge that fails with the pull request still open and mergeable is a retry: the issue keeps its place and gets no comment", async () => {
     const w = world({ mergeOk: false });
-    expect(await mergePr({ pr: 7, dryRun: false }, deps(w))).toBe(1);
+    expect(await mergePr({ pr: 7, dryRun: false, database: DB }, deps(w))).toBe(1);
     expect(out(w)).toContain("Run the merge again");
     expect(out(w)).not.toContain("GitHub refused");
     expect(status(w)).toBe("ready_to_merge");
@@ -310,25 +365,25 @@ describe("landing", () => {
   });
   test("a merge that fails and whose follow-up view also fails is a retry too", async () => {
     const w = world({ mergeOk: false, afterFailure: null });
-    expect(await mergePr({ pr: 7, dryRun: false }, deps(w))).toBe(1);
+    expect(await mergePr({ pr: 7, dryRun: false, database: DB }, deps(w))).toBe(1);
     expect(status(w)).toBe("ready_to_merge");
     expect(comments(w)).toEqual([]);
   });
   test("a merge that fails because the pull request was made a draft meanwhile is the pull request's fault", async () => {
     const w = world({ mergeOk: false, afterFailure: { state: "OPEN", isDraft: true, mergeable: "MERGEABLE" } });
-    expect(await mergePr({ pr: 7, dryRun: false }, deps(w))).toBe(1);
+    expect(await mergePr({ pr: 7, dryRun: false, database: DB }, deps(w))).toBe(1);
     expect(status(w)).toBe("changes_requested");
     expect(comments(w)[0].join(" ")).toContain("it is a draft");
   });
   test("a merge that fails because the pull request was closed meanwhile is the pull request's fault", async () => {
     const w = world({ mergeOk: false, afterFailure: { state: "CLOSED", isDraft: false, mergeable: "UNKNOWN" } });
-    expect(await mergePr({ pr: 7, dryRun: false }, deps(w))).toBe(1);
+    expect(await mergePr({ pr: 7, dryRun: false, database: DB }, deps(w))).toBe(1);
     expect(status(w)).toBe("changes_requested");
     expect(comments(w)[0].join(" ")).toContain("it was closed");
   });
   test("a merge whose response was lost but which went through counts as landed", async () => {
     const w = world({ mergeOk: false, mergedAfterFailure: true });
-    expect(await mergePr({ pr: 7, dryRun: false }, deps(w))).toBe(0);
+    expect(await mergePr({ pr: 7, dryRun: false, database: DB }, deps(w))).toBe(0);
     expect(status(w)).toBe("done");
   });
 });
@@ -336,7 +391,7 @@ describe("landing", () => {
 describe("the issue", () => {
   test("is found by its pull request url, becomes ready to merge, then done with the commit appended to the existing list", async () => {
     const w = world();
-    expect(await mergePr({ pr: 7, dryRun: false }, deps(w))).toBe(0);
+    expect(await mergePr({ pr: 7, dryRun: false, database: DB }, deps(w))).toBe(0);
     const issue = w.issues.get(ISSUE)!;
     expect(issue.properties.status).toBe("done");
     expect(issue.properties.commits).toEqual([
@@ -349,7 +404,7 @@ describe("the issue", () => {
   });
   test("an issue is never looked up by an id in the pull request: the query filters on the url", async () => {
     const w = world();
-    await mergePr({ pr: 7, dryRun: false }, deps(w));
+    await mergePr({ pr: 7, dryRun: false, database: DB }, deps(w));
     const queries = w.calls.filter((c) => c[1] === "query");
     expect(queries.length).toBeGreaterThan(0);
     for (const q of queries) expect(q[q.indexOf("--filters") + 1]).toContain(URL_OF(7));
@@ -358,7 +413,7 @@ describe("the issue", () => {
   test("an issue of another pull request is left alone", async () => {
     const w = world();
     w.issues.set("22222222-2222-2222-2222-222222222222", { version: 1, properties: { status: "in_review", pull_request: { title: "o", url: URL_OF(8) } } });
-    await mergePr({ pr: 7, dryRun: false }, deps(w));
+    await mergePr({ pr: 7, dryRun: false, database: DB }, deps(w));
     expect(w.issues.get("22222222-2222-2222-2222-222222222222")!.properties.status).toBe("in_review");
   });
   test("an issue already done is not set again, and a commit already recorded is not appended twice", async () => {
@@ -368,20 +423,20 @@ describe("the issue", () => {
       pull_request: { title: "t", url: URL_OF(7) },
       commits: [{ title: "x", url: `https://github.com/${REPO}/commit/${MERGE_OID}` }],
     };
-    await mergePr({ pr: 7, dryRun: false }, deps(w));
+    await mergePr({ pr: 7, dryRun: false, database: DB }, deps(w));
     expect(writes(w)).toEqual([]);
   });
   test("with no issue holding the pull request the merge still lands and says so", async () => {
     const w = world();
     w.issues.clear();
-    expect(await mergePr({ pr: 7, dryRun: false }, deps(w))).toBe(0);
+    expect(await mergePr({ pr: 7, dryRun: false, database: DB }, deps(w))).toBe(0);
     expect(merged(w)).toBe(true);
     expect(out(w)).toContain("No issue in the workspace holds");
     expect(out(w)).toContain(MERGE_OID);
   });
   test("with no workspace daemon the merge lands and prints what was not written", async () => {
     const w = world({ daemon: false });
-    expect(await mergePr({ pr: 7, dryRun: false }, deps(w))).toBe(0);
+    expect(await mergePr({ pr: 7, dryRun: false, database: DB }, deps(w))).toBe(0);
     expect(merged(w)).toBe(true);
     expect(out(w)).toContain("Workspace: not written");
     expect(out(w)).toContain("connection refused");
@@ -393,7 +448,7 @@ describe("the issue", () => {
     w.beforeFirstWrite = (issue) => {
       issue.version += 1;
     };
-    expect(await mergePr({ pr: 7, dryRun: false }, deps(w))).toBe(0);
+    expect(await mergePr({ pr: 7, dryRun: false, database: DB }, deps(w))).toBe(0);
     expect(status(w)).toBe("done");
     const first = w.calls.filter((c) => c[2] === "set-status")[0];
     const second = w.calls.filter((c) => c[2] === "set-status")[1];
@@ -402,7 +457,7 @@ describe("the issue", () => {
   });
   test("a commit that cannot be recorded is reported by name, and the pull request still lands", async () => {
     const w = world({ updateError: "FailedPrecondition: Play rule commits-required refused the write" });
-    expect(await mergePr({ pr: 7, dryRun: false }, deps(w))).toBe(0);
+    expect(await mergePr({ pr: 7, dryRun: false, database: DB }, deps(w))).toBe(0);
     expect(out(w)).toContain(`not written for ${ISSUE}: the commit was not recorded: FailedPrecondition: Play rule`);
   });
   test("a conflict is not retried when the issue moved to another pull request meanwhile", async () => {
@@ -411,7 +466,7 @@ describe("the issue", () => {
       issue.version += 1;
       issue.properties = { ...issue.properties, pull_request: { title: "o", url: URL_OF(9) } };
     };
-    await mergePr({ pr: 7, dryRun: false }, deps(w));
+    await mergePr({ pr: 7, dryRun: false, database: DB }, deps(w));
     expect(out(w)).toContain("pull request changed to");
     expect(status(w)).toBe("in_review");
   });
@@ -422,7 +477,7 @@ describe("the issue", () => {
       issue.version += 1;
       issue.properties = { ...issue.properties, commits: [...(issue.properties.commits as unknown[]), { title: "added meanwhile", url: "https://example.test/c/2" }] };
     };
-    await mergePr({ pr: 7, dryRun: false }, deps(w));
+    await mergePr({ pr: 7, dryRun: false, database: DB }, deps(w));
     const urls = (w.issues.get(ISSUE)!.properties.commits as { url: string }[]).map((c) => c.url);
     expect(urls).toEqual(["https://example.test/c/1", "https://example.test/c/2", `https://github.com/${REPO}/commit/${MERGE_OID}`]);
   });
@@ -432,7 +487,7 @@ describe("the issue", () => {
       issue.version += 1;
       issue.properties = { ...issue.properties, status: "cancelled" };
     };
-    await mergePr({ pr: 7, dryRun: false }, deps(w));
+    await mergePr({ pr: 7, dryRun: false, database: DB }, deps(w));
     expect(status(w)).toBe("cancelled");
     expect(out(w)).toContain("status changed to cancelled");
   });
@@ -441,7 +496,7 @@ describe("the issue", () => {
 describe("--dry-run", () => {
   test("gates and changes nothing: no merge, no status, no comment, no commit", async () => {
     const w = world();
-    expect(await mergePr({ pr: 7, dryRun: true }, deps(w))).toBe(0);
+    expect(await mergePr({ pr: 7, dryRun: true, database: DB }, deps(w))).toBe(0);
     expect(w.gateRuns.length).toBe(1);
     expect(merged(w)).toBe(false);
     expect(writes(w)).toEqual([]);
@@ -449,7 +504,7 @@ describe("--dry-run", () => {
   });
   test("a failing gate in a dry run writes nothing to the workspace either", async () => {
     const w = world({ gate: { ok: false, tail: "boom" } });
-    expect(await mergePr({ pr: 7, dryRun: true }, deps(w))).toBe(1);
+    expect(await mergePr({ pr: 7, dryRun: true, database: DB }, deps(w))).toBe(1);
     expect(writes(w)).toEqual([]);
     expect(out(w)).toContain("boom");
   });
@@ -519,7 +574,7 @@ describe("the gate checkout", () => {
   });
   test("buildTestedTree clears the checkout with those arguments", async () => {
     const w = world();
-    await mergePr({ pr: 7, dryRun: false }, deps(w));
+    await mergePr({ pr: 7, dryRun: false, database: DB }, deps(w));
     const clean = w.calls.find((c) => c.includes("clean"))!;
     expect(clean.slice(clean.indexOf("clean"))).toEqual(CLEAN_ARGS);
   });

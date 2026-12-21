@@ -6,6 +6,14 @@
 //
 //   bun run merge <PR#>             gate, then land
 //   bun run merge <PR#> --dry-run   gate only: nothing is merged and nothing is written to the workspace
+//   bun run merge <PR#> --database NodeSpace   the workspace database (or set NODESPACE_DATABASE)
+//
+// The workspace is a named database, not the CLI's default one. The command takes the name from
+// `--database <name>` or NODESPACE_DATABASE (the flag wins), passes `--database <name>` on every
+// nodespace call, and prints which database it used. With neither given it refuses before the
+// gate and before the merge (exit 2): a pull request that landed with its bookkeeping silently
+// done against the wrong database is worse than a refusal that costs one rerun. Only `--dry-run`,
+// which never touches the workspace, runs without one.
 //
 // What it does:
 //
@@ -57,6 +65,7 @@ import {
   reportLanded,
   reportQueued,
   reportRefused,
+  withDatabase,
   type Run,
   run,
 } from "./merge-issue";
@@ -125,16 +134,38 @@ const NO_HOOKS = ["-c", "core.hooksPath=/dev/null"];
 export interface MergeArgs {
   pr: number;
   dryRun: boolean;
+  /** The workspace database: `--database`, else NODESPACE_DATABASE; null when neither is given. */
+  database: string | null;
 }
 
-export function parseArgs(argv: string[]): MergeArgs {
-  const usage = "usage: bun run merge <PR#> [--dry-run]";
-  const flags = argv.filter((a) => a.startsWith("--"));
-  const positional = argv.filter((a) => !a.startsWith("--"));
-  if (flags.some((f) => f !== "--dry-run")) throw new Error(usage);
+/** The refusal when no workspace database was given. */
+export const NO_DATABASE_MESSAGE =
+  "no workspace database given: the issues live in the database named NodeSpace, not the default one. Pass `--database NodeSpace` or set NODESPACE_DATABASE=NodeSpace, then run again (nothing was merged)";
+
+/** The flag, else the environment value; blank counts as not given. */
+export function resolveDatabase(flag: string | null, env: string | undefined): string | null {
+  const name = (flag ?? env ?? "").trim();
+  return name === "" ? null : name;
+}
+
+export function parseArgs(argv: string[], env: Record<string, string | undefined> = {}): MergeArgs {
+  const usage = "usage: bun run merge <PR#> [--dry-run] [--database <name>]";
+  let dryRun = false;
+  let database: string | null = null;
+  const positional: string[] = [];
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === "--dry-run") dryRun = true;
+    else if (a === "--database") {
+      const v = argv[++i];
+      if (v === undefined || v.startsWith("--")) throw new Error(usage);
+      database = v;
+    } else if (a.startsWith("--")) throw new Error(usage);
+    else positional.push(a);
+  }
   const pr = Number(positional[0]);
   if (positional.length !== 1 || !Number.isInteger(pr) || pr <= 0) throw new Error(usage);
-  return { pr, dryRun: flags.includes("--dry-run") };
+  return { pr, dryRun, database: resolveDatabase(database, env.NODESPACE_DATABASE) };
 }
 
 /** Terminal colour and cursor codes render as noise in a comment. */
@@ -278,6 +309,13 @@ async function readMergeCommit(deps: Deps, pr: number): Promise<Link | string> {
 export async function mergePr(args: MergeArgs, deps: Deps): Promise<number> {
   const { pr: number, dryRun } = args;
   const { log, exec } = deps;
+  if (args.database === null && !dryRun) {
+    log(`\n✗ #${number} was not merged: ${NO_DATABASE_MESSAGE}\n`);
+    return 2;
+  }
+  // Every workspace call goes through `workspace`, so none can fall back to the default database.
+  const workspace: Run = args.database === null ? exec : withDatabase(exec, args.database);
+  log(args.database === null ? "Workspace database: none (dry run, the workspace is not used)" : `Workspace database: ${args.database}`);
   const url = prUrl(deps.repo, number);
 
   const view = await exec(["gh", "pr", "view", String(number), "--repo", deps.repo, "--json", "title,url,state,isDraft,headRefName,baseRefName,isCrossRepository"]);
@@ -293,7 +331,7 @@ export async function mergePr(args: MergeArgs, deps: Deps): Promise<number> {
     if (tail !== "") log(`Gate output (last ${TAIL_LINES} lines):\n${tail}\n`);
     if (kind === "fault" && !dryRun) {
       const note = tail === "" ? reason : `${reason}\n\n${tail}`;
-      say(deps, "sent back to changes requested:", await reportRefused(exec, url, number, note).catch(unreachable));
+      say(deps, "sent back to changes requested:", await reportRefused(workspace, url, number, note).catch(unreachable));
     }
     return 1;
   };
@@ -308,7 +346,7 @@ export async function mergePr(args: MergeArgs, deps: Deps): Promise<number> {
   }
   const head = pushed.sha;
 
-  if (!dryRun) say(deps, "ready to merge:", await reportQueued(exec, url).catch(unreachable));
+  if (!dryRun) say(deps, "ready to merge:", await reportQueued(workspace, url).catch(unreachable));
 
   const lock = await deps.lock();
   if (!lock.held) return refuse({ kind: "retry", reason: lock.busy });
@@ -354,7 +392,7 @@ export async function mergePr(args: MergeArgs, deps: Deps): Promise<number> {
   if (typeof commit === "string") {
     log(`  ⚠ Could not read the merge commit (${commit}), so nothing was recorded on the issue. Record the commit of ${url} by hand and set the issue Done.`);
   } else {
-    const report = await reportLanded(exec, url, commit).catch(unreachable);
+    const report = await reportLanded(workspace, url, commit).catch(unreachable);
     if (report.recorded.length > 0) log(`  Workspace: recorded ${commit.url} on ${report.recorded.join(", ")}.`);
     say(deps, "set Done:", report);
     if (report.found.length === 0 && report.failed.length === 0) {
@@ -418,7 +456,7 @@ async function primaryRoot(): Promise<string> {
 if (import.meta.main) {
   let code = 1;
   try {
-    const args = parseArgs(process.argv.slice(2));
+    const args = parseArgs(process.argv.slice(2), process.env);
     const commonDir = await gitCommonDir(run, process.cwd());
     if (commonDir === null) throw new Error("not inside a git checkout");
     const repoRoot = await primaryRoot();
