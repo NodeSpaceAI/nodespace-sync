@@ -7,6 +7,7 @@
   "scripts": {
     "bump:core-rev": "bun run scripts/bump-core-rev.ts",
     "canary": "bun run scripts/canary.ts",
+    "merge": "bun run scripts/merge-pr.ts",
     "hooks:install": "bun run scripts/install-git-hooks.ts",
     "prepare": "bun run scripts/install-git-hooks.ts",
     "build:app": "bash scripts/build-sync-app.sh",
