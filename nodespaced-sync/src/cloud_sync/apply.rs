@@ -25754,8 +25754,8 @@ mod tests {
         assert!(state.lock().await.parked_row(COMMENT).is_none());
     }
 
-    /// The workspace deleting the placeholder removes it here, and the device's own type is
-    /// never one the workspace sends: a row typed so is set aside.
+    /// The workspace deleting the placeholder removes it here; a row already typed as the
+    /// device's own type is taken only with a UUID id, and set aside otherwise.
     #[tokio::test]
     async fn a_placeholder_tombstone_removes_it_and_a_row_typed_locally_is_refused() {
         let (ns, pe, state, oc, _dir) = comment_env().await;
@@ -25782,7 +25782,7 @@ mod tests {
         apply_change(&ns, &pe, &oc, tombstone).await.unwrap();
         assert!(ns.get_node(PLACEHOLDER).await.unwrap().is_none());
 
-        let other = "6f1f2a0e-2d4b-4a39-9a55-0c7d1e5b8a31";
+        let other = "deleted_0123456789ab";
         let typed_locally = RemoteApply::NodeUpsert {
             node: Box::new(
                 serde_json::from_value(serde_json::json!({
@@ -25812,6 +25812,61 @@ mod tests {
             ),
         };
         assert!(is_extension_local(&schema));
+    }
+
+    /// The placeholder in the workspace's current shape (already the device's type, a UUID id)
+    /// applies as it is, by the per-row and the batched path, and a comment by it lands.
+    #[tokio::test]
+    async fn a_current_shape_placeholder_applies_directly_and_a_comment_by_it_replicates() {
+        let (ns, pe, state, oc, _dir) = comment_env().await;
+        crate::sync_types::ensure_erased_person_schema(&ns)
+            .await
+            .unwrap();
+        let current = |id: &str| RemoteApply::NodeUpsert {
+            node: Box::new(
+                serde_json::from_value(serde_json::json!({
+                    "id": id, "node_type": "deleted-person", "content": "Erased person",
+                    "properties": {}, "version": 1, "sync_seq": 7,
+                }))
+                .unwrap(),
+            ),
+        };
+        let batched = "6f1f2a0e-2d4b-4a39-9a55-0c7d1e5b8a41";
+        apply_node_upserts_batched(&ns, &pe, &oc, &[current(batched)]).await;
+        let held = ns.get_node(batched).await.unwrap().expect("applied");
+        assert_eq!(held.node_type, "deleted-person");
+        assert!(held.content.is_empty());
+        // A row in that shape whose id is not a UUID is not applied by the batch either.
+        let not_uuid = "deleted_0123456789ab";
+        apply_node_upserts_batched(&ns, &pe, &oc, &[current(not_uuid)]).await;
+        assert!(ns.get_node(not_uuid).await.unwrap().is_none());
+        assert!(state.lock().await.parked_row(not_uuid).is_some());
+
+        let applied = apply_change(&ns, &pe, &oc, current(PLACEHOLDER))
+            .await
+            .unwrap();
+        assert!(!applied.parked);
+        assert!(state.lock().await.parked_row(PLACEHOLDER).is_none());
+        let held = ns.get_node(PLACEHOLDER).await.unwrap().expect("applied");
+        assert_eq!(held.node_type, "deleted-person");
+        assert_eq!(held.id, PLACEHOLDER);
+        for change in [
+            thread_row_by(
+                COMMENT,
+                "comment",
+                "Written once",
+                1,
+                Some(PLACEHOLDER),
+                Some(AUTHOR),
+            ),
+            comment_on(PAGE, serde_json::json!({})),
+        ] {
+            apply_change(&ns, &pe, &oc, change).await.unwrap();
+        }
+        assert_eq!(related(&ns, COMMENT, "created_by").await, vec![PLACEHOLDER]);
+        assert!(state.lock().await.parked_row(COMMENT).is_none());
+        let shown = ns.get_node(COMMENT).await.unwrap().expect("comment held");
+        assert_eq!(shown.content, "Written once");
     }
 
     /// A waiting author link does not outlive its comment: deleted by the workspace, or deleted
