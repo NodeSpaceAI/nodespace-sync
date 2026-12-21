@@ -41,6 +41,15 @@ export const run: Run = async (command, options = {}) => {
   return { ok: result.exitCode === 0, stdout: result.stdout.toString().trim(), stderr: result.stderr.toString().trim() };
 };
 
+/**
+ * Every `nodespace` call gets `--database <name>` (a global flag, before the
+ * subcommand), so a call never falls back to the CLI's default database; other
+ * commands pass through. The workspace is a named database, not the default.
+ */
+export function withDatabase(exec: Run, database: string): Run {
+  return (command, options) => (command[0] === "nodespace" ? exec(["nodespace", "--database", database, ...command.slice(1)], options) : exec(command, options));
+}
+
 export interface Link {
   title: string;
   url: string;

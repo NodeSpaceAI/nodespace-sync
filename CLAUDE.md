@@ -762,6 +762,8 @@ The user has approved merging once the review loop ends with no re-review needed
 - lands it with `gh pr merge --squash --delete-branch --match-head-commit <the tested head>`, after checking that neither the branch nor `main` moved while the gate ran;
 - finds the issue by the `pull_request` url recorded on it (never from the pull request text), moves it to Ready to Merge when it takes the pull request, records the merged commit on it and marks it Done when it lands, and sends it back to Changes Requested with the reason as a comment when it refuses. With no reachable workspace daemon the merge still lands and the command prints what it could not write; record that by hand with `nodespace node update <id> --version <v> --properties '{"commits": [...]}'` (the list is written whole) and `nodespace node set-status <id> done`.
 
+The workspace is the database named `NodeSpace`, not the CLI's default: pass `--database NodeSpace` (or set `NODESPACE_DATABASE`); the command uses it on every `nodespace` call, prints it, and refuses before the gate and the merge when none is given.
+
 `bun run merge <PR#> --dry-run` gates without merging and writes nothing. It leaves out core's team queue, stacking of several pull requests and eval gates: one machine, one pull request at a time. After it lands, remove your worktree and local branch and `git pull origin main`.
 
 #### Feature Branches
