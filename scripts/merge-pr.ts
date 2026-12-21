@@ -67,24 +67,50 @@ export const REPO = "NodeSpaceAI/nodespace-sync";
 export const GATE_CHECKOUT = join(".worktrees", "_gate");
 
 /**
- * The lock on the gate checkout: inside the primary checkout's `.git`, a path every
- * session of that checkout agrees on whatever its TMPDIR or account, since they all
- * rebuild the same `.worktrees/_gate`. Not core's merge lock, so the two
- * repositories' merges never block each other.
+ * The lock on the gate checkout: inside the repository's git common directory (what
+ * `git rev-parse --git-common-dir` says, the same from the primary checkout and from
+ * every worktree of it), a path every session of that checkout agrees on whatever its
+ * TMPDIR or account, since they all rebuild the same `.worktrees/_gate`. Not core's
+ * merge lock, so the two repositories' merges never block each other.
  */
-export function gateCheckoutLockPath(repoRoot: string): string {
-  return join(repoRoot, ".git", "nodespace-sync-merge.lock");
+export function gateCheckoutLockPath(commonDir: string): string {
+  return join(commonDir, "nodespace-sync-merge.lock");
+}
+
+/** The absolute git common directory of the checkout at `cwd`, or null when it cannot be read. */
+export async function gitCommonDir(exec: Run, cwd: string): Promise<string | null> {
+  const out = await exec(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], { cwd });
+  return out.ok && out.stdout !== "" ? out.stdout : null;
 }
 
 /**
- * What clears the gate checkout between runs: untracked files, ignored ones too (a
- * generated file a pull request deleted must not mask a failure), except `target/`
- * (the warm build, which is why the checkout is persistent), `.core/` (the pinned
- * core checkout the app crate needs; when someone has set it up the gate runs the app
- * crate, otherwise the gate says it skipped it, and `bun run canary` checks it against
- * the pin) and `node_modules/`.
+ * The ignored paths the gate checkout keeps between runs, anchored at its root: the
+ * warm builds (`target/`, `target-previous-release/`), `node_modules/`, and the
+ * app's ignored build inputs, which the app crate and the gate read when `.core/` is
+ * set up and which nothing regenerates before the gate: `.core/` (the pinned core
+ * checkout, with its built frontend), `app/binaries/` and `app/resources/` (staged
+ * sidecars and resources), `app/gen/` and `app/plugin/permissions/` (Tauri's generated
+ * files). `app/tauri.conf.json` and `app/Info.sync.plist` are tracked, so a clean never
+ * touches them. A test fails when the app part of `.gitignore` names a path this list
+ * does not keep. Kept rather than regenerated: regenerating would need `.core/` at the
+ * right pin, and a wrong guess would fail the gate for a reason that is not the pull request's.
  */
-export const CLEAN_ARGS = ["clean", "-fdxq", "-e", "target", "-e", ".core", "-e", "node_modules"];
+export const KEEP_IGNORED = [
+  "/target",
+  "/target-previous-release",
+  "/node_modules",
+  "/.core",
+  "/app/binaries",
+  "/app/resources",
+  "/app/gen",
+  "/app/plugin/permissions",
+];
+
+/**
+ * What clears the gate checkout between runs: untracked files, ignored ones too (a
+ * generated file a pull request deleted must not mask a failure), except KEEP_IGNORED.
+ */
+export const CLEAN_ARGS = ["clean", "-fdxq", ...KEEP_IGNORED.flatMap((path) => ["-e", path])];
 
 /** Lines of gate output kept for a refusal. */
 export const TAIL_LINES = 40;
@@ -367,9 +393,9 @@ async function realGate(cwd: string): Promise<GateResult> {
   return { ok: proc.exitCode === 0, tail: tailOf(lines.join("\n")) };
 }
 
-async function realLock(repoRoot: string): Promise<{ held: boolean; busy: string; release: () => void }> {
+async function realLock(commonDir: string): Promise<{ held: boolean; busy: string; release: () => void }> {
   const lock: GateLock = await acquireGateLock({
-    lockPath: gateCheckoutLockPath(repoRoot),
+    lockPath: gateCheckoutLockPath(commonDir),
     what: "gate checkout of `bun run merge`",
     kind: "nodespace-sync merge",
     maxWaitMs: GATE_CHECKOUT_WAIT_MS,
@@ -393,13 +419,15 @@ if (import.meta.main) {
   let code = 1;
   try {
     const args = parseArgs(process.argv.slice(2));
+    const commonDir = await gitCommonDir(run, process.cwd());
+    if (commonDir === null) throw new Error("not inside a git checkout");
     const repoRoot = await primaryRoot();
     code = await mergePr(args, {
       repo: REPO,
       repoRoot,
       exec: run,
       gate: realGate,
-      lock: () => realLock(repoRoot),
+      lock: () => realLock(commonDir),
       exists: existsSync,
       sleep: Bun.sleep,
       log: (line) => console.log(line),
