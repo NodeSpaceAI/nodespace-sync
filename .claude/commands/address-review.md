@@ -213,7 +213,7 @@ EOF
    **Rationale**: [Explanation]
 
    If re-review needed: Run `/pragmatic-code-review` again.
-   If no re-review needed: report the PR as ready for the user to decide on merging. Do not merge it.
+   If no re-review needed: the review loop is over. Merging follows the Merging section of CLAUDE.md: the agent that owns the PR runs `bun run merge <PR#>` itself (never `gh pr merge`), unless a finding needs the user's decision or the user said to hold, in which case report the PR and stop.
    ```
 
 ## Output Format
@@ -235,7 +235,7 @@ EOF
 - **DO NOT** blindly implement all recommendations — use engineering judgment
 - **DO NOT** skip critical (🔴) recommendations without strong justification
 - **DO NOT** extend scope beyond addressing review feedback
-- **DO NOT** merge the PR — only the user decides that, and only by confirming it explicitly
+- **DO NOT** merge the PR by any route but the one the Merging section of CLAUDE.md gives: `bun run merge <PR#>`, run by the agent that owns the PR once the review loop ends with no re-review needed. Never `gh pr merge`; stop and report when a finding needs the user's decision or the user said to hold
 - **DO** explain reasoning when skipping recommendations
 - **DO** follow project standards from CLAUDE.md
 - **DO** run quality checks before pushing

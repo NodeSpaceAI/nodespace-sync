@@ -453,35 +453,17 @@ row keeps its own. So the sync state keeps one number in each space and never mi
 
 **GitHub issues are public intake only; the team's work is tracked in NodeSpace.** Find work with `nodespace node query --title-contains "<title>"` (or `nodespace search "<title>"` when an embedding model is installed), then `nodespace node get <id>`. Claim the work item and record its status and progress on that item in NodeSpace. Never create, edit, assign, or set the status of a GitHub issue for the team's work.
 
-### Mandatory First Steps for Every Task
+### The Work Process
 
-**BEFORE ANY IMPLEMENTATION WORK, COMPLETE THIS EXACT SEQUENCE:**
+The work process is in the NodeSpace workspace, not here. Follow the skill "Working an Issue in a NodeSpace Repository" from its first step for every issue, with the Sync commands and rules of the skill "NodeSpace Sync standards". Find both by title (`nodespace query --type skill --title-contains "<title>"`) and read them with `nodespace node children <id>`. Where this file and those skills differ on process, the skills hold. This file keeps Sync's own rules and the detail the skills point to.
 
-**Exception: If continuing from a WIP commit, skip to "Continuing from WIP" section below**
+What differs here from the usual loop, because this repository is public:
 
-1. **Check git status**: `git status` - commit any pending changes first
-2. **Work in a worktree**: `git fetch origin main` then `git worktree add <path> origin/main -b <branch>`; never edit the main checkout
-3. **Run test baseline**: `cargo test` - record pass/fail counts
-4. **Claim the work item** in NodeSpace and note the baseline test status on it
-5. **Read the work item's requirements**: understand all acceptance criteria
-6. **Read the relevant design documents** from the NodeSpace workspace
-7. **Plan implementation**: self-contained approach
-
-### Continuing from WIP Commit
-
-1. **Check git status**: `git status` - verify you're on the correct branch
-2. **Pull latest changes**: `git fetch origin && git pull origin <branch-name>`
-3. **Review WIP commit message**: Read the handoff commit to understand current state
-4. **Resume implementation**: Continue from "Remaining Work" section in WIP commit message
-
-**DO NOT** re-run baseline tests, re-claim the work item, or create a new branch.
-
-### CRITICAL PROCESS VIOLATIONS
-
-If you start implementation work without completing the startup sequence:
-1. STOP immediately
-2. Complete the startup sequence
-3. Restart implementation with a proper branch and a claimed work item
+- A commit message, a branch name, a pull request title or body and a code comment carry no issue or ticket id, no person's name and no email. Name a branch for what it does (`<short-description>`).
+- The link between an issue and its pull request is kept in the workspace: record the pull request on the issue (`pull_request`, a title and a url). `bun run merge` finds the issue by that url, so a pull request that is not recorded on its issue is merged and closes nothing.
+- Work in a git worktree of your own (`git fetch origin main`, then `git worktree add <path> -b <short-description> origin/main`); the primary checkout stays on `main`.
+- The test baseline is `cargo test --workspace` with `NODESPACE_FORCE_CPU=1`; post the pass and fail counts as a comment on the issue.
+- Resuming from a work-in-progress handoff commit: use the existing worktree (fetch the branch and reset the worktree to `origin/<branch>` if it was removed), read the commit's "Remaining Work", and do not claim the issue or record the baseline again.
 
 ## Architecture Documentation
 
@@ -764,18 +746,23 @@ cargo fmt
 
 ### Git Workflow
 
-#### Branch Protection
+**Never push code to `main`.** Every change to code, configuration, workflows or scripts reaches `main` through a pull request, and `git push --force origin main` is forbidden. The documentation-only exception of "NodeSpace engineering standards" applies: a change that touches only documentation prose (`CLAUDE.md`, `README.md`) may be committed to `main` without a pull request; anything that instructs agents or runs as tooling (`.claude/commands`, `.claude/skills`, `.claude/settings.json`, any other Markdown that carries agent instructions) goes through a pull request.
 
-> **⛔ NEVER push code to `main`.** Every change to code, configuration, workflows or scripts goes through a feature branch and a pull request.
->
-> - `git push --force origin main` is **forbidden**
-> - A commit that changes anything other than Markdown documentation, pushed straight to `main`, is **forbidden**
->
-> **One exception: a documentation-only change.** A change that touches only documentation prose may be committed and pushed to `main` without a pull request. The allowed files are `CLAUDE.md`, `README.md` and other documentation prose Markdown. Everything that instructs agents or runs as tooling still goes through a pull request: anything under `.claude/commands`, `.claude/skills` or `.claude/settings.json`, and any other Markdown that carries agent instructions. If the change touches any file outside the allowed list, it goes through a pull request.
+Push a branch with `git push origin HEAD`; the pre-push hook runs the gate on it. Open the pull request with `gh pr create --repo NodeSpaceAI/nodespace-sync --base main`, and record it on the issue in the workspace.
 
 #### Merging
 
-**Never merge a pull request without the user's explicit confirmation.** Open the pull request, get it reviewed and its CI green, report it, and stop. The user decides whether it merges; no review verdict, passing CI or earlier approval of other work stands in for that confirmation. This applies to every pull request, including the agent's own and review-fix updates.
+The user has approved merging once the review loop ends with no re-review needed on the latest commit. Sync has no review skill of its own yet, so the loop uses the shared skills: a fresh review agent follows the skill "Reviewing an Issue", and the implementer follows "Addressing Review Findings" after every review (STEP 10 of "Working an Issue in a NodeSpace Repository"). A documentation-only change and a graph-only edit are exempt from the review loop and merge on the gate alone; the pull request body names the exemption. A documentation-only Markdown change is committed and pushed to `main` directly, with no worktree or pull request. A small code change is exempt only once "NodeSpace Sync standards" defines such an exemption; until then every code change is reviewed. Then the agent that owns the pull request runs `bun run merge <PR#>` itself, and does its own cleanup after it lands. Each review step runs in the same turn as the one before it: when the addressing skill decides a re-review is needed, the agent starts a fresh review agent itself and does not wait to be asked. If a re-review is needed, a finding needs the user's decision, or the user has said to hold, the agent stops and says so. A spec or decision to approve, a deletion in the workspace and any other real decision stay with the user. Before merging, the agent files the follow-ups that are real, scoped and not already covered, and skips nits and duplicates (the skill "Handling Scope Found While Implementing"). Never merge with `gh pr merge`: this repository has no CI for the Rust tests, so `bun run merge` is the only full test run of a change as it lands.
+
+`bun run merge <PR#>` (`scripts/merge-pr.ts`), run from the primary checkout after `git pull origin main`:
+
+- refuses a pull request that is not open, is a draft, targets another branch or whose head is not pushed;
+- builds `origin/main` plus the pull request's net change in the persistent gate checkout `.worktrees/_gate` (its own `target/`, git-ignored; never the primary checkout), refusing on a conflict;
+- runs the pre-push gate (`scripts/test-gate.ts`, see "Pre-Push Test Gate") there with `NODESPACE_FORCE_CPU=1`, taking the same machine slot, and prints the tail of the gate output when it fails;
+- lands it with `gh pr merge --squash --delete-branch --match-head-commit <the tested head>`, after checking that neither the branch nor `main` moved while the gate ran;
+- finds the issue by the `pull_request` url recorded on it (never from the pull request text), moves it to Ready to Merge when it takes the pull request, records the merged commit on it and marks it Done when it lands, and sends it back to Changes Requested with the reason as a comment when it refuses. With no reachable workspace daemon the merge still lands and the command prints what it could not write; record that by hand with `nodespace node update <id> --version <v> --properties '{"commits": [...]}'` (the list is written whole) and `nodespace node set-status <id> done`.
+
+`bun run merge <PR#> --dry-run` gates without merging and writes nothing. It leaves out core's team queue, stacking of several pull requests and eval gates: one machine, one pull request at a time. After it lands, remove your worktree and local branch and `git pull origin main`.
 
 #### Feature Branches
 
@@ -840,6 +827,8 @@ IMPORTANT SUBAGENT INSTRUCTIONS:
 | `/pragmatic-code-review` | Comprehensive PR review — posts findings on the PR with a binary APPROVE / REQUEST CHANGES verdict; it never merges |
 | `/address-review` | Systematically address code review feedback; guards against duplicate comments; waits for CI before declaring the PR ready; it never merges |
 
+These commands predate the shared review skills. The review loop and the go-ahead to merge are those under "Merging"; where a command says only the user decides a merge, the go-ahead there holds.
+
 ### Lessons Learned
 
 When a mistake is caught during development or review, the fix MUST be recorded here in **CLAUDE.md** — not just in agent memory. CLAUDE.md is the shared source of truth for all engineers and agents. Agent memory is personal and ephemeral; CLAUDE.md is durable and team-wide.
@@ -887,33 +876,12 @@ When a mistake is caught during development or review, the fix MUST be recorded 
 
 ## Implementation Checklist
 
-### Startup Sequence (MANDATORY):
-- [ ] Checked git status and committed any pending changes
-- [ ] Pulled latest changes (`git fetch origin && git pull origin main`)
-- [ ] Recorded test baseline (`cargo test` — pass/fail counts)
-- [ ] Noted the baseline on the NodeSpace work item
-- [ ] Created/switched to appropriate branch
-- [ ] Claimed the work item in NodeSpace
-- [ ] Read the work item's requirements and acceptance criteria
-- [ ] Read relevant design documents from the NodeSpace workspace (`nodespace node query --title-contains "<title>"`; `nodespace search` needs an embedding model)
+The steps are those of "Working an Issue in a NodeSpace Repository". The Sync commands for them:
 
-### During Implementation:
-- [ ] Following self-contained approach (feature works independently)
-- [ ] Implementing vertical slice (complete feature end-to-end)
-- [ ] All acceptance criteria being addressed
-
-### Before Submitting:
-- [ ] All acceptance criteria completed
-- [ ] `cargo test` — no new test failures vs baseline
-- [ ] `cargo clippy -- -D warnings` — zero warnings
-- [ ] `cargo fmt -- --check` — formatting clean
-
-### PR and Review:
-- [ ] Created PR with proper title and description
-- [ ] Documented test status in PR (baseline vs current)
-- [ ] Used `/pragmatic-code-review` for review
-- [ ] Addressed review feedback or used `/address-review`
-- [ ] Left the merge to the user (never merged without their confirmation)
+- Before changing anything: a worktree of your own, the baseline `cargo test --workspace`, the issue claimed in the workspace.
+- Before each commit: `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo fmt -- --check` (the pre-push hook runs the first two), and `bun test scripts/` for a change to a script.
+- Pull request: the test status in its description (baseline against current), recorded on the issue.
+- Review and merge: as under "Merging" above.
 
 ## Repository Structure
 
