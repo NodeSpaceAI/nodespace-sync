@@ -1,5 +1,9 @@
 import { describe, expect, test } from "bun:test";
-import { type Deps, mergePr, parseArgs, tailOf } from "./merge-pr";
+import { CLEAN_ARGS, type Deps, gateCheckoutLockPath, mergePr, parseArgs, tailOf } from "./merge-pr";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { isVersionConflict, reasonOf, type Run, withCommit } from "./merge-issue";
 
 const REPO = "NodeSpaceAI/nodespace-sync";
@@ -24,6 +28,8 @@ interface World {
   gate: { ok: boolean; tail: string };
   mergeOk: boolean;
   mergedAfterFailure: boolean;
+  /** What `gh pr view` says after a failed merge: the PR state, or null when the view itself fails. */
+  afterFailure: { state: string; isDraft: boolean; mergeable: string } | null;
   daemon: boolean;
   issues: Map<string, Issue>;
   /** Runs before the first write to an issue: simulates someone else editing it. */
@@ -46,6 +52,7 @@ function world(over: Partial<World> = {}): World {
     gate: { ok: true, tail: "" },
     mergeOk: true,
     mergedAfterFailure: false,
+    afterFailure: { state: "OPEN", isDraft: false, mergeable: "MERGEABLE" },
     daemon: true,
     issues: new Map([[ISSUE, { version: 4, properties: { status: "in_review", pull_request: { title: "t", url: URL_OF(7) }, commits: [{ title: "earlier", url: "https://example.test/c/1" }] } }]]),
     beforeFirstWrite: null,
@@ -71,7 +78,10 @@ function deps(w: World): Deps {
     if (bin === "gh") {
       if (line.startsWith("pr view") && line.includes("title,url,state")) return ok(JSON.stringify(w.pr));
       if (line.startsWith("pr view") && line.includes("title,mergeCommit")) return ok(JSON.stringify({ title: w.pr.title, mergeCommit: { oid: MERGE_OID } }));
-      if (line.startsWith("pr view") && line.endsWith("state")) return ok(JSON.stringify({ state: w.mergedAfterFailure ? "MERGED" : "OPEN" }));
+      if (line.startsWith("pr view") && line.endsWith("state,isDraft,mergeable")) {
+        if (w.mergedAfterFailure) return ok(JSON.stringify({ state: "MERGED", isDraft: false, mergeable: "UNKNOWN" }));
+        return w.afterFailure ? ok(JSON.stringify(w.afterFailure)) : fail("HTTP 502");
+      }
       if (line.startsWith("pr merge")) return w.mergeOk ? ok() : fail("Head branch was modified");
     }
     if (bin === "git") {
@@ -181,6 +191,13 @@ describe("refusals before the gate", () => {
     expect(out(w)).toContain("not pushed");
     expect(w.gateRuns).toEqual([]);
   });
+  test("a pull request from a fork is refused before anything is fetched", async () => {
+    const w = world({ pr: { ...world().pr, isCrossRepository: true } });
+    expect(await mergePr({ pr: 7, dryRun: false }, deps(w))).toBe(1);
+    expect(out(w)).toContain("fork");
+    expect(w.calls.some((c) => c[0] === "git")).toBe(false);
+    expect(w.gateRuns).toEqual([]);
+  });
   test("a pull request that does not target main is refused", async () => {
     const w = world({ pr: { ...world().pr, baseRefName: "release" } });
     expect(await mergePr({ pr: 7, dryRun: false }, deps(w))).toBe(1);
@@ -275,10 +292,37 @@ describe("landing", () => {
     expect(status(w)).toBe("ready_to_merge");
   });
   test("GitHub refusing the merge sends the issue back with its reason", async () => {
-    const w = world({ mergeOk: false });
+    const w = world({ mergeOk: false, afterFailure: { state: "OPEN", isDraft: false, mergeable: "CONFLICTING" } });
     expect(await mergePr({ pr: 7, dryRun: false }, deps(w))).toBe(1);
     expect(status(w)).toBe("changes_requested");
     expect(comments(w)[0].join(" ")).toContain("Head branch was modified");
+    expect(comments(w)[0].join(" ")).toContain("conflicts with main");
+  });
+  test("a merge that fails with the pull request still open and mergeable is a retry: the issue keeps its place and gets no comment", async () => {
+    const w = world({ mergeOk: false });
+    expect(await mergePr({ pr: 7, dryRun: false }, deps(w))).toBe(1);
+    expect(out(w)).toContain("Run the merge again");
+    expect(out(w)).not.toContain("GitHub refused");
+    expect(status(w)).toBe("ready_to_merge");
+    expect(comments(w)).toEqual([]);
+  });
+  test("a merge that fails and whose follow-up view also fails is a retry too", async () => {
+    const w = world({ mergeOk: false, afterFailure: null });
+    expect(await mergePr({ pr: 7, dryRun: false }, deps(w))).toBe(1);
+    expect(status(w)).toBe("ready_to_merge");
+    expect(comments(w)).toEqual([]);
+  });
+  test("a merge that fails because the pull request was made a draft meanwhile is the pull request's fault", async () => {
+    const w = world({ mergeOk: false, afterFailure: { state: "OPEN", isDraft: true, mergeable: "MERGEABLE" } });
+    expect(await mergePr({ pr: 7, dryRun: false }, deps(w))).toBe(1);
+    expect(status(w)).toBe("changes_requested");
+    expect(comments(w)[0].join(" ")).toContain("it is a draft");
+  });
+  test("a merge that fails because the pull request was closed meanwhile is the pull request's fault", async () => {
+    const w = world({ mergeOk: false, afterFailure: { state: "CLOSED", isDraft: false, mergeable: "UNKNOWN" } });
+    expect(await mergePr({ pr: 7, dryRun: false }, deps(w))).toBe(1);
+    expect(status(w)).toBe("changes_requested");
+    expect(comments(w)[0].join(" ")).toContain("it was closed");
   });
   test("a merge whose response was lost but which went through counts as landed", async () => {
     const w = world({ mergeOk: false, mergedAfterFailure: true });
@@ -406,6 +450,45 @@ describe("--dry-run", () => {
     expect(await mergePr({ pr: 7, dryRun: true }, deps(w))).toBe(1);
     expect(writes(w)).toEqual([]);
     expect(out(w)).toContain("boom");
+  });
+});
+
+describe("the gate checkout", () => {
+  test("its lock is the same path whatever TMPDIR is, and lies inside the primary checkout's .git", () => {
+    const before = process.env.TMPDIR;
+    try {
+      process.env.TMPDIR = "/tmp/session-a/";
+      const a = gateCheckoutLockPath("/repo");
+      process.env.TMPDIR = "/var/folders/other-account/T/";
+      const b = gateCheckoutLockPath("/repo");
+      expect(a).toBe(b);
+      expect(a).toBe("/repo/.git/nodespace-sync-merge.lock");
+    } finally {
+      if (before === undefined) delete process.env.TMPDIR;
+      else process.env.TMPDIR = before;
+    }
+  });
+  test("it is cleared with git clean sparing target, .core and node_modules and nothing else, ignored files included", () => {
+    const dir = mkdtempSync(join(tmpdir(), "merge-clean-"));
+    const git = (...args: string[]) => execFileSync("git", ["-C", dir, ...args], { stdio: "pipe" });
+    git("init", "-q");
+    writeFileSync(join(dir, ".gitignore"), "target/\n.core/\nnode_modules/\ngenerated/\n");
+    for (const d of ["target", ".core", "node_modules", "generated", "leftover"]) {
+      mkdirSync(join(dir, d));
+      writeFileSync(join(dir, d, "f"), "x");
+    }
+    git("clean", ...CLEAN_ARGS.slice(1));
+    expect(existsSync(join(dir, "target/f"))).toBe(true);
+    expect(existsSync(join(dir, ".core/f"))).toBe(true);
+    expect(existsSync(join(dir, "node_modules/f"))).toBe(true);
+    expect(existsSync(join(dir, "generated/f"))).toBe(false);
+    expect(existsSync(join(dir, "leftover/f"))).toBe(false);
+  });
+  test("buildTestedTree clears the checkout with those arguments", async () => {
+    const w = world();
+    await mergePr({ pr: 7, dryRun: false }, deps(w));
+    const clean = w.calls.find((c) => c.includes("clean"))!;
+    expect(clean.slice(clean.indexOf("clean"))).toEqual(CLEAN_ARGS);
   });
 });
 

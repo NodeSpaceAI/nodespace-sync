@@ -212,7 +212,7 @@ After completing the review, **AUTOMATICALLY POST TO GITHUB PR**:
 
 ## Critical Constraints
 
-- **DO NOT MERGE THE PR.** The reviewer's job ends with producing the review report and posting it on the PR. Only the user decides on merging.
+- **DO NOT MERGE THE PR.** The reviewer's job ends with producing the review report and posting it on the PR. The merge belongs to the agent that owns the PR, after the review loop, as the Merging section of CLAUDE.md says.
 - **DO NOT CREATE LOCAL FILES.** All review output goes to GitHub PR comments only.
 - **DO post to GitHub.** Always post review comments to enable the iterative review workflow with `/address-review`.
 - **DO reference ADRs and architecture docs** when findings relate to documented decisions.

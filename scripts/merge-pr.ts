@@ -17,8 +17,8 @@
 //   change as one commit. A conflict refuses the pull request.
 // - Runs the same gate as the pre-push hook (`scripts/test-gate.ts`) there, with
 //   `NODESPACE_FORCE_CPU=1`. That gate takes the machine slot of `gate-lock.ts`,
-//   so two heavy runs never overlap; this command takes a per-account lock on
-//   the gate checkout so two merges never share it.
+//   so two heavy runs never overlap; this command takes a lock inside the primary
+//   checkout's `.git` so two merges never share the gate checkout.
 // - On a pass, checks that neither the branch nor `main` moved while it ran, then
 //   lands it with `gh pr merge --squash --delete-branch --match-head-commit
 //   <tested head>`: GitHub itself refuses a head that is not the one tested.
@@ -39,7 +39,6 @@
 // workspace) and the stale-script check. One machine, one pull request at a
 // time; run it from the primary checkout after `git pull origin main`.
 import { existsSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { gateEnv } from "./test-gate-plan";
 import {
@@ -67,8 +66,25 @@ export const REPO = "NodeSpaceAI/nodespace-sync";
 /** The persistent gate checkout, relative to the primary checkout's root. */
 export const GATE_CHECKOUT = join(".worktrees", "_gate");
 
-/** The per-account lock on the gate checkout. Not core's merge lock, so the two repositories' merges never block each other. */
-export const GATE_CHECKOUT_LOCK_PATH = join(tmpdir(), "nodespace-sync-merge.lock");
+/**
+ * The lock on the gate checkout: inside the primary checkout's `.git`, a path every
+ * session of that checkout agrees on whatever its TMPDIR or account, since they all
+ * rebuild the same `.worktrees/_gate`. Not core's merge lock, so the two
+ * repositories' merges never block each other.
+ */
+export function gateCheckoutLockPath(repoRoot: string): string {
+  return join(repoRoot, ".git", "nodespace-sync-merge.lock");
+}
+
+/**
+ * What clears the gate checkout between runs: untracked files, ignored ones too (a
+ * generated file a pull request deleted must not mask a failure), except `target/`
+ * (the warm build, which is why the checkout is persistent), `.core/` (the pinned
+ * core checkout the app crate needs; when someone has set it up the gate runs the app
+ * crate, otherwise the gate says it skipped it, and `bun run canary` checks it against
+ * the pin) and `node_modules/`.
+ */
+export const CLEAN_ARGS = ["clean", "-fdxq", "-e", "target", "-e", ".core", "-e", "node_modules"];
 
 /** Lines of gate output kept for a refusal. */
 export const TAIL_LINES = 40;
@@ -187,10 +203,10 @@ async function buildTestedTree(
   const fetched = (await git(exec, gatePath, "rev-parse", "FETCH_HEAD")).stdout;
   if (fetched !== head) return { kind: "retry", reason: `the branch moved while it was being fetched (${head.slice(0, 9)} to ${fetched.slice(0, 9)}); run again.` };
 
-  // A clean slate: nothing from the previous run. Not `clean -x`, which would drop target/, the warm state this checkout exists to keep.
+  // A clean slate: nothing from the previous run, ignored files included, but not the warm state (see CLEAN_ARGS).
   const reset = await git(exec, gatePath, "checkout", "--quiet", "--force", "--detach", mainSha);
   if (!reset.ok) return { kind: "retry", reason: `could not reset the gate checkout: ${reasonOf(reset)}` };
-  await git(exec, gatePath, "clean", "-fdq");
+  await git(exec, gatePath, ...CLEAN_ARGS);
 
   const merge = await git(exec, gatePath, "merge", "--squash", head);
   if (!merge.ok) {
@@ -293,9 +309,15 @@ export async function mergePr(args: MergeArgs, deps: Deps): Promise<number> {
     const merged = await exec(["gh", "pr", "merge", String(number), "--repo", deps.repo, "--squash", "--delete-branch", "--match-head-commit", head, "--subject", `${pr.title} (#${number})`]);
     if (!merged.ok) {
       // A merge that went through with its response lost is a landing.
-      const after = await exec(["gh", "pr", "view", String(number), "--repo", deps.repo, "--json", "state"]);
-      const state = after.ok ? (JSON.parse(after.stdout) as { state: string }).state : "";
-      if (state !== "MERGED") return refuse({ kind: "fault", reason: `GitHub refused the merge: ${reasonOf(merged)}` });
+      // Only the pull request's own state makes a refusal definite; a 5xx, a rate limit or a view that
+      // fails says nothing about it, and must not send its issue back.
+      const after = await exec(["gh", "pr", "view", String(number), "--repo", deps.repo, "--json", "state,isDraft,mergeable"]);
+      const now = after.ok ? (JSON.parse(after.stdout) as { state: string; isDraft: boolean; mergeable: string }) : null;
+      if (now?.state !== "MERGED") {
+        const why = now === null ? null : now.isDraft ? "it is a draft" : now.state === "CLOSED" ? "it was closed" : now.mergeable === "CONFLICTING" ? "it conflicts with main" : null;
+        if (why !== null) return refuse({ kind: "fault", reason: `GitHub refused the merge: ${why} (${reasonOf(merged)}).` });
+        return refuse({ kind: "retry", reason: `the merge did not go through and GitHub gave no reason that is the pull request's (${reasonOf(merged)}). Run the merge again.` });
+      }
     }
   } finally {
     lock.release();
@@ -345,9 +367,9 @@ async function realGate(cwd: string): Promise<GateResult> {
   return { ok: proc.exitCode === 0, tail: tailOf(lines.join("\n")) };
 }
 
-async function realLock(): Promise<{ held: boolean; busy: string; release: () => void }> {
+async function realLock(repoRoot: string): Promise<{ held: boolean; busy: string; release: () => void }> {
   const lock: GateLock = await acquireGateLock({
-    lockPath: GATE_CHECKOUT_LOCK_PATH,
+    lockPath: gateCheckoutLockPath(repoRoot),
     what: "gate checkout of `bun run merge`",
     kind: "nodespace-sync merge",
     maxWaitMs: GATE_CHECKOUT_WAIT_MS,
@@ -371,12 +393,13 @@ if (import.meta.main) {
   let code = 1;
   try {
     const args = parseArgs(process.argv.slice(2));
+    const repoRoot = await primaryRoot();
     code = await mergePr(args, {
       repo: REPO,
-      repoRoot: await primaryRoot(),
+      repoRoot,
       exec: run,
       gate: realGate,
-      lock: realLock,
+      lock: () => realLock(repoRoot),
       exists: existsSync,
       sleep: Bun.sleep,
       log: (line) => console.log(line),
