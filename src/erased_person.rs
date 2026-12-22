@@ -1,10 +1,12 @@
 //! The placeholder the workspace leaves for an erased person, as this device holds it.
 //!
-//! The workspace names the type `deleted_person`. Core accepts only kebab-case type names, so
-//! a device cannot hold a node of that type, and could not take it as the author of a comment.
-//! A device holds it under [`LOCAL_TYPE`] instead, a kind of `person` that Sync declares
-//! (see `nodespaced-sync`'s `ensure_erased_person_schema`), and maps the type at the one place a
-//! pulled row is applied. The placeholder's id is the workspace's own (a random UUID the same
+//! The workspace names the type `deleted-person`, which is the type a device holds it under
+//! ([`LOCAL_TYPE`]): a kind of `person` that Sync declares (see `nodespaced-sync`'s
+//! `ensure_erased_person_schema`), so a row in that shape is taken as it is. A workspace not yet
+//! converted still names the type `deleted_person`, which core cannot hold (it accepts only
+//! kebab-case type names); that older shape is still read, mapped to [`LOCAL_TYPE`] at the one
+//! place a pulled row is applied, until every workspace has been converted. The placeholder's id
+//! is the workspace's own (a UUID the same
 //! on every device), so authors that name it need no mapping. It stays on the device: it is
 //! never pushed (see `built_in_policy::is_device_only_root`), and it is not one of
 //! [`crate::node_kinds::PERSON_KINDS`], so no list of people Sync builds names it.
@@ -71,11 +73,19 @@ fn is_token(token: &str) -> bool {
 /// fields and allows no content; the placeholder has none); any other row, unchanged.
 /// A placeholder row whose token is not 12 lower-case hex digits, or is missing or not a string
 /// in its properties, or whose content does not name the same token, is refused, never applied;
-/// so is a row already typed [`LOCAL_TYPE`], which the workspace never holds.
+/// a row already typed [`LOCAL_TYPE`] (the workspace's current shape) is taken as it is when its
+/// id is a UUID, and refused otherwise.
 pub fn localize(row: &SupabaseNode) -> Result<SupabaseNode, Malformed> {
-    // The workspace never holds the device's type: a row typed so is not the placeholder.
+    // The workspace's current shape is already the device's type, with a UUID id: taken as it
+    // is, with no mapping, under the id it sends (the same on every device).
     if row.node_type == LOCAL_TYPE {
-        return Err(Malformed("the workspace has no such type".into()));
+        if uuid::Uuid::parse_str(&row.id).is_err() {
+            return Err(Malformed("its id is not a UUID".into()));
+        }
+        let mut local = row.clone();
+        local.properties = json!({});
+        local.content = String::new();
+        return Ok(local);
     }
     if row.node_type != CLOUD_TYPE {
         return Ok(row.clone());
@@ -175,9 +185,41 @@ mod tests {
         // A token that is missing, or not a string, is refused too.
         assert!(localize(&row("deleted_0123456789ab", None)).is_err());
         assert!(localize(&row("deleted_0123456789ab", Some(json!(7)))).is_err());
-        // So is a row typed with the device's own type.
-        let mut local = row("", None);
-        local.node_type = LOCAL_TYPE.into();
-        assert!(localize(&local).is_err());
+    }
+
+    /// The workspace's placeholder in its current shape: already the device's type, a UUID id.
+    fn current_row(id: &str) -> SupabaseNode {
+        serde_json::from_value(json!({
+            "id": id, "node_type": LOCAL_TYPE, "content": "Erased person",
+            "properties": {}, "version": 1,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_placeholder_in_the_current_shape_is_taken_with_no_mapping_and_its_id_as_sent() {
+        for id in [
+            "6f1f2a0e-2d4b-4a39-9a55-0c7d1e5b8a11",
+            "5e0bb067-8315-8925-8739-f882f8aafc8c",
+        ] {
+            let local = localize(&current_row(id)).unwrap();
+            assert_eq!(local.node_type, LOCAL_TYPE);
+            assert_eq!(local.id, id);
+            // Core's person allows no content.
+            assert!(local.content.is_empty());
+            assert_eq!(local.properties, json!({}));
+        }
+    }
+
+    #[test]
+    fn a_placeholder_in_the_current_shape_with_an_id_that_is_not_a_uuid_is_refused() {
+        for id in [
+            "",
+            "deleted_0123456789ab",
+            "not-a-uuid",
+            "6f1f2a0e2d4b4a399a550c7d1e5b8a11x",
+        ] {
+            assert!(localize(&current_row(id)).is_err(), "{id:?}");
+        }
     }
 }
