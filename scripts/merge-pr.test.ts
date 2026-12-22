@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { CLEAN_ARGS, type Deps, gateCheckoutLockPath, gitCommonDir, KEEP_IGNORED, mergePr, parseArgs, tailOf } from "./merge-pr";
+import { CLEAN_ARGS, type Deps, gateChildEnv, gateCheckoutLockPath, gitCommonDir, KEEP_IGNORED, mergePr, parseArgs, tailOf } from "./merge-pr";
 import { run } from "./merge-issue";
 import { readFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
@@ -601,5 +601,32 @@ describe("helpers", () => {
     const c = { title: "t", url: "u" };
     expect(withCommit(undefined, c)).toEqual([c]);
     expect(withCommit([c], c)).toEqual([c]);
+  });
+});
+
+describe("the gate's environment", () => {
+  const caller = { PATH: process.env.PATH, NODESPACED_SOCKET: "/tmp/caller.sock", NODESPACE_DATABASE: "NodeSpace", HOME: "/h" };
+
+  test("lacks the daemon socket and the database name the caller had set, and keeps the rest", () => {
+    const env = gateChildEnv(caller);
+    expect("NODESPACED_SOCKET" in env).toBe(false);
+    expect("NODESPACE_DATABASE" in env).toBe(false);
+    expect(env.NODESPACE_FORCE_CPU).toBe("1");
+    expect(env.HOME).toBe("/h");
+  });
+
+  test("a child started with it does not see them, while the caller's own environment still holds them", () => {
+    const seen = execFileSync("sh", ["-c", 'printf "%s|%s" "${NODESPACED_SOCKET-unset}" "${NODESPACE_DATABASE-unset}"'], {
+      env: gateChildEnv(caller) as Record<string, string>,
+    }).toString();
+    expect(seen).toBe("unset|unset");
+    expect(caller.NODESPACED_SOCKET).toBe("/tmp/caller.sock");
+    expect(caller.NODESPACE_DATABASE).toBe("NodeSpace");
+  });
+
+  test("the real gate subprocess is started with it, and bookkeeping calls are not given it", () => {
+    const source = readFileSync(join(import.meta.dir, "merge-pr.ts"), "utf8");
+    expect(source).toContain("env: gateChildEnv(process.env)");
+    expect(source).not.toContain("gateEnv(process.env)");
   });
 });

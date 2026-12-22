@@ -2191,6 +2191,9 @@ mod tests {
     fn resolve_socket_path_rejects_a_user_id_with_a_path_separator() {
         let _guard = NODESPACE_HOME_ENV_LOCK.lock().unwrap();
         let _restore_home = EnvVarRestore::snapshot("NODESPACE_HOME");
+        // An inherited socket override would take over before the user id is checked.
+        let _restore_socket = EnvVarRestore::snapshot("NODESPACED_SOCKET");
+        std::env::remove_var("NODESPACED_SOCKET");
         std::env::set_var("NODESPACE_HOME", "/tmp/nodespaced-sync-test-nodespace-home");
 
         let args = Args::parse_from(["nodespaced", "--user-id", "../escape"]);

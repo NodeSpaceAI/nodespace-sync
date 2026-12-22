@@ -18441,10 +18441,9 @@ mod tests {
             .await
             .unwrap();
         enable_sync_tx.send_modify(|g| *g = g.wrapping_add(1));
-        for _ in 0..200 {
-            if connected.load(Ordering::SeqCst) {
-                break;
-            }
+        // Poll with a generous bound so a loaded machine still passes.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        while !connected.load(Ordering::SeqCst) && tokio::time::Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert!(

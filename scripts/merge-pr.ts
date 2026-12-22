@@ -404,11 +404,21 @@ export async function mergePr(args: MergeArgs, deps: Deps): Promise<number> {
   return 0;
 }
 
+/** Variables the gate must not inherit: the caller's daemon socket and workspace database are for the bookkeeping calls, not for tests. */
+export const GATE_UNSET_ENV = ["NODESPACED_SOCKET", "NODESPACE_DATABASE"] as const;
+
+/** The gate subprocess's environment: `base` with the gate's variables laid over it and GATE_UNSET_ENV removed. `base` is not changed, so the bookkeeping calls keep theirs. */
+export function gateChildEnv(base: Record<string, string | undefined>): Record<string, string | undefined> {
+  const env = gateEnv(base);
+  for (const name of GATE_UNSET_ENV) delete env[name];
+  return env;
+}
+
 /** Streams a child's output through, keeping the tail for a refusal. */
 async function realGate(cwd: string): Promise<GateResult> {
   const proc = Bun.spawn(["bun", "run", "scripts/test-gate.ts"], {
     cwd,
-    env: gateEnv(process.env) as Record<string, string>,
+    env: gateChildEnv(process.env) as Record<string, string>,
     stdout: "pipe",
     stderr: "pipe",
     stdin: "ignore",
