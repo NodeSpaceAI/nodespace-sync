@@ -1078,7 +1078,7 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
         let Some(token) = self.token_store.current().await else {
             return Err(Status::unauthenticated("no session token — sign in first"));
         };
-        let http = reqwest::Client::builder()
+        let http = nodespace_sync::device_registry::workspace_client_builder()
             .timeout(Duration::from_secs(30))
             .build()
             .map_err(|e| Status::internal(format!("http client: {e}")))?;
@@ -2768,7 +2768,7 @@ impl CloudSyncSvc {
             .map(|t| t.access_token)
             .ok_or_else(|| Status::unauthenticated("not signed in"))?;
         let account = super::identity::jwt_subject(&jwt);
-        let http = reqwest::Client::builder()
+        let http = nodespace_sync::device_registry::workspace_client_builder()
             .timeout(Duration::from_secs(30))
             .build()
             .map_err(|e| Status::internal(format!("http client: {e}")))?;

@@ -271,7 +271,10 @@ impl TypedWire {
 
 /// Ask the workspace for its `typed_wire_level()`.
 pub async fn probe(base_url: &str, anon_key: &str, schema: &str, jwt: &str) -> Probe {
-    let http = match reqwest::Client::builder().timeout(PROBE_TIMEOUT).build() {
+    let http = match crate::device_registry::workspace_client_builder()
+        .timeout(PROBE_TIMEOUT)
+        .build()
+    {
         Ok(http) => http,
         Err(e) => return Probe::Unreachable(format!("http client: {e}")),
     };

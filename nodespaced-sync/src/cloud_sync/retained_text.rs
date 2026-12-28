@@ -68,7 +68,7 @@ impl RetainedTextReader {
         schema: String,
         token: watch::Receiver<String>,
     ) -> Self {
-        let http = reqwest::Client::builder()
+        let http = nodespace_sync::device_registry::workspace_client_builder()
             .timeout(std::time::Duration::from_secs(15))
             .build()
             .unwrap_or_default();

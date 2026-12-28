@@ -22,6 +22,7 @@ pub mod conflict_handling;
 pub mod conflict_journal;
 pub mod declarations;
 pub mod device_local;
+pub mod device_registry;
 pub mod echo;
 pub mod erased_person;
 pub mod error;
