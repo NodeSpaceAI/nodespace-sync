@@ -5,7 +5,10 @@
   the daemon's status stream. Confirm calls the plugin; Not now (or Escape, or the close button)
   keeps the database bound and shares nothing, and the daemon asks again at its next start. The
   account card offers a "Review and confirm" button to bring the dialog back meanwhile. What is shown is
-  decided by workspace-state.ts; this file renders it. While Confirm is being sent the dialog cannot be
+  decided by workspace-state.ts; this file renders it. When the daemon's prompt carries the owner's details
+  (the confirmation also upgrades the owner's own database) the dialog shows a first name, last name and email
+  form prefilled from it, Confirm stays disabled until all three are given, and they are sent with the
+  confirmation; Not now sends nothing. While Confirm is being sent the dialog cannot be
   closed (no Escape, outside click or close button): core's dialog would close itself and the reason
   of a failed send would then have no place to be shown. It takes its turn with other modals
   (modal-turn.ts): it waits while core's first-launch wizard or any other modal is on screen and
@@ -13,21 +16,27 @@
 -->
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { Button, Dialog } from '@nodespace/extension-api/ui';
+  import { Button, Dialog, Input } from '@nodespace/extension-api/ui';
   import { focusNoButton } from './dialog-focus';
   import { keepFocusWithOtherModal, takeModalTurn } from './modal-turn';
   import {
     FIRST_SYNC_NOT_NOW_NOTE,
     FIRST_SYNC_TITLE,
+    OWNER_ATTRIBUTION_NOTE,
     REVIEW_FIRST_SYNC_EVENT,
+    firstSyncCanConfirm,
     firstSyncDescription,
+    firstSyncDetailsToSend,
     firstSyncDialogOpen,
     firstSyncOnConfirmEnded,
     firstSyncOnConfirmStarted,
+    firstSyncOnDetails,
     firstSyncOnDismiss,
     firstSyncOnReview,
     firstSyncOnStatus,
     initialFirstSync,
+    ownerDetailsError,
+    type OwnerDetails,
     type FirstSyncState
   } from './workspace-state';
   import { confirmFirstSync, currentStatus, failureText, onStatus, subscribeStatus } from './sync-api';
@@ -38,6 +47,15 @@
 
   /** Whether the dialog wants to be open; it is shown (`shown`) when it is also its turn. */
   const open = $derived(firstSyncDialogOpen(flow));
+  /** The owner form shows when the prompt upgrades the owner's own database; Confirm waits for complete details. */
+  const asksOwner = $derived(flow.prompt?.ownerDetails != null);
+  const canConfirm = $derived(firstSyncCanConfirm(flow));
+  const detailsProblem = $derived(asksOwner ? ownerDetailsError(flow.details) : null);
+  const FIELDS: { key: keyof OwnerDetails; label: string; type: string; autocomplete: 'given-name' | 'family-name' | 'email' }[] = [
+    { key: 'first_name', label: 'First name', type: 'text', autocomplete: 'given-name' },
+    { key: 'last_name', label: 'Last name', type: 'text', autocomplete: 'family-name' },
+    { key: 'email', label: 'Email', type: 'email', autocomplete: 'email' }
+  ];
   let shown = $state(false);
   const turn = takeModalTurn((next) => (shown = next));
   $effect(() => turn.want(open));
@@ -75,10 +93,11 @@
   });
 
   async function confirm() {
-    if (flow.confirming) return;
+    if (flow.confirming || !canConfirm) return;
+    const details = firstSyncDetailsToSend(flow);
     flow = firstSyncOnConfirmStarted(flow);
     try {
-      await confirmFirstSync();
+      await confirmFirstSync(details);
       flow = firstSyncOnConfirmEnded(flow, null);
     } catch (error) {
       flow = firstSyncOnConfirmEnded(flow, failureText(error));
@@ -106,6 +125,27 @@
     <p class="text-muted-foreground m-0 text-sm leading-relaxed" data-testid="first-sync-not-now-note">
       {FIRST_SYNC_NOT_NOW_NOTE}
     </p>
+    {#if asksOwner}
+      <form class="flex flex-col gap-3" data-testid="first-sync-owner-form" onsubmit={(e) => { e.preventDefault(); void confirm(); }} novalidate>
+        <p class="text-muted-foreground m-0 text-sm leading-relaxed" data-testid="first-sync-attribution-note">{OWNER_ATTRIBUTION_NOTE}</p>
+        {#each FIELDS as field (field.key)}
+          <div>
+            <label class="text-muted-foreground mb-1 block text-xs" for={`first-sync-${field.key}`}>{field.label}</label>
+            <Input
+              id={`first-sync-${field.key}`}
+              type={field.type}
+              autocomplete={field.autocomplete}
+              value={flow.details[field.key]}
+              oninput={(event) => (flow = firstSyncOnDetails(flow, { [field.key]: event.currentTarget.value }))}
+              disabled={flow.confirming}
+            />
+          </div>
+        {/each}
+        {#if detailsProblem}
+          <p class="text-muted-foreground m-0 text-xs" data-testid="first-sync-details-hint">{detailsProblem}</p>
+        {/if}
+      </form>
+    {/if}
     {#if flow.error}
       <p class="text-destructive m-0 text-sm" role="alert" data-testid="first-sync-error">{flow.error}</p>
     {/if}
@@ -113,7 +153,7 @@
       <Button variant="outline" disabled={flow.confirming} onclick={() => (flow = firstSyncOnDismiss(flow))}>
         Not now
       </Button>
-      <Button disabled={flow.confirming} onclick={confirm}>
+      <Button disabled={flow.confirming || !canConfirm} onclick={confirm}>
         {flow.confirming ? 'Confirming…' : 'Confirm and start syncing'}
       </Button>
     </Dialog.Footer>

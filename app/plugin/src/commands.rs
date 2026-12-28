@@ -86,6 +86,27 @@ pub struct BindChoicePrompt {
 pub struct FirstSyncPrompt {
     pub workspace_name: String,
     pub node_count: u64,
+    /// Present only when confirming also upgrades the owner's own existing database: the
+    /// name and email the form is prefilled with. The confirmation must send them back.
+    pub owner_details: Option<OwnerDetails>,
+}
+
+/// The owner's name and email, as the form shows and sends them.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct OwnerDetails {
+    pub first_name: String,
+    pub last_name: String,
+    pub email: String,
+}
+
+impl From<crate::pb::OwnerDetails> for OwnerDetails {
+    fn from(d: crate::pb::OwnerDetails) -> Self {
+        Self {
+            first_name: d.first_name,
+            last_name: d.last_name,
+            email: d.email,
+        }
+    }
 }
 
 impl From<SyncStatusEvent> for SyncStatus {
@@ -109,6 +130,7 @@ impl From<SyncStatusEvent> for SyncStatus {
             first_sync: event.first_sync.map(|p| FirstSyncPrompt {
                 workspace_name: p.workspace_name,
                 node_count: p.node_count,
+                owner_details: p.owner_details.map(Into::into),
             }),
             bind_choice: event.bind_choice.map(|p| BindChoicePrompt {
                 workspace_name: p.workspace_name,
@@ -312,14 +334,23 @@ pub async fn sign_out_and_unbind<R: Runtime>(app: AppHandle<R>) -> Result<(), St
 /// The person's confirmation of the first sync of a freshly bound workspace: the daemon then
 /// pushes the local content. Declining or closing the prompt is not calling this; the database
 /// stays bound, nothing is pushed and the prompt returns on the next daemon start. The state
-/// change arrives on `sync:status`.
+/// change arrives on `sync:status`. When the prompt carried `owner_details` the call must
+/// carry the owner's first name, last name and email back; the daemon refuses without them.
 #[tauri::command]
-pub async fn confirm_first_sync<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
+pub async fn confirm_first_sync<R: Runtime>(
+    app: AppHandle<R>,
+    owner_details: Option<OwnerDetails>,
+) -> Result<(), String> {
     let channel = link(&app)?.channel().await;
     let mut client = CloudSyncServiceClient::new(channel);
+    let owner_details = owner_details.map(|d| crate::pb::OwnerDetails {
+        first_name: d.first_name,
+        last_name: d.last_name,
+        email: d.email,
+    });
     match tokio::time::timeout(
         CONFIRM_TIMEOUT,
-        client.confirm_first_sync(ConfirmFirstSyncRequest {}),
+        client.confirm_first_sync(ConfirmFirstSyncRequest { owner_details }),
     )
     .await
     {

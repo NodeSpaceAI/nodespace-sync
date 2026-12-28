@@ -1180,11 +1180,12 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
 
     async fn confirm_first_sync(
         &self,
-        _req: Request<ConfirmFirstSyncRequest>,
+        req: Request<ConfirmFirstSyncRequest>,
     ) -> Result<Response<ConfirmFirstSyncResponse>, Status> {
         // Serialises with `activate` / `SignOut`, like every other session start.
         let _transition = self.transition_lock.lock().await;
-        match self.first_sync.confirm().await {
+        let details = req.into_inner().owner_details;
+        match self.first_sync.confirm(details.as_ref()).await {
             Ok(()) => {
                 info!("ConfirmFirstSync: the first sync was confirmed, sync is starting");
                 Ok(Response::new(ConfirmFirstSyncResponse {}))
@@ -1195,6 +1196,7 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
             Err(ConfirmError::SessionEnded) => Err(Status::failed_precondition(
                 "the session ended before the first sync was confirmed; sign in again",
             )),
+            Err(ConfirmError::DetailsRequired(why)) => Err(Status::invalid_argument(why)),
             Err(ConfirmError::Failed(e)) => {
                 Err(Status::internal(format!("confirm first sync: {e}")))
             }
@@ -9662,6 +9664,18 @@ mod tests {
             !svc.first_sync.is_pending().await,
             "nothing local to confirm"
         );
+        // An owner who starts with a new empty database has nothing filled on their behalf.
+        for node in new_ns
+            .query_nodes(nodespace_core::NodeFilter::default())
+            .await
+            .unwrap()
+        {
+            assert!(
+                authors_of(&new_ns, &node.id, "created_by").await.is_empty(),
+                "{} has an author",
+                node.id
+            );
+        }
         svc.deactivate_locked().await;
     }
 
@@ -11106,7 +11120,7 @@ mod tests {
                 assert!(svc.first_sync.is_pending().await, "{after:?} {body}");
                 CloudSyncServiceGrpc::confirm_first_sync(
                     &svc,
-                    Request::new(ConfirmFirstSyncRequest {}),
+                    Request::new(ConfirmFirstSyncRequest::default()),
                 )
                 .await
                 .unwrap();
@@ -11401,9 +11415,12 @@ mod tests {
             .await
             .unwrap());
 
-        CloudSyncServiceGrpc::confirm_first_sync(&svc, Request::new(ConfirmFirstSyncRequest {}))
-            .await
-            .expect("confirming starts the first sync");
+        CloudSyncServiceGrpc::confirm_first_sync(
+            &svc,
+            Request::new(ConfirmFirstSyncRequest::default()),
+        )
+        .await
+        .expect("confirming starts the first sync");
         assert!(crate::sync_settings::get_sync_enabled(&default_ns)
             .await
             .unwrap());
@@ -11411,11 +11428,231 @@ mod tests {
         // A second confirmation has nothing to confirm.
         let again = CloudSyncServiceGrpc::confirm_first_sync(
             &svc,
-            Request::new(ConfirmFirstSyncRequest {}),
+            Request::new(ConfirmFirstSyncRequest::default()),
         )
         .await
         .unwrap_err();
         assert_eq!(again.code(), tonic::Code::FailedPrecondition);
+        svc.deactivate_locked().await;
+    }
+
+    async fn authors_of(ns: &Arc<NodeService>, id: &str, relationship: &str) -> Vec<String> {
+        ns.get_related_nodes(id, relationship, "out")
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|n| n.id)
+            .collect()
+    }
+
+    fn owner_details(first: &str, last: &str, email: &str) -> crate::pb::OwnerDetails {
+        crate::pb::OwnerDetails {
+            first_name: first.into(),
+            last_name: last.into(),
+            email: email.into(),
+        }
+    }
+
+    async fn confirm_with(
+        svc: &CloudSyncSvc,
+        details: Option<crate::pb::OwnerDetails>,
+    ) -> Result<(), Status> {
+        CloudSyncServiceGrpc::confirm_first_sync(
+            svc,
+            Request::new(ConfirmFirstSyncRequest {
+                owner_details: details,
+            }),
+        )
+        .await
+        .map(|_| ())
+    }
+
+    /// The owner publishing the database they have: the prompt asks for their details,
+    /// confirming without them (or with an incomplete set) changes nothing and keeps the
+    /// confirmation waiting, and confirming with them saves them on the owner's person
+    /// and links every blank author to it before the session starts. Built-in items stay
+    /// blank and no node's version changes.
+    #[tokio::test]
+    async fn the_owners_confirmation_attributes_the_blank_work_to_them() {
+        let worker = Arc::new(crate::auth::fake_worker::FakeWorker::start().await);
+        let pg = postgrest_with(&[owner_row("tenant_acme", "Acme Inc")], BOUND_AS_OWNER).await;
+        let (svc, _dir, _pg) = svc_for_worker_with(&worker, "", pg).await;
+        let default_ns = registry_ns(&svc, &svc.default_db_id).await;
+        let mut notes = Vec::new();
+        for i in 0..3 {
+            let id = default_ns
+                .create_node_with_parent(nodespace_core::services::CreateNodeParams {
+                    id: None,
+                    node_type: "text".into(),
+                    content: format!("note {i}"),
+                    parent_id: None,
+                    position: nodespace_core::services::InsertPositionOwned::End,
+                    properties: serde_json::json!({}),
+                    lifecycle_status: None,
+                })
+                .await
+                .unwrap();
+            notes.push(id);
+        }
+        let owner = super::super::bind::local_person(&default_ns)
+            .await
+            .unwrap()
+            .unwrap();
+        let versions_before: Vec<i64> = {
+            let mut v = Vec::new();
+            for id in &notes {
+                v.push(default_ns.get_node(id).await.unwrap().unwrap().version);
+            }
+            v
+        };
+
+        legacy_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
+
+        // The prompt asks for the details; nothing is attributed while it waits.
+        let ev = svc.status_rx.borrow().clone();
+        assert_eq!(ev.state, PbState::AwaitingFirstSyncConfirmation as i32);
+        assert!(
+            ev.first_sync.unwrap().owner_details.is_some(),
+            "the owner is asked for their details"
+        );
+        for id in &notes {
+            assert!(authors_of(&default_ns, id, "created_by").await.is_empty());
+            assert!(authors_of(&default_ns, id, "modified_by").await.is_empty());
+        }
+
+        // Not given, or incomplete: refused, nothing changed, still waiting.
+        for details in [
+            None,
+            Some(owner_details("", "Example", "ada@example.com")),
+            Some(owner_details("Ada", "  ", "ada@example.com")),
+            Some(owner_details("Ada", "Example", "")),
+            Some(owner_details("Ada", "Example", "not-an-address")),
+        ] {
+            let refused = confirm_with(&svc, details.clone()).await.unwrap_err();
+            assert_eq!(refused.code(), tonic::Code::InvalidArgument, "{details:?}");
+            assert!(svc.first_sync.is_pending().await, "{details:?}");
+            assert!(!crate::sync_settings::get_sync_enabled(&default_ns)
+                .await
+                .unwrap());
+            for id in &notes {
+                assert!(authors_of(&default_ns, id, "created_by").await.is_empty());
+            }
+        }
+
+        confirm_with(
+            &svc,
+            Some(owner_details("  Ada ", "Example", "ada@example.com")),
+        )
+        .await
+        .expect("complete details confirm the first sync");
+
+        assert!(crate::sync_settings::get_sync_enabled(&default_ns)
+            .await
+            .unwrap());
+        for (id, version) in notes.iter().zip(&versions_before) {
+            assert_eq!(
+                authors_of(&default_ns, id, "created_by").await,
+                std::slice::from_ref(&owner.id)
+            );
+            assert_eq!(
+                authors_of(&default_ns, id, "modified_by").await,
+                std::slice::from_ref(&owner.id)
+            );
+            assert_eq!(
+                default_ns.get_node(id).await.unwrap().unwrap().version,
+                *version,
+                "attribution changes no node's version"
+            );
+        }
+        // The owner's person holds what was given, trimmed.
+        let person = default_ns.get_node(&owner.id).await.unwrap().unwrap();
+        assert_eq!(
+            person.properties["person"],
+            serde_json::json!({
+                "first_name": "Ada", "last_name": "Example", "email": "ada@example.com"
+            })
+        );
+        // The built-in items and the settings node stay blank.
+        assert!(authors_of(
+            &default_ns,
+            nodespace_sync::device_local::SETTINGS_NODE_ID,
+            "created_by"
+        )
+        .await
+        .is_empty());
+        svc.deactivate_locked().await;
+    }
+
+    /// A member joining a workspace is never asked for details and nothing is filled on
+    /// their behalf, even when the confirmation is given details anyway.
+    #[tokio::test]
+    async fn a_member_is_not_asked_and_nothing_is_filled() {
+        let worker = Arc::new(crate::auth::fake_worker::FakeWorker::start().await);
+        let pg = postgrest_with(
+            &[entry_row("tenant_acme", "Acme Inc", "person-ws-1")],
+            MEMBER_BOUND,
+        )
+        .await;
+        let (svc, _dir, _pg) = svc_for_worker_with(&worker, "", pg).await;
+        let default_ns = registry_ns(&svc, &svc.default_db_id).await;
+        let note = write_local_note(&default_ns, "member note").await;
+        let id = default_ns
+            .query_nodes(nodespace_core::NodeFilter::default())
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|n| n.content == note)
+            .unwrap()
+            .id;
+
+        legacy_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
+
+        let ev = svc.status_rx.borrow().clone();
+        assert!(ev.first_sync.unwrap().owner_details.is_none());
+        confirm_with(
+            &svc,
+            Some(owner_details("Eve", "Member", "eve@example.com")),
+        )
+        .await
+        .expect("confirming needs no details");
+        assert!(authors_of(&default_ns, &id, "created_by").await.is_empty());
+        assert!(authors_of(&default_ns, &id, "modified_by").await.is_empty());
+        svc.deactivate_locked().await;
+    }
+
+    /// Declining the confirmation (the prompt closed, the session ended) changes no
+    /// author link and no person.
+    #[tokio::test]
+    async fn declining_the_confirmation_changes_no_author() {
+        let worker = Arc::new(crate::auth::fake_worker::FakeWorker::start().await);
+        let pg = postgrest_with(&[owner_row("tenant_acme", "Acme Inc")], BOUND_AS_OWNER).await;
+        let (svc, _dir, _pg) = svc_for_worker_with(&worker, "", pg).await;
+        let default_ns = registry_ns(&svc, &svc.default_db_id).await;
+        write_local_note(&default_ns, "kept as it is").await;
+        let owner = super::super::bind::local_person(&default_ns)
+            .await
+            .unwrap()
+            .unwrap();
+        let links_before = default_ns
+            .get_related_nodes(&owner.id, "created_by", "in")
+            .await
+            .unwrap()
+            .len();
+
+        legacy_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
+        // The person closes the prompt: the app calls nothing. Signing out ends the wait.
+        svc.first_sync.clear().await;
+
+        assert_eq!(
+            default_ns
+                .get_related_nodes(&owner.id, "created_by", "in")
+                .await
+                .unwrap()
+                .len(),
+            links_before
+        );
+        let person = default_ns.get_node(&owner.id).await.unwrap().unwrap();
+        assert_eq!(person.properties, owner.properties);
         svc.deactivate_locked().await;
     }
 
@@ -11443,9 +11680,12 @@ mod tests {
             .expect("bound");
         assert!(stored.is_empty(), "the bind stores no landing collection");
 
-        CloudSyncServiceGrpc::confirm_first_sync(&svc, Request::new(ConfirmFirstSyncRequest {}))
-            .await
-            .expect("confirming starts the first sync");
+        CloudSyncServiceGrpc::confirm_first_sync(
+            &svc,
+            Request::new(ConfirmFirstSyncRequest::default()),
+        )
+        .await
+        .expect("confirming starts the first sync");
 
         let mut inserts = Vec::new();
         for _ in 0..100 {
@@ -11477,7 +11717,7 @@ mod tests {
         let (svc, _dir) = make_test_svc().await;
         let err = CloudSyncServiceGrpc::confirm_first_sync(
             &svc,
-            Request::new(ConfirmFirstSyncRequest {}),
+            Request::new(ConfirmFirstSyncRequest::default()),
         )
         .await
         .unwrap_err();
@@ -11617,9 +11857,12 @@ mod tests {
             Some("person-beta")
         );
 
-        CloudSyncServiceGrpc::confirm_first_sync(&svc, Request::new(ConfirmFirstSyncRequest {}))
-            .await
-            .unwrap();
+        CloudSyncServiceGrpc::confirm_first_sync(
+            &svc,
+            Request::new(ConfirmFirstSyncRequest::default()),
+        )
+        .await
+        .unwrap();
         assert!(crate::sync_settings::get_sync_enabled(&second_ns)
             .await
             .unwrap());
@@ -11996,9 +12239,12 @@ mod tests {
         bind_rpc(&svc, bind_request("tenant_acme", ""))
             .await
             .unwrap();
-        CloudSyncServiceGrpc::confirm_first_sync(&svc, Request::new(ConfirmFirstSyncRequest {}))
-            .await
-            .unwrap();
+        CloudSyncServiceGrpc::confirm_first_sync(
+            &svc,
+            Request::new(ConfirmFirstSyncRequest::default()),
+        )
+        .await
+        .unwrap();
         let ns = registry_ns(&svc, &svc.default_db_id).await;
         assert!(crate::sync_settings::get_sync_enabled(&ns).await.unwrap());
 
@@ -12075,7 +12321,7 @@ mod tests {
             .is_none_or(|a| a.cancel.is_none()));
         let err = CloudSyncServiceGrpc::confirm_first_sync(
             &svc,
-            Request::new(ConfirmFirstSyncRequest {}),
+            Request::new(ConfirmFirstSyncRequest::default()),
         )
         .await
         .unwrap_err();
@@ -12117,9 +12363,12 @@ mod tests {
         bind_rpc(&svc, bind_request("tenant_acme", ""))
             .await
             .unwrap();
-        CloudSyncServiceGrpc::confirm_first_sync(&svc, Request::new(ConfirmFirstSyncRequest {}))
-            .await
-            .unwrap();
+        CloudSyncServiceGrpc::confirm_first_sync(
+            &svc,
+            Request::new(ConfirmFirstSyncRequest::default()),
+        )
+        .await
+        .unwrap();
         assert!(crate::sync_settings::get_sync_enabled(&ns).await.unwrap());
 
         // The same account again keeps its consent.
@@ -12175,9 +12424,12 @@ mod tests {
         };
         legacy_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
         assert!(svc.first_sync.is_pending().await, "the first bind asks");
-        CloudSyncServiceGrpc::confirm_first_sync(&svc, Request::new(ConfirmFirstSyncRequest {}))
-            .await
-            .unwrap();
+        CloudSyncServiceGrpc::confirm_first_sync(
+            &svc,
+            Request::new(ConfirmFirstSyncRequest::default()),
+        )
+        .await
+        .unwrap();
 
         for round in 0..2 {
             svc.do_sign_out().await;
@@ -12214,7 +12466,7 @@ mod tests {
             assert!(asks(&svc), "{sub}");
             CloudSyncServiceGrpc::confirm_first_sync(
                 &svc,
-                Request::new(ConfirmFirstSyncRequest {}),
+                Request::new(ConfirmFirstSyncRequest::default()),
             )
             .await
             .unwrap();
@@ -12248,7 +12500,7 @@ mod tests {
         assert_eq!(
             CloudSyncServiceGrpc::confirm_first_sync(
                 &svc,
-                Request::new(ConfirmFirstSyncRequest {})
+                Request::new(ConfirmFirstSyncRequest::default())
             )
             .await
             .unwrap_err()
@@ -12273,7 +12525,7 @@ mod tests {
         assert_eq!(
             CloudSyncServiceGrpc::confirm_first_sync(
                 &svc,
-                Request::new(ConfirmFirstSyncRequest {})
+                Request::new(ConfirmFirstSyncRequest::default())
             )
             .await
             .unwrap_err()
@@ -12296,7 +12548,7 @@ mod tests {
         assert_eq!(
             CloudSyncServiceGrpc::confirm_first_sync(
                 &svc,
-                Request::new(ConfirmFirstSyncRequest {})
+                Request::new(ConfirmFirstSyncRequest::default())
             )
             .await
             .unwrap_err()

@@ -278,6 +278,12 @@ A workspace starts from one local database, chosen once by its owner; everyone e
   binds as it is, or a database not bound to this workspace by this account); "Not now" asks again at the next
   daemon start. A database this sign-in created has nothing to confirm (consent is recorded at bind). A failed
   bind removes only the database it created.
+- When the confirmation publishes the owner's own existing database (the session's bound person is the database's
+  local person), it also attributes the work in it (`cloud_sync/first_sync.rs`): the prompt carries
+  `owner_details` (the person's name and email, the sign-in email when none is held), `ConfirmFirstSync` must carry
+  the first name, last name and email back (refused with `INVALID_ARGUMENT` and still waiting otherwise), and
+  before the session starts the daemon saves them on the owner's person and calls core's `fill_blank_authors`.
+  A new empty database and a member's database are never filled; "Not now" changes no author link.
 - `BindTenant` does not bind a workspace any more (it only unbinds); there is no fallback that binds an existing
   unbound database for a member and no read of a first-sync marker from an earlier build.
 

@@ -20,7 +20,12 @@ export type SyncStatus = {
   /** The workspace (tenant schema) the session is on; empty when signed out or from a daemon that does not report it. */
   workspace?: string;
   /** Present with `AWAITING_FIRST_SYNC_CONFIRMATION` (the daemon's bind flow). */
-  first_sync?: { workspace_name: string; node_count: number } | null;
+  first_sync?: {
+    workspace_name: string;
+    node_count: number;
+    /** Set only when confirming also upgrades the owner's own database: what the form is prefilled with. */
+    owner_details?: { first_name: string; last_name: string; email: string } | null;
+  } | null;
   /** Present with `AWAITING_BIND_CHOICE`: the workspace and the database that is kept (ADR-106). */
   bind_choice?: { workspace_name: string; owner_first_bind: boolean; current_database_name: string } | null;
 };

@@ -453,9 +453,21 @@ message ListSavedCopiesResponse {
 // built-in items (seeded schemas, skills, plays, queries, native tools and the text
 // filed under them) are identical on every install, stay on the device and are not
 // counted.
+//
+// `owner_details` is set only when this confirmation also upgrades an existing
+// database as its owner: the work in it has no author yet, and the confirmation
+// attributes it to the owner. It carries what the app prefills the form with.
 message FirstSyncPrompt {
   string workspace_name = 1;
   uint64 node_count = 2;
+  OwnerDetails owner_details = 3;
+}
+
+// The owner's name and email, given when an existing database is upgraded.
+message OwnerDetails {
+  string first_name = 1;
+  string last_name = 2;
+  string email = 3;
 }
 
 // What the bind choice shows (ADR-106). `owner_first_bind` is true only for the owner's
@@ -484,7 +496,10 @@ message ConfirmBindRequest {
 }
 message ConfirmBindResponse {}
 
-message ConfirmFirstSyncRequest {}
+// `owner_details` is required exactly when the prompt carried `owner_details`.
+message ConfirmFirstSyncRequest {
+  OwnerDetails owner_details = 1;
+}
 message ConfirmFirstSyncResponse {}
 
 message TriggerSyncRequest {}

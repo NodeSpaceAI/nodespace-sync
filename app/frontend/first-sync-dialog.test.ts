@@ -20,6 +20,9 @@ vi.mock('@tauri-apps/api/event', () => ({
 const P = 'plugin:nodespace-sync|';
 const status = (state_name: string, extra: Partial<SyncStatus> = {}): SyncStatus => ({ state: 0, state_name, detail: '', reason: 0, reason_name: 'REASON_UNSPECIFIED', user_email: 'me@example.com', ...extra });
 const awaiting = (name = 'Acme Inc', count = 2431) => status('AWAITING_FIRST_SYNC_CONFIRMATION', { first_sync: { workspace_name: name, node_count: count } });
+const awaitingOwner = (details = { first_name: '', last_name: '', email: 'me@example.com' }) =>
+  status('AWAITING_FIRST_SYNC_CONFIRMATION', { first_sync: { workspace_name: 'Acme Inc', node_count: 5, owner_details: details } });
+const type = (label: string, value: string) => fireEvent.input(screen.getByLabelText(label), { target: { value } });
 
 function plugin(current: SyncStatus | null, overrides: Record<string, () => unknown> = {}) {
   mockInvoke.mockImplementation(async (command: string) => {
@@ -48,6 +51,62 @@ describe('the first-sync confirmation dialog', () => {
     expect(document.querySelectorAll('input, textarea')).toHaveLength(0);
     expect(screen.getByRole('button', { name: 'Confirm and start syncing' })).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Not now' })).toBeTruthy();
+  });
+
+  describe('when the owner publishes the database they have', () => {
+    it('asks for first name, last name and email, prefilled, and Confirm waits for all three', async () => {
+      plugin(awaitingOwner({ first_name: '', last_name: '', email: 'me@example.com' }));
+      render(FirstSyncDialog);
+
+      await screen.findByTestId('first-sync-owner-form');
+      expect((screen.getByLabelText('Email') as HTMLInputElement).value).toBe('me@example.com');
+      expect((screen.getByLabelText('First name') as HTMLInputElement).value).toBe('');
+      const confirmButton = () => screen.getByRole('button', { name: 'Confirm and start syncing' }) as HTMLButtonElement;
+      expect(confirmButton().disabled).toBe(true);
+      await fireEvent.click(confirmButton());
+      expect(calls('confirm_first_sync')).toHaveLength(0);
+
+      await type('First name', 'Ada');
+      expect(confirmButton().disabled).toBe(true);
+      await type('Last name', 'Example');
+      await waitFor(() => expect(confirmButton().disabled).toBe(false));
+      await type('Email', 'not-an-address');
+      await waitFor(() => expect(confirmButton().disabled).toBe(true));
+    });
+
+    it('sends the typed details with the confirmation', async () => {
+      plugin(awaitingOwner({ first_name: 'Ada', last_name: '', email: 'me@example.com' }));
+      render(FirstSyncDialog);
+      await screen.findByTestId('first-sync-owner-form');
+      await type('Last name', ' Example ');
+      await fireEvent.click(screen.getByRole('button', { name: 'Confirm and start syncing' }));
+
+      await waitFor(() => expect(calls('confirm_first_sync')).toHaveLength(1));
+      expect(calls('confirm_first_sync')[0][1]).toEqual({
+        ownerDetails: { first_name: 'Ada', last_name: 'Example', email: 'me@example.com' }
+      });
+    });
+
+    it('keeps what was typed when the daemon repeats its waiting status', async () => {
+      plugin(awaitingOwner());
+      render(FirstSyncDialog);
+      await screen.findByTestId('first-sync-owner-form');
+      await type('First name', 'Ada');
+      emit(awaitingOwner());
+      await settle();
+      expect((screen.getByLabelText('First name') as HTMLInputElement).value).toBe('Ada');
+    });
+
+    it('Not now sends nothing', async () => {
+      plugin(awaitingOwner());
+      render(FirstSyncDialog);
+      await screen.findByTestId('first-sync-owner-form');
+      await type('First name', 'Ada');
+      await fireEvent.click(screen.getByRole('button', { name: 'Not now' }));
+
+      await waitFor(() => expect(screen.queryByTestId('first-sync-dialog')).toBeNull());
+      expect(calls('confirm_first_sync')).toHaveLength(0);
+    });
   });
 
   it('shows the count of the status it is given, not a fixed one', async () => {

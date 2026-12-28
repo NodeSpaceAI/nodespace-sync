@@ -70,6 +70,8 @@ struct Fake {
     /// The refusal `ConfirmFirstSync` answers with; unset means it succeeds.
     confirm_result: Mutex<Option<Status>>,
     confirm_calls: AtomicUsize,
+    /// The owner details the last `ConfirmFirstSync` carried.
+    confirm_details: Mutex<Option<crate::pb::OwnerDetails>>,
     /// The choices `ConfirmBind` received.
     bind_choices: Mutex<Vec<i32>>,
     /// One script per `WatchConflicts` call (events, then the stream stays open or ends).
@@ -263,10 +265,11 @@ impl tower::Service<http::Request<tonic::body::BoxBody>> for FakeService {
                 impl tonic::server::UnaryService<ConfirmFirstSyncRequest> for Svc {
                     type Response = ConfirmFirstSyncResponse;
                     type Future = BoxFuture<Response<ConfirmFirstSyncResponse>, Status>;
-                    fn call(&mut self, _: Request<ConfirmFirstSyncRequest>) -> Self::Future {
+                    fn call(&mut self, req: Request<ConfirmFirstSyncRequest>) -> Self::Future {
                         let fake = self.0.clone();
                         Box::pin(async move {
                             fake.confirm_calls.fetch_add(1, Ordering::SeqCst);
+                            *fake.confirm_details.lock().unwrap() = req.into_inner().owner_details;
                             match fake.confirm_result.lock().unwrap().clone() {
                                 Some(status) => Err(status),
                                 None => Ok(Response::new(ConfirmFirstSyncResponse {})),
@@ -460,6 +463,11 @@ fn the_first_sync_prompt_reaches_the_frontend_with_its_state() {
     awaiting.first_sync = Some(crate::pb::FirstSyncPrompt {
         workspace_name: "Acme Inc".into(),
         node_count: 42,
+        owner_details: Some(crate::pb::OwnerDetails {
+            first_name: "Ada".into(),
+            last_name: "Example".into(),
+            email: "ada@example.com".into(),
+        }),
     });
     let status = SyncStatus::from(awaiting);
     assert_eq!(status.state_name, "AWAITING_FIRST_SYNC_CONFIRMATION");
@@ -467,6 +475,17 @@ fn the_first_sync_prompt_reaches_the_frontend_with_its_state() {
     assert_eq!(
         (prompt.workspace_name.as_str(), prompt.node_count),
         ("Acme Inc", 42)
+    );
+    let owner = prompt
+        .owner_details
+        .expect("the owner details are forwarded");
+    assert_eq!(
+        (
+            owner.first_name.as_str(),
+            owner.last_name.as_str(),
+            owner.email.as_str()
+        ),
+        ("Ada", "Example", "ada@example.com")
     );
     assert!(SyncStatus::from(event(State::Connected, ""))
         .first_sync
@@ -582,7 +601,7 @@ async fn every_command_fails_cleanly_before_the_daemon_is_connected() {
         Err(not_connected.into())
     );
     assert_eq!(
-        commands::confirm_first_sync(handle.clone()).await,
+        commands::confirm_first_sync(handle.clone(), None).await,
         Err(not_connected.into())
     );
     assert_eq!(
@@ -993,9 +1012,42 @@ async fn confirm_first_sync_calls_the_daemon_once() {
     let fake = Arc::new(Fake::default());
     let app = app_connected_to(&fake);
 
-    commands::confirm_first_sync(app).await.unwrap();
+    commands::confirm_first_sync(app, None).await.unwrap();
 
     assert_eq!(fake.confirm_calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn confirm_first_sync_carries_the_owner_details_to_the_daemon() {
+    let fake = Arc::new(Fake::default());
+    let app = app_connected_to(&fake);
+
+    commands::confirm_first_sync(
+        app,
+        Some(commands::OwnerDetails {
+            first_name: "Ada".into(),
+            last_name: "Example".into(),
+            email: "ada@example.com".into(),
+        }),
+    )
+    .await
+    .unwrap();
+
+    let sent = fake.confirm_details.lock().unwrap().clone().unwrap();
+    assert_eq!(
+        (sent.first_name, sent.last_name, sent.email),
+        ("Ada".into(), "Example".into(), "ada@example.com".into())
+    );
+}
+
+#[tokio::test]
+async fn confirm_first_sync_without_details_sends_none() {
+    let fake = Arc::new(Fake::default());
+    let app = app_connected_to(&fake);
+
+    commands::confirm_first_sync(app, None).await.unwrap();
+
+    assert!(fake.confirm_details.lock().unwrap().is_none());
 }
 
 #[tokio::test]
@@ -1004,7 +1056,7 @@ async fn confirm_first_sync_reports_the_daemons_refusal() {
     *fake.confirm_result.lock().unwrap() = Some(Status::failed_precondition("nothing to confirm"));
     let app = app_connected_to(&fake);
 
-    let error = commands::confirm_first_sync(app).await.unwrap_err();
+    let error = commands::confirm_first_sync(app, None).await.unwrap_err();
 
     assert!(error.contains("ConfirmFirstSync failed"), "{error}");
     assert!(error.contains("nothing to confirm"), "{error}");
