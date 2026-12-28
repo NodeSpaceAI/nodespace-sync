@@ -84,7 +84,7 @@ tokio-tungstenite = { version = "0.24", features = ["rustls-tls-native-roots"] }
 [dev-dependencies]
 # Compressed replies in the client tests.
 flate2 = "1"
-brotli = "8"
+brotli = "9"
 tokio-test = "0.4"
 # Opens one local database before any sync state in a test process (see `state::libsql_first`).
 libsql = { version = "0.6", default-features = false, features = ["core"] }
