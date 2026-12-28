@@ -24,7 +24,11 @@ import {
   firstSyncOnDismiss,
   firstSyncOnReview,
   firstSyncOnStatus,
+  firstSyncCanConfirm,
+  firstSyncDetailsToSend,
+  firstSyncOnDetails,
   firstSyncPromptOf,
+  ownerDetailsError,
   bindChoiceDescription,
   bindChoiceDialogOpen,
   bindChoiceKeptNote,
@@ -50,12 +54,12 @@ const awaiting = (name = 'Acme', count = 42) => status('AWAITING_FIRST_SYNC_CONF
 
 describe('the first-sync prompt of a status', () => {
   it('is the workspace name and the node count the daemon reported', () => {
-    expect(firstSyncPromptOf(awaiting('Acme Inc', 1234))).toEqual({ workspaceName: 'Acme Inc', nodeCount: 1234 });
+    expect(firstSyncPromptOf(awaiting('Acme Inc', 1234))).toEqual({ workspaceName: 'Acme Inc', nodeCount: 1234, ownerDetails: null });
   });
 
   it('never invents a number: a daemon that sent no count leaves it out', () => {
-    expect(firstSyncPromptOf(status('AWAITING_FIRST_SYNC_CONFIRMATION'))).toEqual({ workspaceName: '', nodeCount: null });
-    expect(firstSyncDescription({ workspaceName: 'Acme', nodeCount: null })).not.toMatch(/\d/);
+    expect(firstSyncPromptOf(status('AWAITING_FIRST_SYNC_CONFIRMATION'))).toEqual({ workspaceName: '', nodeCount: null, ownerDetails: null });
+    expect(firstSyncDescription({ workspaceName: 'Acme', nodeCount: null, ownerDetails: null })).not.toMatch(/\d/);
   });
 
   it('is null for every other state', () => {
@@ -65,6 +69,41 @@ describe('the first-sync prompt of a status', () => {
     expect(firstSyncPromptOf(null)).toBeNull();
   });
 
+  describe('the owner details', () => {
+    const owner = { first_name: 'Ada', last_name: 'Example', email: 'ada@example.com' };
+    const ownerStatus = (details = owner) => status('AWAITING_FIRST_SYNC_CONFIRMATION', { first_sync: { workspace_name: 'Acme', node_count: 1, owner_details: details } });
+
+    it('are in the prompt only when the daemon asked for them', () => {
+      expect(firstSyncPromptOf(ownerStatus())?.ownerDetails).toEqual(owner);
+      expect(firstSyncPromptOf(awaiting())?.ownerDetails).toBeNull();
+    });
+
+    it('need all three, and an email that looks like an address', () => {
+      expect(ownerDetailsError(owner)).toBeNull();
+      expect(ownerDetailsError({ ...owner, first_name: ' ' })).toBe('Enter your first name to continue.');
+      expect(ownerDetailsError({ ...owner, last_name: '' })).toBe('Enter your last name to continue.');
+      expect(ownerDetailsError({ ...owner, email: '' })).toBe('Enter your email to continue.');
+      expect(ownerDetailsError({ ...owner, email: 'ada' })).toBe('Enter a valid email address.');
+    });
+
+    it('confirm is blocked until complete, and nothing is sent when none were asked for', () => {
+      const asked = firstSyncOnStatus(initialFirstSync, ownerStatus({ ...owner, last_name: '' }));
+      expect(firstSyncCanConfirm(asked)).toBe(false);
+      const filled = firstSyncOnDetails(asked, { last_name: ' Example ' });
+      expect(firstSyncCanConfirm(filled)).toBe(true);
+      expect(firstSyncDetailsToSend(filled)).toEqual(owner);
+      const plain = firstSyncOnStatus(initialFirstSync, awaiting());
+      expect(firstSyncCanConfirm(plain)).toBe(true);
+      expect(firstSyncDetailsToSend(plain)).toBeUndefined();
+    });
+
+    it('typed values survive a repeated status but a new wait starts from the prefill', () => {
+      const typed = firstSyncOnDetails(firstSyncOnStatus(initialFirstSync, ownerStatus({ ...owner, first_name: '' })), { first_name: 'Grace' });
+      expect(firstSyncOnStatus(typed, ownerStatus({ ...owner, first_name: '' })).details.first_name).toBe('Grace');
+      expect(firstSyncOnStatus(firstSyncOnStatus(typed, status('CONNECTED')), ownerStatus({ ...owner, first_name: '' })).details.first_name).toBe('');
+    });
+  });
+
   it('says the count with singular and plural and thousands separators', () => {
     expect(nodeCountText(0)).toBe('0 nodes');
     expect(nodeCountText(1)).toBe('1 node');
@@ -72,11 +111,11 @@ describe('the first-sync prompt of a status', () => {
   });
 
   it('names the workspace and the count in the sentence, and says nothing is shared until confirmed', () => {
-    const text = firstSyncDescription({ workspaceName: 'Acme', nodeCount: 7 });
+    const text = firstSyncDescription({ workspaceName: 'Acme', nodeCount: 7, ownerDetails: null });
     expect(text).toContain('"Acme"');
     expect(text).toContain('7 nodes of your own content');
     expect(text).toContain('None of your content is shared until you confirm.');
-    expect(firstSyncDescription({ workspaceName: '', nodeCount: 7 })).toContain('this workspace');
+    expect(firstSyncDescription({ workspaceName: '', nodeCount: 7, ownerDetails: null })).toContain('this workspace');
   });
 });
 

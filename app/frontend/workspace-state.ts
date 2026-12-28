@@ -33,13 +33,35 @@ export const FIRST_SYNC_TITLE = 'Share this database with your team?';
 export const FIRST_SYNC_NOT_NOW_NOTE = 'If you choose Not now, none of your content is shared. The database stays connected to the workspace and you are asked again the next time Sync starts.';
 
 /** What the confirmation shows: from the daemon's status, never from a hard-coded number. */
-export type FirstSyncPrompt = { workspaceName: string; nodeCount: number | null };
+export type FirstSyncPrompt = { workspaceName: string; nodeCount: number | null; ownerDetails: OwnerDetails | null };
+
+/** The owner's name and email, as the form holds and the daemon receives them. */
+export type OwnerDetails = { first_name: string; last_name: string; email: string };
+
+/** Said under the form: why the details are asked for and what confirming does with them. */
+export const OWNER_ATTRIBUTION_NOTE =
+  'The work already in this database has no author. When you confirm, all of it is recorded as written by you, so your team sees it as yours. Cancelling changes nothing.';
+
+/** Why the details cannot be sent yet, or `null` when they can. All three are required and the email must look like an address. */
+export function ownerDetailsError(details: OwnerDetails): string | null {
+  if (!details.first_name.trim()) return 'Enter your first name to continue.';
+  if (!details.last_name.trim()) return 'Enter your last name to continue.';
+  const email = details.email.trim();
+  if (!email) return 'Enter your email to continue.';
+  if (!(email.includes('@') && email.includes('.'))) return 'Enter a valid email address.';
+  return null;
+}
 
 /** The prompt of a status that awaits the confirmation, or `null` for any other status. */
 export function firstSyncPromptOf(status: SyncStatus | null): FirstSyncPrompt | null {
   if (!status || status.state_name !== 'AWAITING_FIRST_SYNC_CONFIRMATION') return null;
   const first = status.first_sync;
-  return { workspaceName: first?.workspace_name ?? '', nodeCount: first && Number.isFinite(first.node_count) ? first.node_count : null };
+  const owner = first?.owner_details;
+  return {
+    workspaceName: first?.workspace_name ?? '',
+    nodeCount: first && Number.isFinite(first.node_count) ? first.node_count : null,
+    ownerDetails: owner ? { first_name: owner.first_name ?? '', last_name: owner.last_name ?? '', email: owner.email ?? '' } : null
+  };
 }
 
 /** "1 node", "2,431 nodes". */
@@ -60,6 +82,8 @@ export const REVIEW_FIRST_SYNC_EVENT = 'nodespace-sync:review-first-sync';
 
 export type FirstSyncState = {
   prompt: FirstSyncPrompt | null;
+  /** What the person has typed in the owner form; set from the prompt's prefill the first time it arrives. */
+  details: OwnerDetails;
   /** The person chose Not now (or closed the dialog) for this wait. */
   dismissed: boolean;
   confirming: boolean;
@@ -68,12 +92,33 @@ export type FirstSyncState = {
   error: string | null;
 };
 
-export const initialFirstSync: FirstSyncState = { prompt: null, dismissed: false, confirming: false, confirmed: false, error: null };
+const noDetails: OwnerDetails = { first_name: '', last_name: '', email: '' };
+export const initialFirstSync: FirstSyncState = { prompt: null, details: noDetails, dismissed: false, confirming: false, confirmed: false, error: null };
 
 /** A status event. Leaving the wait resets everything, so the next bind asks afresh. */
 export function firstSyncOnStatus(state: FirstSyncState, status: SyncStatus | null): FirstSyncState {
   const prompt = firstSyncPromptOf(status);
-  return prompt ? { ...state, prompt } : initialFirstSync;
+  if (!prompt) return initialFirstSync;
+  // The prefill is taken once per wait: a repeated status must not overwrite what the person typed.
+  const details = state.prompt ? state.details : (prompt.ownerDetails ?? noDetails);
+  return { ...state, prompt, details };
+}
+
+/** The person edited a field of the owner form. */
+export function firstSyncOnDetails(state: FirstSyncState, patch: Partial<OwnerDetails>): FirstSyncState {
+  return state.confirming ? state : { ...state, details: { ...state.details, ...patch }, error: null };
+}
+
+/** The details to send with the confirmation, or `undefined` when the prompt did not ask for any. */
+export function firstSyncDetailsToSend(state: FirstSyncState): OwnerDetails | undefined {
+  if (!state.prompt?.ownerDetails) return undefined;
+  const { first_name, last_name, email } = state.details;
+  return { first_name: first_name.trim(), last_name: last_name.trim(), email: email.trim() };
+}
+
+/** Confirm is allowed unless the prompt asked for the owner's details and they are not complete. */
+export function firstSyncCanConfirm(state: FirstSyncState): boolean {
+  return !state.prompt?.ownerDetails || ownerDetailsError(state.details) === null;
 }
 
 /** Not now, Escape or the close button. Ignored while the confirmation is being sent. */

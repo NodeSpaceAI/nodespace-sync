@@ -77,8 +77,12 @@ export const getChatSync = () => invoke<unknown>(`${PLUGIN}|get_chat_sync`);
 /** Turns it on (with the number of chats the person was shown and confirmed) or off. A refusal rejects with the daemon's message. */
 export const setChatSync = (enabled: boolean, confirmedUploadCount: number) =>
   invoke<unknown>(`${PLUGIN}|set_chat_sync`, { enabled, confirmedUploadCount });
-/** The person's go-ahead for the first push of a freshly bound workspace. */
-export const confirmFirstSync = () => invoke<void>(`${PLUGIN}|confirm_first_sync`);
+/**
+ * The person's go-ahead for the first push of a freshly bound workspace. When the prompt asked for the owner's
+ * details the call carries them (the daemon refuses without them); otherwise it carries none.
+ */
+export const confirmFirstSync = (ownerDetails?: { first_name: string; last_name: string; email: string }) =>
+  ownerDetails ? invoke<void>(`${PLUGIN}|confirm_first_sync`, { ownerDetails }) : invoke<void>(`${PLUGIN}|confirm_first_sync`);
 /** The person's answer to the bind choice (ADR-106). Declining is `cancelSignIn`. A refusal rejects with the daemon's message. */
 export const confirmBind = (choice: 'use_current' | 'start_fresh') => invoke<void>(`${PLUGIN}|confirm_bind`, { choice });
 /** Signs out, then removes NodeSpace Sync with the bundled script (asks for the administrator password). Call it only after the person confirmed. */
