@@ -876,7 +876,7 @@ impl std::error::Error for BuiltInNotClassified {}
 
 impl PostgrestWriter {
     pub fn new(config: PostgrestConfig, echo: Arc<EchoGuard>) -> Self {
-        let http = reqwest::Client::builder()
+        let http = crate::device_registry::workspace_client_builder()
             .timeout(REQUEST_TIMEOUT)
             .connect_timeout(CONNECT_TIMEOUT)
             .build()

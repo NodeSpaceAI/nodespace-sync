@@ -782,6 +782,45 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
             .await;
             continue;
         }
+        // Tell the workspace what this device is and whether it is ready. A device whose
+        // local upgrade is under way or failed reports not ready and does not sync, so a
+        // half-upgraded database never pushes; it syncs again once the upgrade has
+        // succeeded (the recheck reads the local shape again). A report that cannot be
+        // made never stops a session.
+        let local = nodespace_sync::device_registry::local_shape();
+        let mut reporter = new_device_reporter(&handles.sync_state).await;
+        if let Some(reporter) = reporter.as_mut() {
+            reporter
+                .report(
+                    &config.base_url,
+                    &config.anon_key,
+                    &config.schema,
+                    &token.access_token,
+                    &local,
+                )
+                .await;
+        }
+        if let Some(detail) = nodespace_sync::device_registry::local_pause_detail(&local) {
+            warn!(schema = %config.schema, level = local.level, upgrade = ?local.upgrade, "the local database upgrade is not done: parking the session");
+            let user_email = jwt_email(&token.access_token).unwrap_or_default();
+            publish_session_status(
+                &status_tx,
+                &cancel,
+                SyncStatusEvent {
+                    state: PbState::Error as i32,
+                    detail: detail.to_string(),
+                    user_email,
+                    ..Default::default()
+                },
+            );
+            park_until_recheck(
+                &cancel,
+                handles.token_store.wait_for_change(),
+                Some(nodespace_sync::device_registry::REPORT_INTERVAL),
+            )
+            .await;
+            continue;
+        }
         settle_typed_wire(&config, &token.access_token, &typed_wire).await;
         // The wire has one shape. A workspace that has not been upgraded for it (a lower
         // level, no such function) or that cannot be asked is not written to in any other
@@ -1696,6 +1735,16 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
             .run(cancel.clone()),
         );
 
+        let device_reports = tokio::spawn(run_device_reports(
+            config.clone(),
+            token_rx.clone(),
+            reporter.take(),
+            nodespace_sync::device_registry::local_shape,
+            nodespace_sync::device_registry::REPORT_INTERVAL,
+            svc_cancel.clone(),
+            cancel.clone(),
+        ));
+
         let _ = handles.auth_state_tx.send(AuthState::Authenticated);
         // Run until the service exits OR the user signs out (S6). Mark the
         // current sign-out generation seen first, then react only to a NEW bump.
@@ -1716,6 +1765,7 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
         unsynced_sweep.abort();
         token_refresh.abort();
         status_watch.abort();
+        device_reports.abort();
         startup_sweep.abort();
         gap_catch_up_task.abort();
         bulk_catch_up_task.abort();
@@ -1737,6 +1787,7 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
         // that returned, so the abort above cannot take its answer away.
         let refresh_end = token_refresh.await;
         let _ = status_watch.await;
+        let _ = device_reports.await;
         let _ = startup_sweep.await;
         let _ = gap_catch_up_task.await;
         let _ = bulk_catch_up_task.await;
@@ -6640,6 +6691,63 @@ async fn run_in_session_token_refresh(
                 }
                 retry_now = true;
             }
+        }
+    }
+}
+
+/// The reporter for this session's device reports: this device's id (made on first use and
+/// kept) and the person it is bound to. `None` when the device has no id (the state could not
+/// be saved): such a device reports nothing and syncs as before.
+async fn new_device_reporter(
+    sync_state: &Arc<Mutex<SyncStateManager>>,
+) -> Option<nodespace_sync::device_registry::Reporter> {
+    let mut state = sync_state.lock().await;
+    let device_id = state.device_id()?;
+    let person = state.bound_person_id().map(str::to_string);
+    Some(nodespace_sync::device_registry::Reporter::new(
+        device_id,
+        person,
+        env!("CARGO_PKG_VERSION"),
+    ))
+}
+
+/// Report this device to its workspace every [`REPORT_INTERVAL`](nodespace_sync::device_registry::REPORT_INTERVAL)
+/// while the session is connected. A local upgrade that is under way or failed stops the
+/// session (the next start parks it), so a half-upgraded database never pushes.
+async fn run_device_reports(
+    config: SyncConfig,
+    token_rx: watch::Receiver<String>,
+    mut reporter: Option<nodespace_sync::device_registry::Reporter>,
+    local_shape: fn() -> nodespace_sync::device_registry::LocalShape,
+    every: Duration,
+    stop_session: CancellationToken,
+    cancel: CancellationToken,
+) {
+    let Some(reporter) = reporter.as_mut() else {
+        return;
+    };
+    let mut tick = tokio::time::interval(every);
+    tick.tick().await;
+    loop {
+        tokio::select! {
+            _ = cancel.cancelled() => return,
+            _ = stop_session.cancelled() => return,
+            _ = tick.tick() => {}
+        }
+        let local = local_shape();
+        let jwt = token_rx.borrow().clone();
+        reporter
+            .report(
+                &config.base_url,
+                &config.anon_key,
+                &config.schema,
+                &jwt,
+                &local,
+            )
+            .await;
+        if !local.is_ready() {
+            stop_session.cancel();
+            return;
         }
     }
 }
@@ -22686,5 +22794,82 @@ mod wire_shape_tests {
             json!({ "collection": { "description": "d", "owner_person_id": "p-1" } }),
         );
         assert!(!cloud_row_matches(&retired_name, &node));
+    }
+
+    fn failed_upgrade() -> nodespace_sync::device_registry::LocalShape {
+        nodespace_sync::device_registry::LocalShape {
+            level: 4,
+            upgrade: nodespace_sync::device_registry::LocalUpgrade::Failed,
+        }
+    }
+
+    fn finished_upgrade() -> nodespace_sync::device_registry::LocalShape {
+        nodespace_sync::device_registry::LocalShape {
+            level: 4,
+            upgrade: nodespace_sync::device_registry::LocalUpgrade::None,
+        }
+    }
+
+    /// The periodic report goes to the fake cloud with the local state, and a local upgrade
+    /// that is not done stops the session after reporting it not ready.
+    #[tokio::test]
+    async fn a_connected_device_reports_every_interval_and_stops_when_not_ready() {
+        use nodespace_sync::device_registry::Reporter;
+        let every = Duration::from_millis(100);
+        let cloud = crate::cloud_sync::fake_postgrest::FakePostgrest::start().await;
+        cloud.rpc("report_device", "200 OK", "\"2026-01-01T00:00:00Z\"");
+        let config = SyncConfig {
+            base_url: cloud.url.clone(),
+            anon_key: "anon".into(),
+            schema: "tenant_x".into(),
+            collection: String::new(),
+            user_id: "u1".into(),
+            worker_host: String::new(),
+            #[cfg(debug_assertions)]
+            access_token: String::new(),
+        };
+        let (_tx, token_rx) = watch::channel("jwt".to_string());
+        let reporter = Reporter::new("dev-1".into(), None, "9.9.9");
+
+        // ready: reports each interval, the session is left running
+        let (stop, cancel) = (CancellationToken::new(), CancellationToken::new());
+        let task = tokio::spawn(run_device_reports(
+            config.clone(),
+            token_rx.clone(),
+            Some(reporter.clone()),
+            finished_upgrade,
+            every,
+            stop.clone(),
+            cancel.clone(),
+        ));
+        tokio::time::sleep(Duration::from_millis(450)).await;
+        let calls = cloud.rpc_calls("report_device");
+        assert!(calls.len() >= 2, "a report every interval: {}", calls.len());
+        assert_eq!(calls[0].json()["p_local_upgrade"], "none");
+        assert_eq!(calls[0].json()["p_declared_level"], 4);
+        assert!(!stop.is_cancelled());
+        cancel.cancel();
+        let _ = task.await;
+
+        // failed upgrade: reported not ready, and the session is stopped
+        let (stop, cancel) = (CancellationToken::new(), CancellationToken::new());
+        let before = cloud.rpc_calls("report_device").len();
+        let task = tokio::spawn(run_device_reports(
+            config,
+            token_rx,
+            Some(reporter),
+            failed_upgrade,
+            every,
+            stop.clone(),
+            cancel,
+        ));
+        let _ = task.await;
+        let calls = cloud.rpc_calls("report_device");
+        assert_eq!(calls.len(), before + 1);
+        assert_eq!(calls.last().unwrap().json()["p_local_upgrade"], "failed");
+        assert!(
+            stop.is_cancelled(),
+            "a half-upgraded database does not sync"
+        );
     }
 }

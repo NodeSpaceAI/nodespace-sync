@@ -182,8 +182,10 @@ impl SyncSubtreeAccessGate {
         guarded_db_id: String,
         chats: Arc<dyn ChatGateSource>,
     ) -> anyhow::Result<Self> {
-        let http = reqwest::Client::builder().timeout(CHECK_TIMEOUT).build()?;
-        let http_after_failure = reqwest::Client::builder()
+        let http = nodespace_sync::device_registry::workspace_client_builder()
+            .timeout(CHECK_TIMEOUT)
+            .build()?;
+        let http_after_failure = nodespace_sync::device_registry::workspace_client_builder()
             .timeout(CASCADE_RETRY_TIMEOUT)
             .build()?;
         Ok(Self {

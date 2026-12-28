@@ -88,7 +88,7 @@ pub struct PreferenceClient {
 
 impl PreferenceClient {
     pub fn new(base_url: &str, anon_key: &str, schema: &str) -> Result<Self, PreferenceError> {
-        let http = reqwest::Client::builder()
+        let http = crate::device_registry::workspace_client_builder()
             .timeout(REQUEST_TIMEOUT)
             .build()
             .map_err(|e| PreferenceError::Transport(e.to_string()))?;
@@ -419,7 +419,7 @@ pub async fn fetch_chat_rows(
     schema: &str,
     jwt: &str,
 ) -> Result<ChatRows> {
-    let http = reqwest::Client::builder()
+    let http = crate::device_registry::workspace_client_builder()
         .timeout(REQUEST_TIMEOUT)
         .build()
         .context("http client")?;

@@ -329,7 +329,7 @@ pub(crate) async fn discover_workspace_kind(
     jwt: &str,
     workspace: &str,
 ) -> anyhow::Result<WorkspaceKind> {
-    let http = reqwest::Client::builder()
+    let http = nodespace_sync::device_registry::workspace_client_builder()
         .timeout(std::time::Duration::from_secs(30))
         .build()
         .context("http client")?;
@@ -487,7 +487,7 @@ pub(crate) async fn bind_workspace(
     workspace: &str,
     person_hint: Option<&str>,
 ) -> anyhow::Result<BindResult> {
-    let http = reqwest::Client::builder()
+    let http = nodespace_sync::device_registry::workspace_client_builder()
         .timeout(std::time::Duration::from_secs(30))
         .build()
         .context("http client")?;
