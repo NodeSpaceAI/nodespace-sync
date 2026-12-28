@@ -630,6 +630,23 @@ the copied window-capability test (`app/src/window_capability_tests.rs`), the si
 of `app/build.rs`, and core's gate-lock module with its tests (`scripts/gate-lock.ts`, `scripts/gate-lock.test.ts`,
 `scripts/gate-lock.race-worker.ts`). If one bites twice, that is the signal for core to add a generic hook.
 
+### Following a Core Release
+
+`.github/workflows/follow-core-release.yml` (a manual run with a core tag, or a repository dispatch event of type
+`core-release` carrying `core_ref`) does what a person does on a core update, through `bun run follow:core-release
+--core-ref <vX.Y.Z | commit> [--execute]` (`scripts/follow-core-release.ts`, tested by its `.test.ts`; the workflow only
+starts it). On a throwaway tree it resolves the release to one commit, checks core out in `.core/`, raises the patch version
+(`app/Cargo.toml`, `nodespaced-sync/Cargo.toml`, the two `Cargo.lock` entries), moves every pin with `bun run bump:core-rev`,
+then runs, stopping at the first that fails: the core lock alignment (`check:core-lock`), core's own shape record check run in
+`.core/`, a comparison of core's shape level and floor at the old and new pin (a different level stops the run; a different hash at
+the same level does not), `bun run check:previous-release` and the pre-push gate's test suite on CPU. All passed: with
+`--execute` it pushes the branch `core-follow/<tag>` and writes `follow-core-release-result.json` and the step outputs
+`result`, `branch`, `version`, `core_rev`; it publishes, tags and releases nothing. A stop: nothing is pushed, one open issue titled
+"Sync stopped following a core release" (created when absent) gets a comment naming the core release and the check, and the run
+fails. Without `--execute` nothing leaves the machine (the tree is still edited, so use a throwaway clone). The hosted job does
+not run the app crate's tests or the frontend checks (they need core's built frontend, as the canary's job does): the canary
+covers those.
+
 ### Pre-Push Test Gate
 
 There is no CI runner for the Rust tests in this repo, so `.githooks/pre-push` — which runs

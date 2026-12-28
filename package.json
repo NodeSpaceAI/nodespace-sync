@@ -6,6 +6,7 @@
   "type": "module",
   "scripts": {
     "bump:core-rev": "bun run scripts/bump-core-rev.ts",
+    "follow:core-release": "bun run scripts/follow-core-release.ts",
     "canary": "bun run scripts/canary.ts",
     "merge": "bun run scripts/merge-pr.ts",
     "hooks:install": "bun run scripts/install-git-hooks.ts",
