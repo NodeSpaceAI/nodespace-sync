@@ -2834,4 +2834,86 @@ pub(crate) mod tests {
         assert_eq!(text.matches("sign-in expiry ended").count(), 1, "{text}");
         assert!(text.contains("how=SignedOut"), "{text}");
     }
+
+    /// Replies from the cloud may be compressed: the client asks for gzip and brotli,
+    /// decodes both, and still reads a reply that arrives uncompressed.
+    mod compressed_replies {
+        use std::io::Write;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        const BODY: &str = r#"[{"id":"n1","content":"hello"},{"id":"n2","content":"world"}]"#;
+
+        fn gzip(raw: &[u8]) -> Vec<u8> {
+            let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            enc.write_all(raw).unwrap();
+            enc.finish().unwrap()
+        }
+
+        fn brotli(raw: &[u8]) -> Vec<u8> {
+            let mut out = Vec::new();
+            {
+                let mut enc = ::brotli::CompressorWriter::new(&mut out, 4096, 5, 22);
+                enc.write_all(raw).unwrap();
+            }
+            out
+        }
+
+        /// Answers one request with the given content encoding (or none) and body.
+        /// Returns its URL and the request head it saw.
+        async fn serve(
+            encoding: Option<&'static str>,
+            body: Vec<u8>,
+        ) -> (String, tokio::sync::oneshot::Receiver<String>) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap();
+                let _ = tx.send(String::from_utf8_lossy(&buf[..n]).to_string());
+                let enc = encoding
+                    .map(|e| format!("Content-Encoding: {e}\r\n"))
+                    .unwrap_or_default();
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n{enc}Content-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                sock.write_all(head.as_bytes()).await.unwrap();
+                sock.write_all(&body).await.unwrap();
+                let _ = sock.shutdown().await;
+            });
+            (format!("http://{addr}"), rx)
+        }
+
+        async fn read_reply(encoding: Option<&'static str>, body: Vec<u8>) -> (String, String) {
+            let (url, head) = serve(encoding, body).await;
+            let http = super::super::bounded_http_client().unwrap();
+            let text = http.get(&url).send().await.unwrap().text().await.unwrap();
+            (text, head.await.unwrap().to_ascii_lowercase())
+        }
+
+        #[tokio::test]
+        async fn the_client_asks_for_gzip_and_brotli_and_reads_a_gzip_reply() {
+            let (text, head) = read_reply(Some("gzip"), gzip(BODY.as_bytes())).await;
+            assert_eq!(text, BODY);
+            let line = head
+                .lines()
+                .find(|l| l.starts_with("accept-encoding"))
+                .unwrap_or("");
+            assert!(line.contains("gzip") && line.contains("br"), "{head}");
+        }
+
+        #[tokio::test]
+        async fn a_brotli_reply_is_read() {
+            let (text, _) = read_reply(Some("br"), brotli(BODY.as_bytes())).await;
+            assert_eq!(text, BODY);
+        }
+
+        #[tokio::test]
+        async fn an_uncompressed_reply_is_still_read() {
+            let (text, _) = read_reply(None, BODY.as_bytes().to_vec()).await;
+            assert_eq!(text, BODY);
+        }
+    }
 }

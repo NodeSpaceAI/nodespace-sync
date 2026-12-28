@@ -84,7 +84,11 @@ fn client(allow_loopback_http: bool) -> Result<reqwest::Client, DownloadError> {
             attempt.error("a redirect to a URL that is not https")
         }
     });
+    // No compressed transfer: the package is checksummed and resumed by byte range, so its bytes
+    // must arrive as sent and its length must be known up front.
     reqwest::Client::builder()
+        .no_gzip()
+        .no_brotli()
         .redirect(policy)
         .build()
         .map_err(|e| DownloadError::Http(e.to_string()))
@@ -227,6 +231,29 @@ pub(crate) mod tests {
     use std::sync::{Arc, Mutex};
     use tokio::io::AsyncReadExt;
     use tokio::net::TcpListener;
+
+    /// The package download asks for the bytes as they are: no Accept-Encoding, even when
+    /// another crate in the same build turns reply decompression on.
+    #[tokio::test]
+    async fn the_download_client_does_not_ask_for_compressed_replies() {
+        use tokio::io::AsyncWriteExt;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let head = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 8192];
+            let n = sock.read(&mut buf).await.unwrap();
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .await;
+            String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase()
+        });
+        let c = client(true).unwrap();
+        let resp = c.get(format!("http://{addr}")).send().await.unwrap();
+        assert_eq!(resp.content_length(), Some(2));
+        let head = head.await.unwrap();
+        assert!(!head.contains("accept-encoding"), "{head}");
+    }
 
     /// How the scripted server answers a request.
     #[derive(Clone, Copy, PartialEq)]

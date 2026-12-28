@@ -58,7 +58,7 @@ sha2 = "0.10"
 base64 = "0.22"
 rand = "0.8"
 url = "2"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "gzip", "brotli"] }
 # Pin a rustls CryptoProvider: reqwest(aws-lc-rs) + tokio-tungstenite(ring, via
 # nodespace-sync) leave the process default ambiguous, so TLS panics on first use
 # unless one is installed in main().
@@ -74,6 +74,9 @@ serde_json = "1"
 # `keyring::Entry` API is identical across backends, so keychain.rs is unchanged.
 
 [dev-dependencies]
+# Compressed replies in the client tests.
+flate2 = "1"
+brotli = "9"
 tempfile = "3"
 # The sync-state test hooks (a broken store, aged retry clocks) for this crate's tests.
 nodespace-sync = { path = "..", features = ["test-hooks"] }
